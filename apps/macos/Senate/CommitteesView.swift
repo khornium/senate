@@ -568,44 +568,46 @@ private struct LedgerLine: View {
     @State private var hovered = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(LedgerText.attributed(text, committee: committee))
-                    .font(Theme.Fonts.row)
-                    .foregroundStyle(.primary)
-                    .lineLimit(expanded ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: expanded)
-                Text(verbatim: LedgerText.plain(by, committee: committee))
+        Button {
+            if let open { open() } else { expanded.toggle() }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(LedgerText.attributed(text, committee: committee))
+                        .font(Theme.Fonts.row)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(expanded ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: expanded)
+                    Text(verbatim: LedgerText.plain(by, committee: committee))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: Theme.Space.s)
+                Ago(date: at)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if open != nil {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
             }
-            Spacer(minLength: Theme.Space.s)
-            Ago(date: at)
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(.secondary)
-            if open != nil {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, 6)
+            .background(hovered ? Theme.containerHigh : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, Theme.Space.s)
-        .padding(.vertical, 6)
-        .background(hovered ? Theme.containerHigh : .clear, in: RoundedRectangle(cornerRadius: 6))
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .onTapGesture {
-            if let open { open() } else { expanded.toggle() }
-        }
         .contextMenu {
             if let open { Button(L("approvals.open_thread"), action: open) }
             Button(L("ledger.copy_text")) { Mentions.copyText(LedgerText.plain(text, committee: committee)) }
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { if let open { open() } else { expanded.toggle() } }
     }
 }
 
@@ -640,7 +642,22 @@ private struct NeedsYouLedgerRow: View {
             WaitingRow(store: store, item: item)
                 .contextMenu {
                     if case let .thread(t) = item.kind {
+                        if !t.awaitingAcceptance {
+                            Button(L("inbox.reply")) {
+                                store.openThreadFocus(committee: t.committee, seq: t.root)
+                            }
+                            .disabled(store.isBusy(t.key) || !store.state.online)
+                            Divider()
+                        }
                         InboxThreadContextMenu(store: store, thread: t)
+                    }
+                }
+                .accessibilityActions {
+                    if case let .thread(t) = item.kind, !t.awaitingAcceptance {
+                        Button(L("inbox.reply")) {
+                            store.openThreadFocus(committee: t.committee, seq: t.root)
+                        }
+                        .disabled(store.isBusy(t.key) || !store.state.online)
                     }
                 }
             if case let .thread(t) = item.kind, !t.awaitingAcceptance, hovering {
@@ -984,14 +1001,23 @@ private struct SeatRow: View {
         let discloses = checkpoint != nil || !notes.isEmpty || !open.isEmpty
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: Theme.Space.s) {
-                mark
-                VStack(alignment: .leading, spacing: 2) {
-                    headline(duty: duty)
-                    if let checkpoint {
-                        CheckpointSummary(line: checkpoint, committee: committee)
+                Button {
+                    if discloses { expanded.toggle() } else if let s = seat.session { store.place = .session(s.sessionId) }
+                } label: {
+                    HStack(alignment: .center, spacing: Theme.Space.s) {
+                        mark
+                        VStack(alignment: .leading, spacing: 2) {
+                            headline(duty: duty)
+                            if let checkpoint {
+                                CheckpointSummary(line: checkpoint, committee: committee)
+                            }
+                        }
+                        Spacer(minLength: Theme.Space.s)
                     }
+                    .contentShape(Rectangle())
                 }
-                Spacer(minLength: Theme.Space.s)
+                .buttonStyle(.plain)
+                .disabled(!discloses && seat.session == nil)
                 actions
                 if discloses {
                     Button {
@@ -1001,17 +1027,13 @@ private struct SeatRow: View {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .rotationEffect(.degrees(expanded ? 90 : 0))
-                            .frame(width: 20, height: 20)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(expanded ? L("ledger.hide_checkpoint") : L("ledger.show_checkpoint"))
                     .accessibilityLabel(expanded ? L("ledger.hide_checkpoint") : L("ledger.show_checkpoint"))
                 }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if discloses { expanded.toggle() } else if let s = seat.session { store.place = .session(s.sessionId) }
             }
             if expanded {
                 CheckpointDetail(
@@ -1113,7 +1135,8 @@ private struct SeatRow: View {
                     .font(.system(size: 14))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
-                    .contentShape(Circle())
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(L("inspector.open_session", seat.name))

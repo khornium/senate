@@ -176,7 +176,7 @@ struct CloseThreadSheet: View {
             }
             HStack {
                 Spacer()
-                Button(L("close.cancel")) { dismiss() }
+                Button(L("close.cancel"), role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(L("inbox.close_confirm"), role: .destructive) {
                     let decision = trimmed.isEmpty ? nil : trimmed
@@ -199,7 +199,6 @@ struct CloseThreadSheet: View {
                         }
                     }
                 }
-                .keyboardShortcut(.defaultAction)
                 .disabled(busy || !store.state.online)
             }
         }

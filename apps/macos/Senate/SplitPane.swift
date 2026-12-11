@@ -199,17 +199,21 @@ struct SplitDetail<Main: View>: View {
     @State private var dragFraction: Double?
     @State private var drop = SplitDropState()
     @State private var size: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let split = store.split
         let fraction = dragFraction ?? fraction
+        let blurRadius: CGFloat = reduceTransparency ? 0 : 14
+        let blurAnimation: Animation? = (reduceMotion || reduceTransparency) ? nil : .easeOut(duration: 0.2)
         // One tree split or not: the main pane (its stack, its terminal)
         // is never made again when a pane opens or closes.
         SplitPaneLayout(side: split?.side, fraction: fraction) {
             // Each pane's focused thread over that pane alone.
             main
-                .blur(radius: store.focusedThread != nil ? 14 : 0)
-                .animation(.easeOut(duration: 0.2), value: store.focusedThread != nil)
+                .blur(radius: store.focusedThread != nil ? blurRadius : 0)
+                .animation(blurAnimation, value: store.focusedThread != nil)
                 .overlay { ThreadFocusLayer(store: store, inToolbar: true) }
                 .environment(\.paneFocused, split == nil || !store.splitFocused)
                 .background {
@@ -217,8 +221,8 @@ struct SplitDetail<Main: View>: View {
                 }
             if let split {
                 SplitPaneView(pane: split)
-                    .blur(radius: split.store.focusedThread != nil ? 14 : 0)
-                    .animation(.easeOut(duration: 0.2), value: split.store.focusedThread != nil)
+                    .blur(radius: split.store.focusedThread != nil ? blurRadius : 0)
+                    .animation(blurAnimation, value: split.store.focusedThread != nil)
                     .overlay { ThreadFocusLayer(store: split.store, inToolbar: false) }
                     .environment(\.paneFocused, store.splitFocused)
                     .background { PaneClickReader { store.splitFocused = true } }
@@ -250,7 +254,7 @@ struct SplitDetail<Main: View>: View {
             drop: drop,
             sideAt: { x in SplitPaneLayout.side(at: x, size: size, split: store.split?.side, fraction: fraction) }
         ))
-        .animation(.snappy(duration: 0.2), value: drop.side)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: drop.side)
     }
 
     /// The half the drop would fill: a new pane's half, or the pane
@@ -339,11 +343,12 @@ struct SplitDropDelegate: DropDelegate {
 private struct SplitDropZone: View {
     let frame: CGRect
     let caption: String
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: Theme.Radius.card)
-                .fill(Color.accentColor.opacity(0.10))
+                .fill(Color.accentColor.opacity(reduceTransparency ? 0.16 : 0.10))
             RoundedRectangle(cornerRadius: Theme.Radius.card)
                 .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 2)
             Text(verbatim: caption)
@@ -351,7 +356,14 @@ private struct SplitDropZone: View {
                 .lineLimit(1)
                 .padding(.horizontal, Theme.Space.m)
                 .padding(.vertical, Theme.Space.s)
-                .background(.regularMaterial, in: Capsule())
+                .background {
+                    if reduceTransparency {
+                        Capsule().fill(Theme.bright)
+                            .overlay { Capsule().strokeBorder(Theme.outline, lineWidth: 0.5) }
+                    } else {
+                        Capsule().fill(.regularMaterial)
+                    }
+                }
         }
         .padding(Theme.Space.s)
         .frame(width: frame.width, height: frame.height)

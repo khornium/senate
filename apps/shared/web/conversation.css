@@ -1,9 +1,15 @@
 /* The conversation's chrome and layout. Theme's colours come in as
-   --light-* and --dark-* variables (set by the app through CSSOM), and the
-   content face as --content-font. The Markdown's own look is a separate
-   sheet (style-*.css), one enabled at a time. */
+   --light-*, --dark-*, --light-hc-* and --dark-hc-* variables (set by the
+   app through CSSOM), and the content face as --content-font. The Markdown's
+   own look is a separate sheet (style-*.css), one enabled at a time. */
 :root { --fg: var(--light-fg); --dim: var(--light-dim); --accent: var(--light-accent); --agent: var(--light-agent); --surface: var(--light-surface); --container: var(--light-container); --high: var(--light-high); --outline: var(--light-outline); --success: var(--light-success); --danger: var(--light-danger); --success-bg: var(--light-success-bg); --danger-bg: var(--light-danger-bg); --committee: var(--light-committee); --attention: var(--light-attention); --attention-bg: var(--light-attention-bg); --tok-keyword: var(--light-tok-keyword); --tok-string: var(--light-tok-string); --tok-number: var(--light-tok-number); --tok-comment: var(--light-tok-comment); --tok-type: var(--light-tok-type); --tok-name: var(--light-tok-name); --tok-operator: var(--light-tok-operator); color-scheme: light dark; }
 @media (prefers-color-scheme: dark) { :root { --fg: var(--dark-fg); --dim: var(--dark-dim); --accent: var(--dark-accent); --agent: var(--dark-agent); --surface: var(--dark-surface); --container: var(--dark-container); --high: var(--dark-high); --outline: var(--dark-outline); --success: var(--dark-success); --danger: var(--dark-danger); --success-bg: var(--dark-success-bg); --danger-bg: var(--dark-danger-bg); --committee: var(--dark-committee); --attention: var(--dark-attention); --attention-bg: var(--dark-attention-bg); --tok-keyword: var(--dark-tok-keyword); --tok-string: var(--dark-tok-string); --tok-number: var(--dark-tok-number); --tok-comment: var(--dark-tok-comment); --tok-type: var(--dark-tok-type); --tok-name: var(--dark-tok-name); --tok-operator: var(--dark-tok-operator); } }
+@media (prefers-contrast: more) {
+  :root { --fg: var(--light-hc-fg, var(--light-fg)); --dim: var(--light-hc-dim, var(--light-dim)); --accent: var(--light-hc-accent, var(--light-accent)); --agent: var(--light-hc-agent, var(--light-agent)); --surface: var(--light-hc-surface, var(--light-surface)); --container: var(--light-hc-container, var(--light-container)); --high: var(--light-hc-high, var(--light-high)); --outline: var(--light-hc-outline, var(--light-outline)); --success: var(--light-hc-success, var(--light-success)); --danger: var(--light-hc-danger, var(--light-danger)); --success-bg: var(--light-hc-success-bg, var(--light-success-bg)); --danger-bg: var(--light-hc-danger-bg, var(--light-danger-bg)); --committee: var(--light-hc-committee, var(--light-committee)); --attention: var(--light-hc-attention, var(--light-attention)); --attention-bg: var(--light-hc-attention-bg, var(--light-attention-bg)); --tok-keyword: var(--light-hc-tok-keyword, var(--light-tok-keyword)); --tok-string: var(--light-hc-tok-string, var(--light-tok-string)); --tok-number: var(--light-hc-tok-number, var(--light-tok-number)); --tok-comment: var(--light-hc-tok-comment, var(--light-tok-comment)); --tok-type: var(--light-hc-tok-type, var(--light-tok-type)); --tok-name: var(--light-hc-tok-name, var(--light-tok-name)); --tok-operator: var(--light-hc-tok-operator, var(--light-tok-operator)); }
+}
+@media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+  :root { --fg: var(--dark-hc-fg, var(--dark-fg)); --dim: var(--dark-hc-dim, var(--dark-dim)); --accent: var(--dark-hc-accent, var(--dark-accent)); --agent: var(--dark-hc-agent, var(--dark-agent)); --surface: var(--dark-hc-surface, var(--dark-surface)); --container: var(--dark-hc-container, var(--dark-container)); --high: var(--dark-hc-high, var(--dark-high)); --outline: var(--dark-hc-outline, var(--dark-outline)); --success: var(--dark-hc-success, var(--dark-success)); --danger: var(--dark-hc-danger, var(--dark-danger)); --success-bg: var(--dark-hc-success-bg, var(--dark-success-bg)); --danger-bg: var(--dark-hc-danger-bg, var(--dark-danger-bg)); --committee: var(--dark-hc-committee, var(--dark-committee)); --attention: var(--dark-hc-attention, var(--dark-attention)); --attention-bg: var(--dark-hc-attention-bg, var(--dark-attention-bg)); --tok-keyword: var(--dark-hc-tok-keyword, var(--dark-tok-keyword)); --tok-string: var(--dark-hc-tok-string, var(--dark-tok-string)); --tok-number: var(--dark-hc-tok-number, var(--dark-tok-number)); --tok-comment: var(--dark-hc-tok-comment, var(--dark-tok-comment)); --tok-type: var(--dark-hc-tok-type, var(--dark-tok-type)); --tok-name: var(--dark-hc-tok-name, var(--dark-tok-name)); --tok-operator: var(--dark-hc-tok-operator, var(--dark-tok-operator)); }
+}
 html, body { margin: 0; background: transparent; color: var(--fg); -webkit-user-select: none; user-select: none; }
 /* A vertical scroll view: the page neither scrolls nor bounces sideways
    (wide tables and code scroll inside their own box). */
@@ -35,6 +41,12 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; -webkit-user-se
   transition: background-color 140ms ease, color 140ms ease, transform 120ms ease; }
 .code-head button.copy:hover { background: var(--high); color: var(--fg); }
 .code-head button.copy:active { transform: scale(0.9); }
+.code-head button.copy:focus-visible,
+.thinking-toggle:focus-visible,
+.tool-head:focus-visible,
+.senate[data-thread]:focus-visible,
+.md a:focus-visible,
+.k-status .status-links a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .code-head button.copy svg { position: absolute; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round;
   transition: opacity 180ms ease, transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1); }
 .code-head button.copy .icon-copy { opacity: 1; transform: scale(1); stroke-width: 1.35; }
@@ -46,7 +58,9 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; -webkit-user-se
   .code-head button.copy, .code-head button.copy svg { transition: none; }
 }
 .thinking-toggle, .tool-head { cursor: pointer; }
-.thinking-toggle { color: var(--dim); font-size: 12px; margin-bottom: 6px; }
+.thinking-toggle { display: inline-flex; align-items: center; border: 0; background: none; padding: 2px 4px; margin: 0 0 6px -4px;
+  border-radius: 5px; font: inherit; color: var(--dim); font-size: 12px; }
+.thinking-toggle:hover { color: var(--fg); }
 .thinking { color: var(--dim); font-style: italic; font-size: 13px; white-space: pre-wrap; margin: 4px 0 8px 15px; }
 .tool-head { display: flex; gap: 8px; align-items: center; background: var(--container); border-radius: 10px; padding: 7px 12px; font: 12.5px ui-monospace, "SF Mono", monospace; }
 .tool-head .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -108,28 +122,51 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; -webkit-user-se
 /* Table cells wrap at words, whatever the style. */
 .md th, .md td { overflow-wrap: normal; word-break: normal; }
 /* A thread's events: others' under a distinct sender line, yours in a bubble. */
-.sender { display: inline-flex; align-items: center; gap: 7px; margin-right: 8px; --tone: var(--accent); }
-.sender[data-tone="0"] { --tone: #3b82f6; }
-.sender[data-tone="1"] { --tone: #8b5cf6; }
-.sender[data-tone="2"] { --tone: #14b8a6; }
-.sender[data-tone="3"] { --tone: #f59e0b; }
-.sender[data-tone="4"] { --tone: #ec4899; }
-.sender[data-tone="5"] { --tone: #10b981; }
-.sender[data-tone="6"] { --tone: #6366f1; }
-.sender[data-tone="7"] { --tone: #f97316; }
+.sender { display: inline-flex; align-items: center; gap: 7px; margin-right: 8px; --tone: var(--accent); --avatar-tint: 14%; }
+.sender[data-tone="0"] { --tone: #1D4ED8; }
+.sender[data-tone="1"] { --tone: #6D28D9; }
+.sender[data-tone="2"] { --tone: #115E59; }
+.sender[data-tone="3"] { --tone: #92400E; }
+.sender[data-tone="4"] { --tone: #BE185D; }
+.sender[data-tone="5"] { --tone: #065F46; }
+.sender[data-tone="6"] { --tone: #4338CA; }
+.sender[data-tone="7"] { --tone: #9A3412; }
 @media (prefers-color-scheme: dark) {
+  .sender { --avatar-tint: 16%; }
   .sender[data-tone="0"] { --tone: #60a5fa; }
   .sender[data-tone="1"] { --tone: #a78bfa; }
   .sender[data-tone="2"] { --tone: #2dd4bf; }
   .sender[data-tone="3"] { --tone: #fbbf24; }
   .sender[data-tone="4"] { --tone: #f472b6; }
   .sender[data-tone="5"] { --tone: #34d399; }
-  .sender[data-tone="6"] { --tone: #818cf8; }
+  .sender[data-tone="6"] { --tone: #93A4FF; }
   .sender[data-tone="7"] { --tone: #fb923c; }
+}
+@media (prefers-contrast: more) {
+  .sender { --avatar-tint: 10%; }
+  .sender .avatar { border-width: 1px; border-color: color-mix(in srgb, var(--tone) 55%, transparent); }
+  .senate { border-color: var(--outline); }
+  .senate[data-thread]:hover { border-color: var(--fg); }
+  .senate-head { border-bottom-color: var(--outline); }
+  .senate-body .md .code { border-color: var(--outline); }
+  .thread-pill { border-color: var(--outline); }
+  .thread-pill:hover { border-color: var(--accent); }
+  .md .code { border-color: var(--outline); }
+}
+@media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+  .sender { --avatar-tint: 14%; }
+  .sender[data-tone="0"] { --tone: #93C5FD; }
+  .sender[data-tone="1"] { --tone: #C4B5FD; }
+  .sender[data-tone="2"] { --tone: #5EEAD4; }
+  .sender[data-tone="3"] { --tone: #FCD34D; }
+  .sender[data-tone="4"] { --tone: #F9A8D4; }
+  .sender[data-tone="5"] { --tone: #6EE7B7; }
+  .sender[data-tone="6"] { --tone: #BAC4FF; }
+  .sender[data-tone="7"] { --tone: #FDBA74; }
 }
 .sender .avatar { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
   font: 600 11px/1 -apple-system, sans-serif; color: var(--tone);
-  background: color-mix(in srgb, var(--tone) 18%, transparent);
+  background: color-mix(in srgb, var(--tone) var(--avatar-tint), transparent);
   border: 0.5px solid color-mix(in srgb, var(--tone) 34%, transparent);
   flex: none; -webkit-user-select: none; user-select: none; }
 .sender .by { color: var(--tone); font-weight: 600; font-size: 13px; }

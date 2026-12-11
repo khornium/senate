@@ -29,8 +29,11 @@ struct ConnectionSection: View {
                         showToken.toggle()
                     } label: {
                         Image(systemName: showToken ? "eye.slash" : "eye")
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .help(L(showToken ? "config.token_hide" : "config.token_show"))
                     .accessibilityLabel(L(showToken ? "config.token_hide" : "config.token_show"))
                 }
             }
@@ -249,10 +252,14 @@ struct ProfilesSettings: View {
                             Button(L("config.delete"), role: .destructive) { remove(profile.name) }
                         } label: {
                             Image(systemName: "ellipsis.circle")
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
+                        .help(LFallback("config.profile_actions", "Profile Actions"))
+                        .accessibilityLabel(LFallback("config.profile_actions_for", "Actions for %@", profile.name))
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) { editing = ProfileEdit(profile: profile, original: profile.name) }
@@ -534,9 +541,13 @@ struct GovernanceSettings: View {
                             Button {
                                 editor.draft?.trustedTerminals.remove(at: index)
                             } label: {
-                                Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
+                            .help(L("config.remove"))
                             .accessibilityLabel(L("config.remove"))
                         }
                     }

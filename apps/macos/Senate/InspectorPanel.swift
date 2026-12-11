@@ -403,7 +403,7 @@ private struct FactLink<Value: View>: View {
     @ViewBuilder let value: Value
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .center, spacing: 4) {
             value
             Spacer(minLength: 0)
             Button(action: action) {
@@ -411,7 +411,8 @@ private struct FactLink<Value: View>: View {
                     .font(.system(size: 12))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
-                    .contentShape(Circle())
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(help)
@@ -533,7 +534,7 @@ private struct SessionFacts: View {
                 }
             }
             Fact(label: L("inspector.session_id"), actionable: true) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                HStack(alignment: .center, spacing: 4) {
                     Text(verbatim: s.sessionId)
                         .font(.system(size: 11, design: .monospaced))
                         .lineLimit(1)
@@ -541,7 +542,7 @@ private struct SessionFacts: View {
                         .textSelection(.enabled)
                         .help(s.sessionId)
                     Spacer(minLength: 0)
-                    CopyButton(text: s.sessionId, label: L("copy.session_id"))
+                    CopyButton(text: s.sessionId, label: L("copy.session_id"), side: 24)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .buttonStyle(.plain)
@@ -631,22 +632,28 @@ private struct SessionAliasFact: View {
                     Button { save() } label: {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Theme.primary)
                     .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .help(LFallback("config.save", "Save"))
+                    .accessibilityLabel(LFallback("config.save", "Save"))
                     Button { cancel() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
                     .disabled(busy)
                     .help(L("close.cancel"))
+                    .accessibilityLabel(L("close.cancel"))
                 }
             } else {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                HStack(alignment: .center, spacing: 4) {
                     Text(verbatim: session.displayName)
                         .fontWeight(.medium)
                         .lineLimit(1)
@@ -664,6 +671,8 @@ private struct SessionAliasFact: View {
                             Image(systemName: "pencil")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(LFallback("inspector.edit_alias", "Rename alias"))
@@ -1565,13 +1574,13 @@ private struct PermissionRow: View {
                         Button { decide(session, .allow) } label: {
                             Label(L("prompt.allow"), systemImage: "checkmark.circle.fill")
                         }
-                        .tint(Theme.success)
+                        .tint(Theme.successFill)
                         .disabled(disabled)
                     } else {
                         Button { store.attach(session) } label: {
                             Label(L("prompt.attach"), systemImage: "terminal")
                         }
-                        .tint(Theme.primary)
+                        .tint(Theme.primaryFill)
                         .disabled(disabled)
                     }
                 }
@@ -1580,7 +1589,7 @@ private struct PermissionRow: View {
                         Button { decide(session, .deny) } label: {
                             Label(L("prompt.deny"), systemImage: "xmark.circle")
                         }
-                        .tint(Theme.danger)
+                        .tint(Theme.dangerFill)
                         .disabled(disabled)
                     }
                 }
@@ -1591,14 +1600,14 @@ private struct PermissionRow: View {
                     Button { decide(approval, .allow) } label: {
                         Label(L("approvals.allow"), systemImage: "checkmark.circle.fill")
                     }
-                    .tint(Theme.success)
+                    .tint(Theme.successFill)
                     .disabled(disabled)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button { decide(approval, .deny) } label: {
                         Label(L("approvals.deny"), systemImage: "xmark.circle")
                     }
-                    .tint(Theme.danger)
+                    .tint(Theme.dangerFill)
                     .disabled(disabled)
                 }
         case .thread, .docket:
@@ -1646,13 +1655,13 @@ private struct NeedsYouRow: View {
                     Button { accept(thread) } label: {
                         Label(L("commissions.accept_close"), systemImage: "checkmark.circle")
                     }
-                    .tint(Theme.success)
+                    .tint(Theme.successFill)
                     .disabled(disabled)
                 } else if thread.unread {
                     Button { markDone(thread) } label: {
                         Label(L("inbox.done"), systemImage: "checkmark.circle")
                     }
-                    .tint(Theme.primary)
+                    .tint(Theme.primaryFill)
                     .disabled(disabled)
                 }
             }
@@ -1662,7 +1671,7 @@ private struct NeedsYouRow: View {
                 Button { archive(thread) } label: {
                     Label(L("inbox.archive"), systemImage: "archivebox")
                 }
-                .tint(Theme.attention)
+                .tint(Theme.attentionFill)
                 .disabled(disabled)
             }
         }

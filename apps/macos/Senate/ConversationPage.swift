@@ -730,7 +730,13 @@ final class ConversationPage: NSObject {
             ("tok-type", Theme.Token.type), ("tok-name", Theme.Token.name),
             ("tok-operator", Theme.Token.operator_),
         ]
-        for (prefix, name) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+        let appearances: [(String, NSAppearance.Name)] = [
+            ("light", .aqua),
+            ("dark", .darkAqua),
+            ("light-hc", .accessibilityHighContrastAqua),
+            ("dark-hc", .accessibilityHighContrastDarkAqua),
+        ]
+        for (prefix, name) in appearances {
             NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
                 for (key, color) in colors {
                     let c = NSColor(color).usingColorSpace(.sRGB) ?? .gray
@@ -1247,16 +1253,31 @@ private struct FindBar: View {
                 .font(Theme.Fonts.meta)
                 .foregroundStyle(Theme.onSurfaceVariant)
                 .monospacedDigit()
-            Button { page.search(query, forward: false, again: true) } label: { Image(systemName: "chevron.up") }
-                .buttonStyle(.borderless).disabled(find.count == 0)
-                .help(L("find.previous"))
-            Button { page.search(query, forward: true, again: true) } label: { Image(systemName: "chevron.down") }
-                .buttonStyle(.borderless).disabled(find.count == 0)
-                .help(L("find.next"))
-            Button { page.closeFind() } label: { Image(systemName: "xmark.circle.fill") }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Theme.onSurfaceVariant)
-                .help(L("find.done"))
+            Button { page.search(query, forward: false, again: true) } label: {
+                Image(systemName: "chevron.up")
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless).disabled(find.count == 0)
+            .help(L("find.previous"))
+            .accessibilityLabel(L("find.previous"))
+            Button { page.search(query, forward: true, again: true) } label: {
+                Image(systemName: "chevron.down")
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless).disabled(find.count == 0)
+            .help(L("find.next"))
+            .accessibilityLabel(L("find.next"))
+            Button { page.closeFind() } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(Theme.onSurfaceVariant)
+            .help(L("find.done"))
+            .accessibilityLabel(L("find.done"))
         }
         .padding(.horizontal, Theme.Space.s)
         .padding(.vertical, 6)

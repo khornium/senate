@@ -841,7 +841,7 @@ private struct CommitteeHeaderLabel: View {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -855,6 +855,12 @@ private struct CommitteeHeaderLabel: View {
                     .monospacedDigit()
                     .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
                     .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
+            }
+        }
+        .accessibilityActions {
+            if let committee = group.committee, let spawn {
+                Button(L("sidebar.new_session", committee)) { spawn(committee) }
+                    .disabled(!store.state.online)
             }
         }
     }
@@ -1141,7 +1147,7 @@ private struct SidebarFilter: View {
                 ? "line.3.horizontal.decrease.circle.fill"
                 : "line.3.horizontal.decrease.circle")
                 .foregroundStyle(on ? Theme.primary : Theme.onSurfaceVariant)
-                .frame(width: 22, height: 18)
+                .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -1524,6 +1530,8 @@ private struct ArchivedRow: View {
                 Button { Task { await store.unarchive(committee) } } label: {
                     Image(systemName: "arrow.uturn.backward.circle")
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(L("committees.unarchive_help", committee))

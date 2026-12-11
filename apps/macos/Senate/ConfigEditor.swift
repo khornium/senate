@@ -224,9 +224,13 @@ struct TextListEditor: View {
                 Button {
                     items.remove(at: index)
                 } label: {
-                    Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .help(L("config.remove"))
                 .accessibilityLabel(L("config.remove"))
             }
         }
@@ -260,9 +264,13 @@ struct FolderListEditor: View {
                 Button {
                     items.remove(at: index)
                 } label: {
-                    Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .help(L("config.remove"))
                 .accessibilityLabel(L("config.remove"))
             }
         }
@@ -294,9 +302,13 @@ struct PathField: View {
                     Button {
                         path = nil
                     } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .help(L("config.use_default"))
                     .accessibilityLabel(L("config.use_default"))
                 }
                 Button(L("settings.choose")) {

@@ -30,7 +30,7 @@ struct SettingsView: View {
             }
         }
         .frame(width: 640, height: 540)
-        .tint(Theme.primary)
+        .tint(Theme.primaryFill)
         .task(id: app.senateHome) { await editor.load(home: app.senateHome) }
         .onAppear {
             // Pick up changes made elsewhere since Settings last showed.

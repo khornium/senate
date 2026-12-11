@@ -525,17 +525,31 @@ extension SessionStatus {
     }
 }
 
-/// A quiet ring that turns while a session works.
+/// A quiet ring that turns while a session works (static under Reduce Motion).
 private struct WorkingRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
+    private var strokeColor: Color {
+        backgroundProminence == .increased ? .white : Theme.primary
+    }
+
     var body: some View {
-        TimelineView(.animation) { context in
-            let angle = (context.date.timeIntervalSinceReferenceDate / 1.1)
-                .truncatingRemainder(dividingBy: 1) * 360
+        if reduceMotion {
             Circle()
                 .trim(from: 0, to: 0.72)
-                .stroke(Theme.primary, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
                 .frame(width: 9, height: 9)
-                .rotationEffect(.degrees(angle))
+        } else {
+            TimelineView(.animation) { context in
+                let angle = (context.date.timeIntervalSinceReferenceDate / 1.1)
+                    .truncatingRemainder(dividingBy: 1) * 360
+                Circle()
+                    .trim(from: 0, to: 0.72)
+                    .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    .frame(width: 9, height: 9)
+                    .rotationEffect(.degrees(angle))
+            }
         }
     }
 }

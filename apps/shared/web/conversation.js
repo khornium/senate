@@ -294,9 +294,10 @@
     const area = el("div", "thinking-area");
     if (row.thinking && row.thinking.length) {
       const isOpen = open.has(key(row));
-      const t = el("div", "thinking-toggle", (isOpen ? "▾ " : "▸ ") + labels.thinking);
+      const t = el("button", "thinking-toggle", (isOpen ? "▾ " : "▸ ") + labels.thinking);
+      t.type = "button";
       t.dataset.toggle = key(row);
-      t.setAttribute("role", "button"); t.setAttribute("aria-expanded", String(isOpen));
+      t.setAttribute("aria-expanded", String(isOpen));
       area.appendChild(t);
       if (isOpen) area.appendChild(thinkingBlock(row));
     }
@@ -357,6 +358,7 @@
     const shown = running || ms[ms.length - 1];
     const head = el("div", "tool-head group-head");
     head.dataset.toggle = k;
+    head.tabIndex = 0;
     head.setAttribute("role", "button"); head.setAttribute("aria-expanded", String(isOpen));
     // A run of one MCP server's calls carries its mark.
     const allMcp = ms.every((m) => m.tool.mcp);
@@ -506,6 +508,7 @@
         const c = row.tool, isOpen = open.has(key(row));
         const head = el("div", "tool-head");
         head.dataset.toggle = key(row);
+        head.tabIndex = 0;
         head.setAttribute("role", "button"); head.setAttribute("aria-expanded", String(isOpen));
         head.appendChild(toolGlyph(c));
         head.appendChild(toolTitle(c));
@@ -575,6 +578,7 @@
         }
         if (s.committee && s.thread) {
           d.dataset.committee = s.committee; d.dataset.thread = String(s.thread);
+          d.tabIndex = 0;
           d.setAttribute("role", "link");
         }
         r.appendChild(d);
@@ -801,6 +805,8 @@
     if (open.has(k)) open.delete(k); else open.add(k);
     const row = rows.get(k);
     const old = main().querySelector('[data-id="' + k + '"]');
+    const restoreFocus = !!(old && document.activeElement && old.contains(document.activeElement)
+      && document.activeElement.closest && document.activeElement.closest("[data-toggle]")?.dataset.toggle === k);
     if (row && old) {
       if (row.kind === "group") {
         old.querySelector(":scope > .tool-head").replaceWith(groupHead(row));
@@ -810,6 +816,11 @@
       } else {
         old.replaceWith(render(row));
       }
+      if (restoreFocus) {
+        const nextRow = main().querySelector('[data-id="' + k + '"]');
+        const nextToggle = nextRow && nextRow.querySelector('[data-toggle="' + k + '"]');
+        if (nextToggle) nextToggle.focus({ preventScroll: true });
+      }
       // A command opened from outside (a link, a search) inside a closed group.
       const box = main().querySelector('[data-id="' + k + '"]')?.closest(".group-members");
       if (box && box.hidden && open.has(k)) toggle(box.parentElement.dataset.id);
@@ -817,6 +828,22 @@
     keep(anchor);
     post({ action: "expand", id: Number(String(k).replace(/^m/, "")), open: open.has(k) });
   }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const t = target.closest("[data-toggle]");
+    if (t && t.tagName !== "BUTTON" && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      toggle(t.dataset.toggle);
+      return;
+    }
+    if (e.key === "Enter" && target.matches && target.matches(".senate[data-thread]")) {
+      e.preventDefault();
+      post({ action: "thread", committee: target.dataset.committee, thread: Number(target.dataset.thread) });
+    }
+  });
 
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a[href]");

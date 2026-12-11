@@ -527,14 +527,14 @@ private struct TaskCapsule: View {
 
     var body: some View {
         let selected = store.input.preview == .reply(task.id)
-        HStack(spacing: 5) {
+        HStack(spacing: 2) {
             // The status in a fixed place; hovered or focused, Hide there.
             ZStack {
                 if hovering || focused {
                     Button { store.input.hide(task.id) } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .semibold))
-                            .frame(width: 14, height: 14)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -544,7 +544,7 @@ private struct TaskCapsule: View {
                     TaskStatusGlyph(task: task)
                 }
             }
-            .frame(width: 14, height: 14)
+            .frame(width: 24, height: 24)
             Button { store.input.togglePreview(task.id) } label: {
                 HStack(spacing: 4) {
                     if task.recipient.isSecretary {
@@ -575,7 +575,8 @@ private struct TaskCapsule: View {
             }
         }
         .font(.caption.weight(.medium))
-        .padding(.horizontal, 10)
+        .padding(.leading, 4)
+        .padding(.trailing, 10)
         .frame(height: 26)
         .glassEffect(selected ? .regular.tint(Theme.primary.opacity(0.2)).interactive() : .regular.interactive(),
                      in: .capsule)
@@ -732,7 +733,10 @@ private struct ReceiptBar: View {
                 Button {
                     store.input.dismissReceipt(receipt.id)
                 } label: {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .help(L("a11y.dismiss"))
                 .accessibilityLabel(L("a11y.dismiss"))
@@ -828,22 +832,30 @@ private struct ProposalPreview: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                Button(LFallback("link.cancel", "Cancel")) { store.cancelProposal(proposal.id) }
+                Button(LFallback("link.cancel", "Cancel"), role: .cancel) { store.cancelProposal(proposal.id) }
                     .disabled(proposal.confirmed)
-                Button {
-                    Task { await store.confirmProposal(proposal.id) }
-                } label: {
-                    if proposal.confirmed {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(verbatim: proposal.verb)
+                if destructive {
+                    Button(role: .destructive) {
+                        Task { await store.confirmProposal(proposal.id) }
+                    } label: {
+                        confirmLabel
                     }
+                    .buttonStyle(.bordered)
+                    .disabled(proposal.confirmed)
+                    .accessibilityLabel("\(proposal.verb): \(proposal.target)")
+                    .accessibilityIdentifier("proposal-confirm")
+                } else {
+                    Button {
+                        Task { await store.confirmProposal(proposal.id) }
+                    } label: {
+                        confirmLabel
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.primaryFill)
+                    .disabled(proposal.confirmed)
+                    .accessibilityLabel("\(proposal.verb): \(proposal.target)")
+                    .accessibilityIdentifier("proposal-confirm")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(destructive ? Theme.danger : Theme.primary)
-                .disabled(proposal.confirmed)
-                .accessibilityLabel("\(proposal.verb): \(proposal.target)")
-                .accessibilityIdentifier("proposal-confirm")
             }
             .controlSize(.small)
         }
@@ -858,6 +870,14 @@ private struct ProposalPreview: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(LFallback("app.proposal.title", "Confirm"))
         .accessibilityIdentifier("action-proposal")
+    }
+
+    @ViewBuilder private var confirmLabel: some View {
+        if proposal.confirmed {
+            ProgressView().controlSize(.small)
+        } else {
+            Text(verbatim: proposal.verb)
+        }
     }
 
     private var destructive: Bool {

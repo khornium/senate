@@ -90,8 +90,8 @@ struct AppToastView: View {
 struct CopyButton: View {
     let text: String
     let label: String
-    /// A square hit area this wide, when the glyph alone is too small.
-    var side: CGFloat?
+    /// A square hit area this wide; defaults to 24 pt to stay above macOS's 20 pt floor.
+    var side: CGFloat? = 24
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

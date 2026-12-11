@@ -84,6 +84,7 @@ struct ThreadFocusOverlay: View {
     var inToolbar: Bool = false
     @State private var confirmClose = false
     @Environment(\.paneFocused) private var paneFocused
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     /// The thread's column: as wide as a comfortable reading width, no
     /// wider, so a wide window keeps the Timeline in sight either side.
@@ -91,9 +92,10 @@ struct ThreadFocusOverlay: View {
 
     var body: some View {
         ZStack {
-            // Soft translucent tint over the blurred original content:
-            // clicking outside the thread dismisses back to where you were.
-            Theme.surface.opacity(0.48)
+            // Soft translucent tint over the blurred original content
+            // (opaque backdrop under Reduce Transparency so underlying text
+            // never bleeds through); clicking outside dismisses.
+            Theme.surface.opacity(reduceTransparency ? 0.96 : 0.48)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { store.closeThreadFocus() }
