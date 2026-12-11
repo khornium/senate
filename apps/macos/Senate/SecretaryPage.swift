@@ -56,6 +56,7 @@ private struct SecretaryIntro: View {
                 .padding(.top, Theme.Space.xl)
                 .frame(maxWidth: .infinity)
             }
+            .scrollEdgeEffectStyle(.soft, for: .top)
             // Only the person starts it, by asking it something in the
             // window's bottom editor; a stopped one is restored first, and a
             // seat that is someone else's is not theirs to start.

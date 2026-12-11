@@ -111,6 +111,7 @@ struct ReadingColumn<Content: View>: View {
             .padding(.bottom, Theme.Space.xxl)
             .frame(maxWidth: .infinity)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 }
 

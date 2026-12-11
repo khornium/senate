@@ -146,12 +146,20 @@ struct ThreadFocusOverlay: View {
         let headerShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return VStack(spacing: Theme.Space.s) {
             if !inToolbar {
-                ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
-                    .background(.regularMaterial, in: headerShape)
-                    .overlay { headerShape.strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5).allowsHitTesting(false) }
-                    .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
-                    .frame(maxWidth: Theme.composerWidth)
-                    .padding(.horizontal, Theme.Space.s)
+                let header = ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
+                Group {
+                    if reduceTransparency {
+                        header
+                            .background(Theme.bright, in: headerShape)
+                            .overlay { headerShape.strokeBorder(Theme.outline, lineWidth: 0.5).allowsHitTesting(false) }
+                    } else {
+                        header
+                            .glassEffect(.regular, in: headerShape)
+                    }
+                }
+                .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+                .frame(maxWidth: Theme.composerWidth)
+                .padding(.horizontal, Theme.Space.s)
             }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -364,7 +372,6 @@ private struct ThreadFocusHeader: View {
         }
         .padding(.horizontal, Theme.Space.m)
         .padding(.vertical, 10)
-        .background(.bar)
         .accessibilityElement(children: .contain)
     }
 

@@ -42,13 +42,61 @@ final class AppModel {
     /// in the menu bar only. On unless turned off; applies at once.
     var showInDock = true {
         didSet {
+            if !showInDock && !showInMenuBar {
+                showInMenuBar = true
+            }
             defaults.set(showInDock, forKey: Dock.key)
             if applyDock { Dock.apply(showInDock: showInDock) }
         }
     }
+    /// Show Senate's status item in the menu bar. On by default; cannot be off
+    /// while `showInDock` is also off so the user always has an entry point.
+    var showInMenuBar = true {
+        didSet {
+            if !showInMenuBar && !showInDock {
+                showInMenuBar = true
+                return
+            }
+            defaults.set(showInMenuBar, forKey: Self.showInMenuBarKey)
+        }
+    }
+    static let showInMenuBarKey = "showInMenuBar"
+
+    /// Reading & terminal text zoom factor (80%–200%, persisted across launches).
+    nonisolated static let textZoomKey = "textZoom"
+    nonisolated static let minTextZoom: Double = 0.8
+    nonisolated static let maxTextZoom: Double = 2.0
+    nonisolated static let textZoomStep: Double = 0.1
+    nonisolated static let defaultTextZoom: Double = 1.0
+
+    var textZoom: Double = 1.0 {
+        didSet {
+            let clamped = Self.clampTextZoom(textZoom)
+            if abs(clamped - textZoom) > 0.0001 {
+                textZoom = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Self.textZoomKey)
+        }
+    }
+
+    var canZoomIn: Bool { textZoom < Self.maxTextZoom - 0.001 }
+    var canZoomOut: Bool { textZoom > Self.minTextZoom + 0.001 }
+    var isDefaultZoom: Bool { abs(textZoom - Self.defaultTextZoom) < 0.001 }
+
+    func zoomIn() { textZoom = Self.clampTextZoom(textZoom + Self.textZoomStep) }
+    func zoomOut() { textZoom = Self.clampTextZoom(textZoom - Self.textZoomStep) }
+    func resetZoom() { textZoom = Self.defaultTextZoom }
+
+    nonisolated static func clampTextZoom(_ value: Double) -> Double {
+        let clamped = min(max(value, minTextZoom), maxTextZoom)
+        return (clamped * 10).rounded() / 10
+    }
+
     /// Whether changing `showInDock` changes the running app (not for the
     /// tests' models).
     @ObservationIgnored private var applyDock = false
+    @ObservationIgnored private var backgroundServicesStarted = false
 
     /// The machine's default secretary, as last read (nil: not read yet).
     var secretary: SecretaryView?
@@ -80,6 +128,11 @@ final class AppModel {
         threads = ThreadsModel(defaults: defaults)
         showInactive = defaults.bool(forKey: Self.showInactiveKey)
         showInDock = Dock.showsInDock(defaults)
+        let savedMenuBar = defaults.object(forKey: Self.showInMenuBarKey) == nil
+            ? true : defaults.bool(forKey: Self.showInMenuBarKey)
+        showInMenuBar = showInDock ? savedMenuBar : true
+        let savedZoom = defaults.object(forKey: Self.textZoomKey) as? Double ?? Self.defaultTextZoom
+        textZoom = Self.clampTextZoom(savedZoom)
         applyDock = notifications
         threads.app = self
         if notifications {
@@ -412,11 +465,25 @@ final class AppModel {
     }
 
     /// Hand the model the scenes' window and Settings openers (from the
-    /// menu bar label, the one view alive from launch).
+    /// menu bar label or first main window).
     func attach(openWindow: OpenWindowAction, openSettings: OpenSettingsAction) {
         let first = self.openWindow == nil
         self.openWindow = openWindow
         self.openSettings = openSettings
+        if !backgroundServicesStarted {
+            backgroundServicesStarted = true
+            Task { await PersonApprovalPresenter.watch(app: self) }
+            if CoreStore.isAppRun {
+                Task {
+                    AppUpdater.shared.present = {
+                        NSApplication.shared.activate()
+                        openWindow(id: AppUpdater.windowID)
+                    }
+                    await self.syncManagedDaemon()
+                    await AppUpdater.shared.checkOnLaunch()
+                }
+            }
+        }
         guard first else { return }
         // ⌘, opens Settings from any of the app's windows.
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in

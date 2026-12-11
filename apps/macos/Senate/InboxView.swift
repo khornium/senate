@@ -175,6 +175,7 @@ private struct InboxList: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .transaction {
             $0.animation = nil
             $0.disablesAnimations = true

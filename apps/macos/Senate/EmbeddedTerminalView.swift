@@ -109,6 +109,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     @ObservationIgnored private var terminalView: LocalProcessTerminalView?
     @ObservationIgnored private var activeLabel: String?
     @ObservationIgnored private var paneActive = false
+    @ObservationIgnored private var fontScale: Double = AppModel.defaultTextZoom
     @ObservationIgnored nonisolated(unsafe) private var focusObservers: [NSObjectProtocol] = []
 
     deinit {
@@ -152,7 +153,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         let view = LocalProcessTerminalView(frame: .zero)
         // SwiftTerm supplies its own AppKit scroller, outside SwiftUI's environment.
         view.subviews.compactMap { $0 as? NSScroller }.first?.isHidden = true
-        view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.font = Self.font(for: fontScale)
         view.nativeBackgroundColor = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.10, alpha: 1)
         view.nativeForegroundColor = NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1)
         view.caretColor = NSColor(srgbRed: 0.65, green: 0.72, blue: 1.0, alpha: 1)
@@ -195,6 +196,18 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
             activeLabel = nil
             state = .failed(describe(error))
         }
+    }
+
+    func setFontScale(_ scale: Double) {
+        let clamped = AppModel.clampTextZoom(scale)
+        guard abs(clamped - fontScale) > 0.001 else { return }
+        fontScale = clamped
+        terminalView?.font = Self.font(for: clamped)
+    }
+
+    private static func font(for scale: Double) -> NSFont {
+        let size = (13.0 * scale * 2.0).rounded() / 2.0
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
     func reconnect(core: (any AppCoreProtocol)?, label: String) {

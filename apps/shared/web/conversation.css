@@ -14,8 +14,10 @@ html, body { margin: 0; background: transparent; color: var(--fg); -webkit-user-
 /* A vertical scroll view: the page neither scrolls nor bounces sideways
    (wide tables and code scroll inside their own box). */
 html { overflow-x: hidden; overscroll-behavior-x: none; }
-.macos, .macos * { scrollbar-width: none; }
-.macos::-webkit-scrollbar, .macos *::-webkit-scrollbar { display: none; }
+/* Hide the document scrollbar only when TurnScrubber is present; never hide
+   inner scrollbars on tool outputs, wide code blocks, tables, or 1-turn chats. */
+.macos.has-turn-scrubber, .macos.has-turn-scrubber body { scrollbar-width: none; }
+.macos.has-turn-scrubber::-webkit-scrollbar, .macos.has-turn-scrubber body::-webkit-scrollbar { display: none; }
 body { font: 14px/1.5 -apple-system, "SF Pro Text", "PingFang SC", sans-serif; -webkit-font-smoothing: antialiased; }
 /* Clip selection gap-fill strictly to the reading column so WebKit does not
    paint multi-line highlights across the outer viewport margins. */
@@ -211,10 +213,11 @@ a, img { -webkit-user-drag: none; }
 .group-members { margin: 6px 0 0 12px; padding-left: 10px; border-left: 2px solid var(--outline); }
 .group-members > .row { margin: 6px 0; }
 .group-head .count, .group-head .kind { -webkit-user-select: none; user-select: none; }
-/* The conversation's top edge, under the page's header: what scrolls
-   under it fades out rather than being cut. */
+/* The conversation's top edge, under the page's header on non-macOS hosts;
+   macOS 26 uses native Liquid Glass toolbar scroll edge separation. */
 body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 14px; z-index: 5; pointer-events: none;
   background: linear-gradient(var(--surface), transparent); }
+.macos body::before { display: none; }
 /* A phone or tablet: the page fills a narrow window edge to edge (inside
    the safe area), and what is tapped is a finger's size. */
 @media (max-width: 600px) {

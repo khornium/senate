@@ -22,14 +22,17 @@ struct HistoryView: View {
         .task { if !h.loadedOnce { await h.reload() } }
         .toolbar { toolbar(h) }
         // The system's search field, in the content toolbar (not over the
-        // inspector): ⌘F focuses it, Esc clears.
+        // inspector): Edit > Find… (⌘F) focuses it, Esc clears.
         .searchable(text: $h.query, placement: .toolbarPrincipal, prompt: Text(verbatim: L("history.search")))
         .searchFocused($searchFocused)
+        .onChange(of: store.historyFindRequests) { searchFocused = true }
         .background {
-            Button("") { searchFocused = true }
-                .keyboardShortcut("f")
-                .opacity(0)
-                .accessibilityHidden(true)
+            if !store.showInDock {
+                Button("") { searchFocused = true }
+                    .keyboardShortcut("f")
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
         }
     }
 
@@ -138,6 +141,7 @@ struct HistoryView: View {
             .padding(.bottom, Theme.Space.xl)
             .frame(maxWidth: .infinity)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     struct Day { let day: Date; let rows: [HistoryRow] }
@@ -278,6 +282,7 @@ private struct SearchResults: View {
             .padding(.vertical, Theme.Space.m)
             .frame(maxWidth: .infinity)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     private func name(_ hit: SearchHit) -> String {

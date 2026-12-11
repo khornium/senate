@@ -163,6 +163,7 @@ struct ConfigSaveBar: View {
                             Button(L("config.restart_now")) {
                                 Task { await editor.restart(managed: managed, app: app) }
                             }
+                            .buttonStyle(.borderedProminent)
                             .disabled(editor.restarting)
                         } else {
                             Text(verbatim: "senate setup service restart")
@@ -177,6 +178,7 @@ struct ConfigSaveBar: View {
                         Button(L("config.save")) {
                             Task { raw ? await editor.saveRaw() : await editor.save() }
                         }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(editor.busy || !dirty)
                         .accessibilityIdentifier("config-save")

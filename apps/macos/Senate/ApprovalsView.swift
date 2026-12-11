@@ -70,6 +70,14 @@ struct TerminalPromptCard: View {
     }
 }
 
+/// Menu bar bridge for the active `DeskEntryDetail`'s toolbar actions.
+@MainActor
+struct DeskCommandBridge {
+    var forwardAndAuthorize: (() -> Void)?
+    var forwardOnly: (() -> Void)?
+    var refuse: (() -> Void)?
+}
+
 struct DeskEntryDetail: View {
     let store: CoreStore
     let item: DocketEntry
@@ -162,6 +170,12 @@ struct DeskEntryDetail: View {
             }
         }
         .task { await load() }
+        .onChange(of: detail?.actions) { syncDeskCommands() }
+        .onChange(of: outcome?.seq) { syncDeskCommands() }
+        .onChange(of: busy) { syncDeskCommands() }
+        .onChange(of: actionError) { syncDeskCommands() }
+        .onAppear { syncDeskCommands() }
+        .onDisappear { store.deskCommands = nil }
         .toolbar { toolbar }
         .sheet(isPresented: $refusing) { refusalSheet }
         .sheet(isPresented: $closing) { closeSheet }
@@ -360,8 +374,27 @@ struct DeskEntryDetail: View {
 
     private func load() async {
         loadError = nil
-        do { detail = try await store.deskItem(item) }
+        do {
+            detail = try await store.deskItem(item)
+            syncDeskCommands()
+        }
         catch { loadError = describe(error) }
+    }
+
+    private func syncDeskCommands() {
+        guard let detail, outcome == nil, actionError == nil, !busy else {
+            store.deskCommands = nil
+            return
+        }
+        let actions = detail.actions
+        store.deskCommands = DeskCommandBridge(
+            forwardAndAuthorize: actions.contains(.forwardAndAuthorize)
+                ? { Task { await submit(.forwardAndAuthorize(note: nil)) } } : nil,
+            forwardOnly: actions.contains(.forward)
+                ? { Task { await submit(.forward) } } : nil,
+            refuse: actions.contains(.refuse)
+                ? { refusing = true } : nil
+        )
     }
 
     private func submit(_ choice: DeskChoice) async {

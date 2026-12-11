@@ -238,7 +238,9 @@ struct ProfilesSettings: View {
                 }
                 ForEach(profiles, id: \.name) { profile in
                     HStack {
-                        RuntimeBadge(runtime: profile.runtime)
+                        RuntimeMark(runtime: profile.runtime, tint: .secondary, side: 16)
+                            .frame(width: 22)
+                            .accessibilityLabel(Text(verbatim: LaunchProfileEditor.runtimeName(profile.runtime)))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: profile.name).fontWeight(.medium)
                             Text(verbatim: summary(profile))
@@ -327,26 +329,6 @@ struct ProfileEdit: Identifiable {
     let original: String?
 }
 
-private struct RuntimeBadge: View {
-    let runtime: String
-
-    var body: some View {
-        Image(systemName: symbol)
-            .frame(width: 22)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel(Text(verbatim: LaunchProfileEditor.runtimeName(runtime)))
-    }
-
-    private var symbol: String {
-        switch runtime {
-        case "codex": "chevron.left.forwardslash.chevron.right"
-        case "agy": "airplane"
-        case "acp": "puzzlepiece.extension"
-        default: "sparkle"
-        }
-    }
-}
-
 /// The sheet that edits one launch profile.
 struct LaunchProfileEditor: View {
     @State var edit: ProfileEdit
@@ -386,6 +368,14 @@ struct LaunchProfileEditor: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Text(verbatim: edit.original == nil
+                 ? LFallback("config.profile_new_title", "New Launch Profile")
+                 : LFallback("config.profile_edit_title", "Edit Launch Profile"))
+                .font(Theme.Fonts.heading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding([.horizontal, .top], Theme.Space.l)
+                .padding(.bottom, Theme.Space.s)
+                .accessibilityAddTraits(.isHeader)
             Form {
                 Section {
                     TextField(L("config.profile_name"), text: p.name)
@@ -520,6 +510,8 @@ struct GovernanceSettings: View {
                 }
             } header: {
                 Text(verbatim: L("settings.security"))
+            } footer: {
+                Text(verbatim: LFallback("settings.applies_immediately", "Changes above apply immediately."))
             }
             if editor.draft != nil {
                 Section {
@@ -563,7 +555,7 @@ struct GovernanceSettings: View {
                 } header: {
                     Text(verbatim: L("config.presence_section"))
                 } footer: {
-                    Text(verbatim: L("config.terminals_help"))
+                    Text(verbatim: "\(L("config.terminals_help")) \(LFallback("config.saved_with_save", "Saved to senate.toml when you click Save."))")
                 }
                 if editor.draft?.localEnabled == true {
                     Section {
@@ -653,7 +645,7 @@ struct AdvancedSettings: View {
             } header: {
                 Label(L("config.risky"), systemImage: "exclamationmark.triangle")
             } footer: {
-                Text(verbatim: L("config.risky_help"))
+                Text(verbatim: "\(L("config.risky_help")) \(LFallback("settings.applies_immediately", "Changes above apply immediately."))")
             }
             if editor.draft != nil {
                 Section {

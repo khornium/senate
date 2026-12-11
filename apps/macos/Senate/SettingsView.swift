@@ -10,6 +10,7 @@ struct SettingsView: View {
     let app: AppModel
     @State private var editor = ConfigEditor()
     @AppStorage(SettingsTab.defaultsKey) private var tab = SettingsTab.general
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TabView(selection: $tab) {
@@ -29,7 +30,8 @@ struct SettingsView: View {
                 AdvancedSettings(app: app, editor: editor)
             }
         }
-        .frame(width: 640, height: 540)
+        .frame(width: 640, height: tab.idealHeight)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: tab)
         .tint(Theme.primaryFill)
         .task(id: app.senateHome) { await editor.load(home: app.senateHome) }
         .onAppear {
@@ -45,6 +47,17 @@ enum SettingsTab: String {
     case general, sessions, profiles, governance, advanced
 
     static let defaultsKey = "settings.tab"
+
+    /// Adapts the Settings window height to each pane's content length.
+    var idealHeight: CGFloat {
+        switch self {
+        case .general: 580
+        case .sessions: 580
+        case .profiles: 400
+        case .governance: 460
+        case .advanced: 560
+        }
+    }
 }
 
 /// The app's own preferences (applied at once) and who this Mac is on the
@@ -72,6 +85,12 @@ struct GeneralSettings: View {
                     Text(verbatim: L("settings.show_in_dock"))
                     Text(verbatim: L("settings.show_in_dock_help"))
                 }
+                .disabled(!app.showInMenuBar)
+                Toggle(isOn: Bindable(app).showInMenuBar) {
+                    Text(verbatim: LFallback("settings.show_in_menu_bar", "Show in Menu Bar"))
+                    Text(verbatim: LFallback("settings.show_in_menu_bar_help", "Keep the Senate status icon and quick menu in the macOS menu bar."))
+                }
+                .disabled(!app.showInDock)
                 Toggle(L("settings.login"), isOn: Binding(
                     get: { login.enabled },
                     set: { login.set($0) }
@@ -83,17 +102,15 @@ struct GeneralSettings: View {
                     Text(verbatim: L("settings.secretary_live_peek"))
                     Text(verbatim: L("settings.secretary_live_peek_help"))
                 }
+            } header: {
+                Text(verbatim: LFallback("settings.app_preferences", "App Preferences"))
+            } footer: {
+                Text(verbatim: LFallback("settings.applies_immediately", "Changes above apply immediately."))
             }
             Section {
                 Toggle(L("settings.notify_threads"), isOn: $notifyThreads)
                 Toggle(L("settings.notify_approvals"), isOn: $notifyApprovals)
                 Toggle(L("settings.notify_prompts"), isOn: $notifyPrompts)
-                if editor.draft != nil {
-                    Toggle(isOn: editor.binding(\.notifyDesktop, default: true)) {
-                        Text(verbatim: L("config.notify_desktop"))
-                        Text(verbatim: L("config.notify_desktop_help"))
-                    }
-                }
                 if notificationsAllowed == false {
                     HStack {
                         Text(verbatim: L("settings.notify_off"))
@@ -114,6 +131,16 @@ struct GeneralSettings: View {
                 Text(verbatim: L("settings.notifications"))
             }
             if editor.draft != nil {
+                Section {
+                    Toggle(isOn: editor.binding(\.notifyDesktop, default: true)) {
+                        Text(verbatim: L("config.notify_desktop"))
+                        Text(verbatim: L("config.notify_desktop_help"))
+                    }
+                } header: {
+                    Text(verbatim: LFallback("config.daemon_section", "Daemon Configuration (senate.toml)"))
+                } footer: {
+                    Text(verbatim: LFallback("config.saved_with_save", "Saved to senate.toml when you click Save."))
+                }
                 ConnectionSection(editor: editor)
                 WatchSection(editor: editor)
             }
@@ -137,7 +164,6 @@ struct GeneralSettings: View {
                         .disabled(home.isEmpty)
                         Button(L("settings.home_apply")) { apply() }
                             .disabled(draft == home)
-                            .keyboardShortcut(.defaultAction)
                     }
                 }
             } header: {

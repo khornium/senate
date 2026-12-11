@@ -69,9 +69,13 @@ struct UnifiedBottomBar: View {
         .padding(.horizontal, margin)
         .padding(.bottom, target != nil || showsStrip || slot != nil ? 12 : 0)
         .frame(maxWidth: .infinity)
+        .opacity(store.quickJumpShown ? 0 : 1)
+        .allowsHitTesting(!store.quickJumpShown)
+        .accessibilityHidden(store.quickJumpShown)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: target)
         .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: slot)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: store.quickJumpShown)
     }
 }
 

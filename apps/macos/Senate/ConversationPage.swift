@@ -130,8 +130,10 @@ final class ConversationPage: NSObject {
         web.allowsBackForwardNavigationGestures = false
         web.allowsMagnification = false
         web.allowsLinkPreview = false
+        web.pageZoom = store?.app.textZoom ?? AppModel.defaultTextZoom
         load()
         observe()
+        trackZoom()
     }
 
     private func load() {
@@ -191,6 +193,20 @@ final class ConversationPage: NSObject {
             let old = recentSources.removeFirst()
             anchors[old] = nil
             if let gone = keysBySource.removeValue(forKey: old) { Self.markdown.forget(keys: Array(gone)) }
+        }
+    }
+
+    private func trackZoom() {
+        guard let app = store?.app else { return }
+        withObservationTracking {
+            let zoom = app.textZoom
+            if abs(web.pageZoom - zoom) > 0.001 {
+                web.pageZoom = zoom
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.trackZoom()
+            }
         }
     }
 
@@ -1205,6 +1221,7 @@ struct ConversationPane: View {
     var body: some View {
         let page = page ?? store.page
         ConversationView(page: page, source: source)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
             .overlay {
                 if page.turns.source == source, page.turns.markers.count >= 2 {
                     TurnScrubber(markers: page.turns.markers, activeID: page.turns.activeID) { id in
@@ -1217,8 +1234,9 @@ struct ConversationPane: View {
                 if page.find.visible { FindBar(page: page).padding(Theme.Space.s) }
             }
             .background {
-                // ⌘F, ⌘G and ⇧⌘G wherever the focus is on the page.
-                if paneFocused {
+                // In Dock mode, Edit > Find… / Find Next / Find Previous own ⌘F / ⌘G / ⇧⌘G.
+                // Keep invisible shortcuts only for menu-bar-only mode where there is no menu bar.
+                if paneFocused && !store.showInDock {
                     Group {
                         Button("") { page.showFind() }.keyboardShortcut("f")
                         Button("") { page.search(page.find.query, forward: true, again: true) }.keyboardShortcut("g")
@@ -1237,10 +1255,11 @@ private struct FindBar: View {
     let page: ConversationPage
     @State private var query = ""
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let find = page.find
-        HStack(spacing: Theme.Space.xs) {
+        let content = HStack(spacing: Theme.Space.xs) {
             Image(systemName: "magnifyingglass").foregroundStyle(Theme.onSurfaceVariant)
             TextField(L("find.placeholder"), text: $query)
                 .textFieldStyle(.plain)
@@ -1281,8 +1300,16 @@ private struct FindBar: View {
         }
         .padding(.horizontal, Theme.Space.s)
         .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .overlay { Capsule().stroke(Theme.outline) }
+        Group {
+            if reduceTransparency {
+                content
+                    .background(Theme.bright, in: Capsule())
+                    .overlay { Capsule().stroke(Theme.outline) }
+            } else {
+                content
+                    .glassEffect(.regular, in: .capsule)
+            }
+        }
         .onAppear { query = find.query; focused = true }
         .onChange(of: find.focus) { focused = true }
     }

@@ -31,9 +31,10 @@ struct AppToastView: View {
     let dismiss: () -> Void
     @State private var remaining: Duration = .seconds(6)
     @State private var deadline: ContinuousClock.Instant? = .now + .seconds(6)
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        HStack(spacing: Theme.Space.s) {
+        let content = HStack(spacing: Theme.Space.s) {
             Image(systemName: toast.kind.symbol)
                 .foregroundStyle(toast.kind.color)
                 .accessibilityHidden(true)
@@ -49,8 +50,16 @@ struct AppToastView: View {
         .padding(.leading, Theme.Space.m)
         .padding(.trailing, Theme.Space.s)
         .padding(.vertical, Theme.Space.xs)
-        .background(.regularMaterial, in: Capsule())
-        .overlay { Capsule().strokeBorder(.quaternary, lineWidth: 0.5).allowsHitTesting(false) }
+        Group {
+            if reduceTransparency {
+                content
+                    .background(Theme.bright, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Theme.outline, lineWidth: 0.5).allowsHitTesting(false) }
+            } else {
+                content
+                    .glassEffect(.regular, in: .capsule)
+            }
+        }
         .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
         .contentShape(Capsule())
         .onHover { hovering in

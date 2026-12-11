@@ -122,13 +122,26 @@ import Testing
     }
 
     @Test func splitKeepsBothPanesUsable() throws {
-        let shared = size.width - SplitPaneLayout.divider
-        let narrow = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.01)
-        let wide = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.99)
-        #expect(abs(narrow.main.width - shared * SplitPaneLayout.minFraction) <= 1)
-        #expect(abs(wide.main.width - shared * SplitPaneLayout.maxFraction) <= 1)
+        // Wide window (>= 4 * minPaneWidth): fraction floor (0.25...0.75) governs.
+        let wideSize = CGSize(width: 1201, height: 600)
+        let wideShared = wideSize.width - SplitPaneLayout.divider
+        let wideNarrow = SplitPaneLayout.frames(size: wideSize, side: .trailing, fraction: 0.01)
+        let wideWide = SplitPaneLayout.frames(size: wideSize, side: .trailing, fraction: 0.99)
+        #expect(abs(wideNarrow.main.width - wideShared * SplitPaneLayout.minFraction) <= 1)
+        #expect(abs(wideWide.main.width - wideShared * SplitPaneLayout.maxFraction) <= 1)
         #expect(SplitPaneLayout.clamp(2) == SplitPaneLayout.maxFraction)
         #expect(SplitPaneLayout.clamp(-1) == SplitPaneLayout.minFraction)
+
+        // Moderate window: 280 pt minimum pane floor prevents crushing either side.
+        let narrow = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.01)
+        let wide = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.99)
+        #expect(abs(narrow.main.width - SplitPaneLayout.minPaneWidth) <= 1)
+        #expect(abs((wide.pane?.width ?? 0) - SplitPaneLayout.minPaneWidth) <= 1)
+
+        // Below 2 * minPaneWidth (560 pt): splits evenly rather than crushing to 110 pt.
+        let compact = SplitPaneLayout.frames(size: CGSize(width: 441, height: 600), side: .trailing, fraction: 0.01)
+        #expect(abs(compact.main.width - 220) <= 1)
+        #expect(abs((compact.pane?.width ?? 0) - 220) <= 1)
     }
 
     @Test func aDropGoesToTheHalfItIsOver() {

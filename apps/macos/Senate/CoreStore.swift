@@ -232,12 +232,70 @@ final class CoreStore {
     /// The window's one bottom editor: its target, every target's draft,
     /// and the tasks it started.
     let input: InputBar
-    /// Asks the sidebar to open its search (the View menu's Find).
-    var searchRequests = 0
+    /// Asks HistoryView to focus its search field (`Edit > Find…`, ⌘F).
+    var historyFindRequests = 0
     /// Asks the sidebar to focus the Committees list (⌘3).
     var committeeFocusRequests = 0
+    /// Sheet target for starting a new hosted session (`File > New Session…`,
+    /// sidebar committee `+`, or committee toolbar `+`).
+    var spawnTarget: SpawnTarget?
+    /// Sheet target for closing a thread (`Actions > Close…`, thread toolbar,
+    /// or focused thread overlay).
+    var closeThreadTarget: InboxThread?
+    /// Asks `ConferenceRoomView` to open `AdjournSheet` (`Actions > Adjourn…`).
+    var conferenceAdjournRequests = 0
+    /// Active DeskEntryDetail toolbar actions mirrored to the menu bar.
+    var deskCommands: DeskCommandBridge?
+    /// Latest measured width of the window's detail column (guards splitting
+    /// below `SplitPaneLayout.minSplitWidth`).
+    var detailWidth: CGFloat = 0
     /// Keys of rows with an action in flight, in any window.
     var busy: Set<String> { app.busy }
+
+    /// The conversation web page currently shown in the active pane, if any.
+    var activeConversationPage: ConversationPage? {
+        let pane = activePane
+        if pane.focusedThread != nil { return pane.focusPage }
+        switch pane.place {
+        case .session, .secretary, .thread, .conference, .past:
+            return pane.page
+        default:
+            return nil
+        }
+    }
+
+    /// Committee preselected by `File > New Session…` (⇧⌘N).
+    var defaultSpawnCommittee: String? {
+        if let committee = InspectorSubject.of(activePane).committee, !committee.isEmpty {
+            return committee
+        }
+        if let first = roster.first?.committee, !first.isEmpty { return first }
+        return state.groups.compactMap(\.committee).first(where: { !$0.isEmpty })
+    }
+
+    /// Current thread shown in the active pane (either focused overlay or full page).
+    var activeThreadRow: InboxThread? {
+        let pane = activePane
+        if let focus = pane.focusedThread { return pane.row(focus.key) }
+        if case let .thread(key) = pane.place { return pane.row(key) }
+        return nil
+    }
+
+    /// Current thread's view in the active pane, if loaded.
+    var activeThreadView: ThreadView? {
+        let pane = activePane
+        if let focus = pane.focusedThread { return pane.readThread(committee: focus.committee, root: focus.seq) }
+        if case let .thread(key) = pane.place { return pane.readThread(key) }
+        return nil
+    }
+
+    /// Current conference summary shown in the active pane, if any.
+    var activeConferenceSummary: ConferenceSummaryView? {
+        let pane = activePane
+        guard case let .conference(id) = pane.place else { return nil }
+        if let detail = pane.conference, detail.summary.id == id { return detail.summary }
+        return pane.state.conferences.first { $0.id == id }
+    }
 
     /// The core, shared by every window.
     var core: (any AppCoreProtocol)? { app.core }

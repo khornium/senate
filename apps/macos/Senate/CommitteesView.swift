@@ -257,6 +257,7 @@ struct CommitteePage: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .transaction {
             $0.animation = nil
             $0.disablesAnimations = true
@@ -268,6 +269,7 @@ struct CommitteePage: View {
             if store.focusedThread == nil {
                 ToolbarItem(placement: .navigation) {
                     TitleBlock(title: title, subtitle: subtitle)
+                        .opacity(store.split != nil && store.splitFocused ? 0.65 : 1)
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarSpacer(.flexible)

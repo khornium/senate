@@ -245,7 +245,13 @@ private struct SessionPageContent: View {
                 )
             }
         }
-        .onAppear { follow(mode) }
+        .onAppear {
+            terminalController.setFontScale(store.app.textZoom)
+            follow(mode)
+        }
+        .onChange(of: store.app.textZoom) { _, zoom in
+            terminalController.setFontScale(zoom)
+        }
         .onChange(of: mode) { _, next in follow(next) }
         .onChange(of: paneFocused) { follow(mode) }
         // The terminal alone is a browse page for the bottom editor: ⌘J
@@ -287,16 +293,6 @@ private struct SessionPageContent: View {
                         onOpenTerminal: terminalAvailable ? { chosenMode = .terminal } : nil
                     )
                 }
-            }
-            .overlay(alignment: .bottom) {
-                LinearGradient(
-                    colors: [Theme.surface.opacity(0), Theme.surface],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: Theme.Space.xl)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
             }
             // Reserved fixed-height status slot right above the composer so
             // users see working state without looking up to the title bar,
@@ -743,6 +739,7 @@ struct SessionToolbar: ToolbarContent {
         let s = session
         let liveWork = store.timeline?.sessionId == s.sessionId && store.timeline?.working == true
         let status = liveWork && (s.status == .idle || s.status == .unread) ? SessionStatus.working : s.status
+        let unfocused = store.split != nil && store.splitFocused
         ToolbarItem(placement: .navigation) {
             HStack(spacing: Theme.Space.s) {
                 SessionMark(runtime: s.runtime, status: status, size: 28)
@@ -782,6 +779,7 @@ struct SessionToolbar: ToolbarContent {
                     .foregroundStyle(Theme.onSurfaceVariant)
                 }
             }
+            .opacity(unfocused ? 0.65 : 1)
             .padding(.horizontal, Theme.Space.xs)
         }
         .sharedBackgroundVisibility(.hidden)

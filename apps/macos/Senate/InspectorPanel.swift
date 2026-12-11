@@ -63,6 +63,7 @@ private struct InspectorScroll<Content: View>: View {
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 }
 
@@ -172,49 +173,79 @@ struct InspectorTabBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Every tab is an icon, as Xcode's inspector tabs are; how many wait
-        // is said to VoiceOver and in the tooltip, never drawn as text.
-        let picker = Picker(L("inspector.title"), selection: $tab) {
-            ForEach(tabs) { item in
-                let label = item == .needsYou
+        Group {
+            if tabs.count <= 1, let sole = tabs.first {
+                let label = sole == .needsYou
                     ? InspectorTabBar.needsYouLabel(waiting: waiting)
-                    : item.title(in: family)
-                Label {
-                    Text(verbatim: label)
-                } icon: {
-                    if item == .needsYou {
-                        Image(systemName: item.symbol)
+                    : sole.title(in: family)
+                HStack(spacing: 6) {
+                    if sole == .needsYou {
+                        Image(systemName: sole.symbol)
                             .symbolEffect(.wiggle, value: arrivals)
                             .symbolEffectsRemoved(reduceMotion)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     } else {
-                        Image(systemName: item.symbol)
+                        Image(systemName: sole.symbol)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: label)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+            } else {
+                // Every tab is an icon, as Xcode's inspector tabs are; how many wait
+                // is said to VoiceOver and in the tooltip, never drawn as text.
+                let picker = Picker(L("inspector.title"), selection: $tab) {
+                    ForEach(tabs) { item in
+                        let label = item == .needsYou
+                            ? InspectorTabBar.needsYouLabel(waiting: waiting)
+                            : item.title(in: family)
+                        Label {
+                            Text(verbatim: label)
+                        } icon: {
+                            if item == .needsYou {
+                                Image(systemName: item.symbol)
+                                    .symbolEffect(.wiggle, value: arrivals)
+                                    .symbolEffectsRemoved(reduceMotion)
+                            } else {
+                                Image(systemName: item.symbol)
+                            }
+                        }
+                        .labelStyle(.iconOnly)
+                        .accessibilityLabel(label)
+                        .help(label)
+                        .tag(item)
                     }
                 }
-                .labelStyle(.iconOnly)
-                .accessibilityLabel(label)
-                .help(label)
-                .tag(item)
+                Group {
+                    #if compiler(>=6.4)
+                    if #available(macOS 27.0, *) {
+                        picker
+                            .pickerStyle(.tabs)
+                            .labelsHidden()
+                            .controlSize(.large)
+                            .buttonSizing(.flexible)
+                            .accessibilityIdentifier("inspector-tab-picker")
+                    } else {
+                        segmentedFallback(picker)
+                    }
+                    #else
+                    segmentedFallback(picker)
+                    #endif
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
             }
         }
-        Group {
-            #if compiler(>=6.4)
-            if #available(macOS 27.0, *) {
-                picker
-                    .pickerStyle(.tabs)
-                    .labelsHidden()
-                    .controlSize(.large)
-                    .buttonSizing(.flexible)
-                    .accessibilityIdentifier("inspector-tab-picker")
-            } else {
-                segmentedFallback(picker)
-            }
-            #else
-            segmentedFallback(picker)
-            #endif
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
         .onChange(of: waiting) { old, new in if new > old { arrivals += 1 } }
     }
 
@@ -227,16 +258,12 @@ struct InspectorTabBar: View {
 
     @ViewBuilder
     private func segmentedFallback<Content: View>(_ picker: Content) -> some View {
-        GlassEffectContainer {
-            picker
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.large)
-                .buttonSizing(.flexible)
-                .accessibilityIdentifier("inspector-tab-picker")
-                .padding(2)
-                .glassEffect(.regular.interactive(), in: .capsule)
-        }
+        picker
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.large)
+            .buttonSizing(.flexible)
+            .accessibilityIdentifier("inspector-tab-picker")
     }
 }
 
@@ -1532,6 +1559,7 @@ private struct InspectorNeedsYou: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .rowHoverActions(false)
     }
 }

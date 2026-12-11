@@ -60,13 +60,24 @@ struct MainWindow: View {
                 }
             }
             .toolbar {
+                if !store.state.online {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            store.reconnect()
+                        } label: {
+                            Label(L("a11y.offline"), systemImage: "wifi.slash")
+                                .foregroundStyle(Theme.attention)
+                        }
+                        .help(store.state.offlineReason ?? L("offline.retrying"))
+                        .accessibilityLabel(L("a11y.offline"))
+                    }
+                }
                 if store.state.online, let warning = store.activeCoreError {
                     ToolbarItem(placement: .primaryAction) {
                         CoreWarningToolbarItem(store: store, message: warning)
                     }
                 }
             }
-            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
         // The inspector, at the window's right as Xcode's: what the centre
         // shows in context, and what waits on you (⌥⌘I). On the split view,
@@ -87,9 +98,14 @@ struct MainWindow: View {
             guard old?.online == true, new?.online == true, let old, store.input.recentlyActive else { return }
             showArrivals(SidebarArrivals(previous: old.groups, visible: store.sidebarGroups))
         }
-        .onChange(of: store.searchRequests) { keepSidebarOpen() }
         .onChange(of: store.committeeFocusRequests) { keepSidebarOpen() }
         .onChange(of: livePeek) { if !livePeek { endPeek() } }
+        .sheet(item: $store.spawnTarget) { target in
+            SpawnSessionSheet(store: store, target: target)
+        }
+        .sheet(item: $store.closeThreadTarget) { row in
+            CloseThreadSheet(store: store, row: row, view: store.activePane.threadView(for: row) ?? store.activePane.focusedThreadView)
+        }
         .onChange(of: store.state.online) { if !store.state.online { endPeek() } }
         .task(id: lastArrival) {
             guard let lastArrival else { return }
@@ -327,6 +343,8 @@ private struct Shortcuts: View {
                     .keyboardShortcut("2", modifiers: .command)
                 Button(L("sidebar.committees")) { store.focusCommittees() }
                     .keyboardShortcut("3", modifiers: .command)
+                Button(L("tab.history")) { store.select(.section(.history)) }
+                    .keyboardShortcut("4", modifiers: .command)
                 Button(L("nav.back")) { store.back() }
                     .keyboardShortcut("[")
                     .disabled(!store.canGoBack)
@@ -334,8 +352,15 @@ private struct Shortcuts: View {
                     if store.state.online { store.refresh() } else { store.reconnect() }
                 }
                 .keyboardShortcut("r")
+                Button(L("sidebar.new_session_menu")) {
+                    if let committee = store.defaultSpawnCommittee {
+                        store.spawnTarget = SpawnTarget(committee: committee)
+                    }
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!store.state.online || store.defaultSpawnCommittee == nil)
             }
-            // ⌘K and ⌥⌘I: the View menu's while Senate is in the Dock;
+            // ⌘K, ⌥⌘I, ⌃⌘W and zoom keys: the View menu's while Senate is in the Dock;
             // so are ⌘N and ⌘T (File).
             if !store.showInDock {
                 Button(L("window.new")) { store.app.openNewWindow() }
@@ -346,9 +371,23 @@ private struct Shortcuts: View {
                     .keyboardShortcut("k")
                 Button(LFallback("input.summon", "Ask Secretary")) { store.summonSecretary() }
                     .keyboardShortcut("j")
-                Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
-                    .keyboardShortcut("i", modifiers: [.command, .option])
-                    .disabled(store.inspectorLayout.tabs.isEmpty)
+                Button(LFallback("view.zoom_in", "Bigger")) { store.app.zoomIn() }
+                    .keyboardShortcut("+", modifiers: .command)
+                    .disabled(!store.app.canZoomIn)
+                Button(LFallback("view.zoom_out", "Smaller")) { store.app.zoomOut() }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(!store.app.canZoomOut)
+                Button(LFallback("view.zoom_reset", "Actual Size")) { store.app.resetZoom() }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(store.app.isDefaultZoom)
+                Button(L(store.inspectorPresented ? "inspector.hide" : "inspector.show")) {
+                    store.inspectorShown.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(store.inspectorLayout.tabs.isEmpty)
+                Button(L("split.close")) { store.closeSplit() }
+                    .keyboardShortcut("w", modifiers: [.control, .command])
+                    .disabled(store.split == nil)
             }
             Button(L("sidebar.previous_session")) { store.moveSidebarSession(-1) }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])
@@ -375,7 +414,6 @@ private struct Sidebar: View {
     let peekGroups: Set<String>
     let peekTarget: CoreStore.Place?
     let onInteraction: () -> Void
-    @State private var searching = false
     @State private var conferencesExpanded = true
     /// The committees as the list shows them: the store's, caught up with
     /// at most one committee gaining rows per turn of the run loop. Rows
@@ -386,22 +424,15 @@ private struct Sidebar: View {
     /// The committees shown open (by id), caught up the same way: opening
     /// one inserts its rows.
     @State private var opened: Set<String> = []
-    /// The committee a session is being started on (its header's `+`).
-    @State private var spawnTarget: SpawnTarget?
     /// The committees pinned to Focus (`FocusPins`).
     @AppStorage(FocusPins.key) private var pins = ""
     /// The quiet committees shown: opened by the person, or by choosing
     /// one of them elsewhere (Quick Jump, a link).
     @State private var quietExpanded = false
-    @FocusState private var searchFocused: Bool
     @FocusState private var listFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if searching {
-                searchField
-                    .padding(.top, Theme.Space.xs)
-            }
             ScrollViewReader { proxy in
                 list.onChange(of: visiblePeekTarget, initial: true) { _, target in
                     if let target { proxy.scrollTo(target, anchor: .center) }
@@ -418,14 +449,6 @@ private struct Sidebar: View {
                     Label(L("quickjump.title"), systemImage: "magnifyingglass")
                 }
                 .help(L("quickjump.title"))
-            }
-        }
-        .sheet(item: $spawnTarget) { target in
-            SpawnSessionSheet(store: store, target: target)
-        }
-        .onChange(of: store.searchRequests) {
-            if store.place != .section(.history) {
-                store.quickJumpShown = true
             }
         }
         .onChange(of: store.committeeFocusRequests) { listFocused = true }
@@ -452,6 +475,12 @@ private struct Sidebar: View {
                     SecretaryRow(store: store)
                         .tag(CoreStore.Place.secretary)
                 }
+                // 3. History (⌘4): ended and stopped sessions, promoted above
+                // the sidebar footer so AccountRow is not the sole entry point.
+                FixedRow(title: CoreStore.Section.history.title) {
+                    FixedSymbol(name: CoreStore.Section.history.symbol)
+                }
+                .tag(CoreStore.Place.section(.history))
             }
             // More Secretary seats (more secretaries, A2A seats on the
             // Secretary's committee): a section of their own, the default
@@ -586,7 +615,7 @@ private struct Sidebar: View {
         CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
                        arrivals: arrivals,
                        searching: !store.query.isEmpty,
-                       showsBrief: brief) { spawnTarget = SpawnTarget(committee: $0) }
+                       showsBrief: brief) { store.spawnTarget = SpawnTarget(committee: $0) }
     }
 
     /// The store's committees in their bands (`senate-app-core`'s rule,
@@ -626,32 +655,6 @@ private struct Sidebar: View {
         }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.onSurfaceVariant)
-                .accessibilityHidden(true)
-            TextField(L("sidebar.search"), text: $store.search)
-                .textFieldStyle(.plain)
-                .font(Theme.Fonts.row)
-                .focused($searchFocused)
-                .onExitCommand { closeSearch() }
-            Button {
-                closeSearch()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(Theme.onSurfaceVariant)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L("sidebar.close_search"))
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(Theme.containerHigh, in: Capsule())
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.bottom, Theme.Space.s)
-    }
-
     /// Bring the list to the store's committees, a step a turn of the run
     /// loop (`SidebarStaging`).
     private func catchUp() {
@@ -663,16 +666,6 @@ private struct Sidebar: View {
         shown = next
         opened = nextOpen
         if next != target || nextOpen != wantOpen { DispatchQueue.main.async { catchUp() } }
-    }
-
-    private func openSearch() {
-        searching = true
-        searchFocused = true
-    }
-
-    private func closeSearch() {
-        store.search = ""
-        searching = false
     }
 
     /// The sidebar shows the stack's root (what was chosen in it; a page
@@ -1175,7 +1168,7 @@ private struct AccountRow: View {
     var body: some View {
         let state = store.state
         let name = store.profile.name(state.person)
-        let selected = store.place == .section(.senates) || store.place == .section(.history)
+        let selected = store.place == .section(.senates)
         Button {
             showing.toggle()
         } label: {
