@@ -234,6 +234,10 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         cards.append(document)
     }
 
+    func setAlias(senator: String, alias: String, committee: String?) async throws {
+        try record("set-alias \(senator) \(alias) \(committee ?? "-")")
+    }
+
     func ensureSecretary(userVerified: Bool) async throws -> SecretaryView {
         try record("ensure secretary")
         secretary.state = .running

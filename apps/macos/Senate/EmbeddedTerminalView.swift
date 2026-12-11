@@ -308,9 +308,10 @@ struct EmbeddedTerminalView: View {
             }
             HStack(spacing: Theme.Space.s) {
                 Button(LFallback("session.terminal_reattach", "Reconnect"), action: onReconnect)
-                    .buttonStyle(.pill(.filled))
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.primaryFill)
                 Button(LFallback("session.terminal_show_conversation", "Show Chat"), action: onShowConversation)
-                    .buttonStyle(.pill(.tonal))
+                    .buttonStyle(.bordered)
             }
         }
         .padding(Theme.Space.l)
@@ -321,6 +322,7 @@ struct EmbeddedTerminalView: View {
                 .strokeBorder(Theme.outline, lineWidth: 0.75)
         }
         .shadow(color: .black.opacity(0.18), radius: 16, y: 4)
+        .environment(\.colorScheme, .dark)
     }
 }
 

@@ -153,3 +153,42 @@ import Testing
         #expect(SplitPaneLayout.side(at: 600, size: size, split: .trailing, fraction: 0.3) == .trailing)
     }
 }
+
+@MainActor
+@Suite struct AppPresentationAndZoomTests {
+    @Test func dockAndMenuBarCannotBothBeDisabled() throws {
+        let suite = "senate-dock-menubar-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppModel(makeCore: { FakeCore() }, defaults: defaults, notifications: false)
+        #expect(app.showInDock && app.showInMenuBar)
+
+        app.showInMenuBar = false
+        #expect(!app.showInMenuBar)
+        // Turning off Dock while Menu Bar is off automatically re-enables Menu Bar.
+        app.showInDock = false
+        #expect(!app.showInDock && app.showInMenuBar)
+        // Attempting to turn off Menu Bar while Dock is off is rejected.
+        app.showInMenuBar = false
+        #expect(app.showInMenuBar)
+    }
+
+    @Test func textZoomClampsAndPersists() throws {
+        let suite = "senate-text-zoom-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppModel(makeCore: { FakeCore() }, defaults: defaults, notifications: false)
+        #expect(app.isDefaultZoom)
+        for _ in 0..<20 { app.zoomIn() }
+        #expect(abs(app.textZoom - AppModel.maxTextZoom) < 0.001)
+        #expect(!app.canZoomIn)
+        for _ in 0..<30 { app.zoomOut() }
+        #expect(abs(app.textZoom - AppModel.minTextZoom) < 0.001)
+        #expect(!app.canZoomOut)
+
+        let reloaded = AppModel(makeCore: { FakeCore() }, defaults: defaults, notifications: false)
+        #expect(abs(reloaded.textZoom - AppModel.minTextZoom) < 0.001)
+        reloaded.resetZoom()
+        #expect(reloaded.isDefaultZoom)
+    }
+}

@@ -22,8 +22,16 @@ enum Theme {
     static let container = Color(nsColor: .tertiarySystemFill)
     /// What is set apart on a container: chips, code, a hovered row.
     static let containerHigh = Color(nsColor: .secondarySystemFill)
-    /// The selected sidebar row.
+    /// The selected sidebar row (unemphasized / inactive fallback).
     static let selection = Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
+    /// Active selection fill in key windows, falling back to unemphasized when inactive.
+    static func selection(active: Bool) -> Color {
+        Color(nsColor: active ? .selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor)
+    }
+    /// Foreground color paired with `selection(active:)`.
+    static func onSelection(active: Bool) -> Color {
+        Color(nsColor: active ? .alternateSelectedControlTextColor : .labelColor)
+    }
     /// What floats over the content: the reply box.
     static let bright = Color(nsColor: .controlBackgroundColor)
 
@@ -116,6 +124,15 @@ enum Theme {
         static let meta = Font.system(size: 12)
         static let chip = Font.system(size: 11, weight: .medium)
         static let code = Font.system(size: 12.5, design: .monospaced)
+
+        /// Compact typography shared across the Inspector panel (matching Xcode's
+        /// 10.5–11.5 pt inspector scale rather than the 14 pt sidebar scale).
+        enum Inspector {
+            static let label = Font.system(size: 11)
+            static let row = Font.system(size: 11.5)
+            static let meta = Font.system(size: 10.5)
+            static let mono = Font.system(size: 11, design: .monospaced)
+        }
     }
 
     // MARK: Space and shape

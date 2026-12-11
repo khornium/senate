@@ -499,7 +499,7 @@ private struct SplitPaneView: View {
                         .font(Theme.Fonts.text)
                         .foregroundStyle(Theme.onSurfaceVariant)
                     Button(L("split.close")) { store.splitHost?.closeSplit() }
-                        .buttonStyle(.pill(.tonal))
+                        .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

@@ -128,7 +128,7 @@ struct HistoryView: View {
                         .padding(.top, Theme.Space.xl)
                 } else if h.next != nil {
                     Button(L("history.load_more")) { Task { await h.loadMore() } }
-                        .buttonStyle(.pill)
+                        .buttonStyle(.bordered)
                         .frame(maxWidth: .infinity)
                         .padding(Theme.Space.l)
                 }
@@ -272,7 +272,7 @@ private struct SearchResults: View {
                         .padding(.top, Theme.Space.xl)
                 } else if h.canSearchMore {
                     Button(L("history.load_more")) { Task { await h.searchMore() } }
-                        .buttonStyle(.pill)
+                        .buttonStyle(.bordered)
                         .frame(maxWidth: .infinity)
                         .padding(Theme.Space.l)
                 }
@@ -496,7 +496,7 @@ struct HistoryItemInspectorFacts: View {
                 }
                 HistoryFact(label: "ID") {
                     Text(verbatim: row.sessionId)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(Theme.Fonts.Inspector.mono)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
@@ -516,12 +516,12 @@ private struct HistoryFact<Value: View>: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(verbatim: label)
-                .font(.system(size: 11))
+                .font(Theme.Fonts.Inspector.label)
                 .foregroundStyle(.secondary)
                 .frame(width: 76, alignment: .trailing)
                 .lineLimit(1)
             value
-                .font(.system(size: 11.5))
+                .font(Theme.Fonts.Inspector.row)
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

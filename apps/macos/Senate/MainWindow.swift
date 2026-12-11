@@ -90,7 +90,12 @@ struct MainWindow: View {
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
                 .toolbar {
                     ToolbarSpacer(.flexible)
-                    InspectorToolbarItem(store: store)
+                    let waiting = store.state.online ? store.waitingCount : 0
+                    InspectorToolbarItem(
+                        store: store,
+                        hasAttention: waiting > 0 && !store.inspectorPresented,
+                        waitingCount: waiting
+                    )
                 }
         }
         .background { Shortcuts(store: store) }
@@ -137,6 +142,7 @@ struct MainWindow: View {
                         .onTapGesture { store.quickJumpShown = false }
                         .accessibilityHidden(true)
                     QuickJumpView(store: store)
+                        .padding(.horizontal, Theme.Space.xl)
                         .padding(.top, 72)
                 }
             }
@@ -296,6 +302,7 @@ struct MainWindow: View {
 struct InspectorToolbarItem: ToolbarContent {
     let store: CoreStore
     var hasAttention: Bool = false
+    var waitingCount: Int = 0
 
     var body: some ToolbarContent {
         item
@@ -306,7 +313,7 @@ struct InspectorToolbarItem: ToolbarContent {
             Button {
                 store.inspectorShown.toggle()
             } label: {
-                Label(L("inspector.toggle"), systemImage: "sidebar.right")
+                Label(L(store.inspectorPresented ? "inspector.hide" : "inspector.show"), systemImage: "sidebar.right")
                     .overlay(alignment: .topTrailing) {
                         if hasAttention {
                             Circle()
@@ -317,6 +324,7 @@ struct InspectorToolbarItem: ToolbarContent {
                     }
             }
             .help(L("inspector.toggle_help"))
+            .accessibilityValue(waitingCount > 0 ? L("sidebar.waiting_count", Int64(waitingCount)) : "")
             .disabled(store.inspectorLayout.tabs.isEmpty)
         }
     }
@@ -1164,11 +1172,14 @@ private struct AccountRow: View {
     let store: CoreStore
     @State private var hovered = false
     @State private var showing = false
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
         let state = store.state
         let name = store.profile.name(state.person)
         let selected = store.place == .section(.senates)
+        let active = controlActiveState != .inactive
+        let emphasized = (selected || showing) && active
         Button {
             showing.toggle()
         } label: {
@@ -1178,7 +1189,7 @@ private struct AccountRow: View {
                 Avatar(name: name, online: state.online, size: 28, picture: store.profile.picture)
                 Text(verbatim: name)
                     .font(Theme.Fonts.label)
-                    .foregroundStyle(Theme.onSurface)
+                    .foregroundStyle(emphasized ? Theme.onSelection(active: true) : Theme.onSurface)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
@@ -1186,7 +1197,7 @@ private struct AccountRow: View {
             .padding(.horizontal, Theme.Space.s)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected || showing ? Theme.selection : hovered ? Theme.containerHigh : .clear,
+            .background(selected || showing ? Theme.selection(active: active) : hovered ? Theme.containerHigh : .clear,
                         in: RoundedRectangle(cornerRadius: 8))
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
@@ -1337,25 +1348,35 @@ struct Avatar: View {
     var picture: NSImage?
 
     var body: some View {
-        Group {
-            if let picture {
-                Image(nsImage: picture)
-                    .resizable()
-                    .interpolation(.high)
-                    .clipShape(Circle())
-            } else {
-                Text(verbatim: String(name.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.46, weight: .semibold))
-                    .foregroundStyle(Theme.onPrimaryContainer)
-                    .frame(width: size, height: size)
-                    .background(Theme.primaryContainer, in: Circle())
+        let dotSize = size * 0.32
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let picture {
+                    Image(nsImage: picture)
+                        .resizable()
+                        .interpolation(.high)
+                        .clipShape(Circle())
+                } else {
+                    Text(verbatim: String(name.prefix(1)).uppercased())
+                        .font(.system(size: size * 0.46, weight: .semibold))
+                        .foregroundStyle(Theme.onPrimaryContainer)
+                        .frame(width: size, height: size)
+                        .background(Theme.primaryContainer, in: Circle())
+                }
             }
-        }
-        .frame(width: size, height: size)
-        .overlay(alignment: .bottomTrailing) {
+            .frame(width: size, height: size)
+            .overlay(alignment: .bottomTrailing) {
+                if online != nil {
+                    Circle()
+                        .frame(width: dotSize + 3.5, height: dotSize + 3.5)
+                        .frame(width: dotSize, height: dotSize)
+                        .offset(x: 2, y: 2)
+                        .blendMode(.destinationOut)
+                }
+            }
+            .compositingGroup()
             if let online {
-                StatusDot(online: online, size: size * 0.32)
-                    .overlay { Circle().stroke(Theme.sidebar, lineWidth: 2) }
+                StatusDot(online: online, size: dotSize)
                     .offset(x: 2, y: 2)
             }
         }
@@ -1389,7 +1410,7 @@ private struct UnsafeModeBanner: View {
                 .lineLimit(3)
             Spacer(minLength: Theme.Space.s)
             Button(L("banner.unsafe_turn_off"), action: turnOff)
-                .buttonStyle(.pill)
+                .buttonStyle(.bordered)
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, Theme.Space.s)
@@ -1439,11 +1460,11 @@ private struct SecretarySeatRow: View {
             title: s.shortDisplayName,
             count: s.unread > 0 ? Int(s.unread) : nil,
             value: [s.isA2A ? RuntimeMark.label(s.runtime) : nil, s.statusLabel]
-                .compactMap { $0 }.joined(separator: ", ")
+                .compactMap { $0 }.joined(separator: ", "),
+            tint: attention ? Theme.attention : nil
         ) {
             SessionMark(runtime: s.runtime, status: s.status)
         }
-        .foregroundStyle(attention ? Theme.attention : .primary)
         .help(s.isA2A ? "\(s.displayName) · \(RuntimeMark.label(s.runtime))" : s.displayName)
         .accessibilityIdentifier("secretary-seat-\(s.sessionId)")
     }
@@ -1458,14 +1479,21 @@ struct FixedRow<Icon: View>: View {
     var busy = false
     /// What VoiceOver reads after the name; the count when nil.
     var value: String?
+    /// Optional title tint (ignored when selected over an accent background).
+    var tint: Color? = nil
     @ViewBuilder let icon: Icon
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
         HStack(spacing: 7) {
             icon.frame(width: 20, height: 20)
             Text(verbatim: title)
                 .font(Theme.Fonts.row)
-                .foregroundStyle(.primary)
+                .foregroundStyle(
+                    backgroundProminence == .increased
+                        ? AnyShapeStyle(.primary)
+                        : tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary)
+                )
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.xs)
             if busy {
@@ -1561,12 +1589,14 @@ enum ThreadParties {
 struct ThreadStateMark: View {
     let state: String
     let waiting: Bool
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
+        let onAccent = backgroundProminence == .increased
         Image(systemName: waiting ? "hand.raised.fill" : state == "processing" ? "ellipsis.bubble" :
                 state == "archived" ? "archivebox" : "bubble.left.and.bubble.right")
             .font(.system(size: 12))
-            .foregroundStyle(waiting ? Theme.attention : state == "processing" ? Theme.primary : Theme.onSurfaceVariant)
+            .foregroundStyle(onAccent ? Theme.onSelection(active: true) : waiting ? Theme.attention : state == "processing" ? Theme.primary : Theme.onSurfaceVariant)
             .accessibilityHidden(true)
     }
 

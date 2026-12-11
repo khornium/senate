@@ -1078,13 +1078,15 @@
         ", removed " + totals.removed + " · rendered whole " + totals.whole + ", code tails " + totals.tails +
         " · lines highlighted " + totals.highlighted + " · whole messages re-rendered 0\n\n" + lines.join("\n");
     }
+    let shortcutEnabled = false;
     function add(line) { lines.unshift(line); if (lines.length > 16) lines.pop(); show(); }
     document.addEventListener("keydown", (e) => {
-      if (e.altKey && e.code === "KeyD") { box.hidden = !box.hidden; show(); e.preventDefault(); }
+      if (shortcutEnabled && e.altKey && e.code === "KeyD") { box.hidden = !box.hidden; show(); e.preventDefault(); }
     });
     document.body.appendChild(box);
     const short = (key) => "#" + key.split("/").pop();
     return {
+      enableShortcut(on) { shortcutEnabled = !!on; },
       note(line) { add(line); },
       update(key, md, pageMs) {
         totals.updates++; totals.replaced += md.replaced.length;
@@ -1124,7 +1126,8 @@
     plainText: () => { const f = document.createDocumentFragment(); f.appendChild(main().cloneNode(true)); return copied(f); },
     theme(vars) { for (const k in vars) document.documentElement.style.setProperty("--" + k, vars[k]); },
     labels(l) { labels = Object.assign(labels, l); },
-    debug(on) { document.querySelector(".debug").hidden = !on; debug.note("debug overlay on (⌥D)"); },
+    debug(on) { debug.enableShortcut(on); document.querySelector(".debug").hidden = !on; debug.note("debug overlay on (⌥D)"); },
+    enableDebugShortcut(on) { debug.enableShortcut(on); },
     scrollToRow(id, at, animated) {
       let r = findRow(id);
       const group = r && r.closest(".group-members");

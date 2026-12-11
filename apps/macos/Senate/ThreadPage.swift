@@ -74,7 +74,7 @@ private struct ThreadPageContent: View {
             }
             Menu {
                 Button(role: .destructive) { confirmClose = true } label: {
-                    Label(L("inbox.close"), systemImage: "xmark.circle")
+                    Label(LFallback("inbox.close_ellipsis", "Close…"), systemImage: "xmark.circle")
                 }
                     .disabled(busy || !store.state.online)
                 Divider()
@@ -343,7 +343,7 @@ struct MessageComposer: View {
     let online: Bool
     let send: () -> Void
 
-    @State private var editorHeight: CGFloat = 24
+    @State private var editorHeight: CGFloat = ComposerTextView.height(lines: 1, fontSize: 14, verticalInset: 2)
     @State private var isComposing = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -417,7 +417,7 @@ struct MessageComposer: View {
             .overlay(alignment: .topLeading) {
                 if text.isEmpty && !isComposing {
                     Text(verbatim: placeholder)
-                        .font(Theme.Fonts.reading)
+                        .font(Theme.Fonts.text)
                         .foregroundStyle(Theme.onSurfaceVariant)
                         .padding(.leading, 5)
                         .padding(.top, 2)
@@ -498,8 +498,8 @@ struct ComposerTextView: NSViewRepresentable {
     let onPasteFiles: ([URL]) -> Void
     let onPasteImages: ([NSImage]) -> Void
     var onDragHover: ((Bool) -> Void)? = nil
-    var fontSize: CGFloat = 16
-    var minimumHeight: CGFloat = 24
+    var fontSize: CGFloat = 14
+    var minimumHeight: CGFloat = 22
     /// Above and below the text, inside `minimumHeight`.
     var verticalInset: CGFloat = 2
     /// Which draft is shown: when it changes, the text is replaced and the

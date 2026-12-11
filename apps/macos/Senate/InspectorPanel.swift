@@ -357,13 +357,8 @@ private struct InspectorContext: View {
 
 /// A titled group of the inspector, matching Xcode's compact section header
 /// with a hairline divider above it.
-/// Compact typography shared across the Inspector panel (matching Xcode's
-/// 11–11.5pt inspector scale rather than the 14pt sidebar scale).
-private enum InspectorFonts {
-    static let row = Font.system(size: 11.5)
-    static let meta = Font.system(size: 10.5)
-    static let mono = Font.system(size: 11, design: .monospaced)
-}
+/// Compact typography shared across the Inspector panel, sourced from `Theme.Fonts.Inspector`.
+private typealias InspectorFonts = Theme.Fonts.Inspector
 
 private struct InspectorGroup<Content: View>: View {
     let title: String
@@ -459,15 +454,20 @@ private struct InspectorRowButton<Label: View>: View {
     let action: () -> Void
     @ViewBuilder let label: Label
     @State private var hovered = false
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
+        let active = controlActiveState != .inactive
+        let emphasized = selected && active
         Button(action: action) {
             label
+                .foregroundStyle(emphasized ? Theme.onSelection(active: true) : .primary)
+                .environment(\.backgroundProminence, emphasized ? .increased : .standard)
                 .padding(.horizontal, Theme.Space.xs)
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    selected ? Theme.selection : hovered ? Theme.containerHigh : .clear,
+                    selected ? Theme.selection(active: active) : hovered ? Theme.containerHigh : .clear,
                     in: RoundedRectangle(cornerRadius: 6)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6))
@@ -1427,25 +1427,7 @@ private struct CommitteeContext: View {
                 InspectorRowButton(selected: t.root == currentThread) {
                     store.openThread(committee: t.committee, root: t.root)
                 } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        ThreadStateMark(state: t.state, waiting: t.waitsOn != nil && t.state != "archived")
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: Mentions.shared.plain(t.title, committee: t.committee))
-                                .font(InspectorFonts.row.weight(store.threads.unread(t) ? .semibold : .regular))
-                                .foregroundStyle(Theme.onSurface)
-                                .lineLimit(2)
-                            Text(verbatim: ThreadParties.line(t))
-                                .font(InspectorFonts.meta)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        if let at = t.lastAt {
-                            Ago(date: at)
-                                .font(InspectorFonts.meta)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                        }
-                    }
+                    InspectorThreadLabel(thread: t, unread: store.threads.unread(t))
                 }
                 .help(ThreadStateMark.label(t.state, waiting: t.waitsOn != nil))
             }
@@ -1492,6 +1474,42 @@ private struct CommitteeContext: View {
                 ) { id in
                     store.place = .session(id)
                 }
+            }
+        }
+    }
+}
+
+/// A thread row's label inside `InspectorRowButton`, adapting text contrast
+/// when rendered over an active `selectedContentBackgroundColor` fill.
+private struct InspectorThreadLabel: View {
+    let thread: CommitteeThread
+    let unread: Bool
+    @Environment(\.backgroundProminence) private var backgroundProminence
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let onAccent = backgroundProminence == .increased
+        let primary = onAccent ? Theme.onSelection(active: true) : Theme.onSurface
+        let secondary = onAccent
+            ? Theme.onSelection(active: true).opacity(contrast == .increased ? 1.0 : 0.92)
+            : Theme.onSurfaceVariant
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            ThreadStateMark(state: thread.state, waiting: thread.waitsOn != nil && thread.state != "archived")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: Mentions.shared.plain(thread.title, committee: thread.committee))
+                    .font(InspectorFonts.row.weight(unread ? .semibold : .regular))
+                    .foregroundStyle(primary)
+                    .lineLimit(2)
+                Text(verbatim: ThreadParties.line(thread))
+                    .font(InspectorFonts.meta)
+                    .foregroundStyle(secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let at = thread.lastAt {
+                Ago(date: at)
+                    .font(InspectorFonts.meta)
+                    .foregroundStyle(secondary)
             }
         }
     }

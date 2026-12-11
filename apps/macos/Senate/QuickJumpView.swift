@@ -180,6 +180,8 @@ struct QuickJumpView: View {
     let store: CoreStore
     @State private var query = ""
     @State private var selectedID: String?
+    @State private var lastHoverLocation: CGPoint?
+    @State private var suppressHoverUntilMove = false
     @FocusState private var focused: Bool
 
     private var askText: String? {
@@ -249,11 +251,28 @@ struct QuickJumpView: View {
                                     .id(row.id)
                                     .contentShape(Rectangle())
                                     .onTapGesture { activate(row) }
-                                    .onHover { if $0 { selectedID = row.id } }
+                                    .onContinuousHover(coordinateSpace: .named("quick-jump-list")) { phase in
+                                        switch phase {
+                                        case let .active(location):
+                                            if let last = lastHoverLocation {
+                                                let moved = abs(last.x - location.x) > 0.5 || abs(last.y - location.y) > 0.5
+                                                guard moved else { return }
+                                                lastHoverLocation = location
+                                                suppressHoverUntilMove = false
+                                                if selectedID != row.id { selectedID = row.id }
+                                            } else {
+                                                lastHoverLocation = location
+                                                if !suppressHoverUntilMove, selectedID != row.id { selectedID = row.id }
+                                            }
+                                        case .ended:
+                                            break
+                                        }
+                                    }
                             }
                         }
                         .padding(8)
                     }
+                    .coordinateSpace(.named("quick-jump-list"))
                     .frame(maxHeight: 380)
                     .onChange(of: activeID) { _, id in
                         if let id { proxy.scrollTo(id) }
@@ -261,7 +280,7 @@ struct QuickJumpView: View {
                 }
             }
         }
-        .frame(width: 620)
+        .frame(maxWidth: 620)
         .fixedSize(horizontal: false, vertical: true)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 28, y: 12)
@@ -309,6 +328,7 @@ struct QuickJumpView: View {
 
     private func move(_ delta: Int, in rows: [Row]) {
         guard !rows.isEmpty else { return }
+        suppressHoverUntilMove = true
         let current = resolvedSelectedID(in: rows)
             .flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
         let next = (current + delta + rows.count) % rows.count

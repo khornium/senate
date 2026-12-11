@@ -30,8 +30,15 @@ struct AppToastView: View {
     let toast: AppToast
     let dismiss: () -> Void
     @State private var remaining: Duration = .seconds(6)
-    @State private var deadline: ContinuousClock.Instant? = .now + .seconds(6)
+    @State private var deadline: ContinuousClock.Instant?
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+
+    /// Error toasts (and all toasts under VoiceOver) stay until dismissed so
+    /// time-boxed UI never drops an actionable error before it is read.
+    private var autoDismisses: Bool {
+        toast.kind != .error && !voiceOverEnabled
+    }
 
     var body: some View {
         let content = HStack(spacing: Theme.Space.s) {
@@ -63,6 +70,7 @@ struct AppToastView: View {
         .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
         .contentShape(Capsule())
         .onHover { hovering in
+            guard autoDismisses else { return }
             if hovering, let deadline {
                 remaining = max(.zero, ContinuousClock.now.duration(to: deadline))
                 self.deadline = nil
@@ -70,14 +78,24 @@ struct AppToastView: View {
                 deadline = .now + remaining
             }
         }
+        .onAppear {
+            if autoDismisses { deadline = .now + remaining }
+        }
+        .onChange(of: voiceOverEnabled) { _, enabled in
+            if enabled {
+                deadline = nil
+            } else if autoDismisses && deadline == nil {
+                deadline = .now + remaining
+            }
+        }
         .task(id: toast.id) {
-            // Heard at once, wherever VoiceOver is: the toast is gone in seconds.
+            // Heard at once, wherever VoiceOver is.
             AccessibilityNotification.Announcement(toast.message).post()
         }
         .task(id: deadline) { [deadline] in
-            guard let deadline else { return }
+            guard autoDismisses, let deadline else { return }
             do { try await ContinuousClock().sleep(until: deadline) } catch { return }
-            guard !Task.isCancelled, self.deadline == deadline else { return }
+            guard !Task.isCancelled, self.deadline == deadline, autoDismisses else { return }
             dismiss()
         }
     }

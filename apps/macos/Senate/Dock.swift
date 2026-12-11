@@ -350,7 +350,7 @@ struct SenateCommands: Commands {
                 if let row = threadRow { Task { await store?.activePane.take(row) } }
             }
             .disabled(threadRow == nil || threadRow?.takeover != nil || threadBusy || !online)
-            Button(L("inbox.close")) {
+            Button(LFallback("inbox.close_ellipsis", "Close…")) {
                 if let row = threadRow { store?.closeThreadTarget = row }
             }
             .disabled(threadRow == nil || threadArchived || threadBusy || !online)

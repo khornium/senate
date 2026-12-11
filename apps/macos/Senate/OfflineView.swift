@@ -8,7 +8,6 @@ import SenateCore
 struct OfflineView: View {
     let store: CoreStore
     var managed: ManagedDaemon = .forApp()
-    @State private var copied = false
     @State private var installing = false
     @State private var installError: String?
 
@@ -52,10 +51,11 @@ struct OfflineView: View {
                         .foregroundStyle(Theme.onSurfaceVariant)
                 } else {
                     Button(L(offer == .install ? "managed.install" : "managed.start")) { install() }
-                        .buttonStyle(.pill(.filled))
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.primaryFill)
                         .accessibilityIdentifier("managed-install")
                     Button(L("offline.retry")) { store.reconnect() }
-                        .buttonStyle(.pill)
+                        .buttonStyle(.bordered)
                 }
             }
           }
@@ -101,16 +101,14 @@ struct OfflineView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: Theme.Space.s) {
                     CodeBlock(text: Self.startCommand)
-                    Button(copied ? L("offline.copied") : L("offline.copy")) {
-                        Mentions.copyText(Self.startCommand)
-                        copied = true
-                    }
-                    .buttonStyle(.pill)
+                    CopyButton(text: Self.startCommand, label: L("offline.copy"), side: 28)
+                        .buttonStyle(.bordered)
                 }
             }
             .card()
             Button(L("offline.retry")) { store.reconnect() }
-                .buttonStyle(.pill(.filled))
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.primaryFill)
           }
         }
     }
@@ -138,9 +136,10 @@ struct SetupProblemView: View {
             .multilineTextAlignment(.center)
             HStack(spacing: Theme.Space.s) {
                 Button(L("setup.retry")) { store.connect() }
-                    .buttonStyle(.pill(.filled))
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.primaryFill)
                 SettingsLink { Text(verbatim: L("setup.settings")) }
-                    .buttonStyle(.pill)
+                    .buttonStyle(.bordered)
             }
           }
         }

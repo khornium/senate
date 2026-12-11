@@ -5079,7 +5079,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Senate home"
+            "value": "Senate Home"
           }
         },
         "zh-Hans": {
@@ -5130,7 +5130,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "In use"
+            "value": "In Use"
           }
         },
         "zh-Hans": {
@@ -5181,7 +5181,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unsafe: ignore cross-committee execution authorization"
+            "value": "Unsafe: Ignore Cross-Committee Execution Authorization"
           }
         },
         "zh-Hans": {
@@ -5215,7 +5215,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Senate home"
+            "value": "Senate Home"
           }
         },
         "zh-Hans": {
@@ -5232,7 +5232,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Senate at login"
+            "value": "Open Senate at Login"
           }
         },
         "zh-Hans": {
@@ -5368,7 +5368,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Codex approval requests"
+            "value": "Codex Approval Requests"
           }
         },
         "zh-Hans": {
@@ -5402,7 +5402,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Permission prompts in hosted terminals"
+            "value": "Permission Prompts in Hosted Terminals"
           }
         },
         "zh-Hans": {
@@ -5419,7 +5419,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "When something comes back to you"
+            "value": "When Something Comes Back to You"
           }
         },
         "zh-Hans": {
@@ -6015,7 +6015,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Launch profile"
+            "value": "Launch Profile"
           }
         },
         "zh-Hans": {
@@ -6032,7 +6032,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "First prompt"
+            "value": "First Prompt"
           }
         },
         "zh-Hans": {
@@ -6049,7 +6049,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recent directories"
+            "value": "Recent Directories"
           }
         },
         "zh-Hans": {
@@ -6100,7 +6100,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New session in %@"
+            "value": "New Session in %@"
           }
         },
         "zh-Hans": {
@@ -9059,13 +9059,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adjourn & Publish Report"
+            "value": "Adjourn & Publish Report…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "散会并发布纪要"
+            "value": "散会并发布纪要…"
           }
         }
       }
@@ -10165,7 +10165,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Require Touch ID for approvals in Senate"
+            "value": "Require Touch ID for Approvals in Senate"
           }
         },
         "zh-Hans": {
@@ -11848,7 +11848,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Automatically check for updates"
+            "value": "Automatically Check for Updates"
           }
         },
         "zh-Hans": {
@@ -14688,7 +14688,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent's default"
+            "value": "Agent's Default"
           }
         },
         "zh-Hans": {
@@ -15028,7 +15028,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Review mode"
+            "value": "Review Mode"
           }
         },
         "zh-Hans": {
@@ -15045,7 +15045,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "All runtimes"
+            "value": "All Runtimes"
           }
         },
         "zh-Hans": {
@@ -15062,7 +15062,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Runtime default"
+            "value": "Runtime Default"
           }
         },
         "zh-Hans": {
@@ -15079,7 +15079,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use the default above"
+            "value": "Use Default Above"
           }
         },
         "zh-Hans": {
@@ -15096,7 +15096,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use the machine default"
+            "value": "Use Machine Default"
           }
         },
         "zh-Hans": {
@@ -15147,7 +15147,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Accept edits"
+            "value": "Accept Edits"
           }
         },
         "zh-Hans": {
@@ -16482,6 +16482,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "实际大小"
+          }
+        }
+      }
+    },
+    "inbox.close_ellipsis": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭…"
           }
         }
       }

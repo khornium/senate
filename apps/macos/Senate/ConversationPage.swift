@@ -772,7 +772,13 @@ final class ConversationPage: NSObject {
             "thinking": L("session.reasoning"), "copy": L("message.copy_code"), "commands": L("session.commands"),
             "earlier": L("session.earlier"),
         ]])
-        if ProcessInfo.processInfo.environment["SENATE_APP_MD_DEBUG"] == "1" { call("window.senate.debug(true)", [:]) }
+        let mdDebug = ProcessInfo.processInfo.environment["SENATE_APP_MD_DEBUG"] == "1"
+        #if DEBUG
+        call("window.senate.enableDebugShortcut(on)", ["on": true])
+        #else
+        if mdDebug { call("window.senate.enableDebugShortcut(on)", ["on": true]) }
+        #endif
+        if mdDebug { call("window.senate.debug(true)", [:]) }
     }
 
     // MARK: Find, select all

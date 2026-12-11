@@ -24,7 +24,7 @@ body { font: 14px/1.5 -apple-system, "SF Pro Text", "PingFang SC", sans-serif; -
 main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; -webkit-user-select: text; user-select: text; overflow-x: clip; contain: layout style; }
 .row { margin: 18px 0; overflow-wrap: anywhere; }
 /* What people typed, and Senate messages' text: the content face. */
-.typed { font: 13.5px/1.7 var(--content-font, ui-monospace, monospace); white-space: pre-wrap; }
+.typed { font: 14px/1.68 var(--content-font, ui-monospace, monospace); white-space: pre-wrap; }
 .k-user { display: flex; justify-content: flex-end; }
 .k-user > .typed { background: var(--container); border-radius: 18px; padding: 10px 16px; margin-left: 96px; }
 .k-user > .typed.pending { opacity: .68; }
