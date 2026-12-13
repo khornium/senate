@@ -731,7 +731,7 @@ fn write(path: &Path, before: &str, raw: &str) -> Result<ConfigSaved, CoreError>
 }
 
 /// The tables read when used: a change in them alone needs no restart.
-const READ_WHEN_USED: [&str; 4] = ["profiles", "review_mode", "ui", "conference"];
+const READ_WHEN_USED: [&str; 5] = ["profiles", "review_mode", "ui", "conference", "worktrees"];
 
 fn restart_required(before: &str, after: &str) -> bool {
     let started = |raw: &str| {
@@ -1000,6 +1000,7 @@ note = "Independent diff review."
         let mut s = doc.settings.unwrap();
         s.overlay_position = "right".into();
         s.profiles[0].note = "Reviews.".into();
+        s.trusted_repos = vec!["/src/webway".into()];
         let saved = save_bridge_config(home, doc.revision, s).unwrap();
         assert!(!saved.restart_required);
     }

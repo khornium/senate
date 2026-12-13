@@ -241,6 +241,30 @@ pub struct WorktreesConfig {
     pub root: Option<PathBuf>,
 }
 
+impl WorktreesConfig {
+    /// The `[worktrees]` table the file at `path` has now; `None` when there
+    /// is no file. Only that table is read, as the launch profiles and review
+    /// modes are ([`BridgeConfig::profiles_at`], [`ReviewModes::at`]): the
+    /// daemon asks at each spawn, so adding a trusted repository or changing
+    /// the worktree root needs no restart. A table that does not parse is an
+    /// error, never the defaults.
+    pub fn at(path: &Path) -> Result<Option<Self>, String> {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            worktrees: WorktreesConfig,
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        toml::from_str::<File>(&text)
+            .map(|file| Some(file.worktrees))
+            .map_err(|e| format!("parsing [worktrees] in {}: {e}", path.display()))
+    }
+}
+
 /// Default named launch profile for conference delegates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConferenceConfig {
@@ -1594,6 +1618,37 @@ note = "Use for diagnosis."
         assert!(config.profiles["investigate"].model.is_default());
         let encoded = toml::to_string(&config).unwrap();
         assert_eq!(toml::from_str::<BridgeConfig>(&encoded).unwrap(), config);
+    }
+
+    #[test]
+    fn worktrees_at_reads_live_table_without_requiring_full_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.toml");
+
+        assert_eq!(WorktreesConfig::at(&path), Ok(None));
+
+        std::fs::write(&path, "person = \"alice\"\n").unwrap();
+        assert_eq!(
+            WorktreesConfig::at(&path),
+            Ok(Some(WorktreesConfig::default()))
+        );
+
+        std::fs::write(
+            &path,
+            "[worktrees]\nroot = \"/tmp/wt\"\ntrusted_repos = [\"/repos/a\", \"/repos/b\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            WorktreesConfig::at(&path),
+            Ok(Some(WorktreesConfig {
+                root: Some(PathBuf::from("/tmp/wt")),
+                trusted_repos: vec![PathBuf::from("/repos/a"), PathBuf::from("/repos/b")],
+            }))
+        );
+
+        std::fs::write(&path, "[worktrees]\ntrusted_repos = \"not-a-list\"\n").unwrap();
+        let err = WorktreesConfig::at(&path).unwrap_err();
+        assert!(err.contains("[worktrees]"), "{err}");
     }
 
     #[test]

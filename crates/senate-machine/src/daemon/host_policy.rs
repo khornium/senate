@@ -347,6 +347,21 @@ impl Shared {
         }
     }
 
+    /// The `[worktrees]` table as `senate.toml` has it now, so adding or
+    /// removing a trusted repository or changing the worktree root takes
+    /// effect on the next spawn without restarting the daemon. With no file
+    /// (a daemon configured in memory) it uses what the daemon started with.
+    pub(super) fn worktrees_config(&self) -> Result<crate::config::WorktreesConfig, IpcError> {
+        Ok(
+            crate::config::WorktreesConfig::at(&Paths::new(&self.home).config())
+                .map_err(|error| {
+                    IpcError::bad_request(format!("cannot read [worktrees]: {error}"))
+                })?
+                .or_else(|| self.config.worktrees.clone())
+                .unwrap_or_default(),
+        )
+    }
+
     fn spawn_settings(
         &self,
         runtime: Option<HostedRuntime>,
@@ -470,7 +485,7 @@ impl Shared {
             .transpose()
             .map_err(internal)?
             .flatten();
-        let configured = self.config.worktrees.clone();
+        let configured = self.worktrees_config()?;
         let default_root = self.home.join("worktrees");
         let target_committee = committee.clone();
         let locale = self.locale;
@@ -479,7 +494,7 @@ impl Shared {
         let prepared = tokio::task::spawn_blocking(move || {
             crate::worktree::prepare(
                 cwd,
-                configured.unwrap_or_default(),
+                configured,
                 default_root,
                 &target_committee,
                 convention.as_ref(),
