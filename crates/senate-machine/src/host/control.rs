@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::directory;
 use super::prompt::{self, NoChoice, PermissionChoice};
-use super::{Tty, Viewer, accept, observed_at};
+use super::{Tty, VIEWER_IDLE_NS, Viewer, ViewerActivity, accept, input, observed_at};
 use crate::ipc::{self, IpcError, codes};
 use crate::paths::Paths;
 use crate::state::Store;
@@ -440,6 +440,22 @@ async fn continue_api_drop_once(
     .await;
 }
 
+/// Whether a draft keeps a fixed line out of the input. A counted draft
+/// always does, and so does any draft while a person sits at the terminal
+/// or typed there within [`VIEWER_IDLE_NS`]. A draft whose length the host
+/// lost track of (a paste, cursor movement, a completion) at a terminal
+/// nobody has sat at since stops holding: left alone it would keep every
+/// wake out for good.
+fn holds_the_line(draft: &input::Draft, activity: &ViewerActivity, now: u64) -> bool {
+    if !draft.pending() {
+        return false;
+    }
+    let abandoned = draft.uncertain()
+        && !activity.attended(now)
+        && now.saturating_sub(activity.input_at) >= VIEWER_IDLE_NS;
+    !abandoned
+}
+
 async fn type_line_once(
     stream: &mut UnixStream,
     viewer: &Mutex<Viewer>,
@@ -455,7 +471,10 @@ async fn type_line_once(
     let now = now();
     let (input_at, draft) = {
         let viewer = Viewer::lock(viewer);
-        (viewer.activity.input_at, viewer.draft.pending())
+        (
+            viewer.activity.input_at,
+            holds_the_line(&viewer.draft, &viewer.activity, now),
+        )
     };
     if draft {
         drop(write);
@@ -513,6 +532,15 @@ async fn type_line_once(
         write.write_all(b"\r").await.map(|()| NUDGED)
     }
     .await;
+    if matches!(typed, Ok(NUDGED)) {
+        // Its Enter submitted the input line, whatever was left on it.
+        let mut viewer = Viewer::lock(viewer);
+        viewer.draft.submitted();
+        if viewer.activity.draft {
+            viewer.activity.draft = false;
+            viewer.dirty = true;
+        }
+    }
     drop(write);
     match typed {
         Ok(code) => {
@@ -1250,6 +1278,108 @@ mod tests {
         let n = slave.read(&mut buf)?;
         let expected = format!("{CONTINUE_LINE}\r");
         assert_eq!(&buf[..n], expected.as_bytes());
+        Ok(())
+    }
+
+    /// Which drafts keep a fixed line out of the input: a counted one
+    /// always; an uncertain one only while someone sits at the terminal or
+    /// typed there lately.
+    #[test]
+    fn only_an_uncertain_draft_at_an_abandoned_terminal_gives_way() {
+        let minute = 60_000_000_000;
+        let now = 100 * minute;
+        let typed = |text: &[u8]| {
+            let mut draft = input::Draft::default();
+            draft.observe(text);
+            draft
+        };
+        let uncertain = typed(b"/he\t");
+        let counted = typed(b"hello");
+        let detached = |typed_ago: u64| ViewerActivity {
+            attached: false,
+            input_at: now - typed_ago,
+            detached_at: now - typed_ago + 1,
+            ..ViewerActivity::default()
+        };
+        let sitting = ViewerActivity {
+            attached: true,
+            input_at: now - minute,
+            ..ViewerActivity::default()
+        };
+        let idle_attached = ViewerActivity {
+            attached: true,
+            input_at: now - 4 * minute,
+            ..ViewerActivity::default()
+        };
+
+        assert!(!holds_the_line(&input::Draft::default(), &sitting, now));
+        assert!(
+            !holds_the_line(&typed(b"\t"), &sitting, now),
+            "a Tab on an empty line is no draft"
+        );
+        // A person is there, or typed moments ago: every draft holds.
+        assert!(holds_the_line(&uncertain, &sitting, now));
+        assert!(holds_the_line(&uncertain, &detached(minute), now));
+        // A counted draft holds at any terminal.
+        assert!(holds_the_line(&counted, &detached(10 * minute), now));
+        assert!(holds_the_line(&counted, &idle_attached, now));
+        // An uncertain draft left behind gives way.
+        assert!(!holds_the_line(&uncertain, &detached(4 * minute), now));
+        assert!(!holds_the_line(&uncertain, &idle_attached, now));
+    }
+
+    /// A person pressed Tab after some text and went away: once nobody sits
+    /// at the terminal the wake goes in, and its Enter leaves no draft.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_types_past_an_uncertain_draft_nobody_sits_at() -> anyhow::Result<()> {
+        let (pty, pts) = pty_process::open()?;
+        let mut slave = std::fs::File::from(rustix::io::dup(&pts)?);
+        let flags = rustix::fs::fcntl_getfl(&slave)?;
+        rustix::fs::fcntl_setfl(&slave, flags | rustix::fs::OFlags::NONBLOCK)?;
+        let (_, write) = pty.into_split();
+        let tty = Tty::new(write, Scheme::Light, 24, 80);
+        tty.screen.output(b"\x1b[2J\x1b[H> ");
+        let minute = 60_000_000_000;
+        let now = 100 * minute;
+        tty.screen.set_last_output(now - minute);
+        let mut draft = input::Draft::default();
+        draft.observe(b"/he\t");
+        let viewer = Mutex::new(Viewer {
+            path: PathBuf::new(),
+            activity: ViewerActivity {
+                attached: true,
+                input_at: now - minute,
+                draft: true,
+                ..ViewerActivity::default()
+            },
+            dirty: false,
+            draft,
+        });
+        let (mut server, mut client) = UnixStream::pair()?;
+        let quiet = Duration::from_secs(10);
+        let typed = |slave: &mut std::fs::File| {
+            let mut bytes = [0; 64];
+            slave.read(&mut bytes).unwrap_or(0)
+        };
+
+        // Attached and typed a minute ago: the draft holds.
+        wake_once(&mut server, &viewer, &tty, quiet, || now).await;
+        assert_eq!(reply(&mut client).await?, (DRAFT_PENDING, None));
+        assert_eq!(typed(&mut slave), 0, "typed onto a person's draft");
+
+        // Detached since, and nobody typed for four minutes: the wake goes in.
+        {
+            let mut viewer = Viewer::lock(&viewer);
+            viewer.activity.attached = false;
+            viewer.activity.detached_at = now - minute;
+        }
+        let later = now + 3 * minute;
+        wake_once(&mut server, &viewer, &tty, quiet, || later).await;
+        assert_eq!(reply(&mut client).await?, (NUDGED, None));
+        assert!(typed(&mut slave) > 0);
+        let viewer = Viewer::lock(&viewer);
+        assert!(!viewer.draft.pending(), "its Enter submitted the line");
+        assert!(!viewer.activity.draft && viewer.dirty);
         Ok(())
     }
 }

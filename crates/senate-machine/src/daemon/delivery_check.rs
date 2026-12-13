@@ -82,6 +82,38 @@ const RECHECK: Duration = Duration::from_secs(10);
 /// How soon after a runtime took an item its record is first looked at
 /// again: long enough for the runtime to have written it.
 const FIRST_LOOK: Duration = Duration::from_secs(2);
+/// How long a hosted agy must have been quiet before a wake, once its own
+/// hooks said its turn ended and something waits for its next hook. Its
+/// TUI only repaints then; [`CheckTiming::wake_quiet`] is for a terminal
+/// whose state only the screen tells.
+const SETTLED_QUIET: Duration = Duration::from_secs(2);
+
+/// The quiet a wake waits for. Shorter only for a hosted agy with items
+/// held for its hooks whose last hook said it is idle (its turn ended or
+/// it just started) and no turn has begun since, and at whose terminal
+/// nobody typed within `base`. What waits on a conversation is split off
+/// before ([`dialogue_deferred_rows`]); wake spacing and the count of
+/// wakes apply as ever.
+fn wake_quiet(
+    base: Duration,
+    runtime: Runtime,
+    held_due: bool,
+    working: bool,
+    hook: Option<crate::host::evidence::Hook>,
+    typed_ago: Option<Duration>,
+) -> Duration {
+    use crate::host::evidence::Hook;
+    let settled = runtime == Runtime::Agy
+        && held_due
+        && !working
+        && matches!(hook, Some(Hook::Stopped | Hook::Ready))
+        && typed_ago.is_none_or(|ago| ago >= base);
+    if settled {
+        SETTLED_QUIET.min(base)
+    } else {
+        base
+    }
+}
 
 /// Why a message is not getting through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +233,9 @@ impl Reader {
 #[derive(Default)]
 pub(super) struct Checks {
     watches: Mutex<HashMap<String, Watch>>,
-    readers: tokio::sync::Mutex<HashMap<String, Reader>>,
+    /// Never held across a read of a record: a reader is taken out, read
+    /// with no lock held, and put back.
+    readers: Mutex<HashMap<String, Reader>>,
 }
 
 impl Checks {
@@ -375,13 +409,36 @@ impl Shared {
         }
     }
 
-    /// A turn is running: the TUI wrote lately, or its hooks say so and
-    /// its terminal has not gone silent since.
-    fn busy(&self, working: bool, quiet_for: Option<Duration>) -> bool {
+    /// A turn is running: the TUI wrote within `wake_quiet`, or its hooks
+    /// say so and its terminal has not gone silent since.
+    fn busy(working: bool, quiet_for: Option<Duration>, wake_quiet: Duration) -> bool {
         match quiet_for {
-            Some(quiet) => quiet < self.timing.check.wake_quiet || (working && quiet < TURN_SILENT),
+            Some(quiet) => quiet < wake_quiet || (working && quiet < TURN_SILENT),
             None => working,
         }
+    }
+
+    /// The quiet a wake of `session` waits for ([`wake_quiet`]).
+    fn wake_quiet_for(&self, session: &Session, held_due: bool) -> Duration {
+        let base = self.timing.check.wake_quiet;
+        if session.runtime != Runtime::Agy || !held_due {
+            return base;
+        }
+        let hook = match self.store.attention_history(session) {
+            Ok(history) => history.hook.map(|(hook, _)| hook),
+            Err(error) => {
+                tracing::warn!(%error, "reading a session's last hook");
+                None
+            }
+        };
+        wake_quiet(
+            base,
+            session.runtime,
+            held_due,
+            self.session_working(session),
+            hook,
+            self.typed_ago(session),
+        )
     }
 
     /// Observe the target transcript before handing over a push or hook reply. Missing history in a
@@ -393,8 +450,7 @@ impl Shared {
         let Some(path) = Self::delivery_transcript(session) else {
             return;
         };
-        let mut readers = self.checks.readers.lock().await;
-        if readers.contains_key(&session.session_id) {
+        if lock(&self.checks.readers).contains_key(&session.session_id) {
             return;
         }
         let runtime = session.runtime;
@@ -406,9 +462,10 @@ impl Shared {
         else {
             return;
         };
-        readers.insert(
-            session.session_id.clone(),
-            Reader {
+        // A reader that came meanwhile has followed longer: it stays.
+        lock(&self.checks.readers)
+            .entry(session.session_id.clone())
+            .or_insert(Reader {
                 path,
                 runtime,
                 source: Source::Jsonl(Box::new(transcript)),
@@ -418,8 +475,7 @@ impl Shared {
                 )
                 .expect("current time"),
                 found: HashMap::new(),
-            },
-        );
+            });
     }
 
     fn delivery_transcript(session: &Session) -> Option<PathBuf> {
@@ -440,8 +496,9 @@ impl Shared {
             return false;
         };
         let runtime = session.runtime;
-        let mut readers = self.checks.readers.lock().await;
-        let reader = readers
+        // Read the record with no lock held: other sessions' checks and
+        // handoffs go on meanwhile.
+        let reader = lock(&self.checks.readers)
             .remove(&session.session_id)
             .filter(|reader| reader.path == path && reader.runtime == runtime);
         let scanned = tokio::task::spawn_blocking(move || Reader::scan(reader, path, runtime))
@@ -458,26 +515,34 @@ impl Shared {
             .into_iter()
             .filter(|row| reader.covers_handoff(row))
             .collect();
-        readers.insert(session.session_id.clone(), reader);
-        drop(readers);
+        // This one has read further than any opened meanwhile.
+        lock(&self.checks.readers).insert(session.session_id.clone(), reader);
         if !seen.is_empty() {
-            match self.store.agent_saw(
+            let marked = self.store.agent_saw(
                 &keys_of_rows(&seen),
                 &session.session_id,
                 session.incarnation,
-            ) {
-                Ok(_) => {
-                    tracing::info!(
-                        session = %session.session_id,
-                        count = seen.len(),
-                        "the session's own record shows what it was handed"
-                    );
-                    self.publish(WatchEvent::Sessions);
-                }
-                Err(error) => tracing::warn!(%error, "recording what a session has seen"),
-            }
+            );
+            self.settle_seen(&session.session_id, marked);
         }
         true
+    }
+
+    /// What [`Store::agent_saw`] came to. Only what it newly marked seen
+    /// changes what the lists show: nothing else is said or redrawn.
+    fn settle_seen(&self, session: &str, marked: Result<usize, StoreError>) {
+        match marked {
+            Ok(marked) if marked > 0 => {
+                tracing::debug!(
+                    session,
+                    count = marked,
+                    "the session's own record shows what it was handed"
+                );
+                self.publish(WatchEvent::Sessions);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "recording what a session has seen"),
+        }
     }
 
     /// One pass of the check, after each delivery pass. Returns when to
@@ -502,11 +567,7 @@ impl Shared {
             }
         }
         lock(&self.checks.watches).retain(|session, _| by_session.contains_key(session));
-        self.checks
-            .readers
-            .lock()
-            .await
-            .retain(|session, _| by_session.contains_key(session));
+        lock(&self.checks.readers).retain(|session, _| by_session.contains_key(session));
         let mut due: Option<Instant> = None;
         for (sid, rows) in by_session {
             let Some(session) = sessions.iter().find(|s| s.session_id == sid) else {
@@ -620,7 +681,9 @@ impl Shared {
             Some(host) if crate::host::running(&paths, &host).unwrap_or(false) => host,
             // Its own terminal: all Senate knows of a turn there is its hooks.
             _ if self.session_working(session) => {
-                return self.while_busy(session, all(), longest).await;
+                return self
+                    .while_busy(session, all(), longest, timing.wake_quiet)
+                    .await;
             }
             _ => return Ok(self.blocked(session, Why::NotHosted, all(), longest).await),
         };
@@ -665,8 +728,9 @@ impl Shared {
                 watch.last_wake = None;
             }
         }
-        if self.busy(self.session_working(session), facts.quiet_for) {
-            return self.while_busy(session, all(), longest).await;
+        let quiet = self.wake_quiet_for(session, held_due);
+        if Self::busy(self.session_working(session), facts.quiet_for, quiet) {
+            return self.while_busy(session, all(), longest, quiet).await;
         }
         let (wakes, last_wake) = {
             let mut watches = lock(&self.checks.watches);
@@ -717,13 +781,8 @@ impl Shared {
         if !held_due && unseen_due.is_empty() {
             return Ok(None);
         }
-        let wake = crate::host::control::wake(
-            &paths,
-            &host,
-            timing.wake_quiet,
-            session.runtime == Runtime::Agy,
-        )
-        .await;
+        let wake =
+            crate::host::control::wake(&paths, &host, quiet, session.runtime == Runtime::Agy).await;
         match wake {
             Ok(Wake::Typed) => {
                 {
@@ -795,12 +854,14 @@ impl Shared {
     }
 
     /// A turn is running: nothing is typed and nothing is wrong. Only
-    /// work without a pause for [`CheckTiming::busy_after`] is told.
+    /// work without a pause for [`CheckTiming::busy_after`] is told. Looked
+    /// at again within the quiet a wake waits for.
     async fn while_busy(
         &self,
         session: &Session,
         rows: Vec<&Tracked>,
         longest: Duration,
+        wake_quiet: Duration,
     ) -> anyhow::Result<Option<Instant>> {
         let now = Instant::now();
         let since = *lock(&self.checks.watches)
@@ -811,7 +872,7 @@ impl Shared {
         if now.duration_since(since) >= self.timing.check.busy_after {
             self.tell_stuck(session, Why::Busy, rows, longest).await;
         }
-        Ok(Some(now + RECHECK.min(self.timing.check.wake_quiet)))
+        Ok(Some(now + RECHECK.min(wake_quiet)))
     }
 
     /// Who is told about `agent`'s messages from `senders`: each sender,
@@ -1221,6 +1282,209 @@ mod tests {
         };
         assert!(reader.shows(&row("refund", 7).item));
         assert!(Reader::scan(None, "/nonexistent/record.jsonl".into(), Runtime::Claude).is_none());
+    }
+
+    fn fixture(home: &Path) -> Arc<Shared> {
+        use futures::FutureExt as _;
+        let codex = CodexAppServerAdapter {
+            transport: CodexConfig::default().transport().unwrap(),
+            routes: Default::default(),
+            lookup: None,
+            timeout: CODEX_PUSH_TIMEOUT,
+        };
+        let timing = Timing::default();
+        let (watch, _) = broadcast::channel(WATCH_CAPACITY);
+        let relay = Arc::new(Relay::new(
+            codex.transport.clone(),
+            (timing.backoff_base, timing.backoff_max),
+            watch.clone(),
+        ));
+        let local: client::LocalTransport = Arc::new(|request| {
+            async move { panic!("unexpected request: {}", request.url().path()) }.boxed()
+        });
+        Shared::open(
+            BridgeConfig::new("http://fixture.invalid", "", "alice".parse().unwrap()),
+            &home.join("state.db"),
+            0,
+            &Common {
+                scope_fixture: false,
+                local: Some(local),
+                owned_codex_backends: false,
+                #[cfg(target_os = "macos")]
+                protected_hosting: false,
+                observe: None,
+                host_binary: PathBuf::new(),
+                timing,
+                codex,
+                relay,
+                watch,
+                notifications: None,
+                companion_config: CompanionConfig::default(),
+                home: home.to_path_buf(),
+                codex_sessions: Default::default(),
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    /// A message handed to an earlier incarnation of a session, which its
+    /// record shows: settled once by the current incarnation, and neither
+    /// logged nor redrawn again on later passes. A stale incarnation's
+    /// look settles and redraws nothing.
+    #[tokio::test]
+    async fn what_a_record_shows_is_settled_once_across_a_reconnect() {
+        use crate::session::CommitteeSource;
+        use std::io::Write as _;
+        let home = tempfile::tempdir().unwrap();
+        let shared = fixture(home.path());
+        let agent: SenatorName = "claude".parse().unwrap();
+        let committee: CommitteeId = "refund".parse().unwrap();
+        let sid = "6f3c1a2b-0000-4000-8000-000000000001";
+        let transcript = home.path().join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript, "").unwrap();
+        let mut upsert = SessionUpsert {
+            session_id: sid.into(),
+            cwd: home.path().to_path_buf(),
+            git_root: None,
+            branch: None,
+            inferred_committee: Some((committee.clone(), CommitteeSource::Join)),
+            socket: None,
+            token: None,
+            claude_pid: Some(42),
+            transcript_path: Some(transcript.display().to_string()),
+            ancestor_pids: vec![],
+            runtime: Runtime::Claude,
+            agent: agent.clone(),
+            agent_source: AgentSource::Session,
+        };
+        let old = shared.store.upsert_session(&upsert).unwrap();
+        let now = chrono::Utc::now();
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "id": EventId::new(), "committee": "refund", "seq": 4, "ts": now,
+            "kind": "note", "from": "senator::alex", "to": ["senator::claude"], "body": "body",
+        }))
+        .unwrap();
+        shared.store.ingest(&agent, &event, true, None).unwrap();
+        let keys = [(agent.clone(), committee.clone(), Seq(4))];
+        shared
+            .store
+            .claim_inflight(&keys, sid, old.incarnation)
+            .unwrap();
+        shared
+            .store
+            .finish_inflight(&keys, sid, old.incarnation, "inbox")
+            .unwrap();
+        // The session reconnects: a new incarnation of the same conversation.
+        upsert.claude_pid = Some(43);
+        let new = shared.store.upsert_session(&upsert).unwrap();
+        assert!(new.incarnation > old.incarnation);
+        // Its record shows the message.
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap(),
+            "{}",
+            serde_json::json!({"type": "user", "isMeta": true, "timestamp": now,
+                "message": {"role": "user", "content":
+                    "[senate · refund · seq 4 · from [senator::alex] · note]\n│ body\n"}})
+        )
+        .unwrap();
+
+        let mut redraws = shared.watch.subscribe();
+        let mut drained = || {
+            let mut sessions = 0;
+            while let Ok(event) = redraws.try_recv() {
+                sessions += usize::from(matches!(event, WatchEvent::Sessions));
+            }
+            sessions
+        };
+        let unseen = || shared.store.unseen(FOLLOWED).unwrap();
+        // A stale incarnation's look marks and redraws nothing, however often.
+        for _ in 0..3 {
+            let mut rows = unseen();
+            assert!(shared.confirm_seen(&old, &mut rows).await);
+        }
+        assert_eq!(drained(), 0, "no redraw for what was not newly marked");
+        assert_eq!(unseen().len(), 1);
+        // The current incarnation settles it: once.
+        let mut rows = unseen();
+        assert!(shared.confirm_seen(&new, &mut rows).await);
+        assert!(rows.is_empty());
+        assert_eq!(drained(), 1, "one redraw for what was newly seen");
+        assert!(unseen().is_empty(), "no longer picked up on later passes");
+        // A later pass with the same rows in hand says nothing again.
+        let mut again = vec![
+            shared
+                .store
+                .tracked(&agent, &committee, Seq(4))
+                .unwrap()
+                .unwrap(),
+        ];
+        assert!(shared.confirm_seen(&new, &mut again).await);
+        assert_eq!(drained(), 0);
+    }
+
+    /// An agy whose hooks said it is idle is woken after a short quiet,
+    /// and only then: a turn running, nothing held, a person typing, or
+    /// another runtime keeps the full quiet.
+    #[test]
+    fn an_idle_agy_with_held_items_is_woken_after_a_short_quiet() {
+        use crate::host::evidence::Hook;
+        let base = CheckTiming::default().wake_quiet;
+        let secs = Duration::from_secs;
+        let quiet = |runtime, held, working, hook, typed| {
+            wake_quiet(base, runtime, held, working, hook, typed)
+        };
+        let stopped = Some(Hook::Stopped);
+        assert_eq!(
+            quiet(Runtime::Agy, true, false, stopped, None),
+            SETTLED_QUIET
+        );
+        assert_eq!(
+            quiet(Runtime::Agy, true, false, Some(Hook::Ready), Some(secs(60))),
+            SETTLED_QUIET,
+            "started and nobody typed lately"
+        );
+        assert_eq!(
+            quiet(Runtime::Agy, true, true, stopped, None),
+            base,
+            "a turn began since"
+        );
+        assert_eq!(
+            quiet(Runtime::Agy, true, false, Some(Hook::Working), None),
+            base
+        );
+        assert_eq!(
+            quiet(Runtime::Agy, true, false, None, None),
+            base,
+            "no hook said so"
+        );
+        assert_eq!(
+            quiet(Runtime::Agy, false, false, stopped, None),
+            base,
+            "nothing held for its hooks"
+        );
+        assert_eq!(
+            quiet(Runtime::Agy, true, false, stopped, Some(secs(3))),
+            base,
+            "a person typed there lately"
+        );
+        assert_eq!(quiet(Runtime::Claude, true, false, stopped, None), base);
+        // Never longer than the configured quiet.
+        assert_eq!(
+            wake_quiet(secs(1), Runtime::Agy, true, false, stopped, None),
+            secs(1)
+        );
+        // The busy check and its recheck follow the quiet in force.
+        assert!(Shared::busy(false, Some(secs(1)), SETTLED_QUIET));
+        assert!(!Shared::busy(false, Some(secs(3)), SETTLED_QUIET));
+        assert!(Shared::busy(false, Some(secs(3)), base));
+        assert!(
+            Shared::busy(true, Some(secs(3)), SETTLED_QUIET),
+            "a turn running"
+        );
     }
 
     /// Which sessions keep a record to look in: Claude Code, Codex, agy,

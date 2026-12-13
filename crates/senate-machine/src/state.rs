@@ -3672,6 +3672,12 @@ impl Store {
 
     /// The session's own record shows these: its agent has them. Returns
     /// how many were not known seen before.
+    ///
+    /// Only the session's current incarnation may say so, and only of what
+    /// was handed to this session. What an earlier incarnation of the same
+    /// session took counts too: its record is the same conversation, so the
+    /// evidence holds across a reconnect. Were it left unmarked it would be
+    /// found unseen, and shown in the record, on every pass for a day.
     pub fn agent_saw(
         &self,
         keys: &[ItemKey],
@@ -3683,7 +3689,7 @@ impl Store {
         let mut seen = tx.prepare(
             "UPDATE queue SET seen_at = ?4 WHERE agent = ?1 AND committee = ?2 AND seq = ?3
                AND status = 'delivered' AND seen_at IS NULL AND session_id=?5
-               AND COALESCE(claim_incarnation,1)=?6",
+               AND COALESCE(claim_incarnation,1)<=?6",
         )?;
         if !current_incarnation(&tx, session, incarnation)? {
             return Ok(0);
@@ -3756,7 +3762,8 @@ impl Store {
 
     /// Offer again what `session` was handed and shows no sign of: back to
     /// held for it, flagged re-sent, so the delivery that follows says it
-    /// may already have been seen.
+    /// may already have been seen. What an earlier incarnation of the same
+    /// session took is offered to the current one, which then holds it.
     pub fn offer_again(
         &self,
         keys: &[ItemKey],
@@ -3769,9 +3776,9 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut stmt = tx.prepare(
-            "UPDATE queue SET status = 'queued', redelivered = 1, reoffered = 1
+            "UPDATE queue SET status = 'queued', redelivered = 1, reoffered = 1, claim_incarnation = ?5
              WHERE agent = ?1 AND committee = ?2 AND seq = ?3 AND session_id = ?4
-               AND status = 'delivered' AND seen_at IS NULL AND reoffered = 0 AND COALESCE(claim_incarnation,1)=?5",
+               AND status = 'delivered' AND seen_at IS NULL AND reoffered = 0 AND COALESCE(claim_incarnation,1)<=?5",
         )?;
         let mut moved = Vec::new();
         for key in keys {
@@ -4747,6 +4754,60 @@ mod tests {
             .execute("DELETE FROM sessions WHERE session_id='seat'", [])
             .unwrap();
         assert!(store.upsert_session(&first).unwrap().incarnation > new);
+    }
+
+    #[test]
+    fn a_reconnected_session_settles_what_its_earlier_incarnation_took() {
+        let store = Store::in_memory().unwrap();
+        let first = upsert("seat");
+        let old = store.upsert_session(&first).unwrap().incarnation;
+        let keys = [key(&claude(), 1), key(&claude(), 2)];
+        store.ingest(&claude(), &event(1), true, None).unwrap();
+        store.ingest(&claude(), &event(2), true, None).unwrap();
+        assert_eq!(store.claim_inflight(&keys, "seat", old).unwrap(), keys);
+        assert_eq!(
+            store.finish_inflight(&keys, "seat", old, "push").unwrap(),
+            keys
+        );
+        let mut replacement = first.clone();
+        replacement.claude_pid = Some(first.claude_pid.unwrap() + 1);
+        let new = store.upsert_session(&replacement).unwrap().incarnation;
+        assert!(new > old);
+        let unseen = || {
+            store
+                .unseen(Duration::from_secs(3600))
+                .unwrap()
+                .into_iter()
+                .map(|row| row.item.event.seq.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unseen(), [1, 2], "both still followed after the reconnect");
+
+        // The stale incarnation and another session still cannot say so.
+        assert_eq!(store.agent_saw(&keys[..1], "seat", old).unwrap(), 0);
+        assert_eq!(store.agent_saw(&keys[..1], "other", new).unwrap(), 0);
+        // The current incarnation, reading the same record, can: once.
+        assert_eq!(store.agent_saw(&keys[..1], "seat", new).unwrap(), 1);
+        assert_eq!(store.agent_saw(&keys[..1], "seat", new).unwrap(), 0);
+        assert_eq!(unseen(), [2], "what was seen is no longer picked up");
+
+        // What the record still lacks goes to the current incarnation's hooks.
+        assert!(
+            store
+                .offer_again(&keys[1..], "seat", old)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.offer_again(&keys[1..], "seat", new).unwrap(),
+            &keys[1..]
+        );
+        assert_eq!(
+            store.claim_for_hook(&keys[1..], "seat", new).unwrap(),
+            &keys[1..]
+        );
+        assert_eq!(store.agent_saw(&keys[1..], "seat", new).unwrap(), 1);
+        assert!(unseen().is_empty());
     }
 
     #[test]

@@ -333,6 +333,29 @@ impl Draft {
         }
     }
 
+    /// Tab completes or indents what is typed; on an empty line it switches
+    /// a mode or the focus and leaves no text behind.
+    fn tab(&mut self) {
+        if self.in_paste {
+            self.state = DraftState::Unknown;
+        } else {
+            self.degrade_if_pending();
+        }
+    }
+
+    /// The host submitted the line with its own Enter: nothing is left
+    /// in the input.
+    pub(super) fn submitted(&mut self) {
+        self.clear();
+    }
+
+    /// A draft whose text the host cannot count back to empty: a paste,
+    /// cursor movement, a completion. Only it may give way to a wake once
+    /// nobody sits at the terminal; a counted one never does.
+    pub(super) fn uncertain(&self) -> bool {
+        matches!(self.state, DraftState::Unknown)
+    }
+
     fn observe_csi(&mut self, params: &[u8], final_byte: u8) -> Escape {
         // X10 mouse report: CSI M followed by 3 raw bytes (>= 0x20).
         if params.is_empty() && final_byte == b'M' {
@@ -446,9 +469,8 @@ impl Draft {
             }
             return;
         }
-        // Tab completion or indentation.
         if codepoint == 9 && active_mods == 0 {
-            self.state = DraftState::Unknown;
+            self.tab();
             return;
         }
         // Printable Unicode key (unmodified or Shift-only), excluding Kitty's
@@ -523,7 +545,7 @@ impl Draft {
                         Escape::None
                     }
                     0x09 => {
-                        self.state = DraftState::Unknown;
+                        self.tab();
                         Escape::None
                     }
                     // Line-editing / cursor-movement control keys (Ctrl-A/B/E/F/K/W).
@@ -784,5 +806,41 @@ mod tests {
         assert!(draft.pending(), "pasted newline must not clear draft");
         draft.observe(b"\r");
         assert!(!draft.pending());
+    }
+
+    #[test]
+    fn tab_on_an_empty_line_leaves_no_draft_while_tab_after_text_keeps_it() {
+        // Legacy Tab and Kitty Tab on an empty line switch a mode or the
+        // focus: no text is left to protect.
+        for tab in [b"\t".as_slice(), b"\x1b[9u", b"\x1b[9;1u"] {
+            let mut draft = Draft::default();
+            draft.observe(tab);
+            draft.observe(tab);
+            assert!(!draft.pending(), "tab {tab:?} on an empty line");
+            assert!(!draft.uncertain());
+        }
+        // After text, Tab may complete it: what is left can no longer be
+        // counted back to empty.
+        let mut draft = Draft::default();
+        draft.observe(b"/he");
+        draft.observe(b"\t");
+        assert!(draft.pending());
+        assert!(draft.uncertain(), "a completion makes the length unknown");
+        draft.observe(b"\x7f\x7f\x7f");
+        assert!(
+            draft.pending(),
+            "backspacing a completed line stays protected"
+        );
+        draft.observe(b"\r");
+        assert!(!draft.pending());
+        // A Tab inside a paste is pasted text.
+        draft.observe(b"\x1b[200~\t\x1b[201~");
+        assert!(draft.pending());
+        // The host's own submitted line leaves the input empty.
+        draft.submitted();
+        assert!(!draft.pending());
+        // A counted draft is never uncertain.
+        draft.observe(b"abc");
+        assert!(draft.pending() && !draft.uncertain());
     }
 }
