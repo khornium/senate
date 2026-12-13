@@ -337,8 +337,8 @@ enum Snapshot {
             await capture(dir.appendingPathComponent("\(prefix)settings.png")) { window in
                 !isMain(window) && window.frame.width > 300
             }
-            // Each of its other tabs, then back to the first.
-            for tab in [SettingsTab.sessions, .profiles, .governance, .advanced, .general] {
+            // Each of its other panes, then back to the first.
+            for tab in SettingsTab.allCases.dropFirst() + [.general] {
                 UserDefaults.standard.set(tab.rawValue, forKey: SettingsTab.defaultsKey)
                 try? await Task.sleep(for: .milliseconds(800))
                 guard tab != .general else { break }

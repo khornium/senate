@@ -380,13 +380,14 @@ struct SenateSwitchPage: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                 HStack(spacing: Theme.Space.s) {
-                    Button(L("link.cancel")) {
+                    Button(L("link.cancel"), role: .cancel) {
                         if !store.back() { store.select(.section(.inbox)) }
                     }
-                    .buttonStyle(.pill)
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                     Button(L("link.show_senate", other.title)) { store.links.confirmed(other) }
-                        .buttonStyle(.pill(.filled))
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.primaryFill)
                         .keyboardShortcut(.defaultAction)
                 }
             }

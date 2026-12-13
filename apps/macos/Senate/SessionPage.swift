@@ -245,7 +245,13 @@ private struct SessionPageContent: View {
                 )
             }
         }
-        .onAppear { follow(mode) }
+        .onAppear {
+            terminalController.setFontScale(store.app.textZoom)
+            follow(mode)
+        }
+        .onChange(of: store.app.textZoom) { _, zoom in
+            terminalController.setFontScale(zoom)
+        }
         .onChange(of: mode) { _, next in follow(next) }
         .onChange(of: paneFocused) { follow(mode) }
         // The terminal alone is a browse page for the bottom editor: ⌘J
@@ -287,16 +293,6 @@ private struct SessionPageContent: View {
                         onOpenTerminal: terminalAvailable ? { chosenMode = .terminal } : nil
                     )
                 }
-            }
-            .overlay(alignment: .bottom) {
-                LinearGradient(
-                    colors: [Theme.surface.opacity(0), Theme.surface],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: Theme.Space.xl)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
             }
             // Reserved fixed-height status slot right above the composer so
             // users see working state without looking up to the title bar,
@@ -453,9 +449,20 @@ struct SessionActions: View {
                     .help(help)
             }
         case .buttons:
-            Button(title) { Task { await run() } }
-                .buttonStyle(.pill(danger ? .danger : filled ? .filled : .tonal))
-                .help(help)
+            if danger {
+                Button(title, role: .destructive) { Task { await run() } }
+                    .buttonStyle(.bordered)
+                    .help(help)
+            } else if filled {
+                Button(title) { Task { await run() } }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.primaryFill)
+                    .help(help)
+            } else {
+                Button(title) { Task { await run() } }
+                    .buttonStyle(.bordered)
+                    .help(help)
+            }
         case .menu:
             Button(role: danger ? .destructive : nil) { Task { await run() } } label: {
                 Label(title, systemImage: symbol)
@@ -525,17 +532,31 @@ extension SessionStatus {
     }
 }
 
-/// A quiet ring that turns while a session works.
+/// A quiet ring that turns while a session works (static under Reduce Motion).
 private struct WorkingRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
+    private var strokeColor: Color {
+        backgroundProminence == .increased ? .white : Theme.primary
+    }
+
     var body: some View {
-        TimelineView(.animation) { context in
-            let angle = (context.date.timeIntervalSinceReferenceDate / 1.1)
-                .truncatingRemainder(dividingBy: 1) * 360
+        if reduceMotion {
             Circle()
                 .trim(from: 0, to: 0.72)
-                .stroke(Theme.primary, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
                 .frame(width: 9, height: 9)
-                .rotationEffect(.degrees(angle))
+        } else {
+            TimelineView(.animation) { context in
+                let angle = (context.date.timeIntervalSinceReferenceDate / 1.1)
+                    .truncatingRemainder(dividingBy: 1) * 360
+                Circle()
+                    .trim(from: 0, to: 0.72)
+                    .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    .frame(width: 9, height: 9)
+                    .rotationEffect(.degrees(angle))
+            }
         }
     }
 }
@@ -577,6 +598,12 @@ struct SessionMark: View {
         .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
         .frame(width: size, height: size)
         .overlay(alignment: .topTrailing) {
+            badgeCutout
+                .offset(x: 2, y: -1)
+                .blendMode(.destinationOut)
+        }
+        .compositingGroup()
+        .overlay(alignment: .topTrailing) {
             badge(onAccent: onAccent)
                 .offset(x: 2, y: -1)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -586,25 +613,42 @@ struct SessionMark: View {
         .accessibilityLabel("\(RuntimeMark.label(runtime)), \(status.label)")
     }
 
+    @ViewBuilder private var badgeCutout: some View {
+        switch status {
+        case .needsYou, .notResponding, .unread:
+            Circle()
+                .frame(width: 10, height: 10)
+                .frame(width: 7, height: 7)
+        case .paused:
+            Circle()
+                .frame(width: 12, height: 12)
+                .frame(width: 9, height: 9)
+        case .working, .idle, .stopped:
+            EmptyView()
+        }
+    }
+
     @ViewBuilder private func badge(onAccent: Bool) -> some View {
         switch status {
-        case .needsYou, .notResponding: dot(onAccent ? .white : Theme.attention, onAccent: onAccent)
-        case .unread: dot(onAccent ? .white : Theme.primary, onAccent: onAccent)
+        case .needsYou, .notResponding: dot(onAccent ? .white : Theme.attention)
+        case .unread: dot(onAccent ? .white : Theme.primary)
         case .paused:
-            Image(systemName: "pause.fill")
-                .font(.system(size: 5, weight: .black))
-                .foregroundStyle(onAccent ? Color.accentColor : Theme.sidebar)
-                .frame(width: 9, height: 9)
-                .background(onAccent ? Color.white : Theme.onSurfaceVariant, in: Circle())
-                .overlay { Circle().stroke(onAccent ? Color.accentColor : Theme.sidebar, lineWidth: 1.5) }
+            ZStack {
+                Circle()
+                    .fill(onAccent ? Color.white : Theme.onSurfaceVariant)
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 5, weight: .black))
+                    .blendMode(.destinationOut)
+            }
+            .compositingGroup()
+            .frame(width: 9, height: 9)
         case .working, .idle, .stopped: EmptyView()
         }
     }
 
-    private func dot(_ color: Color, onAccent: Bool) -> some View {
+    private func dot(_ color: Color) -> some View {
         Circle().fill(color)
             .frame(width: 7, height: 7)
-            .overlay { Circle().stroke(onAccent ? Color.accentColor : Theme.sidebar, lineWidth: 1.5) }
     }
 }
 
@@ -704,10 +748,12 @@ struct Nothing: View {
                 HStack(spacing: Theme.Space.s) {
                     if let onOpenTerminal {
                         Button(L("sessions.attach"), action: onOpenTerminal)
-                            .buttonStyle(.pill(.filled))
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.primaryFill)
                     } else {
                         Button(L("sessions.attach")) { store.attach(hosted) }
-                            .buttonStyle(.pill(.filled))
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.primaryFill)
                     }
                 }
             }
@@ -729,6 +775,7 @@ struct SessionToolbar: ToolbarContent {
         let s = session
         let liveWork = store.timeline?.sessionId == s.sessionId && store.timeline?.working == true
         let status = liveWork && (s.status == .idle || s.status == .unread) ? SessionStatus.working : s.status
+        let unfocused = store.split != nil && store.splitFocused
         ToolbarItem(placement: .navigation) {
             HStack(spacing: Theme.Space.s) {
                 SessionMark(runtime: s.runtime, status: status, size: 28)
@@ -768,6 +815,7 @@ struct SessionToolbar: ToolbarContent {
                     .foregroundStyle(Theme.onSurfaceVariant)
                 }
             }
+            .opacity(unfocused ? 0.65 : 1)
             .padding(.horizontal, Theme.Space.xs)
         }
         .sharedBackgroundVisibility(.hidden)

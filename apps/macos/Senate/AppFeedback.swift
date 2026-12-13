@@ -30,10 +30,18 @@ struct AppToastView: View {
     let toast: AppToast
     let dismiss: () -> Void
     @State private var remaining: Duration = .seconds(6)
-    @State private var deadline: ContinuousClock.Instant? = .now + .seconds(6)
+    @State private var deadline: ContinuousClock.Instant?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+
+    /// Error toasts (and all toasts under VoiceOver) stay until dismissed so
+    /// time-boxed UI never drops an actionable error before it is read.
+    private var autoDismisses: Bool {
+        toast.kind != .error && !voiceOverEnabled
+    }
 
     var body: some View {
-        HStack(spacing: Theme.Space.s) {
+        let content = HStack(spacing: Theme.Space.s) {
             Image(systemName: toast.kind.symbol)
                 .foregroundStyle(toast.kind.color)
                 .accessibilityHidden(true)
@@ -49,11 +57,20 @@ struct AppToastView: View {
         .padding(.leading, Theme.Space.m)
         .padding(.trailing, Theme.Space.s)
         .padding(.vertical, Theme.Space.xs)
-        .background(.regularMaterial, in: Capsule())
-        .overlay { Capsule().strokeBorder(.quaternary, lineWidth: 0.5).allowsHitTesting(false) }
+        Group {
+            if reduceTransparency {
+                content
+                    .background(Theme.bright, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Theme.outline, lineWidth: 0.5).allowsHitTesting(false) }
+            } else {
+                content
+                    .glassEffect(.regular, in: .capsule)
+            }
+        }
         .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
         .contentShape(Capsule())
         .onHover { hovering in
+            guard autoDismisses else { return }
             if hovering, let deadline {
                 remaining = max(.zero, ContinuousClock.now.duration(to: deadline))
                 self.deadline = nil
@@ -61,14 +78,24 @@ struct AppToastView: View {
                 deadline = .now + remaining
             }
         }
+        .onAppear {
+            if autoDismisses { deadline = .now + remaining }
+        }
+        .onChange(of: voiceOverEnabled) { _, enabled in
+            if enabled {
+                deadline = nil
+            } else if autoDismisses && deadline == nil {
+                deadline = .now + remaining
+            }
+        }
         .task(id: toast.id) {
-            // Heard at once, wherever VoiceOver is: the toast is gone in seconds.
+            // Heard at once, wherever VoiceOver is.
             AccessibilityNotification.Announcement(toast.message).post()
         }
         .task(id: deadline) { [deadline] in
-            guard let deadline else { return }
+            guard autoDismisses, let deadline else { return }
             do { try await ContinuousClock().sleep(until: deadline) } catch { return }
-            guard !Task.isCancelled, self.deadline == deadline else { return }
+            guard !Task.isCancelled, self.deadline == deadline, autoDismisses else { return }
             dismiss()
         }
     }
@@ -90,8 +117,8 @@ struct AppToastView: View {
 struct CopyButton: View {
     let text: String
     let label: String
-    /// A square hit area this wide, when the glyph alone is too small.
-    var side: CGFloat?
+    /// A square hit area this wide; defaults to 24 pt to stay above macOS's 20 pt floor.
+    var side: CGFloat? = 24
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

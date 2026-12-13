@@ -70,6 +70,14 @@ struct TerminalPromptCard: View {
     }
 }
 
+/// Menu bar bridge for the active `DeskEntryDetail`'s toolbar actions.
+@MainActor
+struct DeskCommandBridge {
+    var forwardAndAuthorize: (() -> Void)?
+    var forwardOnly: (() -> Void)?
+    var refuse: (() -> Void)?
+}
+
 struct DeskEntryDetail: View {
     let store: CoreStore
     let item: DocketEntry
@@ -140,7 +148,7 @@ struct DeskEntryDetail: View {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     Text(verbatim: loadError).foregroundStyle(Theme.onSurface)
                     Button(L("desk.retry")) { Task { await load() } }
-                        .buttonStyle(.pill)
+                        .buttonStyle(.bordered)
                 }.card()
             } else {
                 ProgressView().accessibilityLabel(L("desk.loading"))
@@ -162,6 +170,12 @@ struct DeskEntryDetail: View {
             }
         }
         .task { await load() }
+        .onChange(of: detail?.actions) { syncDeskCommands() }
+        .onChange(of: outcome?.seq) { syncDeskCommands() }
+        .onChange(of: busy) { syncDeskCommands() }
+        .onChange(of: actionError) { syncDeskCommands() }
+        .onAppear { syncDeskCommands() }
+        .onDisappear { store.deskCommands = nil }
         .toolbar { toolbar }
         .sheet(isPresented: $refusing) { refusalSheet }
         .sheet(isPresented: $closing) { closeSheet }
@@ -179,14 +193,14 @@ struct DeskEntryDetail: View {
                 .accessibilityIdentifier("desk-reason")
             HStack(spacing: Theme.Space.s) {
                 Spacer()
-                Button(L("desk.cancel")) { refusing = false }
-                    .buttonStyle(.pill)
+                Button(L("desk.cancel"), role: .cancel) { refusing = false }
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
-                Button(L("desk.confirm_refuse")) {
+                Button(L("desk.confirm_refuse"), role: .destructive) {
                     refusing = false
                     Task { await submit(.refuse(reason: reason)) }
                 }
-                .buttonStyle(.pill(.danger))
+                .buttonStyle(.bordered)
                 .disabled(busy || !store.state.online || reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -202,15 +216,15 @@ struct DeskEntryDetail: View {
                 .accessibilityIdentifier("desk-close-reason")
             HStack(spacing: Theme.Space.s) {
                 Spacer()
-                Button(L("desk.cancel")) { closing = false }
-                    .buttonStyle(.pill)
+                Button(L("desk.cancel"), role: .cancel) { closing = false }
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
-                Button(L("desk.confirm_close")) {
+                Button(L("desk.confirm_close"), role: .destructive) {
                     closing = false
                     let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task { await submit(.close(reason: why.isEmpty ? nil : why)) }
                 }
-                .buttonStyle(.pill(.danger))
+                .buttonStyle(.bordered)
                 .disabled(busy || !store.state.online)
             }
         }
@@ -261,7 +275,7 @@ struct DeskEntryDetail: View {
                 .accessibilityIdentifier("desk-action-error")
             if let attempt {
                 Button(L("desk.retry")) { Task { await run(attempt) } }
-                    .buttonStyle(.pill)
+                    .buttonStyle(.bordered)
                     .disabled(busy || !store.state.online)
             }
         } else if detail.actions.isEmpty, let waits = detail.waitsOn ?? detail.blocked {
@@ -360,8 +374,27 @@ struct DeskEntryDetail: View {
 
     private func load() async {
         loadError = nil
-        do { detail = try await store.deskItem(item) }
+        do {
+            detail = try await store.deskItem(item)
+            syncDeskCommands()
+        }
         catch { loadError = describe(error) }
+    }
+
+    private func syncDeskCommands() {
+        guard let detail, outcome == nil, actionError == nil, !busy else {
+            store.deskCommands = nil
+            return
+        }
+        let actions = detail.actions
+        store.deskCommands = DeskCommandBridge(
+            forwardAndAuthorize: actions.contains(.forwardAndAuthorize)
+                ? { Task { await submit(.forwardAndAuthorize(note: nil)) } } : nil,
+            forwardOnly: actions.contains(.forward)
+                ? { Task { await submit(.forward) } } : nil,
+            refuse: actions.contains(.refuse)
+                ? { refusing = true } : nil
+        )
     }
 
     private func submit(_ choice: DeskChoice) async {
@@ -444,22 +477,23 @@ struct PromptBlock: View {
     @ViewBuilder private var decisions: some View {
         if session.promptAnswerable {
             Button(L("prompt.allow")) { decide(.allow) }
-                .buttonStyle(.pill(.filled))
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.primaryFill)
         }
         if session.promptAnswerable {
             Button(L("prompt.always")) { decide(.allowForSession) }
-                .buttonStyle(.pill)
+                .buttonStyle(.bordered)
                 .help(L("prompt.always_help"))
         }
         if session.promptAnswerable {
-            Button(L("prompt.deny")) { decide(.deny) }
-                .buttonStyle(.pill(.danger))
+            Button(L("prompt.deny"), role: .destructive) { decide(.deny) }
+                .buttonStyle(.bordered)
         }
     }
 
     @ViewBuilder private func attach(busy: Bool) -> some View {
         Button(L("prompt.attach")) { store.attach(session) }
-            .buttonStyle(.pill)
+            .buttonStyle(.bordered)
             .help(L("prompt.attach_help"))
         if busy { ProgressView().controlSize(.small) }
     }

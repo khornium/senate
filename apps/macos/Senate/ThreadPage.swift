@@ -24,20 +24,9 @@ private struct ThreadPageContent: View {
     @State private var confirmClose = false
 
     var body: some View {
-        // The window's one editor (its bottom bar) replies here; the
-        // conversation fades out above it, so it reads as floating.
+        // The window's one editor (its bottom bar) replies here.
         VStack(spacing: 0) {
             Conversation(store: store, row: row)
-                .overlay(alignment: .bottom) {
-                    LinearGradient(
-                        colors: [Theme.surface.opacity(0), Theme.surface],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: Theme.Space.xl)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
         }
         .environment(\.mentionCommittee, row.committee)
         // Read again when something new is said in it.
@@ -85,7 +74,7 @@ private struct ThreadPageContent: View {
             }
             Menu {
                 Button(role: .destructive) { confirmClose = true } label: {
-                    Label(L("inbox.close"), systemImage: "xmark.circle")
+                    Label(LFallback("inbox.close_ellipsis", "Close…"), systemImage: "xmark.circle")
                 }
                     .disabled(busy || !store.state.online)
                 Divider()
@@ -100,9 +89,8 @@ private struct ThreadPageContent: View {
 
 /// Closing a thread, confirmed: what closing does, and room to write the
 /// decision it settles. The note starts from what the thread says of
-/// itself (its title, phase, artifacts) and can be copied as it is.
-/// Closing records the close; the note goes to the clipboard to be posted
-/// as a decision, until the core records both in one step.
+/// itself (its title, phase, artifacts) and is recorded as a committee
+/// decision on close when non-empty.
 struct CloseThreadSheet: View {
     let store: CoreStore
     let row: InboxThread
@@ -176,7 +164,7 @@ struct CloseThreadSheet: View {
             }
             HStack {
                 Spacer()
-                Button(L("close.cancel")) { dismiss() }
+                Button(L("close.cancel"), role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(L("inbox.close_confirm"), role: .destructive) {
                     let decision = trimmed.isEmpty ? nil : trimmed
@@ -199,7 +187,6 @@ struct CloseThreadSheet: View {
                         }
                     }
                 }
-                .keyboardShortcut(.defaultAction)
                 .disabled(busy || !store.state.online)
             }
         }
@@ -306,6 +293,7 @@ private struct ThreadTitle: View {
             .fixedSize()
             .layoutPriority(1)
         }
+        .opacity(store.split != nil && store.splitFocused ? 0.65 : 1)
         .padding(.horizontal, Theme.Space.xs)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
@@ -355,8 +343,9 @@ struct MessageComposer: View {
     let online: Bool
     let send: () -> Void
 
-    @State private var editorHeight: CGFloat = 24
+    @State private var editorHeight: CGFloat = ComposerTextView.height(lines: 1, fontSize: 14, verticalInset: 2)
     @State private var isComposing = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     /// Whether Return (or the button) sends now: something to send, not
     /// already sending, online, and no input method mid-composition.
@@ -403,7 +392,8 @@ struct MessageComposer: View {
     var body: some View {
         let ready = Self.canSend(text, busy: busy, online: online, composing: false,
                                  attachments: attachments?.wrappedValue.count ?? 0)
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
+        let card = VStack(alignment: .leading, spacing: Theme.Space.xs) {
             if let attachments, !attachments.wrappedValue.isEmpty {
                 AttachmentChips(attachments: attachments)
             }
@@ -427,7 +417,7 @@ struct MessageComposer: View {
             .overlay(alignment: .topLeading) {
                 if text.isEmpty && !isComposing {
                     Text(verbatim: placeholder)
-                        .font(Theme.Fonts.reading)
+                        .font(Theme.Fonts.text)
                         .foregroundStyle(Theme.onSurfaceVariant)
                         .padding(.leading, 5)
                         .padding(.top, 2)
@@ -462,14 +452,21 @@ struct MessageComposer: View {
         .padding(.horizontal, Theme.Space.m)
         .padding(.top, 14)
         .padding(.bottom, 10)
-        .background(Theme.bright, in: RoundedRectangle(cornerRadius: Theme.Radius.composer))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.composer)
-                .strokeBorder(Theme.outline, lineWidth: 0.5)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+        Group {
+            if reduceTransparency {
+                card
+                    .background(Theme.bright, in: shape)
+                    .overlay {
+                        shape
+                            .strokeBorder(Theme.outline, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+            } else {
+                card
+                    .glassEffect(.regular, in: shape)
+            }
         }
-        .shadow(color: .black.opacity(0.07), radius: 14, y: 3)
         .onDrop(of: attachments == nil ? [] : [.fileURL, .image], isTargeted: nil) { providers in
             intake?.take(providers) ?? false
         }
@@ -501,8 +498,8 @@ struct ComposerTextView: NSViewRepresentable {
     let onPasteFiles: ([URL]) -> Void
     let onPasteImages: ([NSImage]) -> Void
     var onDragHover: ((Bool) -> Void)? = nil
-    var fontSize: CGFloat = 16
-    var minimumHeight: CGFloat = 24
+    var fontSize: CGFloat = 14
+    var minimumHeight: CGFloat = 22
     /// Above and below the text, inside `minimumHeight`.
     var verticalInset: CGFloat = 2
     /// Which draft is shown: when it changes, the text is replaced and the

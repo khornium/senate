@@ -63,6 +63,7 @@ private struct InspectorScroll<Content: View>: View {
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 }
 
@@ -172,49 +173,79 @@ struct InspectorTabBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Every tab is an icon, as Xcode's inspector tabs are; how many wait
-        // is said to VoiceOver and in the tooltip, never drawn as text.
-        let picker = Picker(L("inspector.title"), selection: $tab) {
-            ForEach(tabs) { item in
-                let label = item == .needsYou
+        Group {
+            if tabs.count <= 1, let sole = tabs.first {
+                let label = sole == .needsYou
                     ? InspectorTabBar.needsYouLabel(waiting: waiting)
-                    : item.title(in: family)
-                Label {
-                    Text(verbatim: label)
-                } icon: {
-                    if item == .needsYou {
-                        Image(systemName: item.symbol)
+                    : sole.title(in: family)
+                HStack(spacing: 6) {
+                    if sole == .needsYou {
+                        Image(systemName: sole.symbol)
                             .symbolEffect(.wiggle, value: arrivals)
                             .symbolEffectsRemoved(reduceMotion)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     } else {
-                        Image(systemName: item.symbol)
+                        Image(systemName: sole.symbol)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: label)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+            } else {
+                // Every tab is an icon, as Xcode's inspector tabs are; how many wait
+                // is said to VoiceOver and in the tooltip, never drawn as text.
+                let picker = Picker(L("inspector.title"), selection: $tab) {
+                    ForEach(tabs) { item in
+                        let label = item == .needsYou
+                            ? InspectorTabBar.needsYouLabel(waiting: waiting)
+                            : item.title(in: family)
+                        Label {
+                            Text(verbatim: label)
+                        } icon: {
+                            if item == .needsYou {
+                                Image(systemName: item.symbol)
+                                    .symbolEffect(.wiggle, value: arrivals)
+                                    .symbolEffectsRemoved(reduceMotion)
+                            } else {
+                                Image(systemName: item.symbol)
+                            }
+                        }
+                        .labelStyle(.iconOnly)
+                        .accessibilityLabel(label)
+                        .help(label)
+                        .tag(item)
                     }
                 }
-                .labelStyle(.iconOnly)
-                .accessibilityLabel(label)
-                .help(label)
-                .tag(item)
+                Group {
+                    #if compiler(>=6.4)
+                    if #available(macOS 27.0, *) {
+                        picker
+                            .pickerStyle(.tabs)
+                            .labelsHidden()
+                            .controlSize(.large)
+                            .buttonSizing(.flexible)
+                            .accessibilityIdentifier("inspector-tab-picker")
+                    } else {
+                        segmentedFallback(picker)
+                    }
+                    #else
+                    segmentedFallback(picker)
+                    #endif
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
             }
         }
-        Group {
-            #if compiler(>=6.4)
-            if #available(macOS 27.0, *) {
-                picker
-                    .pickerStyle(.tabs)
-                    .labelsHidden()
-                    .controlSize(.large)
-                    .buttonSizing(.flexible)
-                    .accessibilityIdentifier("inspector-tab-picker")
-            } else {
-                segmentedFallback(picker)
-            }
-            #else
-            segmentedFallback(picker)
-            #endif
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
         .onChange(of: waiting) { old, new in if new > old { arrivals += 1 } }
     }
 
@@ -227,16 +258,12 @@ struct InspectorTabBar: View {
 
     @ViewBuilder
     private func segmentedFallback<Content: View>(_ picker: Content) -> some View {
-        GlassEffectContainer {
-            picker
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.large)
-                .buttonSizing(.flexible)
-                .accessibilityIdentifier("inspector-tab-picker")
-                .padding(2)
-                .glassEffect(.regular.interactive(), in: .capsule)
-        }
+        picker
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.large)
+            .buttonSizing(.flexible)
+            .accessibilityIdentifier("inspector-tab-picker")
     }
 }
 
@@ -330,13 +357,8 @@ private struct InspectorContext: View {
 
 /// A titled group of the inspector, matching Xcode's compact section header
 /// with a hairline divider above it.
-/// Compact typography shared across the Inspector panel (matching Xcode's
-/// 11–11.5pt inspector scale rather than the 14pt sidebar scale).
-private enum InspectorFonts {
-    static let row = Font.system(size: 11.5)
-    static let meta = Font.system(size: 10.5)
-    static let mono = Font.system(size: 11, design: .monospaced)
-}
+/// Compact typography shared across the Inspector panel, sourced from `Theme.Fonts.Inspector`.
+private typealias InspectorFonts = Theme.Fonts.Inspector
 
 private struct InspectorGroup<Content: View>: View {
     let title: String
@@ -403,7 +425,7 @@ private struct FactLink<Value: View>: View {
     @ViewBuilder let value: Value
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .center, spacing: 4) {
             value
             Spacer(minLength: 0)
             Button(action: action) {
@@ -411,7 +433,8 @@ private struct FactLink<Value: View>: View {
                     .font(.system(size: 12))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
-                    .contentShape(Circle())
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(help)
@@ -431,15 +454,20 @@ private struct InspectorRowButton<Label: View>: View {
     let action: () -> Void
     @ViewBuilder let label: Label
     @State private var hovered = false
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
+        let active = controlActiveState != .inactive
+        let emphasized = selected && active
         Button(action: action) {
             label
+                .foregroundStyle(emphasized ? Theme.onSelection(active: true) : .primary)
+                .environment(\.backgroundProminence, emphasized ? .increased : .standard)
                 .padding(.horizontal, Theme.Space.xs)
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    selected ? Theme.selection : hovered ? Theme.containerHigh : .clear,
+                    selected ? Theme.selection(active: active) : hovered ? Theme.containerHigh : .clear,
                     in: RoundedRectangle(cornerRadius: 6)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6))
@@ -533,7 +561,7 @@ private struct SessionFacts: View {
                 }
             }
             Fact(label: L("inspector.session_id"), actionable: true) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                HStack(alignment: .center, spacing: 4) {
                     Text(verbatim: s.sessionId)
                         .font(.system(size: 11, design: .monospaced))
                         .lineLimit(1)
@@ -541,7 +569,7 @@ private struct SessionFacts: View {
                         .textSelection(.enabled)
                         .help(s.sessionId)
                     Spacer(minLength: 0)
-                    CopyButton(text: s.sessionId, label: L("copy.session_id"))
+                    CopyButton(text: s.sessionId, label: L("copy.session_id"), side: 24)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .buttonStyle(.plain)
@@ -629,22 +657,28 @@ private struct SessionAliasFact: View {
                     Button { save() } label: {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Theme.primary)
                     .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .help(LFallback("config.save", "Save"))
+                    .accessibilityLabel(LFallback("config.save", "Save"))
                     Button { cancel() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
                     .disabled(busy)
                     .help(L("close.cancel"))
+                    .accessibilityLabel(L("close.cancel"))
                 }
             } else {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                HStack(alignment: .center, spacing: 4) {
                     Text(verbatim: session.displayName)
                         .fontWeight(.medium)
                         .lineLimit(1)
@@ -662,6 +696,8 @@ private struct SessionAliasFact: View {
                             Image(systemName: "pencil")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(LFallback("inspector.edit_alias", "Rename alias"))
@@ -1401,25 +1437,7 @@ private struct CommitteeContext: View {
                 InspectorRowButton(selected: t.root == currentThread) {
                     store.openThread(committee: t.committee, root: t.root)
                 } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        ThreadStateMark(state: t.state, waiting: t.waitsOn != nil && t.state != "archived")
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: Mentions.shared.plain(t.title, committee: t.committee))
-                                .font(InspectorFonts.row.weight(store.threads.unread(t) ? .semibold : .regular))
-                                .foregroundStyle(Theme.onSurface)
-                                .lineLimit(2)
-                            Text(verbatim: ThreadParties.line(t))
-                                .font(InspectorFonts.meta)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        if let at = t.lastAt {
-                            Ago(date: at)
-                                .font(InspectorFonts.meta)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                        }
-                    }
+                    InspectorThreadLabel(thread: t, unread: store.threads.unread(t))
                 }
                 .help(ThreadStateMark.label(t.state, waiting: t.waitsOn != nil))
             }
@@ -1466,6 +1484,42 @@ private struct CommitteeContext: View {
                 ) { id in
                     store.place = .session(id)
                 }
+            }
+        }
+    }
+}
+
+/// A thread row's label inside `InspectorRowButton`, adapting text contrast
+/// when rendered over an active `selectedContentBackgroundColor` fill.
+private struct InspectorThreadLabel: View {
+    let thread: CommitteeThread
+    let unread: Bool
+    @Environment(\.backgroundProminence) private var backgroundProminence
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let onAccent = backgroundProminence == .increased
+        let primary = onAccent ? Theme.onSelection(active: true) : Theme.onSurface
+        let secondary = onAccent
+            ? Theme.onSelection(active: true).opacity(contrast == .increased ? 1.0 : 0.92)
+            : Theme.onSurfaceVariant
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            ThreadStateMark(state: thread.state, waiting: thread.waitsOn != nil && thread.state != "archived")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: Mentions.shared.plain(thread.title, committee: thread.committee))
+                    .font(InspectorFonts.row.weight(unread ? .semibold : .regular))
+                    .foregroundStyle(primary)
+                    .lineLimit(2)
+                Text(verbatim: ThreadParties.line(thread))
+                    .font(InspectorFonts.meta)
+                    .foregroundStyle(secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let at = thread.lastAt {
+                Ago(date: at)
+                    .font(InspectorFonts.meta)
+                    .foregroundStyle(secondary)
             }
         }
     }
@@ -1533,6 +1587,7 @@ private struct InspectorNeedsYou: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .rowHoverActions(false)
     }
 }
@@ -1575,13 +1630,13 @@ private struct PermissionRow: View {
                         Button { decide(session, .allow) } label: {
                             Label(L("prompt.allow"), systemImage: "checkmark.circle.fill")
                         }
-                        .tint(Theme.success)
+                        .tint(Theme.successFill)
                         .disabled(disabled)
                     } else {
                         Button { store.attach(session) } label: {
                             Label(L("prompt.attach"), systemImage: "terminal")
                         }
-                        .tint(Theme.primary)
+                        .tint(Theme.primaryFill)
                         .disabled(disabled)
                     }
                 }
@@ -1590,7 +1645,7 @@ private struct PermissionRow: View {
                         Button { decide(session, .deny) } label: {
                             Label(L("prompt.deny"), systemImage: "xmark.circle")
                         }
-                        .tint(Theme.danger)
+                        .tint(Theme.dangerFill)
                         .disabled(disabled)
                     }
                 }
@@ -1618,14 +1673,14 @@ private struct PermissionRow: View {
                     Button { decide(approval, .allow) } label: {
                         Label(L("approvals.allow"), systemImage: "checkmark.circle.fill")
                     }
-                    .tint(Theme.success)
+                    .tint(Theme.successFill)
                     .disabled(disabled)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button { decide(approval, .deny) } label: {
                         Label(L("approvals.deny"), systemImage: "xmark.circle")
                     }
-                    .tint(Theme.danger)
+                    .tint(Theme.dangerFill)
                     .disabled(disabled)
                 }
                 .contextMenu {
@@ -1706,13 +1761,13 @@ private struct NeedsYouRow: View {
                     Button { accept(thread) } label: {
                         Label(L("commissions.accept_close"), systemImage: "checkmark.circle")
                     }
-                    .tint(Theme.success)
+                    .tint(Theme.successFill)
                     .disabled(disabled)
                 } else if thread.unread {
                     Button { markDone(thread) } label: {
                         Label(L("inbox.done"), systemImage: "checkmark.circle")
                     }
-                    .tint(Theme.primary)
+                    .tint(Theme.primaryFill)
                     .disabled(disabled)
                 }
             }
@@ -1722,7 +1777,7 @@ private struct NeedsYouRow: View {
                 Button { archive(thread) } label: {
                     Label(L("inbox.archive"), systemImage: "archivebox")
                 }
-                .tint(Theme.attention)
+                .tint(Theme.attentionFill)
                 .disabled(disabled)
             }
         }

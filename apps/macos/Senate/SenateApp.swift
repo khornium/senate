@@ -23,13 +23,14 @@ struct SenateApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra(isInserted: Bindable(app).showInMenuBar) {
             MenuContent(app: app)
         } label: {
             MenuBarLabel(app: app)
         }
-        // The windows wait to be opened from the menu (or ⌘N); each opens
-        // on its target (Open in New Window), else the Inbox.
+        // The windows wait to be opened from the menu (or ⌘N) while the menu
+        // bar extra is shown; when the user hides the menu bar extra, present
+        // the window at launch so the app is immediately reachable.
         WindowGroup("Senate", id: CoreStore.windowID, for: WindowTarget.self) { $target in
             // Native scrollers on lists; the conversation, the terminal and
             // scenes hide their own (the turn scrubber stands in for them).
@@ -38,7 +39,7 @@ struct SenateApp: App {
         }
         .defaultSize(width: 1120, height: 740)
         .windowToolbarStyle(.unified)
-        .defaultLaunchBehavior(.suppressed)
+        .defaultLaunchBehavior(app.showInMenuBar ? .suppressed : .presented)
 
         .commands { SenateCommands(app: app) }
 
@@ -63,6 +64,7 @@ struct SenateApp: App {
             SettingsView(app: app)
                 .onAppear { delegate.app = app }
         }
+        .windowResizability(.contentMinSize)
     }
 }
 
@@ -76,6 +78,8 @@ struct MainWindowScene: View {
     /// SwiftUI may call for values it throws away: a store follows what it
     /// shows from the moment it is made).
     @State private var made = Made()
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     final class Made {
         var store: CoreStore?
@@ -87,6 +91,10 @@ struct MainWindowScene: View {
         return MainWindow(store: store)
             .focusedSceneValue(\.windowStore, store)
             .background(WindowReader { store.attach(window: $0) })
+            .task {
+                app.attach(openWindow: openWindow, openSettings: openSettings)
+                AppDelegate.shared?.app = app
+            }
     }
 }
 
@@ -138,23 +146,10 @@ struct MenuBarLabel: View {
         .accessibilityLabel("Senate")
         .accessibilityValue(app.waitingMenu().header)
         .task {
-            // The label is the one view alive from launch: hand the model
-            // the window opener, for notifications and `SENATE_APP_SHOW`,
+            // Hand the model the window opener, for notifications and `SENATE_APP_SHOW`,
             // and to the delegate, for a click on the Dock icon.
             app.attach(openWindow: openWindow, openSettings: openSettings)
             AppDelegate.shared?.app = app
-        }
-        .task { await PersonApprovalPresenter.watch(app: app) }
-        .task {
-            // Once per launch: keep an app-managed daemon on this app's
-            // binaries, then look for a newer Senate.app (when allowed).
-            guard CoreStore.isAppRun else { return }
-            AppUpdater.shared.present = {
-                NSApplication.shared.activate()
-                openWindow(id: AppUpdater.windowID)
-            }
-            await app.syncManagedDaemon()
-            await AppUpdater.shared.checkOnLaunch()
         }
     }
 }

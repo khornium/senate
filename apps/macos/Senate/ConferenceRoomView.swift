@@ -37,16 +37,6 @@ private struct ConferenceRoomContent: View {
             }
             if let detail = store.conference, detail.summary.id == id {
                 ConversationPane(store: store, source: .conference(id))
-                    .overlay(alignment: .bottom) {
-                        LinearGradient(
-                            colors: [Theme.surface.opacity(0), Theme.surface],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: Theme.Space.xl)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
                 if let report = detail.summary.report {
                     ReportBanner(report: report)
                 }
@@ -74,6 +64,13 @@ private struct ConferenceRoomContent: View {
             // and can still be switched to the Secretary.
         }
         .task(id: id) { await store.loadConference(id) }
+        .onChange(of: store.conferenceAdjournRequests) {
+            if let summary, summary.state != "adjourned", !store.isBusy("conf:\(id)") {
+                adjournSummary = ""
+                adjournDecisions = ""
+                showAdjournSheet = true
+            }
+        }
         .toolbar { toolbar }
         .sheet(isPresented: $showAdjournSheet) {
             AdjournSheet(
@@ -122,6 +119,7 @@ private struct ConferenceRoomContent: View {
                     .layoutPriority(1)
                 }
             }
+            .opacity(store.split != nil && store.splitFocused ? 0.65 : 1)
             .padding(.horizontal, Theme.Space.xs)
         }
         .sharedBackgroundVisibility(.hidden)
@@ -269,7 +267,8 @@ private struct AdjournSheet: View {
                 .lineLimit(2...5)
             HStack {
                 Spacer()
-                Button(L("conference.cancel"), action: onCancel)
+                Button(L("conference.cancel"), role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
                 Button(L("conference.adjourn_submit"), action: onConfirm)
                     .disabled(summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .keyboardShortcut(.defaultAction)

@@ -246,6 +246,10 @@ extension ConversationPageTests {
     @Test func findAndSelectAllReachEveryBlock() async throws {
         let long = (1...40).map { "Paragraph \($0) of a long reply, with the word needle once." }.joined(separator: "\n\n")
         let page = try await page([long, "No match here.", "Another needle, and a NEEDLE."])
+        // `main` uses `overflow-x: clip` to contain selection highlights; give
+        // the detached web view a viewport width so WebKit lays out selectable text.
+        page.web.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        page.web.layoutSubtreeIfNeeded()
         _ = await page.evaluate("await window.senate.find('needle', true, false); return true")
         let found = await page.evaluate("return CSS.highlights.get('find').size") as? Int
         #expect(found == 42)
@@ -743,5 +747,77 @@ extension ConversationPageTests {
             return [acc, ph, own, art, document.querySelectorAll('script').length].join('|');
             """) as? String ?? ""
         #expect(meta == "pending acceptance|staging-verified|next: alice|tag: v0.4.3 <script>x=1</script>|0", "\(meta)")
+    }
+
+    @Test func themeSendsHighContrastVariablesAndKeyboardControlsAreFocusable() async throws {
+        let page = ConversationPage(store: nil)
+        for _ in 0..<500 where !page.isReady { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(page.isReady)
+        ConversationPage.fixtureRows["a11y"] = ConversationRows.rows([
+            TimelineEntry(seq: 1, at: nil, truncated: false, body: .reasoning(text: "weighing options")),
+            entry(2, "Ready."),
+            TimelineEntry(seq: 3, at: nil, truncated: false, body: .tool(call: ToolCall(
+                callId: "c1", name: "Bash", kind: "shell", status: "completed", statusLabel: "completed",
+                title: "echo hi", cwd: nil, output: "hi", exitCode: 0, diff: nil, mcp: nil
+            ))),
+            TimelineEntry(seq: 4, at: nil, truncated: false, body: .senate(message: SenateLine(
+                committee: "senate", seq: 42, thread: 42, from: "alice",
+                kind: "note", kindLabel: "Note", text: "Check this"
+            ))),
+        ])
+        defer { ConversationPage.fixtureRows["a11y"] = nil }
+        page.show(.fixtureRows("a11y"))
+        for _ in 0..<200 {
+            if await page.evaluate("return document.querySelectorAll('.row').length") as? Int == 3 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let hcVars = await page.evaluate("""
+            const s = getComputedStyle(document.documentElement);
+            return [
+              s.getPropertyValue('--light-hc-accent').trim(),
+              s.getPropertyValue('--dark-hc-accent').trim(),
+              s.getPropertyValue('--light-hc-fg').trim(),
+              s.getPropertyValue('--dark-hc-fg').trim()
+            ].every(Boolean);
+            """) as? Bool
+        #expect(hcVars == true)
+
+        let a11yReport = await page.evaluate("""
+            const think = document.querySelector('.thinking-toggle');
+            const tool = document.querySelector('.tool-head');
+            const card = document.querySelector('.senate[data-thread]');
+            // Trigger keyboard Enter on tool-head to verify activation.
+            tool.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+            const expanded = document.querySelector('.tool-head')?.getAttribute('aria-expanded');
+            const outScroll = getComputedStyle(document.querySelector('.output')).scrollbarWidth;
+            return [
+              think?.tagName,
+              tool?.tabIndex,
+              card?.tabIndex,
+              expanded,
+              outScroll
+            ].join('|');
+            """) as? String ?? ""
+        #expect(a11yReport == "BUTTON|0|0|true|auto", "\(a11yReport)")
+    }
+
+    @Test func textZoomScalesConversationWebView() async throws {
+        let suite = "senate-zoom-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppModel(makeCore: { FakeCore() }, defaults: defaults, notifications: false)
+        let store = CoreStore(app: app, place: .section(.inbox))
+        let page = ConversationPage(store: store)
+        #expect(abs(page.web.pageZoom - 1.0) < 0.001)
+        app.zoomIn()
+        for _ in 0..<100 where abs(page.web.pageZoom - 1.1) > 0.001 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(abs(page.web.pageZoom - 1.1) < 0.001)
+        app.resetZoom()
+        for _ in 0..<100 where abs(page.web.pageZoom - 1.0) > 0.001 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(abs(page.web.pageZoom - 1.0) < 0.001)
     }
 }

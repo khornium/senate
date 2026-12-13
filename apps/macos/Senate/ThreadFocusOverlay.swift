@@ -45,6 +45,7 @@ struct ThreadFocusOverlay: View {
     @State private var confirmClose = false
     @Environment(\.paneFocused) private var paneFocused
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var focusSource: ConversationSource {
         .thread(committee: focus.committee, root: focus.seq)
@@ -56,9 +57,10 @@ struct ThreadFocusOverlay: View {
 
     var body: some View {
         ZStack {
-            // Soft translucent tint over the blurred original content:
-            // clicking outside the thread dismisses back to where you were.
-            Theme.surface.opacity(0.48)
+            // Soft translucent tint over the blurred original content
+            // (opaque backdrop under Reduce Transparency so underlying text
+            // never bleeds through); clicking outside dismisses.
+            Theme.surface.opacity(reduceTransparency ? 0.96 : 0.48)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { store.closeThreadFocus() }
@@ -121,12 +123,20 @@ struct ThreadFocusOverlay: View {
         let headerShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return VStack(spacing: Theme.Space.s) {
             if !inToolbar {
-                ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
-                    .background(.regularMaterial, in: headerShape)
-                    .overlay { headerShape.strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5).allowsHitTesting(false) }
-                    .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
-                    .frame(maxWidth: Theme.composerWidth)
-                    .padding(.horizontal, Theme.Space.s)
+                let header = ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
+                Group {
+                    if reduceTransparency {
+                        header
+                            .background(Theme.bright, in: headerShape)
+                            .overlay { headerShape.strokeBorder(Theme.outline, lineWidth: 0.5).allowsHitTesting(false) }
+                    } else {
+                        header
+                            .glassEffect(.regular, in: headerShape)
+                    }
+                }
+                .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+                .frame(maxWidth: Theme.composerWidth)
+                .padding(.horizontal, Theme.Space.s)
             }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -340,7 +350,6 @@ private struct ThreadFocusHeader: View {
         }
         .padding(.horizontal, Theme.Space.m)
         .padding(.vertical, 10)
-        .background(.bar)
         .accessibilityElement(children: .contain)
     }
 

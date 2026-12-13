@@ -118,6 +118,10 @@ struct SplitPaneLayout: Layout {
     static let fractionKey = "splitPaneFraction"
     static let minFraction = 0.25
     static let maxFraction = 0.75
+    /// Minimum usable width for each pane when split.
+    static let minPaneWidth: CGFloat = 280
+    /// Minimum total content width required to open a split pane.
+    static let minSplitWidth: CGFloat = minPaneWidth * 2
     /// The hairline between the panes.
     static let divider: CGFloat = 1
     /// The divider's grab area, centred on it.
@@ -134,10 +138,24 @@ struct SplitPaneLayout: Layout {
         min(max(fraction, minFraction), maxFraction)
     }
 
+    /// Clamps `fraction` to both `[minFraction, maxFraction]` and `minPaneWidth`
+    /// on each side; below `2 * minPaneWidth` it pins to `0.5` so neither pane
+    /// collapses to an unusable sliver.
+    static func clamp(_ fraction: Double, in width: CGFloat) -> Double {
+        let base = clamp(fraction)
+        let shared = max(width - divider, 0)
+        guard shared > 0 else { return 0.5 }
+        let floor = Double(minPaneWidth / shared)
+        if floor >= 0.5 { return 0.5 }
+        let low = max(minFraction, floor)
+        let high = min(maxFraction, 1 - floor)
+        return min(max(base, low), high)
+    }
+
     static func frames(size: CGSize, side: SplitSide?, fraction: Double) -> Frames {
         guard let side else { return Frames(main: CGRect(origin: .zero, size: size)) }
         let shared = max(size.width - divider, 0)
-        let leadingWidth = (shared * clamp(fraction)).rounded()
+        let leadingWidth = (shared * clamp(fraction, in: size.width)).rounded()
         let leading = CGRect(x: 0, y: 0, width: leadingWidth, height: size.height)
         let trailing = CGRect(x: leadingWidth + divider, y: 0, width: shared - leadingWidth, height: size.height)
         return Frames(
@@ -199,17 +217,21 @@ struct SplitDetail<Main: View>: View {
     @State private var dragFraction: Double?
     @State private var drop = SplitDropState()
     @State private var size: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let split = store.split
         let fraction = dragFraction ?? fraction
+        let blurRadius: CGFloat = reduceTransparency ? 0 : 14
+        let blurAnimation: Animation? = (reduceMotion || reduceTransparency) ? nil : .easeOut(duration: 0.2)
         // One tree split or not: the main pane (its stack, its terminal)
         // is never made again when a pane opens or closes.
         SplitPaneLayout(side: split?.side, fraction: fraction) {
             // Each pane's focused thread over that pane alone.
             main
-                .blur(radius: store.focusedThread != nil ? 14 : 0)
-                .animation(.easeOut(duration: 0.2), value: store.focusedThread != nil)
+                .blur(radius: store.focusedThread != nil ? blurRadius : 0)
+                .animation(blurAnimation, value: store.focusedThread != nil)
                 .overlay { ThreadFocusLayer(store: store, inToolbar: true) }
                 .environment(\.paneFocused, split == nil || !store.splitFocused)
                 .background {
@@ -217,8 +239,8 @@ struct SplitDetail<Main: View>: View {
                 }
             if let split {
                 SplitPaneView(pane: split)
-                    .blur(radius: split.store.focusedThread != nil ? 14 : 0)
-                    .animation(.easeOut(duration: 0.2), value: split.store.focusedThread != nil)
+                    .blur(radius: split.store.focusedThread != nil ? blurRadius : 0)
+                    .animation(blurAnimation, value: split.store.focusedThread != nil)
                     .overlay { ThreadFocusLayer(store: split.store, inToolbar: false) }
                     .environment(\.paneFocused, store.splitFocused)
                     .background { PaneClickReader { store.splitFocused = true } }
@@ -236,7 +258,10 @@ struct SplitDetail<Main: View>: View {
                 }
             }
         }
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { next in
+            size = next
+            store.detailWidth = next.width
+        }
         .overlay {
             if let side = drop.side {
                 SplitDropZone(
@@ -248,9 +273,10 @@ struct SplitDetail<Main: View>: View {
         .onDrop(of: [.senateSession], delegate: SplitDropDelegate(
             store: store,
             drop: drop,
+            canSplit: { store.split != nil || size.width == 0 || size.width >= SplitPaneLayout.minSplitWidth },
             sideAt: { x in SplitPaneLayout.side(at: x, size: size, split: store.split?.side, fraction: fraction) }
         ))
-        .animation(.snappy(duration: 0.2), value: drop.side)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: drop.side)
     }
 
     /// The half the drop would fill: a new pane's half, or the pane
@@ -291,10 +317,11 @@ final class SplitDropState {
 struct SplitDropDelegate: DropDelegate {
     let store: CoreStore
     let drop: SplitDropState
+    let canSplit: () -> Bool
     let sideAt: (CGFloat) -> SplitSide
 
     func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [.senateSession])
+        canSplit() && info.hasItemsConforming(to: [.senateSession])
     }
 
     func dropEntered(info: DropInfo) {
@@ -339,11 +366,12 @@ struct SplitDropDelegate: DropDelegate {
 private struct SplitDropZone: View {
     let frame: CGRect
     let caption: String
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: Theme.Radius.card)
-                .fill(Color.accentColor.opacity(0.10))
+                .fill(Color.accentColor.opacity(reduceTransparency ? 0.16 : 0.10))
             RoundedRectangle(cornerRadius: Theme.Radius.card)
                 .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 2)
             Text(verbatim: caption)
@@ -351,7 +379,14 @@ private struct SplitDropZone: View {
                 .lineLimit(1)
                 .padding(.horizontal, Theme.Space.m)
                 .padding(.vertical, Theme.Space.s)
-                .background(.regularMaterial, in: Capsule())
+                .background {
+                    if reduceTransparency {
+                        Capsule().fill(Theme.bright)
+                            .overlay { Capsule().strokeBorder(Theme.outline, lineWidth: 0.5) }
+                    } else {
+                        Capsule().fill(.regularMaterial)
+                    }
+                }
         }
         .padding(Theme.Space.s)
         .frame(width: frame.width, height: frame.height)
@@ -383,12 +418,12 @@ struct SplitHandle: View {
                     .onChanged { drag in
                         let from = start ?? fraction
                         if start == nil { start = from }
-                        changed(SplitPaneLayout.clamp(from + drag.translation.width / max(width, 1)), false)
+                        changed(SplitPaneLayout.clamp(from + drag.translation.width / max(width, 1), in: width), false)
                     }
                     .onEnded { drag in
                         let from = start ?? fraction
                         start = nil
-                        changed(SplitPaneLayout.clamp(from + drag.translation.width / max(width, 1)), true)
+                        changed(SplitPaneLayout.clamp(from + drag.translation.width / max(width, 1), in: width), true)
                     }
             )
             .accessibilityElement()
@@ -396,8 +431,8 @@ struct SplitHandle: View {
             .accessibilityValue(Text(verbatim: "\(Int((fraction * 100).rounded()))%"))
             .accessibilityAdjustableAction { direction in
                 switch direction {
-                case .increment: changed(SplitPaneLayout.clamp(fraction + 0.05), true)
-                case .decrement: changed(SplitPaneLayout.clamp(fraction - 0.05), true)
+                case .increment: changed(SplitPaneLayout.clamp(fraction + 0.05, in: width), true)
+                case .decrement: changed(SplitPaneLayout.clamp(fraction - 0.05, in: width), true)
                 @unknown default: break
                 }
             }
@@ -464,7 +499,7 @@ private struct SplitPaneView: View {
                         .font(Theme.Fonts.text)
                         .foregroundStyle(Theme.onSurfaceVariant)
                     Button(L("split.close")) { store.splitHost?.closeSplit() }
-                        .buttonStyle(.pill(.tonal))
+                        .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

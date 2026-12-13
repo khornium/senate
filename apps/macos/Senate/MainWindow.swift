@@ -60,13 +60,24 @@ struct MainWindow: View {
                 }
             }
             .toolbar {
+                if !store.state.online {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            store.reconnect()
+                        } label: {
+                            Label(L("a11y.offline"), systemImage: "wifi.slash")
+                                .foregroundStyle(Theme.attention)
+                        }
+                        .help(store.state.offlineReason ?? L("offline.retrying"))
+                        .accessibilityLabel(L("a11y.offline"))
+                    }
+                }
                 if store.state.online, let warning = store.activeCoreError {
                     ToolbarItem(placement: .primaryAction) {
                         CoreWarningToolbarItem(store: store, message: warning)
                     }
                 }
             }
-            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
         // The inspector, at the window's right as Xcode's: what the centre
         // shows in context, and what waits on you (⌥⌘I). On the split view,
@@ -79,7 +90,12 @@ struct MainWindow: View {
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
                 .toolbar {
                     ToolbarSpacer(.flexible)
-                    InspectorToolbarItem(store: store)
+                    let waiting = store.state.online ? store.waitingCount : 0
+                    InspectorToolbarItem(
+                        store: store,
+                        hasAttention: waiting > 0 && !store.inspectorPresented,
+                        waitingCount: waiting
+                    )
                 }
         }
         .background { Shortcuts(store: store) }
@@ -87,9 +103,14 @@ struct MainWindow: View {
             guard old?.online == true, new?.online == true, let old, store.input.recentlyActive else { return }
             showArrivals(SidebarArrivals(previous: old.groups, visible: store.sidebarGroups))
         }
-        .onChange(of: store.searchRequests) { keepSidebarOpen() }
         .onChange(of: store.committeeFocusRequests) { keepSidebarOpen() }
         .onChange(of: livePeek) { if !livePeek { endPeek() } }
+        .sheet(item: $store.spawnTarget) { target in
+            SpawnSessionSheet(store: store, target: target)
+        }
+        .sheet(item: $store.closeThreadTarget) { row in
+            CloseThreadSheet(store: store, row: row, view: store.activePane.threadView(for: row) ?? store.activePane.focusedThreadView)
+        }
         .onChange(of: store.state.online) { if !store.state.online { endPeek() } }
         .task(id: lastArrival) {
             guard let lastArrival else { return }
@@ -121,6 +142,7 @@ struct MainWindow: View {
                         .onTapGesture { store.quickJumpShown = false }
                         .accessibilityHidden(true)
                     QuickJumpView(store: store)
+                        .padding(.horizontal, Theme.Space.xl)
                         .padding(.top, 72)
                 }
             }
@@ -280,6 +302,7 @@ struct MainWindow: View {
 struct InspectorToolbarItem: ToolbarContent {
     let store: CoreStore
     var hasAttention: Bool = false
+    var waitingCount: Int = 0
 
     var body: some ToolbarContent {
         item
@@ -290,7 +313,7 @@ struct InspectorToolbarItem: ToolbarContent {
             Button {
                 store.inspectorShown.toggle()
             } label: {
-                Label(L("inspector.toggle"), systemImage: "sidebar.right")
+                Label(L(store.inspectorPresented ? "inspector.hide" : "inspector.show"), systemImage: "sidebar.right")
                     .overlay(alignment: .topTrailing) {
                         if hasAttention {
                             Circle()
@@ -301,6 +324,7 @@ struct InspectorToolbarItem: ToolbarContent {
                     }
             }
             .help(L("inspector.toggle_help"))
+            .accessibilityValue(waitingCount > 0 ? L("sidebar.waiting_count", Int64(waitingCount)) : "")
             .disabled(store.inspectorLayout.tabs.isEmpty)
         }
     }
@@ -327,6 +351,8 @@ private struct Shortcuts: View {
                     .keyboardShortcut("2", modifiers: .command)
                 Button(L("sidebar.committees")) { store.focusCommittees() }
                     .keyboardShortcut("3", modifiers: .command)
+                Button(L("tab.history")) { store.select(.section(.history)) }
+                    .keyboardShortcut("4", modifiers: .command)
                 Button(L("nav.back")) { store.back() }
                     .keyboardShortcut("[")
                     .disabled(!store.canGoBack)
@@ -334,8 +360,15 @@ private struct Shortcuts: View {
                     if store.state.online { store.refresh() } else { store.reconnect() }
                 }
                 .keyboardShortcut("r")
+                Button(L("sidebar.new_session_menu")) {
+                    if let committee = store.defaultSpawnCommittee {
+                        store.spawnTarget = SpawnTarget(committee: committee)
+                    }
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!store.state.online || store.defaultSpawnCommittee == nil)
             }
-            // ⌘K and ⌥⌘I: the View menu's while Senate is in the Dock;
+            // ⌘K, ⌥⌘I, ⌃⌘W and zoom keys: the View menu's while Senate is in the Dock;
             // so are ⌘N and ⌘T (File).
             if !store.showInDock {
                 Button(L("window.new")) { store.app.openNewWindow() }
@@ -346,9 +379,23 @@ private struct Shortcuts: View {
                     .keyboardShortcut("k")
                 Button(LFallback("input.summon", "Ask Secretary")) { store.summonSecretary() }
                     .keyboardShortcut("j")
-                Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
-                    .keyboardShortcut("i", modifiers: [.command, .option])
-                    .disabled(store.inspectorLayout.tabs.isEmpty)
+                Button(LFallback("view.zoom_in", "Bigger")) { store.app.zoomIn() }
+                    .keyboardShortcut("+", modifiers: .command)
+                    .disabled(!store.app.canZoomIn)
+                Button(LFallback("view.zoom_out", "Smaller")) { store.app.zoomOut() }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(!store.app.canZoomOut)
+                Button(LFallback("view.zoom_reset", "Actual Size")) { store.app.resetZoom() }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(store.app.isDefaultZoom)
+                Button(L(store.inspectorPresented ? "inspector.hide" : "inspector.show")) {
+                    store.inspectorShown.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(store.inspectorLayout.tabs.isEmpty)
+                Button(L("split.close")) { store.closeSplit() }
+                    .keyboardShortcut("w", modifiers: [.control, .command])
+                    .disabled(store.split == nil)
             }
             Button(L("sidebar.previous_session")) { store.moveSidebarSession(-1) }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])
@@ -375,24 +422,16 @@ private struct Sidebar: View {
     let peekGroups: Set<String>
     let peekTarget: CoreStore.Place?
     let onInteraction: () -> Void
-    @State private var searching = false
     @State private var conferencesExpanded = true
-    /// The committee a session is being started on (its header's `+`).
-    @State private var spawnTarget: SpawnTarget?
     /// The committees pinned to Focus (`FocusPins`).
     @AppStorage(FocusPins.key) private var pins = ""
     /// The quiet committees shown: opened by the person, or by choosing
     /// one of them elsewhere (Quick Jump, a link).
     @State private var quietExpanded = false
-    @FocusState private var searchFocused: Bool
     @FocusState private var listFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if searching {
-                searchField
-                    .padding(.top, Theme.Space.xs)
-            }
             ScrollViewReader { proxy in
                 list.onChange(of: visiblePeekTarget, initial: true) { _, target in
                     if let target { proxy.scrollTo(target, anchor: .center) }
@@ -411,19 +450,11 @@ private struct Sidebar: View {
                 .help(L("quickjump.title"))
             }
         }
-        .sheet(item: $spawnTarget) { target in
-            SpawnSessionSheet(store: store, target: target)
-        }
         .sheet(item: Binding(
             get: { store.privateMembersCommittee.map { PrivateMembersTarget(committee: $0) } },
             set: { store.privateMembersCommittee = $0?.committee }
         )) { target in
             PrivateMembersSheet(store: store, committee: target.committee)
-        }
-        .onChange(of: store.searchRequests) {
-            if store.place != .section(.history) {
-                store.quickJumpShown = true
-            }
         }
         .onChange(of: store.committeeFocusRequests) { listFocused = true }
     }
@@ -449,6 +480,12 @@ private struct Sidebar: View {
                     SecretaryRow(store: store)
                         .tag(CoreStore.Place.secretary)
                 }
+                // 3. History (⌘4): ended and stopped sessions, promoted above
+                // the sidebar footer so AccountRow is not the sole entry point.
+                FixedRow(title: CoreStore.Section.history.title) {
+                    FixedSymbol(name: CoreStore.Section.history.symbol)
+                }
+                .tag(CoreStore.Place.section(.history))
             }
             // More Secretary seats (more secretaries, A2A seats on the
             // Secretary's committee): a section of their own, the default
@@ -603,7 +640,7 @@ private struct Sidebar: View {
                 arrival: arrivals[.committee(group.id)],
                 searching: !store.query.isEmpty,
                 showsBrief: brief
-            ) { spawnTarget = SpawnTarget(committee: $0) }
+            ) { store.spawnTarget = SpawnTarget(committee: $0) }
                 .tag(CoreStore.Place.committee(group.id))
         case let .session(_, group, session):
             let brief = CommitteeBriefs.shared.brief(group.committee)
@@ -669,42 +706,6 @@ private struct Sidebar: View {
             }
         }
         return nil
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.onSurfaceVariant)
-                .accessibilityHidden(true)
-            TextField(L("sidebar.search"), text: $store.search)
-                .textFieldStyle(.plain)
-                .font(Theme.Fonts.row)
-                .focused($searchFocused)
-                .onExitCommand { closeSearch() }
-            Button {
-                closeSearch()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(Theme.onSurfaceVariant)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L("sidebar.close_search"))
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(Theme.containerHigh, in: Capsule())
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.bottom, Theme.Space.s)
-    }
-
-    private func openSearch() {
-        searching = true
-        searchFocused = true
-    }
-
-    private func closeSearch() {
-        store.search = ""
-        searching = false
     }
 
     /// The sidebar shows the stack's root (what was chosen in it; a page
@@ -896,7 +897,7 @@ private struct CommitteeHeaderLabel: View {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -910,6 +911,12 @@ private struct CommitteeHeaderLabel: View {
                     .monospacedDigit()
                     .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
                     .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
+            }
+        }
+        .accessibilityActions {
+            if let committee = group.committee, let spawn {
+                Button(L("sidebar.new_session", committee)) { spawn(committee) }
+                    .disabled(!store.state.online)
             }
         }
     }
@@ -1198,7 +1205,7 @@ private struct SidebarFilter: View {
                 ? "line.3.horizontal.decrease.circle.fill"
                 : "line.3.horizontal.decrease.circle")
                 .foregroundStyle(on ? Theme.primary : Theme.onSurfaceVariant)
-                .frame(width: 22, height: 18)
+                .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -1223,11 +1230,14 @@ private struct AccountRow: View {
     let store: CoreStore
     @State private var hovered = false
     @State private var showing = false
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
         let state = store.state
         let name = store.profile.name(state.person)
-        let selected = store.place == .section(.senates) || store.place == .section(.history)
+        let selected = store.place == .section(.senates)
+        let active = controlActiveState != .inactive
+        let emphasized = (selected || showing) && active
         Button {
             showing.toggle()
         } label: {
@@ -1237,7 +1247,7 @@ private struct AccountRow: View {
                 Avatar(name: name, online: state.online, size: 28, picture: store.profile.picture)
                 Text(verbatim: name)
                     .font(Theme.Fonts.label)
-                    .foregroundStyle(Theme.onSurface)
+                    .foregroundStyle(emphasized ? Theme.onSelection(active: true) : Theme.onSurface)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
@@ -1245,7 +1255,7 @@ private struct AccountRow: View {
             .padding(.horizontal, Theme.Space.s)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected || showing ? Theme.selection : hovered ? Theme.containerHigh : .clear,
+            .background(selected || showing ? Theme.selection(active: active) : hovered ? Theme.containerHigh : .clear,
                         in: RoundedRectangle(cornerRadius: 8))
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
@@ -1396,25 +1406,35 @@ struct Avatar: View {
     var picture: NSImage?
 
     var body: some View {
-        Group {
-            if let picture {
-                Image(nsImage: picture)
-                    .resizable()
-                    .interpolation(.high)
-                    .clipShape(Circle())
-            } else {
-                Text(verbatim: String(name.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.46, weight: .semibold))
-                    .foregroundStyle(Theme.onPrimaryContainer)
-                    .frame(width: size, height: size)
-                    .background(Theme.primaryContainer, in: Circle())
+        let dotSize = size * 0.32
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let picture {
+                    Image(nsImage: picture)
+                        .resizable()
+                        .interpolation(.high)
+                        .clipShape(Circle())
+                } else {
+                    Text(verbatim: String(name.prefix(1)).uppercased())
+                        .font(.system(size: size * 0.46, weight: .semibold))
+                        .foregroundStyle(Theme.onPrimaryContainer)
+                        .frame(width: size, height: size)
+                        .background(Theme.primaryContainer, in: Circle())
+                }
             }
-        }
-        .frame(width: size, height: size)
-        .overlay(alignment: .bottomTrailing) {
+            .frame(width: size, height: size)
+            .overlay(alignment: .bottomTrailing) {
+                if online != nil {
+                    Circle()
+                        .frame(width: dotSize + 3.5, height: dotSize + 3.5)
+                        .frame(width: dotSize, height: dotSize)
+                        .offset(x: 2, y: 2)
+                        .blendMode(.destinationOut)
+                }
+            }
+            .compositingGroup()
             if let online {
-                StatusDot(online: online, size: size * 0.32)
-                    .overlay { Circle().stroke(Theme.sidebar, lineWidth: 2) }
+                StatusDot(online: online, size: dotSize)
                     .offset(x: 2, y: 2)
             }
         }
@@ -1448,7 +1468,7 @@ private struct UnsafeModeBanner: View {
                 .lineLimit(3)
             Spacer(minLength: Theme.Space.s)
             Button(L("banner.unsafe_turn_off"), action: turnOff)
-                .buttonStyle(.pill)
+                .buttonStyle(.bordered)
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, Theme.Space.s)
@@ -1498,11 +1518,11 @@ private struct SecretarySeatRow: View {
             title: s.shortDisplayName,
             count: s.unread > 0 ? Int(s.unread) : nil,
             value: [s.isA2A ? RuntimeMark.label(s.runtime) : nil, s.statusLabel]
-                .compactMap { $0 }.joined(separator: ", ")
+                .compactMap { $0 }.joined(separator: ", "),
+            tint: attention ? Theme.attention : nil
         ) {
             SessionMark(runtime: s.runtime, status: s.status)
         }
-        .foregroundStyle(attention ? Theme.attention : .primary)
         .help(s.isA2A ? "\(s.displayName) · \(RuntimeMark.label(s.runtime))" : s.displayName)
         .accessibilityIdentifier("secretary-seat-\(s.sessionId)")
     }
@@ -1517,14 +1537,21 @@ struct FixedRow<Icon: View>: View {
     var busy = false
     /// What VoiceOver reads after the name; the count when nil.
     var value: String?
+    /// Optional title tint (ignored when selected over an accent background).
+    var tint: Color? = nil
     @ViewBuilder let icon: Icon
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
         HStack(spacing: 7) {
             icon.frame(width: 20, height: 20)
             Text(verbatim: title)
                 .font(Theme.Fonts.row)
-                .foregroundStyle(.primary)
+                .foregroundStyle(
+                    backgroundProminence == .increased
+                        ? AnyShapeStyle(.primary)
+                        : tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary)
+                )
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.xs)
             if busy {
@@ -1582,6 +1609,8 @@ private struct ArchivedRow: View {
                 Button { Task { await store.unarchive(committee) } } label: {
                     Image(systemName: "arrow.uturn.backward.circle")
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(L("committees.unarchive_help", committee))
@@ -1618,12 +1647,14 @@ enum ThreadParties {
 struct ThreadStateMark: View {
     let state: String
     let waiting: Bool
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
+        let onAccent = backgroundProminence == .increased
         Image(systemName: waiting ? "hand.raised.fill" : state == "processing" ? "ellipsis.bubble" :
                 state == "archived" ? "archivebox" : "bubble.left.and.bubble.right")
             .font(.system(size: 12))
-            .foregroundStyle(waiting ? Theme.attention : state == "processing" ? Theme.primary : Theme.onSurfaceVariant)
+            .foregroundStyle(onAccent ? Theme.onSelection(active: true) : waiting ? Theme.attention : state == "processing" ? Theme.primary : Theme.onSurfaceVariant)
             .accessibilityHidden(true)
     }
 

@@ -181,6 +181,8 @@ struct QuickJumpView: View {
     let store: CoreStore
     @State private var query = ""
     @State private var selectedID: String?
+    @State private var lastHoverLocation: CGPoint?
+    @State private var suppressHoverUntilMove = false
     @FocusState private var focused: Bool
 
     private var askText: String? {
@@ -223,6 +225,8 @@ struct QuickJumpView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 15))
                             .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(L("inbox.filter.clear"))
@@ -248,11 +252,28 @@ struct QuickJumpView: View {
                                     .id(row.id)
                                     .contentShape(Rectangle())
                                     .onTapGesture { activate(row) }
-                                    .onHover { if $0 { selectedID = row.id } }
+                                    .onContinuousHover(coordinateSpace: .named("quick-jump-list")) { phase in
+                                        switch phase {
+                                        case let .active(location):
+                                            if let last = lastHoverLocation {
+                                                let moved = abs(last.x - location.x) > 0.5 || abs(last.y - location.y) > 0.5
+                                                guard moved else { return }
+                                                lastHoverLocation = location
+                                                suppressHoverUntilMove = false
+                                                if selectedID != row.id { selectedID = row.id }
+                                            } else {
+                                                lastHoverLocation = location
+                                                if !suppressHoverUntilMove, selectedID != row.id { selectedID = row.id }
+                                            }
+                                        case .ended:
+                                            break
+                                        }
+                                    }
                             }
                         }
                         .padding(8)
                     }
+                    .coordinateSpace(.named("quick-jump-list"))
                     .frame(maxHeight: 380)
                     .onChange(of: activeID) { _, id in
                         if let id { proxy.scrollTo(id) }
@@ -260,7 +281,7 @@ struct QuickJumpView: View {
                 }
             }
         }
-        .frame(width: 620)
+        .frame(maxWidth: 620)
         .fixedSize(horizontal: false, vertical: true)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 28, y: 12)
@@ -308,6 +329,7 @@ struct QuickJumpView: View {
 
     private func move(_ delta: Int, in rows: [Row]) {
         guard !rows.isEmpty else { return }
+        suppressHoverUntilMove = true
         let current = resolvedSelectedID(in: rows)
             .flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
         let next = (current + delta + rows.count) % rows.count
@@ -337,6 +359,10 @@ private struct QuickJumpRow: View {
     let item: QuickJumpItem
     let query: String
     let selected: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var selectedForeground: Color { Color(nsColor: .alternateSelectedControlTextColor) }
+    private var selectedBackground: Color { Color(nsColor: .selectedContentBackgroundColor) }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -346,12 +372,14 @@ private struct QuickJumpRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(highlightedTitle)
                     .font(.system(size: 14))
-                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .foregroundStyle(selected ? selectedForeground : Color.primary)
                     .lineLimit(1)
                 if !item.subtitle.isEmpty {
                     Text(verbatim: item.subtitle)
                         .font(.system(size: 12))
-                        .foregroundStyle(selected ? Color.white.opacity(0.82) : Color.secondary)
+                        .foregroundStyle(selected
+                            ? selectedForeground.opacity(contrast == .increased ? 1.0 : 0.92)
+                            : Color.secondary)
                         .lineLimit(1)
                 }
             }
@@ -360,7 +388,7 @@ private struct QuickJumpRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(
-            selected ? Color.accentColor : .clear,
+            selected ? selectedBackground : .clear,
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .accessibilityElement(children: .combine)
@@ -374,7 +402,7 @@ private struct QuickJumpRow: View {
         } else {
             Image(systemName: item.symbol)
                 .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(selected ? Color.white : Color.secondary)
+                .foregroundStyle(selected ? selectedForeground : Color.secondary)
         }
     }
 
@@ -399,22 +427,28 @@ private struct QuickJumpRow: View {
 private struct QuickJumpAskRow: View {
     let text: String
     let selected: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var selectedForeground: Color { Color(nsColor: .alternateSelectedControlTextColor) }
+    private var selectedBackground: Color { Color(nsColor: .selectedContentBackgroundColor) }
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "sparkles")
                 .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(selected ? Color.white : Color.accentColor)
+                .foregroundStyle(selected ? selectedForeground : Color.accentColor)
                 .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: L("quickjump.ask_secretary", text))
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .foregroundStyle(selected ? selectedForeground : Color.primary)
                     .lineLimit(1)
                 Text(verbatim: L("sidebar.secretary"))
                     .font(.system(size: 12))
-                    .foregroundStyle(selected ? Color.white.opacity(0.82) : Color.secondary)
+                    .foregroundStyle(selected
+                        ? selectedForeground.opacity(contrast == .increased ? 1.0 : 0.92)
+                        : Color.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -422,7 +456,7 @@ private struct QuickJumpAskRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(
-            selected ? Color.accentColor : .clear,
+            selected ? selectedBackground : .clear,
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .accessibilityElement(children: .combine)

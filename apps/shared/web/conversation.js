@@ -294,9 +294,10 @@
     const area = el("div", "thinking-area");
     if (row.thinking && row.thinking.length) {
       const isOpen = open.has(key(row));
-      const t = el("div", "thinking-toggle", (isOpen ? "▾ " : "▸ ") + labels.thinking);
+      const t = el("button", "thinking-toggle", (isOpen ? "▾ " : "▸ ") + labels.thinking);
+      t.type = "button";
       t.dataset.toggle = key(row);
-      t.setAttribute("role", "button"); t.setAttribute("aria-expanded", String(isOpen));
+      t.setAttribute("aria-expanded", String(isOpen));
       area.appendChild(t);
       if (isOpen) area.appendChild(thinkingBlock(row));
     }
@@ -357,6 +358,7 @@
     const shown = running || ms[ms.length - 1];
     const head = el("div", "tool-head group-head");
     head.dataset.toggle = k;
+    head.tabIndex = 0;
     head.setAttribute("role", "button"); head.setAttribute("aria-expanded", String(isOpen));
     // A run of one MCP server's calls carries its mark.
     const allMcp = ms.every((m) => m.tool.mcp);
@@ -509,6 +511,7 @@
         const c = row.tool, isOpen = open.has(key(row));
         const head = el("div", "tool-head");
         head.dataset.toggle = key(row);
+        head.tabIndex = 0;
         head.setAttribute("role", "button"); head.setAttribute("aria-expanded", String(isOpen));
         head.appendChild(toolGlyph(c));
         head.appendChild(toolTitle(c));
@@ -578,6 +581,7 @@
         }
         if (s.committee && s.thread) {
           d.dataset.committee = s.committee; d.dataset.thread = String(s.thread);
+          d.tabIndex = 0;
           d.setAttribute("role", "link");
         }
         r.appendChild(d);
@@ -804,6 +808,8 @@
     if (open.has(k)) open.delete(k); else open.add(k);
     const row = rows.get(k);
     const old = main().querySelector('[data-id="' + k + '"]');
+    const restoreFocus = !!(old && document.activeElement && old.contains(document.activeElement)
+      && document.activeElement.closest && document.activeElement.closest("[data-toggle]")?.dataset.toggle === k);
     if (row && old) {
       if (row.kind === "group") {
         old.querySelector(":scope > .tool-head").replaceWith(groupHead(row));
@@ -812,6 +818,11 @@
         old.querySelector(":scope > .thinking-area").replaceWith(thinkingArea(row));
       } else {
         old.replaceWith(render(row));
+      }
+      if (restoreFocus) {
+        const nextRow = main().querySelector('[data-id="' + k + '"]');
+        const nextToggle = nextRow && nextRow.querySelector('[data-toggle="' + k + '"]');
+        if (nextToggle) nextToggle.focus({ preventScroll: true });
       }
       // A command opened from outside (a link, a search) inside a closed group.
       const box = main().querySelector('[data-id="' + k + '"]')?.closest(".group-members");
@@ -832,6 +843,22 @@
       return null;
     }
   }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const t = target.closest("[data-toggle]");
+    if (t && t.tagName !== "BUTTON" && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      toggle(t.dataset.toggle);
+      return;
+    }
+    if (e.key === "Enter" && target.matches && target.matches(".senate[data-thread]")) {
+      e.preventDefault();
+      post({ action: "thread", committee: target.dataset.committee, thread: Number(target.dataset.thread) });
+    }
+  });
 
   // Every link, Markdown or a status card's, file:/// included, goes to the
   // host, which decides whether and how to open it.
@@ -1068,13 +1095,15 @@
         ", removed " + totals.removed + " · rendered whole " + totals.whole + ", code tails " + totals.tails +
         " · lines highlighted " + totals.highlighted + " · whole messages re-rendered 0\n\n" + lines.join("\n");
     }
+    let shortcutEnabled = false;
     function add(line) { lines.unshift(line); if (lines.length > 16) lines.pop(); show(); }
     document.addEventListener("keydown", (e) => {
-      if (e.altKey && e.code === "KeyD") { box.hidden = !box.hidden; show(); e.preventDefault(); }
+      if (shortcutEnabled && e.altKey && e.code === "KeyD") { box.hidden = !box.hidden; show(); e.preventDefault(); }
     });
     document.body.appendChild(box);
     const short = (key) => "#" + key.split("/").pop();
     return {
+      enableShortcut(on) { shortcutEnabled = !!on; },
       note(line) { add(line); },
       update(key, md, pageMs) {
         totals.updates++; totals.replaced += md.replaced.length;
@@ -1114,7 +1143,8 @@
     plainText: () => { const f = document.createDocumentFragment(); f.appendChild(main().cloneNode(true)); return copied(f); },
     theme(vars) { for (const k in vars) document.documentElement.style.setProperty("--" + k, vars[k]); },
     labels(l) { labels = Object.assign(labels, l); },
-    debug(on) { document.querySelector(".debug").hidden = !on; debug.note("debug overlay on (⌥D)"); },
+    debug(on) { debug.enableShortcut(on); document.querySelector(".debug").hidden = !on; debug.note("debug overlay on (⌥D)"); },
+    enableDebugShortcut(on) { debug.enableShortcut(on); },
     scrollToRow(id, at, animated) {
       let r = findRow(id);
       const group = r && r.closest(".group-members");

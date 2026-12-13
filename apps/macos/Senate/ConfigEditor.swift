@@ -163,6 +163,7 @@ struct ConfigSaveBar: View {
                             Button(L("config.restart_now")) {
                                 Task { await editor.restart(managed: managed, app: app) }
                             }
+                            .buttonStyle(.borderedProminent)
                             .disabled(editor.restarting)
                         } else {
                             Text(verbatim: "senate setup service restart")
@@ -182,6 +183,7 @@ struct ConfigSaveBar: View {
                                 }
                             }
                         }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(editor.busy || !dirty)
                         .accessibilityIdentifier("config-save")
@@ -229,9 +231,13 @@ struct TextListEditor: View {
                 Button {
                     items.remove(at: index)
                 } label: {
-                    Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .help(L("config.remove"))
                 .accessibilityLabel(L("config.remove"))
             }
         }
@@ -265,9 +271,13 @@ struct FolderListEditor: View {
                 Button {
                     items.remove(at: index)
                 } label: {
-                    Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .help(L("config.remove"))
                 .accessibilityLabel(L("config.remove"))
             }
         }
@@ -299,9 +309,13 @@ struct PathField: View {
                     Button {
                         path = nil
                     } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .help(L("config.use_default"))
                     .accessibilityLabel(L("config.use_default"))
                 }
                 Button(L("settings.choose")) {

@@ -452,7 +452,13 @@ enum ConversationTheme {
             return a >= 0.999 ? "rgb(\(r) \(g) \(b))" : String(format: "rgb(%d %d %d / %.3f)", r, g, b, a)
         }
         #if os(macOS)
-        for (prefix, name) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+        let appearances: [(String, NSAppearance.Name)] = [
+            ("light", .aqua),
+            ("dark", .darkAqua),
+            ("light-hc", .accessibilityHighContrastAqua),
+            ("dark-hc", .accessibilityHighContrastDarkAqua),
+        ]
+        for (prefix, name) in appearances {
             NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
                 for (key, color) in colors {
                     let c = NSColor(color).usingColorSpace(.sRGB) ?? .gray
@@ -461,8 +467,17 @@ enum ConversationTheme {
             }
         }
         #else
-        for (prefix, style) in [("light", UIUserInterfaceStyle.light), ("dark", .dark)] {
-            let traits = UITraitCollection(userInterfaceStyle: style)
+        let variants: [(String, UIUserInterfaceStyle, UIAccessibilityContrast)] = [
+            ("light", .light, .normal),
+            ("dark", .dark, .normal),
+            ("light-hc", .light, .high),
+            ("dark-hc", .dark, .high),
+        ]
+        for (prefix, style, contrast) in variants {
+            let traits = UITraitCollection(traitsFrom: [
+                UITraitCollection(userInterfaceStyle: style),
+                UITraitCollection(accessibilityContrast: contrast),
+            ])
             for (key, color) in colors {
                 var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
                 UIColor(color).resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a)

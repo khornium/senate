@@ -27,8 +27,16 @@ enum Theme {
     static let container = Color(nsColor: .tertiarySystemFill)
     /// What is set apart on a container: chips, code, a hovered row.
     static let containerHigh = Color(nsColor: .secondarySystemFill)
-    /// The selected sidebar row.
+    /// The selected sidebar row (unemphasized / inactive fallback).
     static let selection = Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
+    /// Active selection fill in key windows, falling back to unemphasized when inactive.
+    static func selection(active: Bool) -> Color {
+        Color(nsColor: active ? .selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor)
+    }
+    /// Foreground color paired with `selection(active:)`.
+    static func onSelection(active: Bool) -> Color {
+        Color(nsColor: active ? .alternateSelectedControlTextColor : .labelColor)
+    }
     /// What floats over the content: the reply box.
     static let bright = Color(nsColor: .controlBackgroundColor)
     #else
@@ -71,6 +79,16 @@ enum Theme {
     /// Online, live.
     static let success = dynamic(0x1E7A3C, 0x6BD68D, contrast: (0x0F4F24, 0xB5F0C7))
     static let successContainer = dynamic(0xDDF3E3, 0x143522)
+
+    // MARK: Filled control tints (white foreground >= 4.5:1 in both modes)
+
+    /// Fill-calibrated tokens for SwiftUI `.tint(...)` on filled controls
+    /// (`.swipeActions`, `.borderedProminent`, switches) where white text or
+    /// glyphs sit directly on the tint color in both Light and Dark Mode.
+    static let primaryFill = dynamic(0x2F52C0, 0x2F52C0, contrast: (0x1C3691, 0x2442A6))
+    static let attentionFill = dynamic(0x9A5B00, 0x9A5B00, contrast: (0x6B3E00, 0x7A4800))
+    static let dangerFill = dynamic(0xC42B1C, 0xC42B1C, contrast: (0x931A10, 0xA41E14))
+    static let successFill = dynamic(0x1E7A3C, 0x1E7A3C, contrast: (0x0F5627, 0x166430))
 
     // MARK: Who a mention names
 
@@ -159,6 +177,15 @@ enum Theme {
         static let chip = Font.caption2.weight(.medium)
         static let code = Font.footnote.monospaced()
         #endif
+
+        /// Compact typography shared across the Inspector panel (matching Xcode's
+        /// 10.5–11.5 pt inspector scale rather than the 14 pt sidebar scale).
+        enum Inspector {
+            static let label = Font.system(size: 11)
+            static let row = Font.system(size: 11.5)
+            static let meta = Font.system(size: 10.5)
+            static let mono = Font.system(size: 11, design: .monospaced)
+        }
     }
 
     // MARK: Space and shape
@@ -201,7 +228,7 @@ extension Theme {
         static let keyword = dynamic(0x9B2393, 0xFC5FA3)
         static let string = dynamic(0xC41A16, 0xFC6A5D)
         static let number = dynamic(0x1C00CF, 0xD0BF69)
-        static let comment = dynamic(0x5D6C79, 0x7F8C98)
+        static let comment = dynamic(0x5D6C79, 0x8F9BA6, contrast: (0x3F4D5A, 0xABB7C2))
         static let type = dynamic(0x0B4F79, 0x5DD8FF)
         static let name = dynamic(0x326D74, 0x67B7A4)
         static let operator_ = onSurface

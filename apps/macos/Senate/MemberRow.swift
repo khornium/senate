@@ -13,6 +13,8 @@ struct MemberRow: View {
     var compact = false
     let openSession: (String) -> Void
     @State private var hovered = false
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var mention: String { "[senator::\(member.senatorId)]" }
     private var presence: String { L(member.active ? "a11y.online" : "roster.inactive") }
@@ -53,11 +55,16 @@ struct MemberRow: View {
 
     private var row: some View {
         let detail = metadata
-        let nameFont: Font = compact ? .system(size: 11.5) : Theme.Fonts.row
-        let metaFont: Font = compact ? .system(size: 10.5) : Theme.Fonts.meta
+        let active = controlActiveState != .inactive
+        let emphasized = selected && active
+        let nameFont: Font = compact ? Theme.Fonts.Inspector.row : Theme.Fonts.row
+        let metaFont: Font = compact ? Theme.Fonts.Inspector.meta : Theme.Fonts.meta
+        let selectedFg = Theme.onSelection(active: true)
+        let selectedSecondary = selectedFg.opacity(contrast == .increased ? 1.0 : 0.92)
         return HStack(spacing: compact ? 6 : 7) {
             if let session {
                 SessionMark(runtime: session.runtime, status: session.status)
+                    .environment(\.backgroundProminence, emphasized ? .increased : .standard)
             } else {
                 StatusDot(online: member.active, size: 7)
                     .frame(width: 20, height: 20)
@@ -66,23 +73,23 @@ struct MemberRow: View {
             HStack(spacing: Theme.Space.xs) {
                 Text(verbatim: member.displayName)
                     .font(nameFont.weight(member.active ? .medium : .regular))
-                    .foregroundStyle(member.active ? Theme.onSurface : Theme.onSurfaceVariant)
+                    .foregroundStyle(emphasized ? selectedFg : (member.active ? Theme.onSurface : Theme.onSurfaceVariant))
                     .lineLimit(1)
                 if chair {
                     Image(systemName: "crown")
-                        .foregroundStyle(Theme.attention)
+                        .foregroundStyle(emphasized ? selectedFg : Theme.attention)
                         .accessibilityLabel(L("committees.chair"))
                         .help(L("committees.chair"))
                 }
                 if let session, session.sessionId == secretarySessionID {
                     Image(systemName: "sparkles")
-                        .foregroundStyle(Theme.primary)
+                        .foregroundStyle(emphasized ? selectedFg : Theme.primary)
                         .accessibilityLabel(L("inspector.role_secretary"))
                         .help(L("inspector.role_secretary"))
                 }
                 if session?.status == .needsYou {
                     Image(systemName: "hand.raised.fill")
-                        .foregroundStyle(Theme.attention)
+                        .foregroundStyle(emphasized ? selectedFg : Theme.attention)
                         .accessibilityHidden(true)
                 }
             }
@@ -90,7 +97,7 @@ struct MemberRow: View {
             if !detail.isEmpty {
                 Text(verbatim: "· \(detail)")
                     .font(metaFont)
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .foregroundStyle(emphasized ? selectedSecondary : Theme.onSurfaceVariant)
                     .lineLimit(1)
                     .layoutPriority(-1)
             }
@@ -103,14 +110,14 @@ struct MemberRow: View {
                 }
             }
             .font(metaFont)
-            .foregroundStyle(Theme.onSurfaceVariant)
+            .foregroundStyle(emphasized ? selectedSecondary : Theme.onSurfaceVariant)
             .lineLimit(1)
             .layoutPriority(1)
         }
         .padding(.horizontal, Theme.Space.xs)
         .padding(.vertical, 4)
         .background(
-            selected ? Theme.selection : hovered ? Theme.containerHigh : .clear,
+            selected ? Theme.selection(active: active) : hovered ? Theme.containerHigh : .clear,
             in: RoundedRectangle(cornerRadius: 6)
         )
         .contentShape(Rectangle())
