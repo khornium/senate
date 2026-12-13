@@ -770,7 +770,7 @@ private struct CommitteeHeaderRow: View {
     var body: some View {
         let brief = CommitteeBriefs.shared.brief(group.committee)
         let pinned = group.committee.map { FocusPins.list(pins).contains($0) } ?? false
-        HStack(alignment: .top, spacing: 4) {
+        HStack(spacing: 4) {
             Button {
                 guard !searching, !group.sessions.isEmpty else { return }
                 if open { store.folded.insert(group.id) } else { store.folded.remove(group.id) }
@@ -853,13 +853,13 @@ private struct CommitteeHeaderLabel: View {
     @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
+        HStack(spacing: 6) {
             Image(systemName: group.committee != nil
                 ? (open ? "door.left.hand.open" : "door.left.hand.closed")
                 : "tray")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 18, height: 18)
+                .frame(width: 18)
                 .contentTransition(.symbolEffect(.replace))
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
@@ -880,37 +880,36 @@ private struct CommitteeHeaderLabel: View {
                             .foregroundStyle(.tertiary)
                             .accessibilityLabel(L("sidebar.pinned"))
                     }
-                    Spacer(minLength: Theme.Space.xs)
-                    if !expanded, let status = group.status {
-                        StatusMark(status: status)
-                    }
-                    if hovered, let committee = group.committee, let spawn {
-                        Button {
-                            spawn(committee)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 18, height: 18)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("sidebar.new_session", committee))
-                        .accessibilityLabel(L("sidebar.new_session", committee))
-                        .disabled(!store.state.online)
-                    }
-                    if group.waiting > 0 {
-                        Text(verbatim: "\(group.waiting)")
-                            .font(Theme.Fonts.meta.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
-                            .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
-                    }
                 }
-                .frame(minHeight: 18)
                 if let headline, !headline.summary.isEmpty {
                     CheckpointSubtitle(line: headline)
                 }
+            }
+            Spacer(minLength: Theme.Space.xs)
+            if !expanded, let status = group.status {
+                StatusMark(status: status)
+            }
+            if hovered, let committee = group.committee, let spawn {
+                Button {
+                    spawn(committee)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("sidebar.new_session", committee))
+                .accessibilityLabel(L("sidebar.new_session", committee))
+                .disabled(!store.state.online)
+            }
+            if group.waiting > 0 {
+                Text(verbatim: "\(group.waiting)")
+                    .font(Theme.Fonts.meta.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
+                    .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
             }
         }
     }
