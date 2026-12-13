@@ -213,6 +213,10 @@ impl Tty {
     }
 
     async fn output(&self, bytes: &[u8]) -> Vec<u8> {
+        self.process_output(bytes, false).await
+    }
+
+    async fn process_output(&self, bytes: &[u8], batch: bool) -> Vec<u8> {
         let _gate = self.output_gate.lock().await;
         let (answer, display, program) = {
             let mut emulation = self.emulation();
@@ -224,6 +228,7 @@ impl Tty {
             self.screen.report_program(status.map(|s| s.state));
         }
         if !answer.is_empty() {
+            self.screen.flush_output();
             // A native terminal may answer DA as soon as the viewer sees
             // it. Send virtual replies first so DA still closes the probe.
             let write = async { self.write.lock().await.write_all(&answer).await };
@@ -234,7 +239,8 @@ impl Tty {
             }
         }
         if !display.is_empty() {
-            self.screen.output(&display);
+            self.screen
+                .process_output(&display, batch.then(tokio::time::Instant::now));
         }
         display
     }
@@ -515,20 +521,7 @@ pub(crate) fn prune_abandoned(paths: &Paths, age: Duration) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
-        let _lock = match File::open(path.join("owner")) {
-            Ok(file) => match file.try_lock() {
-                Ok(()) => Some(file),
-                Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        remove_if_ended(&path)?;
     }
     Ok(())
 }
@@ -1320,14 +1313,27 @@ pub async fn run(
         let tty = tty.clone();
         async move {
             let mut buf = [0; IO_CHUNK];
-            while let Ok(n @ 1..) = pty_read.read(&mut buf).await {
+            loop {
+                let deadline = tty.screen.output_deadline();
+                let result = tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                        tty.screen.flush_output();
+                        continue;
+                    }
+                    result = pty_read.read(&mut buf) => result,
+                };
+                let Ok(n @ 1..) = result else {
+                    break;
+                };
                 // A TUI asks its terminal for its colours as it starts,
                 // before anyone can have attached to answer.
-                let display = tty.output(&buf[..n]).await;
+                let display = tty.process_output(&buf[..n], true).await;
                 if !display.is_empty() {
                     let _ = feed.send(display);
                 }
             }
+            tty.screen.flush_output();
         }
     });
 
@@ -3679,10 +3685,15 @@ mod tests {
         let dead = directory(&paths, &EventId::new());
         std::fs::create_dir_all(&dead).unwrap();
         drop(open_lock(&dead).unwrap());
+        for host in [&dir, &dead] {
+            let drops = host.join("drops");
+            std::fs::create_dir(&drops).unwrap();
+            std::fs::write(drops.join("attachment"), b"payload").unwrap();
+        }
 
         assert_eq!(running_ids(&paths).unwrap(), std::slice::from_ref(&id));
         prune_abandoned(&paths, Duration::ZERO).unwrap();
-        assert!(dir.exists());
+        assert!(dir.join("drops").join("attachment").is_file());
         assert!(!dead.exists());
         // Other tests can be forking while we run. Unlock explicitly so
         // a descriptor inherited briefly before exec cannot delay release.

@@ -1,10 +1,11 @@
 //! Keep files dropped into the viewer available to the hosted process.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{self as fd, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags};
@@ -269,12 +270,19 @@ fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
         return bytes.to_vec();
     }
 
+    let copies: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let directory = copy(&candidate.source, drops).ok()?;
+            Some((candidate, directory))
+        })
+        .collect();
     let mut copied = 0;
     let mut output = Vec::new();
-    for candidate in candidates {
-        let Ok(directory) = copy(&candidate.source, drops) else {
+    for (candidate, directory) in copies {
+        if !fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir()) {
             continue;
-        };
+        }
         output.extend_from_slice(&bytes[copied..candidate.start]);
         candidate
             .prefix
@@ -363,45 +371,73 @@ impl Drop for AttachmentLock {
     }
 }
 
-fn quota_error() -> io::Error {
-    io::Error::other("this session's attachment storage is full (100 MiB or 128 files)")
+struct StoredDrop {
+    name: CString,
+    file: Option<CString>,
+    size: u64,
+    modified: SystemTime,
 }
 
-fn remaining(directory: &impl AsFd) -> io::Result<u64> {
-    let mut size = 0u64;
-    let mut count = 0;
+fn stored_drops(directory: &impl AsFd) -> io::Result<Vec<StoredDrop>> {
+    let mut drops = Vec::new();
     for entry in Dir::read_from(directory)? {
         let entry = entry?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b".." | b".lock") {
             continue;
         }
-        count += 1;
-        if count >= DROP_FILES {
-            return Err(quota_error());
-        }
-        let drop = fd::openat(directory, name, DIRECTORY, Mode::empty())?;
-        let mut seen_file = false;
+        let drop = File::from(fd::openat(directory, name, DIRECTORY, Mode::empty())?);
+        let mut stored = StoredDrop {
+            name: name.to_owned(),
+            file: None,
+            size: 0,
+            modified: drop.metadata()?.modified()?,
+        };
         for file in Dir::read_from(&drop)? {
             let file = file?;
             let name = file.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            if std::mem::replace(&mut seen_file, true) {
+            if stored.file.is_some() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             let stat = fd::statat(&drop, name, AtFlags::SYMLINK_NOFOLLOW)?;
             if !FileType::from_raw_mode(stat.st_mode).is_file() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            size = size.saturating_add(stat.st_size as u64);
-            if size >= DROP_BYTES {
-                return Err(quota_error());
-            }
+            stored.file = Some(name.to_owned());
+            stored.size = stat.st_size as u64;
+        }
+        drops.push(stored);
+    }
+    Ok(drops)
+}
+
+fn evict(root: &impl AsFd, mut drops: Vec<StoredDrop>, incoming: u64) -> io::Result<()> {
+    let mut size = drops
+        .iter()
+        .fold(incoming, |size, drop| size.saturating_add(drop.size));
+    let mut count = drops.len() + 1;
+    if size <= DROP_BYTES && count <= DROP_FILES {
+        return Ok(());
+    }
+    drops.sort_unstable_by(|left, right| {
+        (&left.modified, &left.name).cmp(&(&right.modified, &right.name))
+    });
+    for drop in drops {
+        if let Some(name) = drop.file {
+            let directory = fd::openat(root, &drop.name, DIRECTORY, Mode::empty())?;
+            fd::unlinkat(&directory, &name, AtFlags::empty())?;
+        }
+        fd::unlinkat(root, &drop.name, AtFlags::REMOVEDIR)?;
+        size -= drop.size;
+        count -= 1;
+        if size <= DROP_BYTES && count <= DROP_FILES {
+            break;
         }
     }
-    Ok(DROP_BYTES - size)
+    Ok(())
 }
 
 /// Store one file in a fresh 0700 directory under a host's drops directory.
@@ -430,7 +466,7 @@ pub(crate) fn store(drops: &Path, name: &OsStr, input: &mut impl Read) -> io::Re
     }
     let root = fd::openat(&host, basename, DIRECTORY, Mode::empty())?;
     let _lock = AttachmentLock::acquire(&root)?;
-    let remaining = remaining(&root)?;
+    let stored = stored_drops(&root)?;
     let id = EventId::new().to_string();
     fd::mkdirat(&root, id.as_str(), PRIVATE_DIR)?;
     let result = (|| {
@@ -442,11 +478,11 @@ pub(crate) fn store(drops: &Path, name: &OsStr, input: &mut impl Read) -> io::Re
             PRIVATE_FILE,
         )?;
         let mut output = File::from(file);
-        let written = io::copy(&mut input.take(remaining + 1), &mut output).and_then(|size| {
-            if size > remaining {
-                Err(quota_error())
+        let written = io::copy(&mut input.take(DROP_BYTES + 1), &mut output).and_then(|size| {
+            if size > DROP_BYTES {
+                Err(io::Error::other("attachments are limited to 100 MiB"))
             } else {
-                Ok(())
+                evict(&root, stored, size)
             }
         });
         if written.is_err() {
@@ -543,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_store_rejects_linked_drop_directories_and_full_storage() {
+    fn the_shared_store_rejects_links_and_evicts_the_oldest_drop() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let drops = root.path().join("drops");
@@ -553,18 +589,22 @@ mod tests {
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         fs::remove_file(&drops).unwrap();
 
-        let staged = store(&drops, name, &mut &b"data"[..]).unwrap().join(name);
+        let oldest = store(&drops, name, &mut &b"old"[..]).unwrap();
+        let recent = store(&drops, name, &mut &b"recent"[..]).unwrap();
+        File::open(&oldest)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
         File::options()
             .write(true)
-            .open(staged)
+            .open(oldest.join(name))
             .unwrap()
-            .set_len(DROP_BYTES)
+            .set_len(DROP_BYTES - 6)
             .unwrap();
-        let refused = store(&drops, name, &mut &b"more"[..]).unwrap_err();
-        assert!(
-            refused.to_string().contains("storage is full"),
-            "{refused:?}"
-        );
+        let new = store(&drops, name, &mut &b"more"[..]).unwrap();
+        assert!(!oldest.exists());
+        assert_eq!(fs::read(recent.join(name)).unwrap(), b"recent");
+        assert_eq!(fs::read(new.join(name)).unwrap(), b"more");
     }
 
     #[test]
@@ -605,6 +645,10 @@ mod tests {
             let fixture = tempfile::tempdir().unwrap();
             let drops = fixture.path().join("drops");
             let initial = store(&drops, filename, &mut &b""[..]).unwrap();
+            File::open(&initial)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
             if byte_limit {
                 // A sparse file leaves room for exactly one four-byte drop.
                 File::options()
@@ -615,8 +659,8 @@ mod tests {
                     .unwrap();
             } else {
                 // Leave one free slot. Empty attachments still count.
-                for i in 1..(DROP_FILES - 1) {
-                    let path = drops.join(format!("fixture-{i}"));
+                for index in 1..(DROP_FILES - 1) {
+                    let path = drops.join(format!("fixture-{index}"));
                     fs::create_dir(&path).unwrap();
                     File::create(path.join(filename)).unwrap();
                 }
@@ -645,11 +689,14 @@ mod tests {
                 resume.send(()).unwrap();
                 let saved = writer.join().unwrap().unwrap();
                 assert_eq!(fs::read(saved.join(filename)).unwrap(), b"data");
-                let refused = store(&drops, filename, &mut &b"more"[..]).unwrap_err();
-                assert!(
-                    refused.to_string().contains("storage is full"),
-                    "{refused:?}"
-                );
+                assert!(initial.exists());
+                let next = store(&drops, filename, &mut &b"more"[..]).unwrap();
+                assert!(!initial.exists());
+                assert_eq!(fs::read(saved.join(filename)).unwrap(), b"data");
+                assert_eq!(fs::read(next.join(filename)).unwrap(), b"more");
+                let stored = stored_drops(&File::open(&drops).unwrap()).unwrap();
+                assert_eq!(stored.len(), if byte_limit { 2 } else { DROP_FILES });
+                assert_eq!(stored.iter().map(|drop| drop.size).sum::<u64>(), 8);
             });
         }
     }

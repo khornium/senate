@@ -87,6 +87,8 @@ const MAX_SCREEN: usize = 8 << 20;
 /// Changes a watcher or attached viewer may fall behind by before it is
 /// resynced from the host's screen snapshot instead.
 const BACKLOG: usize = 2048;
+const OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+const OUTPUT_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(6);
 const HISTORY: usize = 512;
 
 /// The file name of a host's watch socket, in its directory. As long as
@@ -114,7 +116,7 @@ struct Fit {
 
 /// The session's screen as the host keeps it, and those watching it.
 pub(super) struct Screen {
-    parser: Mutex<Vt>,
+    parser: Mutex<ScreenState>,
     changes: broadcast::Sender<Change>,
     fit: Mutex<Option<Fit>>,
     /// A new fit was asked for, or the viewer left: the latest applies.
@@ -130,11 +132,21 @@ pub(super) struct Screen {
     program: Mutex<Option<ProgramReport>>,
 }
 
+struct ScreenState {
+    vt: Vt,
+    pending: Vec<u8>,
+    until: Option<tokio::time::Instant>,
+}
+
 impl Screen {
     pub(super) fn new(rows: u16, cols: u16) -> Self {
         let started = super::observed_at();
         Self {
-            parser: Mutex::new(Vt::new(dimension(rows), dimension(cols), HISTORY)),
+            parser: Mutex::new(ScreenState {
+                vt: Vt::new(dimension(rows), dimension(cols), HISTORY),
+                pending: Vec::new(),
+                until: None,
+            }),
             changes: broadcast::channel(BACKLOG).0,
             fit: Mutex::new(None),
             fit_due: Notify::new(),
@@ -169,7 +181,7 @@ impl Screen {
 
     /// The PTY's size as the screen is kept at, rows then columns.
     pub(super) fn size(&self) -> (u16, u16) {
-        let (rows, cols) = self.parser().screen().size();
+        let (rows, cols) = self.parser().vt.screen().size();
         (rows.get(), cols.get())
     }
 
@@ -191,27 +203,61 @@ impl Screen {
         }
     }
 
-    fn parser(&self) -> MutexGuard<'_, Vt> {
+    fn parser(&self) -> MutexGuard<'_, ScreenState> {
         self.parser
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// The TUI wrote `bytes`.
+    #[cfg(test)]
     pub(super) fn output(&self, bytes: &[u8]) {
+        self.process_output(bytes, None);
+    }
+
+    pub(super) fn process_output(&self, bytes: &[u8], now: Option<tokio::time::Instant>) {
         let mut parser = self.parser();
-        parser.process(bytes);
+        parser.vt.process(bytes);
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.last_output
             .store(super::observed_at(), Ordering::Release);
-        // Nobody watching is not an error.
+        if let Some(now) = now {
+            if parser.until.is_some_and(|until| now < until) {
+                parser.pending.extend_from_slice(bytes);
+                if parser.pending.len() >= OUTPUT_BATCH_BYTES {
+                    self.send_pending(&mut parser);
+                }
+                return;
+            }
+            parser.until = Some(now + OUTPUT_BATCH_WINDOW);
+        }
+        self.send_pending(&mut parser);
         let _ = self.changes.send(Change::Output(bytes.into()));
+    }
+
+    fn send_pending(&self, parser: &mut ScreenState) {
+        if !parser.pending.is_empty() {
+            let _ = self
+                .changes
+                .send(Change::Output(parser.pending.as_slice().into()));
+            parser.pending.clear();
+        }
+    }
+
+    pub(super) fn output_deadline(&self) -> Option<tokio::time::Instant> {
+        let parser = self.parser();
+        parser.until.filter(|_| !parser.pending.is_empty())
+    }
+
+    pub(super) fn flush_output(&self) {
+        self.send_pending(&mut self.parser());
     }
 
     /// The PTY is `rows` × `cols` now.
     pub(super) fn resize(&self, rows: u16, cols: u16) {
         let mut parser = self.parser();
-        parser.set_size(dimension(rows), dimension(cols));
+        self.send_pending(&mut parser);
+        parser.until = None;
+        parser.vt.set_size(dimension(rows), dimension(cols));
         self.revision.fetch_add(1, Ordering::AcqRel);
         let _ = self.changes.send(Change::Size(rows, cols));
     }
@@ -259,22 +305,23 @@ impl Screen {
     /// changes what an arrow key sends ([`super::keys`]).
     #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn application_cursor(&self) -> bool {
-        self.parser().screen().application_cursor()
+        self.parser().vt.screen().application_cursor()
     }
 
     /// The text of each row of the screen, top to bottom. Kept in memory
     /// only, for [`super::prompt`].
     pub(super) fn rows(&self) -> Vec<String> {
         let parser = self.parser();
-        let (_, cols) = parser.screen().size();
-        parser.screen().rows(0, cols.get()).collect()
+        let (_, cols) = parser.vt.screen().size();
+        parser.vt.screen().rows(0, cols.get()).collect()
     }
 
     /// The screen as it is, and every change after it.
     pub(super) fn join(&self) -> (Mirror, broadcast::Receiver<Change>) {
-        let parser = self.parser();
+        let mut parser = self.parser();
+        self.send_pending(&mut parser);
         let mirror = Mirror {
-            vt: Vt::from_screen(parser.screen().clone(), parser.autowrap()),
+            vt: Vt::from_screen(parser.vt.screen().clone(), parser.vt.autowrap()),
         };
         (mirror, self.changes.subscribe())
     }
@@ -864,6 +911,61 @@ async fn read_frame(from: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Optio
 mod tests {
     use super::*;
 
+    #[test]
+    fn batching_preserves_a_burst_that_overflows_the_unbatched_queue() {
+        let batched = Screen::new(24, 80);
+        let unbatched = Screen::new(24, 80);
+        let (_, mut batched_rx) = batched.join();
+        let (_, mut unbatched_rx) = unbatched.join();
+        let now = tokio::time::Instant::now();
+        let chunk = b"12345678";
+
+        batched.process_output(chunk, Some(now));
+        let Ok(Change::Output(first)) = batched_rx.try_recv() else {
+            panic!("the first frame must be sent immediately");
+        };
+        assert_eq!(&*first, chunk);
+        unbatched.output(chunk);
+        for _ in 0..BACKLOG * 4 {
+            batched.process_output(chunk, Some(now));
+            unbatched.output(chunk);
+        }
+        assert!(matches!(
+            unbatched_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        for _ in 0..2 {
+            let Ok(Change::Output(frame)) = batched_rx.try_recv() else {
+                panic!("the size threshold must flush without waiting");
+            };
+            assert_eq!(&*frame, chunk.repeat(OUTPUT_BATCH_BYTES / chunk.len()));
+        }
+        assert!(matches!(
+            batched_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(batched.rows(), unbatched.rows());
+    }
+
+    #[test]
+    fn pending_output_precedes_resize_and_is_included_once_in_a_snapshot() {
+        let screen = Screen::new(4, 20);
+        let (_, mut old) = screen.join();
+        let now = tokio::time::Instant::now();
+        screen.process_output(b"first", Some(now));
+        screen.process_output(b" second", Some(now));
+        assert_eq!(screen.output_deadline(), Some(now + OUTPUT_BATCH_WINDOW));
+        let (snapshot, mut fresh) = screen.join();
+        assert!(snapshot.vt.screen().contents().contains("first second"));
+        assert!(matches!(old.try_recv(), Ok(Change::Output(frame)) if &*frame == b"first"));
+        assert!(matches!(old.try_recv(), Ok(Change::Output(frame)) if &*frame == b" second"));
+        screen.process_output(b" third", Some(now));
+        screen.resize(5, 21);
+        assert!(matches!(fresh.try_recv(), Ok(Change::Output(frame)) if &*frame == b" third"));
+        assert!(matches!(fresh.try_recv(), Ok(Change::Size(5, 21))));
+        assert_eq!(screen.output_deadline(), None);
+    }
+
     async fn test_pair() -> (UnixStream, UnixStream) {
         #[cfg(unix)]
         {
@@ -957,7 +1059,7 @@ mod tests {
         drop(watcher);
         serving.await.unwrap().unwrap();
         assert_eq!(
-            screen.parser().screen().contents(),
+            screen.parser().vt.screen().contents(),
             "ready\n> hello\nwider!"
         );
     }
@@ -1146,7 +1248,7 @@ mod tests {
     /// Read frames until the mirror shows what the host does.
     async fn caught_up(from: &mut UnixStream, mirror: &mut Mirror, screen: &Screen) {
         let wait = async {
-            while screen_rows(mirror.screen()) != screen_rows(screen.parser().screen()) {
+            while screen_rows(mirror.screen()) != screen_rows(screen.parser().vt.screen()) {
                 let frame = read_frame(from).await.unwrap().expect("the host left");
                 mirror.apply(&frame);
             }
@@ -1206,9 +1308,9 @@ mod tests {
             caught_up(&mut watcher, &mut mirror, &screen).await;
             let mut expected = lines.map(str::to_owned);
             expected[0] = "  S summary is longr".to_owned();
-            assert_eq!(screen_rows(screen.parser().screen()), expected);
+            assert_eq!(screen_rows(screen.parser().vt.screen()), expected);
             assert_eq!(screen_rows(mirror.screen()), expected);
-            assert_eq!(screen.parser().screen().cursor_position(), (7, 2));
+            assert_eq!(screen.parser().vt.screen().cursor_position(), (7, 2));
             drop(watcher);
         };
         let (result, ()) = tokio::join!(watch(host, &screen), check);
@@ -1234,7 +1336,7 @@ mod tests {
             );
             assert_eq!(
                 screen_rows(mirror.screen()),
-                screen_rows(screen.parser().screen())
+                screen_rows(screen.parser().vt.screen())
             );
             // A terminal that attaches now is told too, and only then.
             screen.output(b"\x1b[?7l");

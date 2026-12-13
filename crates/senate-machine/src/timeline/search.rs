@@ -24,6 +24,7 @@ const DB: &str = "session-search.sqlite";
 // A parser change can shift timeline ordinals without changing the file.
 const PARSER_REVISION: u32 = 2;
 const TOOL_OUTPUT: usize = 512;
+const TOOL_BODY: usize = 4 * 1024;
 const SNIPPET: usize = 320;
 
 pub(crate) struct Index(pub(crate) Connection);
@@ -132,6 +133,9 @@ impl Index {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        if meta.len() == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.execute_batch("
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
@@ -165,7 +169,9 @@ impl Index {
                 [],
             )?;
         }
-        Ok(Self(conn))
+        let mut index = Self(conn);
+        index.compact_legacy()?;
+        Ok(index)
     }
 
     pub(crate) fn open_read(home: &Path) -> anyhow::Result<Self> {
@@ -191,6 +197,13 @@ impl Index {
     }
 
     pub(crate) fn remove(&mut self, ids: &[String]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.delete(ids, true)
+    }
+
+    fn delete(&mut self, ids: &[String], reclaim: bool) -> anyhow::Result<()> {
         let tx = self.0.transaction()?;
         let mut changed = false;
         for id in ids {
@@ -199,6 +212,11 @@ impl Index {
         }
         if changed {
             bump(&tx)?;
+        }
+        if reclaim {
+            let mut vacuum = tx.prepare("PRAGMA incremental_vacuum")?;
+            let mut pages = vacuum.query([])?;
+            while pages.next()?.is_some() {}
         }
         tx.commit()?;
         Ok(())
@@ -216,6 +234,54 @@ impl Index {
                 .collect::<Vec<_>>()
         };
         self.remove(&removed)
+    }
+
+    fn compact_legacy(&mut self) -> anyhow::Result<()> {
+        let version: u32 = self
+            .0
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            let tx = self
+                .0
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut changed = false;
+            let mut last = i64::MIN;
+            loop {
+                let oversized = tx
+                    .prepare_cached(
+                        "SELECT id, body FROM documents
+                         WHERE id > ?1 AND kind=2 AND length(CAST(body AS BLOB)) > ?2
+                         ORDER BY id LIMIT 128",
+                    )?
+                    .query_map(params![last, TOOL_BODY as u32], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if oversized.is_empty() {
+                    break;
+                }
+                changed = true;
+                let mut update = tx.prepare_cached("UPDATE documents SET body=?1 WHERE id=?2")?;
+                for (id, body) in oversized {
+                    update.execute(params![prefix(&body, TOOL_BODY), id])?;
+                    last = id;
+                }
+            }
+            if changed {
+                tx.execute("INSERT INTO terms(terms) VALUES ('optimize')", [])?;
+                bump(&tx)?;
+            }
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        let mode: u32 = self
+            .0
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        if mode == 0 {
+            self.0.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            self.0.execute_batch("VACUUM")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn refresh_one(&mut self, session: &Session) -> anyhow::Result<(bool, bool)> {
@@ -569,7 +635,9 @@ fn text(kind: &TimelineKind) -> Option<(u8, String)> {
                 TimelineToolDetail::Other { summary } => parts.push(summary),
             }
             parts.extend(selected_output.map(|text| prefix(text, TOOL_OUTPUT)));
-            Some((2, parts.join("\n")))
+            let mut body = parts.join("\n");
+            body.truncate(body.floor_char_boundary(TOOL_BODY.min(body.len())));
+            Some((2, body))
         }
         _ => None,
     }
@@ -613,6 +681,89 @@ fn snippet(body: &str, needle: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn tool_body_limit_preserves_utf8_and_leaves_messages_intact() {
+        let long = format!("{}tailmarker", "界".repeat(2_000));
+        let (_, body) = text(&TimelineKind::ToolCall {
+            call_id: "call".into(),
+            name: "sh".into(),
+            status: crate::ipc::TimelineToolStatus::Completed,
+            output: None,
+            detail: TimelineToolDetail::Shell {
+                command: long.clone(),
+                cwd: None,
+                output: None,
+                exit_code: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(body, format!("sh\n{}", "界".repeat(1364)));
+        assert_eq!(
+            text(&TimelineKind::AssistantMessage { text: long.clone() })
+                .unwrap()
+                .1,
+            long
+        );
+    }
+
+    #[test]
+    fn legacy_tool_hits_are_compacted_and_expired_pages_reclaimed() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let index = Index::open(home.path())?;
+        assert_eq!(
+            index
+                .0
+                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, u32>(0))?,
+            2
+        );
+        index.0.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA user_version=0;",
+        )?;
+        let body = format!("leading marker {} trailing marker", "界".repeat(100_000));
+        index.0.execute(
+            "INSERT INTO documents(session_id,seq,kind,body) VALUES ('keep',1,2,?1)",
+            [&body],
+        )?;
+        index.0.execute(
+            "INSERT INTO documents(session_id,seq,kind,body) VALUES ('expired',1,1,?1)",
+            [&body],
+        )?;
+        index.0.execute(
+            "INSERT INTO sources(session_id) VALUES ('expired'), ('trigger')",
+            [],
+        )?;
+        let count_pages = |index: &Index| {
+            index
+                .0
+                .pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))
+        };
+        let legacy_pages = count_pages(&index)?;
+        drop(index);
+
+        let mut index = Index::open(home.path())?;
+        assert_eq!(
+            index
+                .0
+                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, u32>(0))?,
+            2
+        );
+        let hits = |index: &Index, query| -> anyhow::Result<usize> {
+            Ok(index
+                .search(query, None, None, 5, &HashMap::from([("keep", false)]))?
+                .hits
+                .len())
+        };
+        assert_eq!(hits(&index, "leading marker")?, 1);
+        assert_eq!(hits(&index, "trailing marker")?, 0);
+        let migrated_pages = count_pages(&index)?;
+        assert!(migrated_pages < legacy_pages);
+        index.delete(&["expired".into()], false)?;
+        assert!(count_pages(&index)? >= migrated_pages);
+        index.retain(&HashSet::from(["keep"]))?;
+        assert!(count_pages(&index)? + 20 < migrated_pages);
+        Ok(())
+    }
 
     #[test]
     fn a_reader_sees_committed_hits_before_one_large_transcript_finishes() -> anyhow::Result<()> {

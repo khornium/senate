@@ -390,6 +390,23 @@ pub struct WorktreePlan {
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_bytes: Option<u64>,
+}
+
+impl SessionPlan {
+    fn same_action(&self, other: &Self) -> bool {
+        if self.session_id != other.session_id {
+            return false;
+        }
+        let mut other = other.clone();
+        if let (Some(approved), Some(fresh)) = (&self.worktree, &mut other.worktree) {
+            fresh.estimated_bytes = approved.estimated_bytes;
+        }
+        *self == other
+    }
 }
 
 /// What one run would do, as derived at `derived_at` for `person` on
@@ -472,7 +489,7 @@ impl Plan {
             .sessions
             .iter()
             .filter_map(|s| s.worktree.as_ref())
-            .filter(|w| w.preserve.is_none())
+            .filter(|worktree| worktree.preserve.is_none() && !worktree.missing)
             .count();
         let prefix = if worktrees == 0 {
             String::new()
@@ -571,7 +588,11 @@ impl Plan {
         }
         let mut sessions = Vec::new();
         for session in &self.sessions {
-            if fresh.sessions.contains(session) {
+            if fresh
+                .sessions
+                .iter()
+                .any(|fresh| session.same_action(fresh))
+            {
                 sessions.push(session.clone());
             } else {
                 dropped.push(format!("session {}", session.session_id));
@@ -878,21 +899,40 @@ pub fn render_plan(plan: &Plan, locale: Locale, all: bool, now: DateTime<Utc>) -
     }
     for worktree in plan.sessions.iter().filter_map(|s| s.worktree.as_ref()) {
         let path = worktree.path.display();
+        let size = worktree.estimated_bytes.map_or_else(String::new, |bytes| {
+            let size = if bytes >= 1024 * 1024 * 1024 {
+                format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            } else if bytes >= 1024 * 1024 {
+                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+            } else if bytes >= 1024 {
+                format!("{:.1} KiB", bytes as f64 / 1024.0)
+            } else {
+                format!("{bytes} B")
+            };
+            format!(" (~{size})")
+        });
         let text = match &worktree.preserve {
             Some(why) => locale.pick(
                 format!("保留工作树 {path}：{why}"),
                 format!("Preserve worktree {path}: {why}"),
             ),
+            None if worktree.missing => locale.pick(
+                format!("注销已不存在的工作树 {path}"),
+                format!("Clear registration for missing worktree {path}"),
+            ),
             None if scope.force_worktrees => locale.pick(
-                format!("强制移除工作树 {path} 和分支 {}", worktree.branch),
+                format!("强制移除工作树 {path}{size} 和分支 {}", worktree.branch),
                 format!(
-                    "Force-remove worktree {path} and branch {}",
+                    "Force-remove worktree {path}{size} and branch {}",
                     worktree.branch
                 ),
             ),
             None => locale.pick(
-                format!("移除工作树 {path} 和分支 {}", worktree.branch),
-                format!("Remove worktree {path} and branch {}", worktree.branch),
+                format!("移除工作树 {path}{size} 和分支 {}", worktree.branch),
+                format!(
+                    "Remove worktree {path}{size} and branch {}",
+                    worktree.branch
+                ),
             ),
         };
         let _ = writeln!(out, "{text}");
@@ -1472,6 +1512,31 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn worktree_preview_estimate_does_not_change_the_approved_action() {
+        let mut approved = plan(vec![], vec![], &["session"]);
+        approved.sessions[0].worktree = Some(WorktreePlan {
+            path: "/worktree".into(),
+            branch: "feature".into(),
+            preserve: None,
+            missing: false,
+            estimated_bytes: Some(1024 * 1024 * 2),
+        });
+        assert!(render_plan(&approved, Locale::En, false, now()).contains("~2.0 MiB"));
+        let mut fresh = approved.clone();
+        fresh.sessions[0].worktree.as_mut().unwrap().estimated_bytes = None;
+        let (agreed, dropped, new) = approved.agreed(&fresh);
+        assert_eq!(agreed.sessions, approved.sessions);
+        assert!(dropped.is_empty());
+        assert_eq!(new, 0);
+        fresh.sessions[0].worktree.as_mut().unwrap().missing = true;
+        assert!(approved.agreed(&fresh).0.sessions.is_empty());
+        assert!(
+            render_plan(&fresh, Locale::En, false, now())
+                .contains("Clear registration for missing worktree")
+        );
     }
 
     #[test]

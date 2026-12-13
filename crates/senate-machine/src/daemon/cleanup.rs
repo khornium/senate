@@ -35,6 +35,42 @@ use crate::ipc::SecretaryOp;
 /// Threads asked for at a time.
 const THREAD_PAGE: usize = 100;
 
+fn worktree_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn reconcile_missing_worktree(
+    store: &Store,
+    id: &str,
+    path: &Path,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        worktree_missing(path),
+        "{}",
+        locale.pick("工作树路径已重新出现。", "Worktree path has reappeared.")
+    );
+    store.clear_managed_worktree(id)?;
+    Ok(())
+}
+
+fn worktree_size(path: &Path) -> std::io::Result<u64> {
+    let mut directories = vec![path.to_path_buf()];
+    let mut size = 0u64;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            } else if metadata.is_file() {
+                size = size.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(size)
+}
+
 /// One session on record here, and whether it is still there.
 struct LocalSession {
     launch_dir: Option<PathBuf>,
@@ -73,7 +109,7 @@ struct ThreadSweep<'a> {
 
 impl Shared {
     pub(super) async fn on_cleanup_plan(&self, scope: Scope) -> Result<Plan, IpcError> {
-        self.cleanup_plan(scope, chrono::Utc::now())
+        self.cleanup_plan(scope, chrono::Utc::now(), true)
             .await
             .map(|(plan, _)| plan)
     }
@@ -84,6 +120,7 @@ impl Shared {
         &self,
         scope: Scope,
         now: chrono::DateTime<chrono::Utc>,
+        estimate_worktrees: bool,
     ) -> Result<(Plan, Me), IpcError> {
         let (me, aliases, secretaries) =
             tokio::try_join!(self.api.me(), self.api.aliases(), self.api.secretaries())
@@ -307,15 +344,26 @@ impl Shared {
                     let force = scope.force_worktrees;
                     Some(
                         tokio::task::spawn_blocking(move || {
+                            let missing = in_use.is_none() && worktree_missing(&tree.path);
                             let preserve = in_use.or_else(|| {
-                                tree.removable(force, locale)
-                                    .err()
-                                    .map(|e| format!("{e:#}"))
+                                if missing {
+                                    None
+                                } else {
+                                    tree.removable(force, locale)
+                                        .err()
+                                        .map(|error| format!("{error:#}"))
+                                }
                             });
+                            let estimated_bytes =
+                                (estimate_worktrees && !missing && preserve.is_none())
+                                    .then(|| worktree_size(&tree.path).ok())
+                                    .flatten();
                             cleanup::WorktreePlan {
                                 path: tree.path,
                                 branch: tree.branch,
                                 preserve,
+                                missing,
+                                estimated_bytes,
                             }
                         })
                         .await
@@ -382,6 +430,19 @@ impl Shared {
         tree: &crate::worktree::ManagedWorktree,
         force: bool,
     ) -> anyhow::Result<crate::worktree::Removed> {
+        self.check_ended_worktree(id, tree)?;
+        let tree = tree.clone();
+        let locale = self.locale;
+        let removed = tokio::task::spawn_blocking(move || tree.remove(force, locale)).await??;
+        self.store.clear_managed_worktree(id)?;
+        Ok(removed)
+    }
+
+    fn check_ended_worktree(
+        &self,
+        id: &str,
+        tree: &crate::worktree::ManagedWorktree,
+    ) -> anyhow::Result<()> {
         let local = self.cleanup_local()?;
         anyhow::ensure!(
             local.sessions.iter().any(|s| s.session.session_id == id
@@ -394,11 +455,7 @@ impl Shared {
         if let Some(why) = self.worktree_in_use(&local, tree) {
             anyhow::bail!("{why}");
         }
-        let tree = tree.clone();
-        let locale = self.locale;
-        let removed = tokio::task::spawn_blocking(move || tree.remove(force, locale)).await??;
-        self.store.clear_managed_worktree(id)?;
-        Ok(removed)
+        Ok(())
     }
 
     /// The sessions on record, each checked against its process; who is
@@ -635,7 +692,9 @@ impl Shared {
                 "This cleanup plan is too old to apply; run `senate cleanup` again to see what it would do now.",
             )));
         }
-        let (fresh, me) = self.cleanup_plan(approved.scope.clone(), now).await?;
+        let (fresh, me) = self
+            .cleanup_plan(approved.scope.clone(), now, false)
+            .await?;
         if (&fresh.senate, &fresh.person, &fresh.epoch)
             != (&approved.senate, &approved.person, &approved.epoch)
         {
@@ -789,6 +848,15 @@ impl Shared {
                         self.locale
                             .pick("工作树登记已更改。", "Worktree registration changed.")
                     );
+                    if worktree.missing {
+                        self.check_ended_worktree(&session.session_id, &tree)?;
+                        return reconcile_missing_worktree(
+                            &self.store,
+                            &session.session_id,
+                            &tree.path,
+                            self.locale,
+                        );
+                    }
                     let removed = self
                         .remove_ended_worktree(
                             &session.session_id,
@@ -951,5 +1019,53 @@ impl Shared {
             .with_meta(meta::DESK_PERSON, serde_json::json!(me.person))
             .with_meta(META, why);
         Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_worktree_reconciliation_rechecks_the_path_and_marks_the_record() -> anyhow::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let db = home.path().join("state.sqlite");
+        let tree = home.path().join("worktree");
+        let store = Store::open(&db)?;
+        rusqlite::Connection::open(db)?.execute(
+            "INSERT INTO hosted_projects(session_id,launch_dir,worktree)
+             VALUES ('session','worktree','{}')",
+            [],
+        )?;
+        std::fs::create_dir(&tree)?;
+        assert!(reconcile_missing_worktree(&store, "session", &tree, Locale::En).is_err());
+        assert!(!store.worktree_removed("session")?);
+        std::fs::remove_dir(&tree)?;
+        reconcile_missing_worktree(&store, "session", &tree, Locale::En)?;
+        assert!(store.worktree_removed("session")?);
+        assert!(store.managed_worktree("session")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn estimate_includes_build_artifacts_without_following_links() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let worktree = home.path().join("worktree");
+        let target = worktree.join("target");
+        assert!(worktree_missing(&worktree));
+        std::fs::create_dir_all(&target)?;
+        std::fs::File::create(target.join("large"))?.set_len(1024 * 1024)?;
+        std::fs::write(worktree.join("small"), b"abc")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path(), target.join("cycle"))?;
+            let dangling = target.join("dangling");
+            std::os::unix::fs::symlink(target.join("absent"), &dangling)?;
+            assert!(!worktree_missing(&dangling));
+        }
+        assert!(!worktree_missing(&worktree));
+        assert_eq!(worktree_size(&worktree)?, 1024 * 1024 + 3);
+        Ok(())
     }
 }
