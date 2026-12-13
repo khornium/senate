@@ -22,8 +22,11 @@ pub(super) struct WatchArgs {
           help = cli_help::locale().pick("仅查看这些委员会（可重复）。", "Limit committees (repeatable)."))]
     committee: Vec<CommitteeId>,
     #[arg(long, add = ArgValueCandidates::new(remote_cli::complete_machines),
-          help = cli_help::locale().pick("查看已配对机器上的会话。", "Watch sessions on a paired machine."))]
+          help = cli_help::locale().pick("查看已配对机器上的会话（默认 [remote] default_machine）。", "Watch sessions on a paired machine (default: [remote] default_machine)."))]
     machine: Option<Name>,
+    #[arg(long, conflicts_with = "machine",
+          help = cli_help::locale().pick("查看本机会话，忽略 [remote] default_machine。", "Watch this machine's sessions, ignoring [remote] default_machine."))]
+    local: bool,
 }
 
 pub(super) fn watch_tiles(
@@ -705,6 +708,7 @@ pub(super) fn watch(
     WatchArgs {
         all,
         machine,
+        local,
         committee,
     }: WatchArgs,
     output: Output,
@@ -724,6 +728,10 @@ pub(super) fn watch(
     let bound = bound
         .filter(|bound| committee.is_empty() || committee.contains(bound))
         .or_else(|| committee.first().cloned());
+    // A remote watch cannot carry an initial Secretary prompt: that one
+    // stays here unless --machine names a machine.
+    let machine =
+        crate::remote::target_machine(&paths, machine, local, initial_secretary_prompt.is_none())?;
     if let Some(machine) = machine {
         anyhow::ensure!(
             initial_secretary_prompt.is_none(),
@@ -1053,11 +1061,20 @@ impl SecretaryBridge for LocalSecretary {
 
 pub(super) fn run_attach(
     machine: Option<Name>,
+    local: bool,
     senator: Option<String>,
     session: Option<String>,
     read_only: bool,
 ) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    // `[remote] default_machine` applies to a named senator; the picker
+    // and an exact --session (the app's) stay on this machine.
+    let machine = crate::remote::target_machine(
+        &paths,
+        machine,
+        local,
+        senator.is_some() && session.is_none(),
+    )?;
     if let Some(machine) = machine {
         use remote_cli::AttachSelector;
         let target = if let Some(written) = senator {

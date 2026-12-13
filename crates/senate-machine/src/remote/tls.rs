@@ -229,7 +229,7 @@ mod tests {
                     attach: false,
                     ..Default::default()
                 },
-                expires: now() + 60,
+                expires: Some(now() + 60),
                 deadline: now() + 30,
             },
         );

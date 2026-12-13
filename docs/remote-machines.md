@@ -37,7 +37,7 @@ Replace that address with the target's stable LAN or mesh address. Run the print
 
 Pair a client device:
 
-1. On the target, run `senate setup remote pair --attach` from your own terminal (`pair` grants list + watch; `pair --list-only` grants metadata only; add `--attach` only for a device that may type in terminals). A grant lasts at most 30 days (`--valid-secs` for shorter).
+1. On the target, run `senate setup remote pair --attach` from your own terminal (`pair` grants list + watch; `pair --list-only` grants metadata only; add `--attach` only for a device that may type in terminals). A grant lasts at most 30 days (`--valid-secs` for shorter); `--expires never` makes a permanent machine grant (for a Mac you keep, such as a laptop driving a Mac Studio) that lasts until you revoke it. The helper's prompt and `senate setup remote devices` show it as `permanent`.
 2. On the client, run `senate setup remote connect wyak --device laptop` and paste the offer (expires after two minutes, single-use).
 3. Compare the candidate's name and key on both machines, then run the printed administrator command on the target. Read the twenty-character comparison code from **your client device** and enter it in the helper's terminal, verifying scopes and UTC expiry. Three wrong answers require a fresh offer. Trust the client's paired message only after the administrator helper prints success.
 
@@ -49,6 +49,15 @@ senate session list --all-machines
 senate watch --machine wyak
 senate attach --machine wyak main
 ```
+
+A client that mostly drives one machine can make it the default for `senate watch`, `senate attach <senator>` and `senate session list`; `--machine` still picks another, and `--local` this one:
+
+```toml
+[remote]
+default_machine = "wyak"
+```
+
+The Senate app for macOS pairs on its own (the account menu's **Remote Machines…**, or the menu bar's Machine menu): paste the pairing code from `senate setup remote pair --app-read --app-control --app-speaker --attach --expires never --qr`, add the target's fixed LAN or mesh addresses as fallbacks, then switch between **This Mac** and the paired Mac. The keys stay in the login keychain; with `--app-speaker`, Touch ID on the client confirms approvals and terminal attaches. While the app shows a paired Mac, a `file://` link in a conversation copies its path instead of opening this Mac's file at that path.
 
 A remote attach selects an already-running hosted session (one interactive viewer at a time). Reconnecting to `watch` fetches a fresh snapshot; reconnecting to `attach` replays bounded history once; input is never retried; quiet streams close after 30 minutes.
 
@@ -66,7 +75,7 @@ A remote attach selects an already-running hosted session (one interactive viewe
 
 ## Trust and Storage
 
-- **TLS 1.3 & comparison digest:** TLS 1.3 pins the offered host certificate and authenticates device public keys by SPKI hash. Client and daemon verify a TLS-exporter proof for offer and approval fields; the typed 100-bit digest binds the approved host key, device key, name, scopes, expiry, and approval deadline. Administrator authentication and terminal control remain the authorization boundary.
+- **TLS 1.3 & comparison digest:** TLS 1.3 pins the offered host certificate and authenticates device public keys by SPKI hash. Client and daemon verify a TLS-exporter proof for offer and approval fields; the typed 100-bit digest binds the approved host key, device key, name, scopes, expiry (a permanent grant under its own domain tag, so no expiry time can stand for `never`), and approval deadline. Administrator authentication and terminal control remain the authorization boundary.
 - **Protected policy store:** The root helper owns `/etc/senate/remote`. Editing same-user files cannot authorize the official daemon's listener, add a grant, or restore a revoked grant.
 - **Sudo isolation:** Printed commands use `sudo -k` and the sudoers rule sets `timestamp_timeout=0`. Keep the helper out of passwordless sudo rules, run it in a native terminal outside tmux/editors/hosted sessions, and never authenticate an unexpected sudo or Touch ID prompt.
 - **Client/host keys:** Key references live in `$SENATE_HOME/remote/host.json` and `remote/machines/<name>.json`. On macOS, TLS private keys are stored in the login Keychain under `dev.senate.remote`; other platforms use mode-`0600` files.

@@ -24,7 +24,9 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var key: String
     var deviceId: String
     var deviceName: String
-    var expires: Int64
+    /// When the grant ends, Unix seconds; nil for a permanent grant
+    /// (`senate setup remote pair --expires never`), until revoked.
+    var expires: Int64?
     var scopes: Scopes
 
     var id: String { hostPin }
@@ -34,9 +36,17 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     /// What its Bonjour record names.
     var pinPrefix: String { String(hostPin.prefix(16)) }
 
-    var expiresAt: Date { Date(timeIntervalSince1970: TimeInterval(expires)) }
+    var expiresAt: Date? { expires.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 
-    func expired(now: Date = .now) -> Bool { expiresAt <= now }
+    func expired(now: Date = .now) -> Bool { expiresAt.map { $0 <= now } ?? false }
+
+    /// The grant's end in a few words: permanent, expired, or its date.
+    var grantText: String {
+        guard let expiresAt else { return String(localized: "Permanent grant") }
+        return expired()
+            ? String(localized: "Grant expired")
+            : String(localized: "Grant until \(expiresAt.formatted(date: .abbreviated, time: .omitted))")
+    }
 
     init(enrolled device: EnrolledDevice, name: String) {
         hostPin = device.hostPin

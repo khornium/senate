@@ -204,7 +204,13 @@ private struct SessionPageContent: View {
                 .allowsHitTesting(mode != .terminal)
                 .accessibilityHidden(mode == .terminal)
 
-            if let hosted = session.hosted, terminalActivated {
+            if store.app.isRemote, session.hosted != nil, terminalActivated {
+                // A paired Mac's session: its terminal over the network.
+                RemoteTerminalPane(store: store, sessionId: session.sessionId, isActive: mode.showsTerminal)
+                    .opacity(mode.showsTerminal ? 1 : 0)
+                    .allowsHitTesting(mode.showsTerminal)
+                    .accessibilityHidden(!mode.showsTerminal)
+            } else if let hosted = session.hosted, terminalActivated {
                 EmbeddedTerminalView(
                     controller: terminalController,
                     isActive: mode.showsTerminal,
@@ -338,7 +344,10 @@ private struct SessionPageContent: View {
     /// attached while the page is open), and give it the keyboard while it
     /// shows in the focused pane.
     private func follow(_ mode: SessionViewMode) {
-        if mode.showsTerminal, let hosted = session.hosted {
+        if mode.showsTerminal, store.app.isRemote, session.hosted != nil {
+            // RemoteTerminalPane opens and focuses its own.
+            terminalActivated = true
+        } else if mode.showsTerminal, let hosted = session.hosted {
             terminalActivated = true
             terminalController.ensureStarted(core: store.core, label: hosted.label)
             terminalController.setFocused(paneFocused)

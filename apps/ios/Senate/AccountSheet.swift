@@ -53,11 +53,15 @@ struct AccountSheet: View {
                 }
                 if let machine = machines.selected {
                     LabeledContent(String(localized: "Grant"), value: machine.scopes.summary)
-                    LabeledContent(
-                        machine.expired() ? String(localized: "Grant expired") : String(localized: "Grant until"),
-                        value: machine.expiresAt.formatted(date: .abbreviated, time: .omitted)
-                    )
-                    .foregroundStyle(machine.expired() ? .red : .primary)
+                    if let expiresAt = machine.expiresAt {
+                        LabeledContent(
+                            machine.expired() ? String(localized: "Grant expired") : String(localized: "Grant until"),
+                            value: expiresAt.formatted(date: .abbreviated, time: .omitted)
+                        )
+                        .foregroundStyle(machine.expired() ? .red : .primary)
+                    } else {
+                        LabeledContent(String(localized: "Grant until"), value: String(localized: "Permanent"))
+                    }
                 }
             }
 
@@ -142,9 +146,7 @@ struct MachinesView: View {
                             }
                             Text(machine.at).font(.caption.monospaced())
                             Text(machine.scopes.summary).font(.caption)
-                            Text(machine.expired()
-                                ? String(localized: "Grant expired")
-                                : String(localized: "Grant until \(machine.expiresAt.formatted(date: .abbreviated, time: .omitted))"))
+                            Text(machine.grantText)
                                 .font(.caption2)
                                 .foregroundStyle(machine.expired() ? .red : .secondary)
                         }

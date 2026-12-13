@@ -66,8 +66,17 @@ pub const PAIRING_LINK: &str = "senate://pair?code=";
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
-    PrepareEnable { listen: SocketAddr },
-    Pair { scopes: Scopes, valid_secs: u64 },
+    PrepareEnable {
+        listen: SocketAddr,
+    },
+    Pair {
+        scopes: Scopes,
+        /// The grant's lifetime from enrollment, at most 30 days; `null`
+        /// is a permanent machine grant (until revoked). Always sent: an
+        /// absent value is refused rather than read as permanent.
+        #[serde(deserialize_with = "Option::deserialize")]
+        valid_secs: Option<u64>,
+    },
     Candidate,
     PrepareEnroll,
     Devices,
@@ -78,7 +87,8 @@ pub struct CandidateDetails {
     pub name: String,
     pub key_prefix: String,
     pub scopes: Scopes,
-    pub valid_secs: u64,
+    /// `None`: a permanent grant.
+    pub valid_secs: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -336,10 +346,7 @@ fn verify_enrollment_proof(
     expected: &str,
     wall: i64,
 ) -> anyhow::Result<()> {
-    ensure!(
-        device.expires > wall && device.expires <= wall + MAX_VALID_SECS as i64,
-        "enrollment expiry is out of bounds"
-    );
+    ensure!(device.live(wall), "enrollment expiry is out of bounds");
     ensure!(
         bool::from(proof.as_bytes().ct_eq(expected.as_bytes())),
         "enrollment TLS binding did not match this connection"
@@ -552,6 +559,11 @@ struct Config {
     listen: Option<SocketAddr>,
     #[serde(default)]
     experimental: bool,
+    /// The paired machine (`senate setup remote connect <name>`) that
+    /// `senate watch`, `senate attach` and `senate session list` reach
+    /// when no `--machine` (or `--local`) is given: a laptop that drives a
+    /// Mac Studio.
+    default_machine: Option<Name>,
 }
 
 #[derive(Deserialize, Default)]
@@ -568,6 +580,33 @@ fn read_config(paths: &Paths) -> anyhow::Result<Config> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// `[remote] default_machine` in senate.toml, if set.
+pub fn default_machine(paths: &Paths) -> anyhow::Result<Option<Name>> {
+    Ok(read_config(paths)?.default_machine)
+}
+
+/// Where a command that takes `--machine` goes: that machine, this one
+/// with `--local`, else `[remote] default_machine` when `fallback` allows
+/// it (`None`: this machine). A configured default must be paired here.
+pub fn target_machine(
+    paths: &Paths,
+    machine: Option<Name>,
+    local: bool,
+    fallback: bool,
+) -> anyhow::Result<Option<Name>> {
+    if machine.is_some() || local || !fallback {
+        return Ok(machine.filter(|_| !local));
+    }
+    let Some(name) = default_machine(paths)? else {
+        return Ok(None);
+    };
+    ensure!(
+        names(paths).contains(&name),
+        "[remote] default_machine = \"{name}\" is not paired on this machine; pair it with `senate setup remote connect {name}`, or pass --local"
+    );
+    Ok(Some(name))
 }
 
 pub fn experimental_notice(paths: &Paths) -> Option<&'static str> {
@@ -666,7 +705,7 @@ pub(crate) fn prepare_enable(paths: &Paths, at: SocketAddr) -> anyhow::Result<St
 struct Offer {
     secret: String,
     scopes: Scopes,
-    valid_secs: u64,
+    valid_secs: Option<u64>,
     expires: tokio::time::Instant,
     expires_wall: i64,
     candidate: Option<Candidate>,
@@ -777,7 +816,7 @@ impl Service {
         if !state.enabled {
             return None;
         }
-        state.devices.get(id).filter(|d| d.expires > now()).cloned()
+        state.devices.get(id).filter(|d| !d.expired(now())).cloned()
     }
 
     pub(crate) fn control(&self, request: Control) -> anyhow::Result<serde_json::Value> {
@@ -787,8 +826,8 @@ impl Service {
             Control::PrepareEnable { .. } => bail!("prepare the listener through the local bridge"),
             Control::Pair { scopes, valid_secs } => {
                 ensure!(
-                    (1..=MAX_VALID_SECS).contains(&valid_secs),
-                    "device validity must be 1 second to 30 days"
+                    valid_secs.is_none_or(|secs| (1..=MAX_VALID_SECS).contains(&secs)),
+                    "device validity must be 1 second to 30 days, or permanent"
                 );
                 let secret = random()?;
                 let code = OfferCode {
@@ -927,7 +966,7 @@ impl Service {
             id,
             name: name.to_string(),
             scopes: offer.scopes,
-            expires: now() + offer.valid_secs as i64,
+            expires: offer.valid_secs.map(|secs| now() + secs as i64),
             deadline: offer.expires_wall,
         };
         let context = comparison_context(secret, self.at, &self.policy.listener.host_pin, &device)?;
@@ -958,9 +997,9 @@ impl Service {
             else {
                 return;
             };
-            let left = std::time::Duration::from_secs(
-                u64::try_from(device.expires.saturating_sub(now())).unwrap_or_default(),
-            );
+            let left = device
+                .remaining(now())
+                .map_or(Duration::MAX, Duration::from_secs);
             tokio::select! {
                 _ = tokio::time::sleep(left.min(Duration::from_secs(1))) => {}
                 result = change.changed() => if result.is_err() { return }
@@ -1438,7 +1477,7 @@ impl Client {
             bail!("pairing was declined or expired")
         };
         ensure!(
-            device == proposed && device.expires > now(),
+            device == proposed && !device.expired(now()),
             "the enrollment grant does not match this device and connection"
         );
         // Before committing the local machine, verify that the enrolled
@@ -1482,8 +1521,7 @@ impl Client {
             let own = machine.identity.cert.clone();
             let device = client
                 .enroll(&offer.secret, &own, device, |code, proposed| {
-                    let expiry = chrono::DateTime::from_timestamp(proposed.expires, 0)
-                        .map_or_else(|| proposed.expires.to_string(), |at| at.to_string());
+                    let expiry = proposed.expiry_text();
                     println!("Comparison code {code}. Confirm it on the target machine.");
                     println!(
                         "Candidate {} · key {} · {} · expires {expiry}",
@@ -1956,7 +1994,7 @@ mod tests {
                 attach: false,
                 ..Default::default()
             },
-            expires: now() + 60,
+            expires: Some(now() + 60),
             deadline: now() + 30,
         };
         let name: Name = "test-client".parse()?;
@@ -1992,7 +2030,7 @@ mod tests {
                 attach: false,
                 ..Default::default()
             },
-            expires: wall + 60,
+            expires: Some(wall + 60),
             deadline: wall + 30,
         };
         verify_enrollment_proof(&device, &"b".repeat(64), &"b".repeat(64), wall)?;
@@ -2256,6 +2294,56 @@ mod experimental_tests {
             assert!(!state_dir(&paths).exists());
             assert!(experimental_notice(&paths).is_some_and(|note| note.contains("disabled")));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod default_machine_tests {
+    use super::*;
+
+    #[test]
+    fn default_machine_routes_unflagged_commands_to_a_paired_machine() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path());
+        let studio: Name = "mac-studio".parse()?;
+        let other: Name = "laptop".parse()?;
+        // Unset: this machine, unless --machine says otherwise.
+        assert_eq!(default_machine(&paths)?, None);
+        assert_eq!(target_machine(&paths, None, false, true)?, None);
+        assert_eq!(
+            target_machine(&paths, Some(other.clone()), false, true)?,
+            Some(other.clone())
+        );
+        std::fs::write(
+            paths.config(),
+            "[remote]\ndefault_machine = \"mac-studio\"\n",
+        )?;
+        assert_eq!(default_machine(&paths)?, Some(studio.clone()));
+        // Configured but not paired: refused, not silently local.
+        assert!(
+            target_machine(&paths, None, false, true)
+                .is_err_and(|error| error.to_string().contains("not paired"))
+        );
+        std::fs::create_dir_all(state_dir(&paths).join("machines"))?;
+        std::fs::write(state_dir(&paths).join("machines/mac-studio.json"), "{}")?;
+        assert_eq!(
+            target_machine(&paths, None, false, true)?,
+            Some(studio.clone())
+        );
+        // An explicit --machine wins; --local and commands without the
+        // fallback stay here.
+        assert_eq!(
+            target_machine(&paths, Some(other.clone()), false, true)?,
+            Some(other)
+        );
+        assert_eq!(target_machine(&paths, None, true, true)?, None);
+        assert_eq!(target_machine(&paths, None, false, false)?, None);
+        std::fs::write(
+            paths.config(),
+            "[remote]\ndefault_machine = \"Not A Name\"\n",
+        )?;
+        assert!(default_machine(&paths).is_err());
         Ok(())
     }
 }

@@ -104,6 +104,11 @@ targets:
         # so with it off no Dock icon ever flashes.
         LSUIElement: true
         NSAppleEventsUsageDescription: Senate opens Codex and hosted sessions in Terminal.
+        # Remote Machines (RemoteMachineStore.swift): a paired Mac found
+        # again on Bonjour when its address changed.
+        NSLocalNetworkUsageDescription: Senate finds a paired Mac, such as a Mac Studio, on the local network.
+        NSBonjourServices:
+          - _senate._tcp
         # `senate://open/v1/…` links (LinkRouter.swift). The scheme is a
         # build setting: `senate` for Release only. A Debug build registers
         # `senate-debug` instead (read as `senate` by a Debug build alone),

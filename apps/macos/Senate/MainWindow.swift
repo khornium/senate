@@ -399,6 +399,7 @@ private struct Sidebar: View {
                 }
             }
             Divider()
+            RemoteMachineBanner(store: store)
             AccountRow(store: store)
         }
         .toolbar {
@@ -1292,6 +1293,10 @@ private struct AccountPopover: View {
             },
             Action(title: L("tab.history"), symbol: "clock.arrow.circlepath", shortcut: nil, enabled: state.online) {
                 store.select(.section(.history))
+            },
+            Action(title: L("remote.manage"), symbol: store.app.isRemote ? "desktopcomputer" : "laptopcomputer",
+                   shortcut: nil, enabled: true) {
+                store.app.showRemoteMachines()
             },
             Action(title: L("menu.settings"), symbol: "gearshape", shortcut: "⌘,", enabled: true) {
                 store.openSettings?()

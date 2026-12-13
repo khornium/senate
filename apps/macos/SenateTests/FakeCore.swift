@@ -101,8 +101,12 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         return enabled
     }
 
-    // A paired device's core only; this one is the Mac's own.
-    func isRemote() -> Bool { false }
+    /// A paired Mac's core (RemoteMachineStore), as `AppCore.newRemote`
+    /// makes one; else this Mac's own.
+    var remote = false
+    /// Where `updateEndpoint` pointed it last.
+    var endpoint: String?
+    func isRemote() -> Bool { remote }
     func askSession(sessionId: String, body: String) async throws -> SentNote {
         try record("ask \(sessionId) \(body)")
         return SentNote(committee: "refund-v2", seq: 1)
@@ -111,7 +115,11 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func spawnSession(committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?) async throws -> SpawnedSession {
         throw CoreError.Invalid(message: "local core")
     }
-    func updateEndpoint(at: String) throws -> Bool { false }
+    func updateEndpoint(at: String) throws -> Bool {
+        guard remote else { return false }
+        defer { endpoint = at }
+        return endpoint != at
+    }
     func restartConnection() {}
     func openWatch(sessionId: String, listener: TerminalListener) throws -> TerminalStream {
         throw CoreError.Invalid(message: "local core")

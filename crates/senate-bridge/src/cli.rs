@@ -517,8 +517,13 @@ stdin.")]
     /// look at once, beside whoever is attached. It never starts a session. Ctrl-] leaves.
     Attach {
         /// Connect to an already-running session on a paired machine.
+        /// Without it, a named senator is looked up on `[remote]
+        /// default_machine` when senate.toml sets one.
         #[arg(long, add = ArgValueCandidates::new(remote_cli::complete_machines))]
         machine: Option<Name>,
+        /// Attach on this machine, ignoring `[remote] default_machine`.
+        #[arg(long, conflicts_with = "machine")]
+        local: bool,
         /// Primary name, alias, chair, committee::chair, secretary or speaker.
         /// Bare chair follows this directory's committee. Without a selector,
         /// choose a hosted session in the terminal.
@@ -902,10 +907,11 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Spawn(args) => run_spawn(args, output),
         Cmd::Attach {
             machine,
+            local,
             senator,
             session,
             read_only,
-        } => run_attach(machine, senator, session, read_only),
+        } => run_attach(machine, local, senator, session, read_only),
         Cmd::SessionHost {
             id,
             runtime: harness,

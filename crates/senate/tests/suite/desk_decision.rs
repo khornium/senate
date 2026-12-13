@@ -413,7 +413,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
                     attach: false,
                     ..Default::default()
                 },
-                valid_secs: 60,
+                valid_secs: Some(60),
             },
         },
         Request::RemoteControl {

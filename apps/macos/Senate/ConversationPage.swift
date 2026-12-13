@@ -606,7 +606,13 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
             guard let href = body["href"] as? String, href.utf8.count < 4096, let url = URL(string: href),
                   let scheme = url.scheme?.lowercased() else { return }
             if scheme == "file" {
-                Self.revealLocalFile(url)
+                if store?.app.isRemote == true {
+                    // The path is on the paired Mac, not here: never open
+                    // whatever this Mac has at it. Copy it instead.
+                    copyRemotePath(url)
+                } else {
+                    Self.revealLocalFile(url)
+                }
             } else if ["http", "https", "mailto"].contains(scheme) {
                 NSWorkspace.shared.open(url)
             }
@@ -655,6 +661,25 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
         parts.query = nil
         guard let clean = parts.url, clean.path.hasPrefix("/"), clean.path.count > 1 else { return nil }
         return URL(fileURLWithPath: clean.path).standardizedFileURL
+    }
+
+    /// A `file:` link's path while the app shows a paired Mac: copied, with
+    /// a note naming that Mac.
+    private func copyRemotePath(_ url: URL) {
+        guard let path = Self.remotePath(url) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+        store?.showToast(L("remote.copied_path", path), kind: .info)
+    }
+
+    /// The path a `file:` link names on whichever Mac wrote it, without
+    /// query or fragment; nil for a relative one.
+    static func remotePath(_ url: URL) -> String? {
+        guard url.isFileURL, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.fragment = nil
+        parts.query = nil
+        let path = parts.url?.path ?? ""
+        return path.hasPrefix("/") && path.count > 1 ? path : nil
     }
 
     private static func revealLocalFile(_ url: URL) {
