@@ -49,6 +49,10 @@
 //! # the daemon's zero-token snapshot (branch, commit, last activity) is
 //! # recorded either way. On by default.
 //! auto_checkpoint = false
+//! # Optional: max consecutive automatic continues when a hosted Claude Code
+//! # session stalls on a transient mid-response API disconnect. Default 3;
+//! # 0 disables automatic continuation.
+//! claude_api_drop_retries = 3
 //!
 //! # Optional: the agent each kind of coding session speaks as. These are
 //! # the defaults.
@@ -182,6 +186,14 @@ pub struct BridgeConfig {
     /// only the daemon's zero-token snapshot is recorded. On unless set.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_checkpoint: bool,
+    /// Maximum consecutive auto-continues when a hosted Claude Code session
+    /// aborts mid-response on a transient API connection error. Defaults to
+    /// [`DEFAULT_CLAUDE_API_DROP_RETRIES`] (`3`); `0` turns it off.
+    #[serde(
+        default = "default_claude_api_drop_retries",
+        skip_serializing_if = "is_default_claude_api_drop_retries"
+    )]
+    pub claude_api_drop_retries: u32,
     /// First segment of a developer branch, `<prefix>/<committee>/<person>`.
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
@@ -609,6 +621,17 @@ fn default_brief_chars() -> usize {
     DEFAULT_BRIEF_CHARS
 }
 
+/// Default of [`BridgeConfig::claude_api_drop_retries`].
+pub const DEFAULT_CLAUDE_API_DROP_RETRIES: u32 = 3;
+
+fn default_claude_api_drop_retries() -> u32 {
+    DEFAULT_CLAUDE_API_DROP_RETRIES
+}
+
+fn is_default_claude_api_drop_retries(value: &u32) -> bool {
+    *value == DEFAULT_CLAUDE_API_DROP_RETRIES
+}
+
 fn default_true() -> bool {
     true
 }
@@ -645,6 +668,7 @@ impl fmt::Debug for BridgeConfig {
                 &self.resume_keep_permission_skips,
             )
             .field("auto_checkpoint", &self.auto_checkpoint)
+            .field("claude_api_drop_retries", &self.claude_api_drop_retries)
             .field("branch_prefix", &self.branch_prefix)
             .field("agents", &self.agents)
             .field("agent", &self.agent)
@@ -1128,6 +1152,7 @@ impl BridgeConfig {
             resume_on_start: true,
             resume_keep_permission_skips: false,
             auto_checkpoint: true,
+            claude_api_drop_retries: DEFAULT_CLAUDE_API_DROP_RETRIES,
             branch_prefix: default_branch_prefix(),
             agents: AgentNames::default(),
             agent: AgentDefaults::default(),

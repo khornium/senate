@@ -23,6 +23,9 @@ pub(super) fn block_text(value: &Value, kind: &str) -> Option<String> {
 }
 
 pub(super) fn user_text(text: &str) -> Vec<Event> {
+    if text.trim() == crate::host::control::CONTINUE_LINE {
+        return vec![notice("info", "Auto-continuing after API disconnect")];
+    }
     if let Some((prompt, envelope)) = delivery(text) {
         let mut events = plain_user_text(prompt);
         events.extend(senate_messages(envelope));

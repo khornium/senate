@@ -34,6 +34,8 @@ const TYPED_RECENTLY: u8 = 5;
 const DRAFT_PENDING: u8 = 6;
 const PROMPT_SHOWN: u8 = 16;
 const TUI_BUSY: u8 = 17;
+/// A `continue_api_drop` request saw the error banner was no longer on screen.
+const DROP_GONE: u8 = 18;
 
 /// The one line a host types into an idle hosted session when something
 /// waits for it unseen: Senate's own fixed text, never anything a peer
@@ -41,6 +43,11 @@ const TUI_BUSY: u8 = 17;
 /// prompt a person types: agy's PreInvocation and Claude Code's
 /// UserPromptSubmit hand it over, and Codex's starts the push again.
 pub(crate) const WAKE_LINE: &str = "[senate] new messages";
+/// The fixed Senate line typed into an idle hosted Claude session after a
+/// transient mid-response API disconnect, so an interrupted turn can resume
+/// without manual intervention. Never carries peer text.
+pub(crate) const CONTINUE_LINE: &str =
+    "[senate] API connection was lost mid-response. Please continue from where you left off.";
 /// Between the line's text and its Enter: sent together, a TUI can take
 /// the pair as a paste and the Enter as a newline in it.
 const WAKE_ENTER_DELAY: Duration = Duration::from_millis(150);
@@ -124,6 +131,40 @@ struct WakeParams {
     quiet_ms: u64,
 }
 
+/// Type [`CONTINUE_LINE`] into an idle hosted Claude session after a transient
+/// mid-response API disconnect, applying the same safety guards as [`WakeRequest`].
+#[derive(Serialize, Deserialize)]
+struct ContinueApiDropRequest {
+    continue_api_drop: ContinueApiDropParams,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContinueApiDropParams {
+    quiet_ms: u64,
+    #[serde(default)]
+    require_screen_error: bool,
+}
+
+/// What a [`continue_api_drop`] request came to. Only [`ContinueDrop::Typed`]
+/// typed anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContinueDrop {
+    /// [`CONTINUE_LINE`] was typed and submitted.
+    Typed,
+    /// Someone typed in the terminal lately; ask again after this long.
+    Typing(Duration),
+    /// A viewer left an unsubmitted draft in the prompt.
+    Draft,
+    /// The screen shows a prompt, choice menu, or auth dialog.
+    Prompt,
+    /// The TUI wrote to its terminal lately: a turn is running.
+    Busy(Duration),
+    /// The required API-error banner is no longer on screen.
+    Gone,
+    /// The host is from before `continue_api_drop`.
+    Unsupported,
+}
+
 /// What a wake request came to. Only [`Wake::Typed`] typed anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wake {
@@ -189,6 +230,20 @@ pub(super) async fn next_stop(
                 viewer,
                 tty,
                 Duration::from_millis(wake.quiet_ms),
+                observed_at,
+            )
+            .await;
+            continue;
+        }
+        if let Ok(ContinueApiDropRequest { continue_api_drop }) =
+            serde_json::from_str::<ContinueApiDropRequest>(&line)
+        {
+            continue_api_drop_once(
+                &mut stream,
+                viewer,
+                tty,
+                Duration::from_millis(continue_api_drop.quiet_ms),
+                continue_api_drop.require_screen_error,
                 observed_at,
             )
             .await;
@@ -358,6 +413,42 @@ async fn wake_once(
     quiet: Duration,
     now: impl FnOnce() -> u64,
 ) {
+    type_line_once(stream, viewer, tty, quiet, WAKE_LINE, false, now).await;
+}
+
+/// Type [`CONTINUE_LINE`] into an idle hosted Claude session after a transient
+/// mid-response API disconnect, holding the same safety guards as [`wake_once`]
+/// and (when `require_screen_error` is set) re-verifying under the write lock
+/// that the error banner is still on screen.
+async fn continue_api_drop_once(
+    stream: &mut UnixStream,
+    viewer: &Mutex<Viewer>,
+    tty: &Tty,
+    quiet: Duration,
+    require_screen_error: bool,
+    now: impl FnOnce() -> u64,
+) {
+    type_line_once(
+        stream,
+        viewer,
+        tty,
+        quiet,
+        CONTINUE_LINE,
+        require_screen_error,
+        now,
+    )
+    .await;
+}
+
+async fn type_line_once(
+    stream: &mut UnixStream,
+    viewer: &Mutex<Viewer>,
+    tty: &Tty,
+    quiet: Duration,
+    line: &'static str,
+    require_screen_error: bool,
+    now: impl FnOnce() -> u64,
+) {
     // Check the draft in the same order as viewer writes. Keep the lock
     // through Enter so no viewer input can become part of the line.
     let mut write = tty.write.lock().await;
@@ -374,6 +465,11 @@ async fn wake_once(
     if prompt_on_screen(tty) {
         drop(write);
         let _ = stream.write_u8(PROMPT_SHOWN).await;
+        return;
+    }
+    if require_screen_error && prompt::looks_like_api_drop(&tty.screen.rows()).is_none() {
+        drop(write);
+        let _ = stream.write_u8(DROP_GONE).await;
         return;
     }
     let quiet_ns = u64::try_from(quiet.as_nanos()).unwrap_or(u64::MAX);
@@ -409,24 +505,21 @@ async fn wake_once(
     // background task asking permission): look again, and leave the
     // Enter out if one did, since it would pick the dialog's first option.
     let typed = async {
-        write.write_all(WAKE_LINE.as_bytes()).await?;
+        write.write_all(line.as_bytes()).await?;
         tokio::time::sleep(WAKE_ENTER_DELAY).await;
         if prompt_on_screen(tty) {
-            return Ok(false);
+            return Ok(PROMPT_SHOWN);
         }
-        write.write_all(b"\r").await.map(|()| true)
+        write.write_all(b"\r").await.map(|()| NUDGED)
     }
     .await;
     drop(write);
     match typed {
-        Ok(true) => {
-            let _ = stream.write_u8(NUDGED).await;
-        }
-        Ok(false) => {
-            let _ = stream.write_u8(PROMPT_SHOWN).await;
+        Ok(code) => {
+            let _ = stream.write_u8(code).await;
         }
         Err(error) => {
-            tracing::warn!(%error, "typing the wake line into the coding TUI");
+            tracing::warn!(%error, "typing a fixed Senate line into the coding TUI");
             let _ = stream.write_u8(FAILED).await;
         }
     }
@@ -612,6 +705,61 @@ async fn ask_to_wake(paths: &Paths, id: &EventId, mut payload: Vec<u8>) -> Resul
     })
     .await
     .map_err(|_| IpcError::internal("timed out waiting for the terminal host to wake its TUI"))?
+}
+
+/// Ask host `id` to type [`CONTINUE_LINE`] into its idle Claude TUI after a
+/// transient mid-response API disconnect.
+pub(crate) async fn continue_api_drop(
+    paths: &Paths,
+    id: &EventId,
+    quiet: Duration,
+    require_screen_error: bool,
+) -> Result<ContinueDrop, IpcError> {
+    let mut payload = serde_json::to_vec(&ContinueApiDropRequest {
+        continue_api_drop: ContinueApiDropParams {
+            quiet_ms: u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX),
+            require_screen_error,
+        },
+    })
+    .map_err(IpcError::internal)?;
+    payload.push(b'\n');
+    tokio::time::timeout(HANDSHAKE, async {
+        let mut stream = UnixStream::connect(socket(paths, id))
+            .await
+            .map_err(IpcError::internal)?;
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(IpcError::internal)?;
+        match stream.read_u8().await {
+            Ok(NUDGED) => Ok(ContinueDrop::Typed),
+            Ok(DRAFT_PENDING) => Ok(ContinueDrop::Draft),
+            Ok(PROMPT_SHOWN) => Ok(ContinueDrop::Prompt),
+            Ok(DROP_GONE) => Ok(ContinueDrop::Gone),
+            Ok(why @ (TYPED_RECENTLY | TUI_BUSY)) => {
+                let ms = stream.read_u64().await.map_err(IpcError::internal)?;
+                let wait = Duration::from_millis(ms);
+                Ok(if why == TUI_BUSY {
+                    ContinueDrop::Busy(wait)
+                } else {
+                    ContinueDrop::Typing(wait)
+                })
+            }
+            Ok(_) => Err(IpcError::internal(
+                "the host could not type the continue line",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Ok(ContinueDrop::Unsupported)
+            }
+            Err(error) => Err(IpcError::internal(format!(
+                "the host did not answer the continue request: {error}"
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| {
+        IpcError::internal("timed out waiting for the terminal host to continue its TUI")
+    })?
 }
 
 /// Release the session binding guard after this acknowledgement, before the
@@ -1044,6 +1192,64 @@ mod tests {
         assert_eq!(reply(&mut client).await?, (NUDGED, None));
         let mut buf = [0; 64];
         assert!(slave.read(&mut buf).unwrap_or(0) > 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continue_api_drop_types_fixed_line_and_honors_screen_and_draft_guards()
+    -> anyhow::Result<()> {
+        let (pty, pts) = pty_process::open()?;
+        let mut slave = std::fs::File::from(rustix::io::dup(&pts)?);
+        let mut raw = rustix::termios::tcgetattr(&slave)?;
+        raw.make_raw();
+        rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &raw)?;
+        let flags = rustix::fs::fcntl_getfl(&slave)?;
+        rustix::fs::fcntl_setfl(&slave, flags | rustix::fs::OFlags::NONBLOCK)?;
+        let (_, write) = pty.into_split();
+        let tty = Tty::new(write, Scheme::Light, 24, 80);
+        let viewer = Mutex::new(Viewer {
+            path: PathBuf::new(),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+        });
+        let (mut server, mut client) = UnixStream::pair()?;
+        let now = 100_000_000_000;
+        tty.screen.set_last_output(now - 60_000_000_000);
+
+        // When require_screen_error is true and no error banner is on screen -> DROP_GONE.
+        tty.screen.output(b"All done.\r\n\xe2\x9d\xaf ");
+        tty.screen.set_last_output(now - 60_000_000_000);
+        continue_api_drop_once(
+            &mut server,
+            &viewer,
+            &tty,
+            Duration::from_secs(3),
+            true,
+            || now,
+        )
+        .await;
+        assert_eq!(reply(&mut client).await?, (DROP_GONE, None));
+
+        // With the API drop banner on screen and quiet -> types CONTINUE_LINE + \r.
+        tty.screen.output(
+            b"\x1b[2J\x1b[18;1H  \xe2\x8e\xbf  API Error: Connection lost mid-response. The response above may be incomplete.\r\n\xe2\x9d\xaf ",
+        );
+        tty.screen.set_last_output(now - 60_000_000_000);
+        continue_api_drop_once(
+            &mut server,
+            &viewer,
+            &tty,
+            Duration::from_secs(3),
+            true,
+            || now,
+        )
+        .await;
+        assert_eq!(reply(&mut client).await?, (NUDGED, None));
+        let mut buf = [0; 256];
+        let n = slave.read(&mut buf)?;
+        let expected = format!("{CONTINUE_LINE}\r");
+        assert_eq!(&buf[..n], expected.as_bytes());
         Ok(())
     }
 }

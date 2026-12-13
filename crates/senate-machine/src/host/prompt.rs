@@ -35,6 +35,9 @@ use senate_core::EventId;
 /// How long the TUI must have written nothing, unless the daemon says
 /// otherwise (`Timing::screen_prompt_quiet`).
 pub const QUIET: Duration = Duration::from_secs(15);
+/// How long a quiet screen showing a transient mid-response API error waits
+/// before the host records `api-drop` for the daemon's recovery loop.
+pub(crate) const API_DROP_QUIET: Duration = Duration::from_secs(3);
 /// How often the host looks.
 const EVERY: Duration = Duration::from_millis(500);
 /// How many rows up from the last one drawn a menu is looked for in.
@@ -42,6 +45,7 @@ const BOTTOM_ROWS: usize = 20;
 /// The most rows between two consecutive options.
 const OPTION_GAP: usize = 4;
 const MARKER: &str = "screen-prompt";
+const API_DROP_MARKER: &str = "api-drop";
 /// The glyphs a TUI puts before the highlighted option.
 const SELECTED: [char; 5] = ['›', '❯', '>', '▶', '→'];
 
@@ -51,9 +55,26 @@ pub(crate) struct ScreenPrompt {
     pub since: u64,
 }
 
+/// A transient mid-response API disconnect visible on a quiet hosted screen.
+/// Only the quiet timestamp and a deterministic hash of the matched banner are
+/// recorded; no screen text is written anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ApiDrop {
+    /// When the TUI last wrote, [`observed_at`]'s clock.
+    pub since: u64,
+    /// Deterministic fingerprint of the normalized error banner.
+    pub fingerprint: u64,
+}
+
 /// What the host's marker says, if it has one.
 pub(crate) fn read(paths: &Paths, id: &EventId) -> Option<ScreenPrompt> {
     let data = std::fs::read(directory(paths, id).join(MARKER)).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+/// What the host's API-drop marker says, if one is currently shown.
+pub(crate) fn read_api_drop(paths: &Paths, id: &EventId) -> Option<ApiDrop> {
+    let data = std::fs::read(directory(paths, id).join(API_DROP_MARKER)).ok()?;
     serde_json::from_slice(&data).ok()
 }
 
@@ -192,6 +213,184 @@ pub(crate) fn looks_like_auth_prompt(rows: &[String]) -> bool {
     })
 }
 
+/// Whether `text` describes a transient API disconnect / server drop that is
+/// safe to auto-continue, rather than an auth, billing, quota, or invalid
+/// request error that requires human intervention.
+pub(crate) fn is_transient_api_drop_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const NON_TRANSIENT: &[&str] = &[
+        "401",
+        "403",
+        "400",
+        "402",
+        "authentication",
+        "/login",
+        "oauth",
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "5-hour limit",
+        "hit your",
+        "credit balance",
+        "billing",
+        "prompt is too long",
+        "context window",
+        "invalid_request",
+        "invalid api key",
+        "permission_error",
+    ];
+    if NON_TRANSIENT.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    const TRANSIENT: &[&str] = &[
+        "connection lost mid-response",
+        "the response above may be incomplete",
+        "response stopped arriving",
+        "connection dropped",
+        "econnreset",
+        "socket hang up",
+        "premature close",
+        "connection error",
+        "network error",
+        "fetch failed",
+        "request timed out",
+        "stream idle timeout",
+        "etimedout",
+        "api error: terminated",
+        "stream terminated",
+        "overloaded",
+        "api error: 500",
+        "api error: 502",
+        "api error: 503",
+        "api error: 504",
+        "api error: 529",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+    ];
+    TRANSIENT.iter().any(|needle| lower.contains(needle))
+}
+
+fn strip_banner_prefix(row: &str) -> &str {
+    row.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '│' | '⎿' | '⏺' | '●' | '✖' | '✗' | '✕' | '⚠' | '·' | '•')
+    })
+    .trim_end()
+}
+
+fn is_horizontal_rule(row: &str) -> bool {
+    let trimmed = row.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━'
+                    | '═'
+                    | '-'
+                    | '_'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+            )
+        })
+}
+
+fn is_prompt_bar_row(row: &str) -> bool {
+    let trimmed = row.trim_start_matches(|c: char| c == '│' || c.is_whitespace());
+    matches!(trimmed.chars().next(), Some('❯' | '>'))
+}
+
+fn is_assistant_turn_row(row: &str) -> bool {
+    let trimmed = row.trim_start();
+    matches!(trimmed.chars().next(), Some('⏺' | '●'))
+}
+
+fn fnv1a_64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Whether the bottom of the screen shows a transient Claude Code mid-response
+/// API disconnect banner sitting directly above the idle input prompt (with no
+/// active choice menu or auth prompt). Returns a deterministic fingerprint of
+/// the normalized banner text when matched.
+pub(crate) fn looks_like_api_drop(rows: &[String]) -> Option<u64> {
+    if looks_like_prompt(rows) || may_be_choice(rows) {
+        return None;
+    }
+    let end = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .map_or(0, |last| last + 1);
+    let start = end.saturating_sub(BOTTOM_ROWS);
+    let window = &rows[start..end];
+    // Find the bottom-most row whose banner-stripped text starts with `API Error:`.
+    let api_idx = window.iter().rposition(|row| {
+        strip_banner_prefix(row)
+            .to_ascii_lowercase()
+            .starts_with("api error:")
+    })?;
+    // Gather the banner line plus up to 2 immediately following wrapped lines
+    // (stopping at blank lines, rules, prompts, or a new assistant marker).
+    let mut joined = strip_banner_prefix(&window[api_idx]).to_owned();
+    let mut banner_end = api_idx + 1;
+    while banner_end < window.len() && banner_end <= api_idx + 2 {
+        let next = &window[banner_end];
+        let trimmed = next.trim();
+        if trimmed.is_empty()
+            || is_horizontal_rule(next)
+            || is_prompt_bar_row(next)
+            || is_assistant_turn_row(next)
+        {
+            break;
+        }
+        joined.push(' ');
+        joined.push_str(strip_banner_prefix(next));
+        banner_end += 1;
+    }
+    if !is_transient_api_drop_text(&joined) {
+        return None;
+    }
+    // Verify the error sits at the tail of the conversation (directly above the
+    // input prompt / status chrome), not scrolled prose above a finished reply.
+    let mut content_before_chrome = 0usize;
+    let mut entered_chrome = false;
+    for row in &window[banner_end..] {
+        let trimmed = row.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_assistant_turn_row(row) {
+            return None;
+        }
+        if is_horizontal_rule(row) || is_prompt_bar_row(row) {
+            entered_chrome = true;
+            continue;
+        }
+        if !entered_chrome {
+            content_before_chrome += 1;
+            if content_before_chrome > 2 {
+                return None;
+            }
+        }
+    }
+    let normalized: String = joined
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    Some(fnv1a_64(&normalized))
+}
+
 /// The options of the choice menu at the bottom of the screen, numbered in
 /// order from 1, with the label of each, if [`looks_like_choice`] sees one.
 fn bottom_menu(rows: &[String]) -> Option<Vec<(u32, String)>> {
@@ -276,58 +475,95 @@ pub(crate) fn permission_key(rows: &[String], choice: PermissionChoice) -> Resul
     char::from_digit(*n, 10).ok_or(NoChoice::NotShown)
 }
 
-/// Record a choice once the screen is quiet, and keep it while a choice
-/// remains visible. A repaint alone does not settle it.
+fn write_marker<T: Serialize>(path: &Path, value: Option<&T>) -> std::io::Result<()> {
+    match value {
+        Some(data) => {
+            let staged = path.with_extension("tmp");
+            std::fs::write(&staged, serde_json::to_vec(data)?)?;
+            std::fs::rename(staged, path)
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Record a choice or a transient API disconnect once the screen is quiet, and
+/// keep each marker while it remains visible. A repaint alone does not settle
+/// a prompt.
 pub(super) async fn watch(dir: &Path, screen: &Screen, quiet: Duration) -> anyhow::Result<()> {
     let marker = dir.join(MARKER);
+    let api_drop_marker = dir.join(API_DROP_MARKER);
     let quiet = u64::try_from(quiet.as_nanos()).unwrap_or(u64::MAX);
+    let api_drop_quiet = u64::try_from(API_DROP_QUIET.as_nanos()).unwrap_or(u64::MAX);
     let mut shown: Option<ScreenPrompt> = None;
+    let mut api_drop_shown: Option<ApiDrop> = None;
     // The last screen read, and what it looked like: an idle TUI's screen
     // is read once, not twice a second for as long as it stays idle.
-    let mut looked: Option<(u64, bool)> = None;
+    let mut looked: Option<(u64, bool, Option<u64>)> = None;
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let since = screen.last_output();
-        let blocked = screen
-            .program()
-            .filter(|report| report.state == Program::Blocked);
-        let now = if let Some(report) = blocked {
-            shown.or(Some(ScreenPrompt { since: report.at }))
-        } else if (shown.is_some() || observed_at().saturating_sub(since) >= quiet) && {
+        let elapsed = observed_at().saturating_sub(since);
+        let program = screen.program();
+        let blocked = program.filter(|report| report.state == Program::Blocked);
+        let working = program.is_some_and(|report| report.state == Program::Working);
+
+        let inspect = |looked: &mut Option<(u64, bool, Option<u64>)>| -> (bool, Option<u64>) {
             // Before the rows: a change in between is seen at the next tick.
             let revision = screen.revision();
-            match looked {
-                Some((at, looks)) if at == revision => looks,
+            match *looked {
+                Some((at, prompt, drop)) if at == revision => (prompt, drop),
                 _ => {
-                    let looks = looks_like_prompt(&screen.rows());
-                    looked = Some((revision, looks));
-                    looks
+                    let rows = screen.rows();
+                    let prompt = looks_like_prompt(&rows);
+                    let drop = if prompt {
+                        None
+                    } else {
+                        looks_like_api_drop(&rows)
+                    };
+                    *looked = Some((revision, prompt, drop));
+                    (prompt, drop)
                 }
             }
-        } {
+        };
+
+        let now = if let Some(report) = blocked {
+            shown.or(Some(ScreenPrompt { since: report.at }))
+        } else if (shown.is_some() || elapsed >= quiet) && inspect(&mut looked).0 {
             shown.or(Some(ScreenPrompt { since }))
         } else {
             None
         };
-        if now == shown {
-            continue;
+        if now != shown {
+            match write_marker(&marker, now.as_ref()) {
+                Ok(()) => shown = now,
+                Err(error) => tracing::warn!(%error, "recording a prompt on the hosted screen"),
+            }
         }
-        let recorded = match now {
-            Some(prompt) => (|| -> std::io::Result<()> {
-                let staged = marker.with_extension("tmp");
-                std::fs::write(&staged, serde_json::to_vec(&prompt)?)?;
-                std::fs::rename(staged, &marker)
-            })(),
-            None => match std::fs::remove_file(&marker) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
+
+        let drop_now = if now.is_some() || blocked.is_some() || working {
+            None
+        } else if api_drop_shown.is_some() || elapsed >= api_drop_quiet {
+            inspect(&mut looked)
+                .1
+                .map(|fingerprint| match api_drop_shown {
+                    Some(prev) if prev.fingerprint == fingerprint => prev,
+                    _ => ApiDrop { since, fingerprint },
+                })
+        } else {
+            None
         };
-        match recorded {
-            Ok(()) => shown = now,
-            Err(error) => tracing::warn!(%error, "recording a prompt on the hosted screen"),
+        if drop_now != api_drop_shown {
+            match write_marker(&api_drop_marker, drop_now.as_ref()) {
+                Ok(()) => api_drop_shown = drop_now,
+                Err(error) => {
+                    tracing::warn!(%error, "recording an API disconnect on the hosted screen")
+                }
+            }
         }
     }
 }
@@ -616,5 +852,118 @@ mod tests {
         let normal = vec!["Updated the login handler in auth.rs".to_owned()];
         assert!(!looks_like_auth_prompt(&normal));
         assert!(!looks_like_prompt(&normal));
+    }
+
+    #[test]
+    fn transient_claude_api_drops_are_detected_and_prose_is_ignored() {
+        // Exact Claude Code mid-response disconnect above idle prompt chrome.
+        let mid_response = screen(&[
+            "⏺ I will update the handler now and verify all call sites.",
+            "  ⎿  API Error: Connection lost mid-response. The response above may be incomplete.",
+            "",
+            "────────────────────────────────────────────────────────",
+            "❯ ",
+            "────────────────────────────────────────────────────────",
+            "  ⏵⏵ accept edits on (shift+tab to cycle)",
+        ]);
+        assert!(looks_like_api_drop(&mid_response).is_some());
+
+        // Wrapped across two lines in a narrower terminal.
+        let wrapped = screen(&[
+            "  ⎿ API Error: Connection lost mid-response.",
+            "     The response above may be incomplete.",
+            "",
+            "❯ ",
+        ]);
+        assert!(looks_like_api_drop(&wrapped).is_some());
+
+        // Other real transient Claude server errors.
+        let econnreset = screen(&[
+            "  ⎿  API Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this.",
+            "❯ ",
+        ]);
+        assert!(looks_like_api_drop(&econnreset).is_some());
+
+        let stopped = screen(&[
+            "  ⎿  API Error: The response stopped arriving. The response above may be incomplete.",
+            "❯ ",
+        ]);
+        assert!(looks_like_api_drop(&stopped).is_some());
+
+        // Non-transient auth / rate-limit / billing errors must NOT match.
+        let rate_limit = screen(&[
+            "  ⎿  API Error: 429 rate_limit_error: You've hit your 5-hour limit",
+            "❯ ",
+        ]);
+        assert_eq!(looks_like_api_drop(&rate_limit), None);
+
+        let auth = screen(&[
+            "  ⎿  API Error: 401 authentication_error · Please run /login",
+            "❯ ",
+        ]);
+        assert_eq!(looks_like_api_drop(&auth), None);
+
+        let billing = screen(&["  ⎿  API Error: 400 credit balance is too low", "❯ "]);
+        assert_eq!(looks_like_api_drop(&billing), None);
+
+        // Prose or code discussing the error string must NOT match.
+        let prose = screen(&[
+            "⏺ We handle `API Error: Connection lost mid-response.` in prompt.rs.",
+            "  All unit tests pass.",
+            "❯ ",
+        ]);
+        assert_eq!(looks_like_api_drop(&prose), None);
+
+        // An earlier API error followed by a newer assistant reply must NOT match.
+        let recovered = screen(&[
+            "  ⎿  API Error: Connection lost mid-response. The response above may be incomplete.",
+            "⏺ Continuing from where I left off: everything is now committed.",
+            "❯ ",
+        ]);
+        assert_eq!(looks_like_api_drop(&recovered), None);
+
+        // If a choice menu is shown below the error, prompt detection wins.
+        let with_menu = screen(&[
+            "  ⎿  API Error: Connection lost mid-response. The response above may be incomplete.",
+            " ❯ 1. Yes",
+            "   2. No",
+        ]);
+        assert_eq!(looks_like_api_drop(&with_menu), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn api_drop_marker_is_recorded_when_quiet_and_cleared_when_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = Screen::new(24, 80);
+        screen.output(
+            b"\x1b[18;1H  \xe2\x8e\xbf  API Error: Connection lost mid-response. The response above may be incomplete.\r\n\xe2\x9d\xaf ",
+        );
+        let marker = dir.path().join(API_DROP_MARKER);
+        let watching = watch(dir.path(), &screen, QUIET);
+        tokio::pin!(watching);
+
+        // Not quiet yet.
+        tokio::select! {
+            _ = &mut watching => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(!marker.exists());
+
+        // Past API_DROP_QUIET: marker is written.
+        screen.set_last_output(observed_at().saturating_sub(API_DROP_QUIET.as_nanos() as u64 + 1));
+        tokio::select! {
+            _ = &mut watching => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        let drop: ApiDrop = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(drop.since, screen.last_output());
+
+        // Screen clears / resumes: marker is removed.
+        screen.output(b"\x1b[2J\x1b[1;1HWorking...");
+        tokio::select! {
+            _ = &mut watching => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(!marker.exists());
     }
 }

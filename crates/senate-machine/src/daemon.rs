@@ -174,6 +174,7 @@ mod activity;
 pub mod approval_guard;
 mod auto_resume;
 mod batch;
+mod claude_recovery;
 mod cleanup;
 mod committee_ops;
 pub mod default_secretary;
@@ -1225,6 +1226,7 @@ async fn start_bridge(
             recovering,
             rx.clone(),
         )),
+        tokio::spawn(claude_recovery::observe(shared.clone(), rx.clone())),
         tokio::spawn(hosted_approvals::observe(shared, observed, rx.clone())),
     ];
     #[cfg(target_os = "macos")]
