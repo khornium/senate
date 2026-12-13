@@ -675,9 +675,12 @@ impl Shared {
         // So a refusal can name the session by its alias.
         self.refresh_display_aliases().await;
         let audit_auth = &auth;
+        // As for a spawn: a restore from no session is the person's own.
+        let person = auth.caller_session.is_none();
         let launch = self
             .on_restore_with(
                 target,
+                person,
                 model,
                 self.config.hosted_session_limit,
                 move |phase, reply, runtime| async move {

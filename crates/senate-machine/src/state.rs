@@ -2583,7 +2583,8 @@ impl Store {
                         .transpose()
                         .map_err(|e| StoreError::Corrupt(e.to_string()))?;
                     tx.execute("INSERT INTO hosted_projects(session_id,launch_dir,trusted_common,worktree) VALUES (?1,?2,?3,?4)
-                                ON CONFLICT(session_id) DO UPDATE SET launch_dir=excluded.launch_dir",
+                                ON CONFLICT(session_id) DO UPDATE SET launch_dir=excluded.launch_dir,
+                                    trusted_common=COALESCE(excluded.trusted_common, hosted_projects.trusted_common)",
                         params![s.session_id,path_text(&s.cwd),binding.project.trusted_common.map(path_text),json])?;
                 }
                 if s.runtime == Runtime::Codex {
@@ -2755,6 +2756,16 @@ impl Store {
         let mut stmt = conn.prepare("SELECT session_id FROM session_ancestors WHERE pid = ?1")?;
         let rows = stmt.query_map([i64::from(pid)], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Set a session's last activity to `at` (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_last_seen(&self, id: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE sessions SET last_seen = ?2 WHERE session_id = ?1",
+            params![id, at.timestamp_millis()],
+        )?;
+        Ok(())
     }
 
     pub fn touch_session(&self, id: &str) -> Result<(), StoreError> {
@@ -4342,6 +4353,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.codex_backend(&session.session_id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_restore_keeps_or_fills_the_trusted_project_and_never_erases_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("state.db")).unwrap();
+        let committee: CommitteeId = "project".parse().unwrap();
+        let session = upsert("trusted");
+        let register = |trusted: Option<&Path>| {
+            store
+                .register_hosted_session(
+                    &session,
+                    &EventId::new(),
+                    &committee,
+                    HostedRegistration {
+                        review_mode: None,
+                        cursor: None,
+                        model: &Default::default(),
+                        private_codex: false,
+                        project: HostedProject {
+                            trusted_common: trusted,
+                            worktree: None,
+                        },
+                    },
+                )
+                .unwrap();
+        };
+        // Started untrusted, restored by the person: filled in.
+        register(None);
+        assert_eq!(store.trusted_project("trusted").unwrap(), None);
+        let common = directory.path().join("repo/.git");
+        register(Some(&common));
+        assert_eq!(
+            store.trusted_project("trusted").unwrap(),
+            Some(common.clone())
+        );
+        // Restored again with none to give (an agent's restore): kept.
+        register(None);
+        assert_eq!(store.trusted_project("trusted").unwrap(), Some(common));
     }
 
     #[test]

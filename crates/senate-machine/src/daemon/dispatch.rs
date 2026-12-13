@@ -1142,6 +1142,7 @@ async fn serve_connection(
                         let reply = match shared
                             .refuse_agent_caller(
                                 person_peer,
+                                "remote_control",
                                 "Use your Senate MCP tools or ask the person to manage remote device pairing from their own terminal",
                             )
                             .await
@@ -1159,6 +1160,7 @@ async fn serve_connection(
                             shared
                                 .refuse_agent_caller(
                                     person_peer,
+                                    "open_viewer",
                                     "Use your Senate MCP tools or ask the person to open the viewer from their own terminal",
                                 )
                                 .await
@@ -1190,6 +1192,7 @@ async fn serve_connection(
                             && let Err(error) = shared
                                 .refuse_agent_caller(
                                     person_peer,
+                                    "watch",
                                     "Watch the Senate from your terminal or the Senate app",
                                 )
                                 .await
@@ -1217,6 +1220,7 @@ async fn serve_connection(
                         match shared
                             .refuse_agent_caller(
                                 person_peer,
+                                "activity_watch",
                                 "Read committee activity from your own terminal or the Senate app",
                             )
                             .await
@@ -1240,7 +1244,7 @@ async fn serve_connection(
                     }
                     Ok(Request::TimelineWatch { session_id, after }) => {
                         match shared
-                        .refuse_agent_caller(person_peer, "Stream session transcripts from your own terminal or the Senate app")
+                        .refuse_agent_caller(person_peer, "timeline_watch", "Stream session transcripts from your own terminal or the Senate app")
                         .await
                     {
                         Ok(()) => {
@@ -1309,10 +1313,14 @@ async fn serve_connection(
                         (wrap(reply), false)
                     }
                     Ok(Request::Sessions) => {
-                        let person = shared
-                        .refuse_agent_caller(person_peer, "Read session transcript titles from your own terminal or the Senate app")
-                        .await
-                        .is_ok();
+                        // Without a caller proof (an agent's, which does not
+                        // ask for one) this is the agents' view, not a
+                        // refusal worth a warning.
+                        let person = person_peer.is_some()
+                            && shared
+                                .refuse_agent_caller(person_peer, "sessions", "Read session transcript titles from your own terminal or the Senate app")
+                                .await
+                                .is_ok();
                         (wrap(shared.primary().on_sessions(person).await), false)
                     }
                     Ok(Request::DeskDecide {
@@ -1325,6 +1333,7 @@ async fn serve_connection(
                         let reply = match shared
                             .refuse_agent_caller(
                                 person_peer,
+                                "desk_decide",
                                 "Use your Senate MCP tools or ask the person to decide a desk request from their own terminal or the Senate app",
                             )
                             .await
@@ -1343,6 +1352,7 @@ async fn serve_connection(
                         let reply = match shared
                             .refuse_agent_caller(
                                 person_peer,
+                                "desk_approve_batch",
                                 "Use your Senate MCP tools or ask the person to decide a desk request from their own terminal or the Senate app",
                             )
                             .await

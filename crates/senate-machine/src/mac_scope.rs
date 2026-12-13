@@ -20,15 +20,37 @@ const LIMIT: usize = 256;
 const REFUSAL_WARNING_WINDOW: Duration = Duration::from_secs(5 * 60);
 const REFUSAL_WARNING_LIMIT: usize = 1024;
 
+/// Who a refusal warning is about. An agent app sends many short-lived
+/// processes, each refused for the same reason: they are one origin, by the
+/// resource coalition they share, else the process macOS holds responsible
+/// for them, else (neither readable) their own PID.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RefusalOrigin {
+    Coalition(u64),
+    Responsible(u32),
+    Process(u32),
+}
+
+impl RefusalOrigin {
+    fn of(pid: u32, version: u32) -> Self {
+        i32::try_from(pid)
+            .ok()
+            .and_then(|pid| coalition(pid, Some(version)).ok())
+            .map(Self::Coalition)
+            .or_else(|| responsible_for(pid).map(Self::Responsible))
+            .unwrap_or(Self::Process(pid))
+    }
+}
+
 #[derive(Default)]
 struct RefusalWarnings {
-    until: HashMap<(u32, &'static str), Instant>,
+    until: HashMap<(RefusalOrigin, &'static str), Instant>,
     next_expiry: Option<Instant>,
 }
 
 impl RefusalWarnings {
-    fn should_log(&mut self, pid: u32, reason: &'static str, now: Instant) -> bool {
-        let key = (pid, reason);
+    fn should_log(&mut self, origin: RefusalOrigin, reason: &'static str, now: Instant) -> bool {
+        let key = (origin, reason);
         if self.until.get(&key).is_some_and(|until| now < *until) {
             return false;
         }
@@ -197,13 +219,31 @@ fn trusted_terminal_requirement(entry: &TrustedTerminal) -> Option<CString> {
     .ok()
 }
 
+/// Signing identifiers of apps that run AI agents and the commands those
+/// agents choose (ChatGPT and its Codex, Claude for desktop). What runs
+/// under them is an agent's, never the person's at a terminal: they are
+/// never suggested for, nor honoured in, `[security] trusted_terminals`.
+const AGENT_APPS: [&str; 4] = [
+    "com.openai.codex",
+    "com.openai.chat",
+    "com.anthropic.claudefordesktop",
+    "com.anthropic.claude",
+];
+
+fn is_agent_app(identifier: &str) -> bool {
+    AGENT_APPS.contains(&identifier)
+}
+
 fn matches_trusted_terminal(pid: u32, trusted: &[TrustedTerminal]) -> bool {
     if trusted.is_empty() {
         return false;
     }
     let (signing_id, _) = macos::signing_of(pid);
+    if is_agent_app(&signing_id) {
+        return false;
+    }
     trusted.iter().any(|entry| {
-        if !is_safe_csreq_token(&entry.identifier) {
+        if !is_safe_csreq_token(&entry.identifier) || is_agent_app(&entry.identifier) {
             return false;
         }
         if entry.team.as_deref().is_some_and(|t| !t.is_empty()) {
@@ -215,10 +255,25 @@ fn matches_trusted_terminal(pid: u32, trusted: &[TrustedTerminal]) -> bool {
     })
 }
 
-fn untrusted_terminal_hint(pid: u32) -> String {
-    let (identifier, team) = macos::signing_of(pid);
-    if is_safe_csreq_token(&identifier) {
-        let entry = if is_safe_csreq_token(&team) {
+/// Why the app responsible for a shell (`app`, as [`describe`] tells it,
+/// signed as `identifier` by `team`) is no trusted origin, and what the
+/// person can do. An agent app ([`AGENT_APPS`]) is not offered for
+/// `trusted_terminals`: that would let its agents act as the person.
+fn untrusted_origin(app: &str, identifier: &str, team: &str) -> String {
+    if is_agent_app(identifier) {
+        return format!(
+            "the app responsible for this shell is {app}, an AI agent app: what runs under it is an agent's, not yours. Run this from your own terminal (Terminal, Ghostty, iTerm2, Warp, …) or the Senate app; an agent there can ask you through its Senate MCP tools"
+        );
+    }
+    format!(
+        "the app responsible for this shell is {app}, not a recognized signed terminal (Senate, Terminal, Ghostty, iTerm2, Warp, VS Code, Cursor, Zed, JetBrains); run from one of those, or {}",
+        untrusted_terminal_hint(identifier, team),
+    )
+}
+
+fn untrusted_terminal_hint(identifier: &str, team: &str) -> String {
+    if is_safe_csreq_token(identifier) {
+        let entry = if is_safe_csreq_token(team) {
             format!("{{ identifier = \"{identifier}\", team = \"{team}\" }}")
         } else {
             format!("{{ identifier = \"{identifier}\" }}")
@@ -325,12 +380,9 @@ fn trusted_origin(
         || macos::signed_app(responsible)
         || matches_trusted_terminal(responsible, trusted_terminals);
     if !trusted {
+        let (identifier, team) = macos::signing_of(responsible);
         return Err(Refusal::NoTrustedOrigin {
-            detail: format!(
-                "the app responsible for this shell is {}, not a recognized signed terminal (Senate, Terminal, Ghostty, iTerm2, Warp, VS Code, Cursor, Zed, JetBrains); run from one of those, or {}",
-                describe(responsible),
-                untrusted_terminal_hint(responsible),
-            ),
+            detail: untrusted_origin(&describe(responsible), &identifier, &team),
         });
     }
     if kernel_process::inspect(responsible)
@@ -395,6 +447,26 @@ pub(crate) fn hosted_peer(home: &Path, audit: &[u32; 8]) -> bool {
         return true;
     };
     boot_id().map_or(true, |current| current != boot) || hosted.contains(&peer)
+}
+
+/// Whether this process runs in a hosted session's resource coalition, as
+/// this boot's record under `home` names them: the daemon refuses a person
+/// proof asked for from here ([`Refusal::HostedAgent`]). `false` when that
+/// cannot be told; nothing is granted on it, the daemon still decides.
+pub(crate) fn hosted_here(home: &Path) -> bool {
+    i32::try_from(std::process::id())
+        .ok()
+        .and_then(|pid| coalition(pid, None).ok())
+        .is_some_and(|own| recorded_hosted(home, own))
+}
+
+fn recorded_hosted(home: &Path, coalition: u64) -> bool {
+    std::fs::read(home.join("host-coalitions.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<(String, HashSet<u64>)>(&bytes).ok())
+        .is_some_and(|(boot, hosted)| {
+            hosted.contains(&coalition) && boot_id().is_ok_and(|current| current == boot)
+        })
 }
 
 pub(crate) fn boot_id() -> std::io::Result<String> {
@@ -601,10 +673,11 @@ extern "C" fn handle(
         Err(refused) => {
             let pid = audit[5];
             let stage = refused.code();
+            let origin = RefusalOrigin::of(pid, audit[7]);
             let should_log = scope
                 .refusal_warnings
                 .lock()
-                .is_ok_and(|mut warnings| warnings.should_log(pid, stage, Instant::now()));
+                .is_ok_and(|mut warnings| warnings.should_log(origin, stage, Instant::now()));
             if should_log {
                 let detail = match &refused {
                     Refusal::ProcessUnreadable { detail } | Refusal::NoTrustedOrigin { detail } => {
@@ -612,7 +685,7 @@ extern "C" fn handle(
                     }
                     _ => "",
                 };
-                tracing::warn!(pid, ?kind, stage, detail, "refused a caller proof");
+                tracing::warn!(pid, ?origin, ?kind, stage, detail, "refused a caller proof");
             }
             Answer::Refused { refused }
         }
@@ -712,16 +785,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refusal_warnings_have_independent_pid_and_reason_windows() {
+    fn refusal_warnings_have_independent_origin_and_reason_windows() {
         let mut warnings = RefusalWarnings::default();
         let now = Instant::now();
         let reason = Refusal::HostedAgent.code();
-        assert!(warnings.should_log(1, reason, now));
-        assert!(!warnings.should_log(1, reason, now + Duration::from_secs(299)));
-        assert!(warnings.should_log(2, reason, now + Duration::from_secs(299)));
-        assert!(warnings.should_log(1, Refusal::BadClaim.code(), now));
-        assert!(warnings.should_log(1, reason, now + Duration::from_secs(300)));
-        assert!(!warnings.should_log(2, reason, now + Duration::from_secs(300)));
+        let one = RefusalOrigin::Coalition(1);
+        let two = RefusalOrigin::Coalition(2);
+        assert!(warnings.should_log(one, reason, now));
+        assert!(!warnings.should_log(one, reason, now + Duration::from_secs(299)));
+        assert!(warnings.should_log(two, reason, now + Duration::from_secs(299)));
+        assert!(warnings.should_log(one, Refusal::BadClaim.code(), now));
+        assert!(warnings.should_log(one, reason, now + Duration::from_secs(300)));
+        assert!(!warnings.should_log(two, reason, now + Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn short_lived_processes_of_one_app_share_one_refusal_warning() {
+        let mut warnings = RefusalWarnings::default();
+        let now = Instant::now();
+        let reason = Refusal::NoTrustedOrigin {
+            detail: String::new(),
+        }
+        .code();
+        // Thousands of one-shot children of one agent app, one coalition.
+        assert!(warnings.should_log(RefusalOrigin::Coalition(77), reason, now));
+        for step in 1..5_000_u64 {
+            let at = now + Duration::from_millis(step * 50);
+            assert!(!warnings.should_log(RefusalOrigin::Coalition(77), reason, at));
+        }
+        assert_eq!(warnings.until.len(), 1);
+        // A responsible app stands for its children the same way.
+        assert!(warnings.should_log(RefusalOrigin::Responsible(500), reason, now));
+        assert!(!warnings.should_log(RefusalOrigin::Responsible(500), reason, now));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn this_process_reads_as_one_refusal_origin() {
+        let mut audit = [0_u32; 8];
+        let mut words = audit.len() as u32;
+        // TASK_AUDIT_TOKEN returns eight words for our current task.
+        let status = unsafe {
+            libc::task_info(
+                libc::mach_task_self(),
+                15,
+                audit.as_mut_ptr().cast(),
+                &mut words,
+            )
+        };
+        assert_eq!(status, libc::KERN_SUCCESS);
+        let own = coalition(i32::try_from(audit[5]).unwrap(), Some(audit[7])).unwrap();
+        assert_eq!(
+            RefusalOrigin::of(audit[5], audit[7]),
+            RefusalOrigin::Coalition(own)
+        );
     }
 
     #[test]
@@ -730,17 +847,69 @@ mod tests {
         let now = Instant::now();
         let reason = Refusal::HostedAgent.code();
         let limit = u32::try_from(REFUSAL_WARNING_LIMIT).expect("limit fits a PID");
-        assert!(warnings.should_log(0, reason, now));
+        let origin = RefusalOrigin::Process;
+        assert!(warnings.should_log(origin(0), reason, now));
         let later = now + Duration::from_secs(1);
         for pid in 1..limit {
-            assert!(warnings.should_log(pid, reason, later));
+            assert!(warnings.should_log(origin(pid), reason, later));
         }
-        assert!(!warnings.should_log(limit, reason, later));
+        assert!(!warnings.should_log(origin(limit), reason, later));
         let expiry = now + REFUSAL_WARNING_WINDOW;
-        assert!(warnings.should_log(limit, reason, expiry));
-        assert!(!warnings.should_log(0, reason, expiry));
-        assert!(!warnings.should_log(1, reason, expiry));
+        assert!(warnings.should_log(origin(limit), reason, expiry));
+        assert!(!warnings.should_log(origin(0), reason, expiry));
+        assert!(!warnings.should_log(origin(1), reason, expiry));
         assert_eq!(warnings.until.len(), REFUSAL_WARNING_LIMIT);
+    }
+
+    #[test]
+    fn an_agent_app_is_never_offered_as_a_trusted_terminal() {
+        for identifier in AGENT_APPS {
+            let detail = untrusted_origin("/Applications/ChatGPT.app", identifier, "2DC432GLL2");
+            assert!(!detail.contains("trusted_terminals"), "{detail}");
+            assert!(!detail.contains("user_presence_auth"), "{detail}");
+            assert!(detail.contains("AI agent app"), "{detail}");
+            assert!(detail.contains("Senate app"), "{detail}");
+        }
+        // A terminal Senate does not know is still offered.
+        let detail = untrusted_origin("/Applications/kitty.app", "net.kovidgoyal.kitty", "TEAM123");
+        assert!(
+            detail.contains(
+                r#"trusted_terminals = [{ identifier = "net.kovidgoyal.kitty", team = "TEAM123" }]"#
+            ),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn an_agent_app_entry_in_trusted_terminals_is_not_honoured() {
+        let entry = TrustedTerminal {
+            identifier: "com.openai.codex".into(),
+            team: None,
+        };
+        // Whatever this test process is signed as, the entry matches nothing.
+        assert!(!matches_trusted_terminal(std::process::id(), &[entry]));
+    }
+
+    #[test]
+    fn the_hosted_coalition_record_is_read_for_this_boot_only() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(
+            !recorded_hosted(home.path(), 42),
+            "no record: not known hosted"
+        );
+        let write = |boot: &str| {
+            let record = (boot, HashSet::from([42_u64]));
+            std::fs::write(
+                home.path().join("host-coalitions.json"),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        };
+        write(&boot_id().unwrap());
+        assert!(recorded_hosted(home.path(), 42));
+        assert!(!recorded_hosted(home.path(), 43));
+        write("an-earlier-boot");
+        assert!(!recorded_hosted(home.path(), 42));
     }
 
     #[test]

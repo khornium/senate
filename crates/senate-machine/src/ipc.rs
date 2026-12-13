@@ -2605,6 +2605,16 @@ pub enum Request {
     Joint(JointRequest),
 }
 
+impl Request {
+    /// The request's `op`, as it is written on the wire.
+    pub fn op(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value.get("op")?.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+}
+
 /// Conference operations routed through [`Request::Conference`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -4269,6 +4279,35 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
     }
 }
 
+/// Environment variables Senate sets for the agents it runs: a hosted
+/// Claude or agy session, a companion session.
+#[cfg(any(target_os = "macos", test))]
+const SENATE_AGENT_ENV: [&str; 3] = [
+    crate::host::HOSTED_CLAUDE_ENV,
+    crate::host::HOSTED_AGY_ENV,
+    crate::companion::ENV_SESSION,
+];
+
+/// Whether `var` names one of [`SENATE_AGENT_ENV`] as set.
+#[cfg(any(target_os = "macos", test))]
+fn senate_agent_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    SENATE_AGENT_ENV
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Whether this process is known to run as an agent Senate hosts: by the
+/// environment Senate gave it, or by the hosted resource coalition it runs
+/// in. The daemon refuses an operator proof to such a caller, so an
+/// optional one (`sessions`) is not asked for: the request goes without, as
+/// it would after the refusal. Nothing is granted on this: a required proof
+/// is still asked for, and the daemon still decides.
+#[cfg(target_os = "macos")]
+fn known_agent_caller(socket: &Path) -> bool {
+    senate_agent_env(|name| std::env::var_os(name))
+        || socket.parent().is_some_and(crate::mac_scope::hosted_here)
+}
+
 /// Encode a request, with a one-time macOS scope proof for person operations.
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
@@ -4285,7 +4324,9 @@ pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, C
         return Ok(frame);
     }
     #[cfg(target_os = "macos")]
-    if let Some((kind, required)) = proof_kind(request) {
+    if let Some((kind, required)) = proof_kind(request)
+        && (required || !known_agent_caller(socket))
+    {
         use crate::app_confirmation::macos::CallFailure;
         use crate::mac_scope::ProofFailure;
         match crate::mac_scope::prove(socket, &body, kind).await {
@@ -4605,6 +4646,33 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn senate_hosted_agents_are_known_by_their_environment() {
+        use std::ffi::OsString;
+        let none = |_: &str| None::<OsString>;
+        assert!(!super::senate_agent_env(none));
+        for marker in super::SENATE_AGENT_ENV {
+            let set = |name: &str| (name == marker).then(|| OsString::from("x"));
+            assert!(super::senate_agent_env(set), "{marker}");
+            let empty = |name: &str| (name == marker).then(OsString::new);
+            assert!(!super::senate_agent_env(empty), "{marker} set empty");
+        }
+        // An agent runtime's own variables alone say nothing of Senate hosting.
+        let claude = |name: &str| (name == "CLAUDECODE").then(|| OsString::from("1"));
+        assert!(!super::senate_agent_env(claude));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_sessions_proof_is_optional_and_skippable() {
+        use crate::mac_scope::ProofKind;
+        // `sessions` is the optional operator proof a known agent skips;
+        // a required proof is never skipped.
+        assert_eq!(
+            super::proof_kind(&super::Request::Sessions),
+            Some((ProofKind::Operator, false))
+        );
+    }
     use super::*;
 
     #[test]

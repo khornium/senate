@@ -341,3 +341,71 @@ fn escalating_to_an_agent_is_refused_in_either_language() {
         not_a_person(&copilot, Locale::Zh).starts_with("[senator::copilot] 不是这个 Senate 的人")
     );
 }
+
+fn seat(agent: &str, committee: &str) -> Seat {
+    (agent.parse().unwrap(), committee.parse().unwrap())
+}
+
+#[test]
+fn a_seat_that_binds_again_within_the_grace_never_leaves() {
+    let grace = Duration::from_secs(30);
+    let mut departures = Departures::default();
+    let t0 = Instant::now();
+    let agy = seat("agy-1", "senate");
+    // agy's session goes away: the stream is kept, due to leave at t0 + grace.
+    let (kept, due) = departures.keep([(agy.clone(), false)], t0, grace);
+    assert!(kept.contains(&agy));
+    assert_eq!(due, Some(t0 + grace));
+    // Still gone 5 s later: still kept, still due at t0 + grace.
+    let (kept, due) = departures.keep([(agy.clone(), false)], t0 + Duration::from_secs(5), grace);
+    assert!(kept.contains(&agy));
+    assert_eq!(due, Some(t0 + grace));
+    // It binds again: no longer absent, forgotten.
+    let (kept, due) = departures.keep([], t0 + Duration::from_secs(6), grace);
+    assert!(kept.is_empty());
+    assert_eq!(due, None);
+    // Gone again later: a fresh grace, not what was left of the first.
+    let t1 = t0 + Duration::from_secs(40);
+    let (kept, due) = departures.keep([(agy.clone(), false)], t1, grace);
+    assert!(kept.contains(&agy));
+    assert_eq!(due, Some(t1 + grace));
+}
+
+#[test]
+fn a_seat_gone_past_the_grace_leaves() {
+    let grace = Duration::from_secs(30);
+    let mut departures = Departures::default();
+    let t0 = Instant::now();
+    let gone = seat("codex-1", "senate");
+    departures.keep([(gone.clone(), false)], t0, grace);
+    let (kept, due) = departures.keep([(gone.clone(), false)], t0 + grace, grace);
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(due, None);
+    // No grace (a test timing) leaves at once.
+    let (kept, _) = Departures::default().keep([(gone, false)], t0, Duration::ZERO);
+    assert!(kept.is_empty());
+}
+
+#[test]
+fn a_seat_a_running_session_host_holds_stays_until_the_host_ends() {
+    let grace = Duration::from_secs(30);
+    let mut departures = Departures::default();
+    let t0 = Instant::now();
+    let hosted = seat("agy-2", "senate");
+    let other = seat("claude-3", "senate");
+    // Long past the grace, the host still runs: kept, the other leaves.
+    departures.keep([(hosted.clone(), true), (other.clone(), false)], t0, grace);
+    let late = t0 + Duration::from_secs(600);
+    let (kept, due) = departures.keep([(hosted.clone(), true), (other, false)], late, grace);
+    assert_eq!(kept, BTreeSet::from([hosted.clone()]));
+    assert_eq!(due, Some(late + grace));
+    // The host ends: the grace runs from the last time it held the seat.
+    let (kept, _) = departures.keep(
+        [(hosted.clone(), false)],
+        late + Duration::from_secs(10),
+        grace,
+    );
+    assert!(kept.contains(&hosted));
+    let (kept, _) = departures.keep([(hosted, false)], late + grace, grace);
+    assert!(kept.is_empty());
+}

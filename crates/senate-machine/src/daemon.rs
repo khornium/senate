@@ -472,6 +472,47 @@ enum Hold {
 /// One agent's stream on one committee: the unit everything the bridge
 /// keeps per stream is keyed by.
 type Seat = (SenatorName, CommitteeId);
+
+/// Seats whose last bound session went away, kept open a moment before the
+/// stream leaves: a runtime that reconnects (agy closing its conversation
+/// and opening it again) binds again within seconds, and leaving and joining
+/// would show the agent offline and back online for nothing.
+#[derive(Debug, Default)]
+struct Departures(HashMap<Seat, Instant>);
+
+impl Departures {
+    /// Of the `absent` seats (an open stream no bound session wants, and
+    /// whether a running session host of theirs holds it), the ones kept
+    /// open for now, and when the first of those is due to leave. A held
+    /// seat is kept for as long as it is held, then `grace` more; any other
+    /// for `grace` from when it was first seen absent. A seat not absent any
+    /// more starts over.
+    fn keep(
+        &mut self,
+        absent: impl IntoIterator<Item = (Seat, bool)>,
+        now: Instant,
+        grace: Duration,
+    ) -> (BTreeSet<Seat>, Option<Instant>) {
+        let mut since = HashMap::new();
+        let mut kept = BTreeSet::new();
+        let mut due: Option<Instant> = None;
+        for (seat, held) in absent {
+            let from = if held {
+                now
+            } else {
+                self.0.get(&seat).copied().unwrap_or(now)
+            };
+            let leave_at = from + grace;
+            if leave_at > now {
+                due = Some(due.map_or(leave_at, |due| due.min(leave_at)));
+                kept.insert(seat.clone());
+                since.insert(seat, from);
+            }
+        }
+        self.0 = since;
+        (kept, due)
+    }
+}
 /// The branch a session is on now and what it is bound to there.
 type Rebind = (Option<String>, Option<CommitteeId>);
 
@@ -643,6 +684,8 @@ pub(crate) struct Shared {
     pub(crate) ladder: Ladder,
     pub(crate) timing: Timing,
     streams: Mutex<BTreeMap<Seat, CommitteeWorker>>,
+    /// Open streams no bound session wants, kept a moment ([`Departures`]).
+    departures: Mutex<Departures>,
     conference_subscriptions: Mutex<BTreeMap<Seat, Vec<ConferenceSubscription>>>,
     activity: activity::ActivityHub,
     /// Wakes the batcher.
@@ -817,7 +860,9 @@ impl DaemonHandle {
     ) -> Result<(), IpcError> {
         let guidance =
             approval_guard::agent_refusal_guidance(request, self.front.primary().config.locale);
-        self.front.refuse_agent_caller(peer, guidance).await
+        self.front
+            .refuse_agent_caller(peer, &request.op(), guidance)
+            .await
     }
 
     /// SIGTERM's first step, for each Senate with `pause_on_shutdown`:
@@ -1427,6 +1472,7 @@ impl Shared {
             uplink,
             timing: common.timing,
             streams: Mutex::new(BTreeMap::new()),
+            departures: Mutex::default(),
             conference_subscriptions: Mutex::new(BTreeMap::new()),
             activity: activity::ActivityHub::default(),
             work: Notify::new(),
@@ -1741,6 +1787,21 @@ fn brief_context(brief: &Brief, max_chars: usize, locale: Locale) -> Option<Stri
     // `to_markdown` may close a cut with one extra `…`.
     let room = max_chars.saturating_sub(format::char_len(&intro) + 2 + 1);
     (room >= MIN_BRIEF_CHARS).then(|| format!("{intro}\n\n{}", brief.to_markdown(locale, room)))
+}
+
+/// How long a session Senate has no other evidence of may go without a hook
+/// and without its transcript written before it is taken for ended.
+const UNPROVEN_SESSION_IDLE: chrono::Duration = chrono::Duration::hours(2);
+
+/// Whether `s` has shown no sign of life for [`UNPROVEN_SESSION_IDLE`]: no
+/// hook, and its transcript (when it names one that exists) unwritten.
+fn long_quiet(s: &Session, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let quiet = |at: chrono::DateTime<chrono::Utc>| now - at > UNPROVEN_SESSION_IDLE;
+    quiet(s.last_seen)
+        && s.transcript_path
+            .as_deref()
+            .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+            .is_none_or(|written| quiet(written.into()))
 }
 
 /// `retry_base · 2^(failures-1)`, capped at `retry_max`.
@@ -2099,14 +2160,56 @@ impl Shared {
             .is_some_and(|end| end.is_none_or(|end| item.event.seq == end))
     }
 
-    fn reconcile(self: &Arc<Self>) {
+    /// How long an open stream no bound session wants is kept before it
+    /// leaves ([`Departures`]): half a heartbeat, 30 s by default.
+    fn leave_grace(&self) -> Duration {
+        self.timing.heartbeat / 2
+    }
+
+    /// Whether a running session host holds `seat`: a session of its
+    /// agent, bound to its committee and not ended, whose host still runs.
+    fn host_holds(&self, (agent, committee): &Seat, paths: &Paths) -> bool {
+        match self.store.hosted_sessions() {
+            Ok(hosted) => hosted.into_iter().any(|(s, id)| {
+                &s.agent == agent
+                    && s.committee() == Some(committee)
+                    && s.state != SessionState::Ended
+                    && crate::host::running(paths, &id).unwrap_or(false)
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "reading hosted sessions");
+                false
+            }
+        }
+    }
+
+    /// Bring the committee streams in line with the bound sessions. Returns
+    /// when to look again for a stream kept open past its last session.
+    fn reconcile(self: &Arc<Self>) -> Option<Instant> {
         let mut desired = match self.desired_seats() {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("cannot read sessions: {e}");
-                return;
+                return None;
             }
         };
+        let absent: Vec<Seat> = lock(&self.streams)
+            .keys()
+            .filter(|seat| !desired.contains(*seat))
+            // A conference room's stream follows its subscription.
+            .filter(|(_, committee)| !senate_core::is_conference_stream(committee))
+            .cloned()
+            .collect();
+        let paths = Paths::new(&self.home);
+        let absent = absent.into_iter().map(|seat| {
+            let held = self.host_holds(&seat, &paths);
+            (seat, held)
+        });
+        let (kept, due) = lock(&self.departures).keep(absent, Instant::now(), self.leave_grace());
+        for (agent, committee) in &kept {
+            tracing::debug!(%agent, %committee, "no bound session; keeping the committee stream a moment");
+        }
+        desired.extend(kept);
         if self.companion_config.enabled {
             let agents: BTreeSet<SenatorName> = desired.iter().map(|(a, _)| a.clone()).collect();
             for agent in agents {
@@ -2162,6 +2265,7 @@ impl Shared {
                 slot.insert(stream::spawn(self.clone(), agent, committee));
             }
         }
+        due
     }
 
     /// Posts `duty`, this machine's default (`[agent] duty`), as `agent`'s
@@ -2241,15 +2345,7 @@ impl Shared {
                 if crate::host::awaiting_publication(&paths, &id) {
                     continue;
                 }
-            } else if s.claude_pid.is_some_and(|pid| !session::pid_alive(pid))
-                // agy reports no process; it holds a lock while the
-                // conversation is open (checked only for a quiet row, so
-                // the probe never meets agy opening it), and a later hook
-                // revives the row.
-                || (s.runtime == Runtime::Agy
-                    && chrono::Utc::now() - s.last_seen > chrono::Duration::seconds(60)
-                    && session::agy_conversation_open(&s.session_id) == Some(false))
-            {
+            } else if self.unhosted_session_gone(&s) {
                 tracing::info!(session = %s.session_id, "session process is gone; marking stale");
                 if self
                     .store
@@ -2269,6 +2365,51 @@ impl Shared {
             self.committees_changed.notify_one();
         }
         Ok(live)
+    }
+
+    /// Whether a session no host of Senate's runs has ended. Only proof
+    /// counts: what cannot be read now keeps the session live. A later hook
+    /// from the session revives its row either way.
+    fn unhosted_session_gone(&self, s: &Session) -> bool {
+        if s.claude_pid.is_some_and(|pid| !session::pid_alive(pid)) {
+            return true;
+        }
+        if Self::is_companion(s) || Self::is_managed_acp(s) {
+            return false;
+        }
+        let now = chrono::Utc::now();
+        match s.runtime {
+            Runtime::Codex => {
+                // The process instance that claimed the thread (boot, PID
+                // and birth): another boot or a reused PID is proof it ended.
+                match self.store.verified_native_owner(&s.session_id) {
+                    Ok(Some(owner)) => return owner.liveness() == Some(false),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(session = %s.session_id, %error, "reading the native Codex owner");
+                        return false;
+                    }
+                }
+                // A dedicated backend Senate runs is pruned with it.
+                if !matches!(self.store.codex_backend(&s.session_id), Ok(None)) {
+                    return false;
+                }
+                // An older registration with no owner on record.
+                s.claude_pid.is_none() && long_quiet(s, now)
+            }
+            // agy reports no process; it holds a lock while the conversation
+            // is open (checked only for a quiet row, so the probe never
+            // meets agy opening it). With no lock file at all, only a long
+            // silence tells.
+            Runtime::Agy => {
+                now - s.last_seen > chrono::Duration::seconds(60)
+                    && match session::agy_conversation_open(&s.session_id) {
+                        Some(open) => !open,
+                        None => long_quiet(s, now),
+                    }
+            }
+            _ => false,
+        }
     }
 
     fn sweep_once(&self) {
@@ -2468,9 +2609,16 @@ impl Front {
 
 async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
-        shared.reconcile();
+        let due = shared.reconcile();
+        let kept_stream_due = async {
+            match due {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = shared.committees_changed.notified() => {}
+            _ = kept_stream_due => {}
             _ = shutdown.changed() => break,
         }
     }

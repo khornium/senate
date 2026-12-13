@@ -669,7 +669,7 @@ mod tests {
         assert!(refusal(&decide).is_some());
         let guidance = approval_guard::person_only(&decide).expect("person-only");
         let refused = front
-            .refuse_agent_caller(Some(child_pid), guidance)
+            .refuse_agent_caller(Some(child_pid), &decide.op(), guidance)
             .await
             .unwrap_err();
         assert!(
@@ -679,7 +679,7 @@ mod tests {
         );
         assert!(
             front
-                .refuse_agent_caller(Some(std::process::id()), guidance)
+                .refuse_agent_caller(Some(std::process::id()), &decide.op(), guidance)
                 .await
                 .is_ok()
         );
@@ -773,7 +773,7 @@ mod tests {
             committee: None,
         }));
         let refused = front
-            .refuse_agent_caller(Some(child_pid), "person only")
+            .refuse_agent_caller(Some(child_pid), "docket", "person only")
             .await
             .unwrap_err();
         assert!(

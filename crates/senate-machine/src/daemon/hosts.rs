@@ -940,9 +940,13 @@ impl Shared {
         Ok((session.session_id, recorded))
     }
 
+    /// `person`: whether the person asks for this restore themselves (not
+    /// an agent): only then may a project with no trust on record be
+    /// trusted now ([`restore_trust`]).
     pub(super) async fn on_restore_with<Fut>(
         &self,
         target: RestoreTarget,
+        person: bool,
         model: HostedModel,
         limit: Option<usize>,
         audit: impl Fn(LaunchAudit, SpawnReply, HostedRuntime) -> Fut + Send + Sync,
@@ -1004,6 +1008,15 @@ impl Shared {
                 .map_err(internal)?
                 .is_some()
             && !claude_has_transcript(&session)?;
+        let recorded = self
+            .store
+            .trusted_project(&session.session_id)
+            .map_err(internal)?;
+        let cwd = session.cwd.clone();
+        let trusted_common =
+            tokio::task::spawn_blocking(move || restore_trust(recorded, person, &cwd))
+                .await
+                .map_err(IpcError::internal)?;
         on_heap(|| {
             self.launch_host(
                 HostLaunch {
@@ -1012,7 +1025,7 @@ impl Shared {
                     alias: None,
                     cwd: session.cwd,
                     project: crate::state::HostedProject {
-                        trusted_common: None,
+                        trusted_common: trusted_common.as_deref(),
                         worktree: managed.as_ref(),
                     },
                     model,
@@ -2259,10 +2272,50 @@ fn restore_directory_gone(
     }
 }
 
+/// The project trust a restored session runs with: what its record holds,
+/// kept as it is; with none on record, the repository of `cwd` when the
+/// person restores it themselves, never on an agent's restore.
+fn restore_trust(recorded: Option<PathBuf>, person: bool, cwd: &Path) -> Option<PathBuf> {
+    recorded.or_else(|| {
+        person
+            .then(|| crate::worktree::common_dir(cwd).ok())
+            .flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{owns_claude_hook, profile_has_transcript, restore_directory_gone};
+    use super::{owns_claude_hook, profile_has_transcript, restore_directory_gone, restore_trust};
     use senate_core::Locale;
+
+    #[test]
+    fn only_the_persons_restore_trusts_a_project_with_no_trust_on_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let common = crate::worktree::common_dir(&repo).unwrap();
+        // The person restores it: the repository is trusted now.
+        assert_eq!(restore_trust(None, true, &repo), Some(common.clone()));
+        // An agent restores it: no trust is added for it.
+        assert_eq!(restore_trust(None, false, &repo), None);
+        // Trust on record is kept, whoever restores, wherever it runs now.
+        let recorded = temp.path().join("elsewhere/.git");
+        for person in [true, false] {
+            assert_eq!(
+                restore_trust(Some(recorded.clone()), person, &repo),
+                Some(recorded.clone())
+            );
+        }
+        // Not a repository: nothing to trust.
+        let plain = temp.path().canonicalize().unwrap();
+        assert_eq!(restore_trust(None, true, &plain), None);
+    }
 
     /// It said only "cannot open project directory …: No such file or
     /// directory (os error 2)".

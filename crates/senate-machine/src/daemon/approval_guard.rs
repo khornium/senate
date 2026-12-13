@@ -35,6 +35,18 @@ const NO_PROOF: &str = "the daemon could not tell which process sent this reques
 const NO_PROOF: &str = "the daemon could not tell which process sent this request";
 /// Executable names of the coding runtimes.
 const RUNTIMES: [&str; 3] = ["claude", "codex", "agy"];
+/// Process names of desktop agent apps' helpers that run an agent's work
+/// and its commands: the ChatGPT app's Codex.
+const AGENT_HELPERS: [&str; 1] = ["Codex (Aperitif)"];
+
+/// Whether a kernel-reported process name is a coding runtime's or a
+/// desktop agent helper's ([`RUNTIMES`], [`AGENT_HELPERS`]).
+fn is_agent_runtime(name: &str) -> bool {
+    RUNTIMES
+        .iter()
+        .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
+        || AGENT_HELPERS.contains(&name)
+}
 
 tokio::task_local! {
     pub(super) static VERIFIED_ORIGIN: &'static str;
@@ -998,7 +1010,10 @@ impl Front {
         if self.scope_fixture && routine_operator_action(&request) {
             return self.dispatch(request).await;
         }
-        match self.refuse_agent_caller(peer, guidance).await {
+        match self
+            .refuse_agent_caller(peer, &request.op(), guidance)
+            .await
+        {
             Ok(()) => self.dispatch(request).await,
             Err(refused) => Reply::err(refused),
         }
@@ -1023,7 +1038,10 @@ impl Front {
             peer.session
         } else {
             let guidance = agent_refusal_guidance(&request, self.primary().config.locale);
-            if let Err(error) = self.refuse_agent_caller(peer.operator, guidance).await {
+            if let Err(error) = self
+                .refuse_agent_caller(peer.operator, &request.op(), guidance)
+                .await
+            {
                 return Reply::err(error);
             }
             peer.operator
@@ -1324,7 +1342,10 @@ impl Front {
             }
         } else {
             let guidance = agent_refusal_guidance(&request, self.primary().config.locale);
-            if let Err(error) = self.refuse_agent_caller(peer.operator, guidance).await {
+            if let Err(error) = self
+                .refuse_agent_caller(peer.operator, &request.op(), guidance)
+                .await
+            {
                 return Reply::err(error);
             }
         }
@@ -1588,13 +1609,15 @@ impl Front {
     }
 
     /// Refuse a caller inside a coding session's process tree.
+    /// `op` names the request in what is logged.
     pub(super) async fn refuse_agent_caller(
         &self,
         peer: Option<u32>,
+        op: &str,
         guidance: &str,
     ) -> Result<(), IpcError> {
         let Some(peer) = peer else {
-            tracing::warn!(guidance, "refused person-only IPC: no caller proof");
+            tracing::warn!(op, guidance, "refused person-only IPC: no caller proof");
             return Err(refusal(NO_PROOF));
         };
         let me = std::process::id();
@@ -1633,6 +1656,7 @@ impl Front {
                     None => {
                         tracing::warn!(
                             peer,
+                            op,
                             guidance,
                             "refused person-only IPC: the caller's ancestry is unreadable"
                         );
@@ -1646,7 +1670,7 @@ impl Front {
         let owner = runtime_owner_in_chain(&chain, &agents);
         match owner {
             Some(owner) => {
-                tracing::warn!(peer, %owner, guidance, "refused person-only IPC from inside a coding session's process tree");
+                tracing::warn!(peer, op, %owner, guidance, "refused person-only IPC from inside a coding session's process tree");
                 Err(refusal(&format!(
                     "this request comes from inside the process tree of {owner}. {guidance}"
                 )))
@@ -1654,6 +1678,7 @@ impl Front {
             None => {
                 tracing::debug!(
                     peer,
+                    op,
                     guidance,
                     "person-only IPC passed the process-tree check"
                 );
@@ -1766,12 +1791,10 @@ fn runtime_owner_in_chain(
     agents: &BTreeMap<u32, String>,
 ) -> Option<String> {
     chain.iter().find_map(|(pid, name)| {
-        agents.get(pid).cloned().or_else(|| {
-            RUNTIMES
-                .iter()
-                .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
-                .then(|| format!("a `{name}` process (pid {pid})"))
-        })
+        agents
+            .get(pid)
+            .cloned()
+            .or_else(|| is_agent_runtime(name).then(|| format!("a `{name}` process (pid {pid})")))
     })
 }
 
@@ -2050,6 +2073,128 @@ mod tests {
         ] {
             assert!(refused.is_err(), "{refused:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sweep_ends_an_unhosted_session_only_on_proof_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut alive = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = alive.id().unwrap();
+        let identity = kernel_process::inspect(pid).unwrap().identity;
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let shared = front.primary();
+        let store = &shared.store;
+        let transcript = dir.path().join("rollout.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let register = |id: &str, runtime: Runtime, transcript: Option<&std::path::Path>| {
+            store
+                .upsert_session(&crate::state::SessionUpsert {
+                    session_id: id.into(),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: transcript.map(|path| path.display().to_string()),
+                    ancestor_pids: Vec::new(),
+                    runtime,
+                    agent: agent::session_name(runtime, id),
+                    agent_source: AgentSource::Session,
+                })
+                .unwrap();
+        };
+        let owned_by = |id: &str, owner: kernel_process::BoundProcess| {
+            register(id, Runtime::Codex, None);
+            store.claim_native_process(id, &owner, false).unwrap();
+        };
+        let long_ago = chrono::Utc::now() - chrono::Duration::hours(3);
+        // Codex whose owner runs: kept, however quiet.
+        owned_by(
+            "codex-live",
+            kernel_process::BoundProcess::capture(identity).unwrap(),
+        );
+        store.set_last_seen("codex-live", long_ago).unwrap();
+        // Its owner was of an earlier boot, though this boot gave a live
+        // process the same PID and birth.
+        owned_by(
+            "codex-earlier-boot",
+            kernel_process::BoundProcess::from_parts("an-earlier-boot", pid, identity.birth),
+        );
+        // Its owner's PID now belongs to a process born later.
+        owned_by(
+            "codex-reused-pid",
+            kernel_process::BoundProcess::capture(kernel_process::ProcessIdentity {
+                pid,
+                birth: identity.birth.wrapping_sub(1),
+            })
+            .unwrap(),
+        );
+        // No owner on record: a long silence ends it, a recent hook or
+        // transcript write keeps it.
+        register("codex-unowned-quiet", Runtime::Codex, None);
+        store
+            .set_last_seen("codex-unowned-quiet", long_ago)
+            .unwrap();
+        register("codex-unowned-recent", Runtime::Codex, None);
+        register("codex-unowned-writing", Runtime::Codex, Some(&transcript));
+        store
+            .set_last_seen("codex-unowned-writing", long_ago)
+            .unwrap();
+        // agy with no presence lock file at all: the same.
+        let agy_quiet = Runtime::Agy.session_key("5d0c6a52-7f3e-4b1a-9c2d-3e4f5a6b7c8d");
+        let agy_recent = Runtime::Agy.session_key("6e1d7b63-8a4f-4c2b-8d3e-4f5a6b7c8d9e");
+        register(&agy_quiet, Runtime::Agy, None);
+        store.set_last_seen(&agy_quiet, long_ago).unwrap();
+        register(&agy_recent, Runtime::Agy, None);
+        store
+            .set_last_seen(
+                &agy_recent,
+                chrono::Utc::now() - chrono::Duration::minutes(5),
+            )
+            .unwrap();
+
+        let live: std::collections::BTreeSet<String> = shared
+            .checked_live_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect();
+        let state = |id: &str| store.session(id).unwrap().unwrap().state;
+        for kept in [
+            "codex-live",
+            "codex-unowned-recent",
+            "codex-unowned-writing",
+            agy_recent.as_str(),
+        ] {
+            assert!(live.contains(kept), "{kept} was ended: {live:?}");
+            assert_eq!(state(kept), SessionState::Live, "{kept}");
+        }
+        for ended in [
+            "codex-earlier-boot",
+            "codex-reused-pid",
+            "codex-unowned-quiet",
+            agy_quiet.as_str(),
+        ] {
+            assert!(!live.contains(ended), "{ended} is still live");
+            assert_eq!(state(ended), SessionState::Stale, "{ended}");
+        }
+
+        // Its owner exits: the next sweep ends it too.
+        alive.kill().await.unwrap();
+        alive.wait().await.unwrap();
+        let live = shared.checked_live_sessions().unwrap();
+        assert!(
+            live.iter()
+                .all(|session| session.session_id != "codex-live")
+        );
+        assert_eq!(state("codex-live"), SessionState::Stale);
     }
 
     #[cfg(unix)]
@@ -3681,5 +3826,43 @@ mod tests {
             snapshot_ancestry(9999, &ssh_shell),
             Err(ProcessLookup::Unreadable)
         );
+    }
+    #[test]
+    fn the_chatgpt_codex_helper_is_an_agent_runtime() {
+        let agents = BTreeMap::new();
+        // ChatGPT.app's Codex runs commands under its `Codex (Aperitif)` helper.
+        let chain = vec![
+            (900, "senate".to_owned()),
+            (880, "zsh".to_owned()),
+            (860, "Codex (Aperitif)".to_owned()),
+            (100, "ChatGPT".to_owned()),
+        ];
+        let owner = runtime_owner_in_chain(&chain, &agents).expect("helper detected");
+        assert!(
+            owner.contains("Codex (Aperitif)") && owner.contains("860"),
+            "{owner}"
+        );
+        // A person's shell under a terminal app is not.
+        let terminal = vec![
+            (900, "senate".to_owned()),
+            (880, "zsh".to_owned()),
+            (870, "login".to_owned()),
+            (100, "ghostty".to_owned()),
+        ];
+        assert_eq!(runtime_owner_in_chain(&terminal, &agents), None);
+        assert!(is_agent_runtime("codex") && is_agent_runtime("Codex (Aperitif)"));
+        assert!(!is_agent_runtime("Codex") && !is_agent_runtime("codex-helper"));
+    }
+
+    #[test]
+    fn a_request_names_its_op_as_on_the_wire() {
+        assert_eq!(Request::Sessions.op(), "sessions");
+        let decide = Request::RecordDecision {
+            committee: "ops".parse().unwrap(),
+            thread: None,
+            summary: "Ship it".into(),
+            id: None,
+        };
+        assert_eq!(decide.op(), "record_decision");
     }
 }

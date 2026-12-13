@@ -40,7 +40,7 @@ pub(super) async fn serve(
 
     let outcome = async {
         front
-            .refuse_agent_caller(peer, "Add attachments from the Senate app")
+            .refuse_agent_caller(peer, "session_drop", "Add attachments from the Senate app")
             .await?;
         validate(&name, size)?;
         let shared = front.primary();

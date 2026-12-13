@@ -78,26 +78,66 @@ pub(crate) struct BoundProcess {
     birth: u64,
 }
 
+/// This boot's kernel identity, which scopes a PID and its start identity.
+fn boot_id() -> io::Result<String> {
+    #[cfg(target_os = "macos")]
+    let boot = crate::mac_scope::boot_id()?;
+    #[cfg(target_os = "linux")]
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_owned();
+    #[cfg(windows)]
+    let boot = crate::win::boot_id()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let boot = String::new();
+    if boot.is_empty() {
+        return Err(io::Error::other("kernel boot identity is unavailable"));
+    }
+    Ok(boot)
+}
+
 impl BoundProcess {
     pub(crate) fn capture(process: ProcessIdentity) -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
-        let boot = crate::mac_scope::boot_id()?;
-        #[cfg(target_os = "linux")]
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .to_owned();
-        #[cfg(windows)]
-        let boot = crate::win::boot_id()?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        let boot = String::new();
-        if boot.is_empty() {
-            return Err(io::Error::other("kernel boot identity is unavailable"));
-        }
         Ok(Self {
-            boot,
+            boot: boot_id()?,
             pid: process.pid,
             birth: process.birth,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(boot: &str, pid: u32, birth: u64) -> Self {
+        Self {
+            boot: boot.into(),
+            pid,
+            birth,
+        }
+    }
+
+    /// Whether this process instance still runs: `Some(false)` only on
+    /// proof it ended (another boot, its PID gone or reused by a process
+    /// born later), `None` when that cannot be told now (the boot identity
+    /// or the process could not be read), which a caller must not take
+    /// for an ended process.
+    pub(crate) fn liveness(&self) -> Option<bool> {
+        self.liveness_given(boot_id(), || {
+            inspect(self.pid).map(|process| process.identity)
+        })
+    }
+
+    fn liveness_given(
+        &self,
+        boot: io::Result<String>,
+        process: impl FnOnce() -> io::Result<ProcessIdentity>,
+    ) -> Option<bool> {
+        if boot.ok()? != self.boot {
+            return Some(false);
+        }
+        match process() {
+            Ok(current) => Some(current.pid == self.pid && current.birth == self.birth),
+            Err(_) if !crate::session::pid_alive(self.pid) => Some(false),
+            Err(_) => None,
+        }
     }
 
     pub(crate) fn live(&self) -> bool {
@@ -517,6 +557,67 @@ mod tests {
         if parent > 1 {
             assert_eq!(ancestors(pid, 1)?, [inspect(parent)?.identity]);
         }
+        Ok(())
+    }
+
+    fn bound(boot: &str, pid: u32, birth: u64) -> BoundProcess {
+        BoundProcess::from_parts(boot, pid, birth)
+    }
+
+    #[test]
+    fn a_binding_from_an_earlier_boot_has_ended() {
+        let me = inspect(std::process::id()).unwrap().identity;
+        // Even when this boot gave its PID and birth to a live process.
+        let earlier = bound("earlier-boot", me.pid, me.birth);
+        assert_eq!(
+            earlier.liveness_given(Ok("this-boot".into()), || Ok(me)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_keep_a_binding_alive() {
+        let me = inspect(std::process::id()).unwrap().identity;
+        let older = bound("boot", me.pid, me.birth.wrapping_sub(1));
+        assert_eq!(
+            older.liveness_given(Ok("boot".into()), || Ok(me)),
+            Some(false)
+        );
+        let same = bound("boot", me.pid, me.birth);
+        assert_eq!(
+            same.liveness_given(Ok("boot".into()), || Ok(me)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_boot_or_process_is_unknown_not_ended() {
+        let me = inspect(std::process::id()).unwrap().identity;
+        let binding = bound("boot", me.pid, me.birth);
+        assert_eq!(
+            binding.liveness_given(Err(io::Error::other("sysctl failed")), || Ok(me)),
+            None
+        );
+        // The process read failed but its PID still answers: unknown.
+        assert_eq!(
+            binding.liveness_given(Ok("boot".into()), || {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_binding_of_an_exited_process_has_ended() -> io::Result<()> {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+        let theirs = BoundProcess::capture(inspect(child.id())?.identity)?;
+        assert_eq!(theirs.liveness(), Some(true));
+        child.kill()?;
+        child.wait()?;
+        assert_eq!(theirs.liveness(), Some(false));
+        // The live binding of this test process, for contrast.
+        let mine = BoundProcess::capture(inspect(std::process::id())?.identity)?;
+        assert_eq!(mine.liveness(), Some(true));
         Ok(())
     }
 }
