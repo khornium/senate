@@ -38,9 +38,9 @@ final class AppModel {
         didSet { defaults.set(showInactive, forKey: Self.showInactiveKey) }
     }
     private static let showInactiveKey = "showInactive"
-    /// Per-device demo/privacy mode: hides all private committees from every
-    /// view, badge, and notification. Persisted across relaunches so nothing
-    /// flashes during a demo.
+    /// Demo/privacy mode (`[ui] hide_private` in `senate.toml`, mirrored in
+    /// UserDefaults for immediate cold-start filtering): hides all private
+    /// committees from every view, sidebar (GUI & TUI), badge, and notification.
     var hidePrivate = false {
         didSet {
             defaults.set(hidePrivate, forKey: Self.hidePrivateKey)
@@ -48,9 +48,29 @@ final class AppModel {
             if hidePrivate {
                 for window in windows { window.redirectAwayFromHiddenPrivate() }
             }
+            if !syncingHidePrivateFromConfig, applyDock, let home = core?.senateHome() {
+                let value = hidePrivate
+                Task.detached {
+                    guard let doc = try? loadBridgeConfig(home: home),
+                          doc.exists,
+                          var settings = doc.settings,
+                          settings.hidePrivate != value
+                    else { return }
+                    settings.hidePrivate = value
+                    _ = try? saveBridgeConfig(home: home, revision: doc.revision, settings: settings)
+                }
+            }
         }
     }
+    @ObservationIgnored private var syncingHidePrivateFromConfig = false
     private static let hidePrivateKey = "hidePrivateCommittees"
+
+    func syncHidePrivateFromConfig(_ hide: Bool) {
+        guard hidePrivate != hide else { return }
+        syncingHidePrivateFromConfig = true
+        hidePrivate = hide
+        syncingHidePrivateFromConfig = false
+    }
     /// Show Senate in the Dock (a regular app with a main menu), or keep it
     /// in the menu bar only. On unless turned off; applies at once.
     var showInDock = true {
@@ -132,6 +152,20 @@ final class AppModel {
             try core.start(listener: CoreEvents(continuation))
             self.core = core
             setupError = nil
+            if applyDock {
+                let home = core.senateHome()
+                Task { [weak self] in
+                    let hide = await Task.detached { () -> Bool? in
+                        guard let doc = try? loadBridgeConfig(home: home),
+                              doc.exists
+                        else { return nil }
+                        return doc.settings?.hidePrivate
+                    }.value
+                    if let hide {
+                        self?.syncHidePrivateFromConfig(hide)
+                    }
+                }
+            }
         } catch {
             continuation.finish()
             setupError = describe(error)

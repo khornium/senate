@@ -256,6 +256,11 @@ impl Shared {
             local_rows,
             orphans,
             a2a_secretaries: self.a2a_secretary_rows(),
+            private_committees: self
+                .private_committees()
+                .into_iter()
+                .map(|c| c.committee)
+                .collect(),
         })
     }
 

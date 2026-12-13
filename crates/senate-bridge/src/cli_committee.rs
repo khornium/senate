@@ -780,10 +780,7 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
         } => {
             let mut roster: Vec<ipc::RosterCommittee> =
                 runtime(false)?.block_on(daemon_call(&paths, &Request::Roster))?;
-            let hide_private = public
-                || std::env::var("SENATE_HIDE_PRIVATE")
-                    .ok()
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let hide_private = public || crate::config::hide_private_enabled(&paths.config());
             if hide_private {
                 roster.retain(|c| !c.private);
             }

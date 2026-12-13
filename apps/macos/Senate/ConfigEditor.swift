@@ -175,7 +175,12 @@ struct ConfigSaveBar: View {
                         Button(L("config.revert")) { Task { await editor.revert() } }
                             .disabled(editor.busy || !dirty)
                         Button(L("config.save")) {
-                            Task { raw ? await editor.saveRaw() : await editor.save() }
+                            Task {
+                                raw ? await editor.saveRaw() : await editor.save()
+                                if let hide = editor.document?.settings?.hidePrivate {
+                                    app.syncHidePrivateFromConfig(hide)
+                                }
+                            }
                         }
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(editor.busy || !dirty)

@@ -13951,6 +13951,40 @@
         }
       }
     },
+    "config.hide_private": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Private Committees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏私密委员会"
+          }
+        }
+      }
+    },
+    "config.hide_private_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hides private committees from the sidebar in both Senate.app and senate watch (demo mode)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Senate.app 和 senate watch 侧边栏中隐藏私密委员会（演示模式）。"
+          }
+        }
+      }
+    },
     "config.secretary_peek": {
       "extractionState": "manual",
       "localizations": {

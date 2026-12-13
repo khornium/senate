@@ -628,13 +628,21 @@ pub(super) async fn hosted_sessions(
         daemon_call::<ipc::DeskReply>(paths, &Request::Desk { set: None }),
         daemon_call::<ipc::ApprovalsReply>(paths, &Request::Approvals),
     );
-    Ok(cli_attach::local_watch_tiles(
-        sessions?,
+    let sessions = sessions?;
+    let private_committees = sessions.private_committees.clone();
+    let mut tiles = cli_attach::local_watch_tiles(
+        sessions,
         &roles.map(|r| r.secretaries).unwrap_or_default(),
         approvals.ok(),
         committees,
         verbose,
-    ))
+    );
+    cli_attach::filter_private_tiles(
+        &mut tiles,
+        &private_committees,
+        crate::config::hide_private_enabled(&paths.config()),
+    );
+    Ok(tiles)
 }
 
 /// `spawn` and `restore`: stdout carries the senator's name alone, for a

@@ -676,6 +676,10 @@ pub struct SessionsReply {
     /// (`[[a2a_secretaries]]`): no terminal, so none is a [`SessionRow`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub a2a_secretaries: Vec<A2aSecretaryRow>,
+    /// Private committees visible to this person, so TUI / CLI views can hide
+    /// them when `[ui] hide_private = true` or `SENATE_HIDE_PRIVATE=1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_committees: Vec<CommitteeId>,
 }
 
 /// The daemon's connection to an external A2A secretary.

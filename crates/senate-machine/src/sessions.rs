@@ -597,6 +597,7 @@ pub(crate) mod tests {
                 local_rows: Vec::new(),
                 orphans: Vec::new(),
                 a2a_secretaries: Vec::new(),
+                private_committees: Vec::new(),
             },
             Utc::now(),
             Locale::En,
@@ -645,6 +646,7 @@ pub(crate) mod tests {
             local_rows: Vec::new(),
             orphans: Vec::new(),
             a2a_secretaries: Vec::new(),
+            private_committees: Vec::new(),
         };
         let text = render(&reply, Utc::now(), Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -677,6 +679,7 @@ pub(crate) mod tests {
             local_rows: Vec::new(),
             orphans: Vec::new(),
             a2a_secretaries: Vec::new(),
+            private_committees: Vec::new(),
         };
         let text = render(&reply, Utc::now(), Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -712,6 +715,7 @@ pub(crate) mod tests {
             local_rows: Vec::new(),
             orphans: vec![orphan.clone()],
             a2a_secretaries: Vec::new(),
+            private_committees: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -765,6 +769,7 @@ pub(crate) mod tests {
             local_rows: Vec::new(),
             orphans: Vec::new(),
             a2a_secretaries: Vec::new(),
+            private_committees: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -823,6 +828,7 @@ pub(crate) mod tests {
             local_rows: Vec::new(),
             orphans: Vec::new(),
             a2a_secretaries: Vec::new(),
+            private_committees: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         assert!(text.contains("running · prompt in terminal"), "{text}");
@@ -848,6 +854,7 @@ pub(crate) mod tests {
             local_rows: Vec::new(),
             orphans: Vec::new(),
             a2a_secretaries: Vec::new(),
+            private_committees: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         assert_eq!(text.lines().count(), 2, "one header, one row: {text}");

@@ -68,6 +68,10 @@ struct WatchSection: View {
                 Text(verbatim: L("config.left")).tag("left")
                 Text(verbatim: L("config.right")).tag("right")
             }
+            Toggle(isOn: editor.binding(\.hidePrivate, default: false)) {
+                Text(verbatim: L("config.hide_private"))
+                Text(verbatim: L("config.hide_private_help"))
+            }
         } header: {
             Text(verbatim: L("config.watch"))
         }

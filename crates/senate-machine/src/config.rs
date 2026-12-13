@@ -327,6 +327,9 @@ pub struct UiConfig {
     pub secretary_peek: bool,
     /// Where the messaging overlay docks (`left` or `right`).
     pub overlay_position: OverlayPosition,
+    /// Hide private committees from the sidebar in both `senate watch` (TUI)
+    /// and `Senate.app` (GUI). Off unless `hide_private = true`.
+    pub hide_private: bool,
 }
 
 impl Default for UiConfig {
@@ -334,6 +337,7 @@ impl Default for UiConfig {
         Self {
             secretary_peek: true,
             overlay_position: OverlayPosition::default(),
+            hide_private: false,
         }
     }
 }
@@ -351,6 +355,15 @@ pub fn load_ui_config(path: &Path) -> UiConfig {
         .and_then(|text| toml::from_str::<Config>(&text).ok())
         .unwrap_or_default()
         .ui
+}
+
+/// Whether private committees should be hidden in local UI surfaces, from
+/// `[ui] hide_private` in `senate.toml` or `SENATE_HIDE_PRIVATE=1|true`.
+pub fn hide_private_enabled(path: &Path) -> bool {
+    load_ui_config(path).hide_private
+        || std::env::var("SENATE_HIDE_PRIVATE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 /// `[desk]` in `senate.toml`: receiver-side execution authorization preferences.
@@ -1448,6 +1461,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("senate.toml");
         assert!(load_ui_config(&path).secretary_peek);
+        assert!(!load_ui_config(&path).hide_private);
         for (text, enabled) in [
             ("[local]\nspeaker = \"senator::alice\"\n", true),
             ("[ui]\n", true),
@@ -1458,6 +1472,10 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert_eq!(load_ui_config(&path).secretary_peek, enabled, "{text}");
         }
+        std::fs::write(&path, "[ui]\nhide_private = true\n").unwrap();
+        assert!(load_ui_config(&path).hide_private);
+        std::fs::write(&path, "[ui]\nhide_private = false\n").unwrap();
+        assert!(!load_ui_config(&path).hide_private);
     }
 
     #[test]

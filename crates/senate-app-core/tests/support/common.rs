@@ -1566,6 +1566,7 @@ pub fn hosted_sessions() -> SessionsReply {
         orphans: Vec::new(),
         a2a_secretaries: Vec::new(),
         local_rows: Vec::new(),
+        private_committees: Vec::new(),
     }
 }
 
@@ -2292,6 +2293,7 @@ pub fn session_tree(w: &mut World) {
         orphans: Vec::new(),
         a2a_secretaries: Vec::new(),
         local_rows: vec![codex, audit, ops, scratch],
+        private_committees: Vec::new(),
     };
     timelines(w);
     w.settled.push(140);

@@ -784,6 +784,7 @@ pub(super) async fn watch(
             let committees = committees.clone();
             let client = client.clone();
             let machine = machine.clone();
+            let config_path = paths.config();
             Box::pin(async move {
                 if rich {
                     let (sessions, roles, approvals) = tokio::join!(
@@ -800,13 +801,21 @@ pub(super) async fn watch(
                             &Request::Approvals
                         ),
                     );
-                    return Ok(super::watch_tiles(
-                        sessions?.rows,
+                    let sessions = sessions?;
+                    let private_committees = sessions.private_committees.clone();
+                    let mut tiles = super::watch_tiles(
+                        sessions.rows,
                         &roles.map(|r| r.secretaries).unwrap_or_default(),
                         approvals.ok(),
                         &committees,
                         verbose,
-                    ));
+                    );
+                    super::cli_attach::filter_private_tiles(
+                        &mut tiles,
+                        &private_committees,
+                        crate::config::hide_private_enabled(&config_path),
+                    );
+                    return Ok(tiles);
                 }
                 let rows = client
                     .watch_list()

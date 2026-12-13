@@ -66,6 +66,7 @@ pub struct ConfigSettings {
     pub secretary_peek: bool,
     /// `left` or `right`.
     pub overlay_position: String,
+    pub hide_private: bool,
     pub notify_desktop: bool,
     // Session lifecycle.
     /// `None`: no limit.
@@ -284,6 +285,7 @@ fn settings(config: &BridgeConfig, hosted: &Hosted, extras: &Extras) -> ConfigSe
         committees: config.committees.iter().map(ToString::to_string).collect(),
         secretary_peek: extras.ui.secretary_peek,
         overlay_position: word(&extras.ui.overlay_position),
+        hide_private: extras.ui.hide_private,
         notify_desktop: extras.notify.desktop,
         hosted_session_limit: config.hosted_session_limit.map(|n| n as u64),
         pause_on_shutdown: config.pause_on_shutdown,
@@ -428,6 +430,7 @@ fn entries(s: &ConfigSettings) -> Vec<Entry> {
         key(&["committees"], list(&s.committees)),
         key(&["ui", "secretary_peek"], flag(s.secretary_peek)),
         key(&["ui", "overlay_position"], text(&s.overlay_position)),
+        key(&["ui", "hide_private"], flag(s.hide_private)),
         key(&["notify", "desktop"], flag(s.notify_desktop)),
         key(
             &["hosted_session_limit"],
@@ -623,6 +626,7 @@ fn empty() -> ConfigSettings {
         committees: Vec::new(),
         secretary_peek: true,
         overlay_position: String::new(),
+        hide_private: false,
         notify_desktop: true,
         hosted_session_limit: None,
         pause_on_shutdown: false,
@@ -999,10 +1003,12 @@ note = "Independent diff review."
         let doc = load_bridge_config(home.clone()).unwrap();
         let mut s = doc.settings.unwrap();
         s.overlay_position = "right".into();
+        s.hide_private = true;
         s.profiles[0].note = "Reviews.".into();
         s.trusted_repos = vec!["/src/webway".into()];
         let saved = save_bridge_config(home, doc.revision, s).unwrap();
         assert!(!saved.restart_required);
+        assert!(saved.document.settings.unwrap().hide_private);
     }
 
     const REVIEW: &str = r#"person = "alice"

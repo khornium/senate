@@ -178,6 +178,21 @@ pub(super) fn local_watch_tiles(
     tiles
 }
 
+pub(super) fn filter_private_tiles(
+    tiles: &mut Vec<crate::host::view::Session>,
+    private_committees: &[CommitteeId],
+    hide_private: bool,
+) {
+    if !hide_private || private_committees.is_empty() {
+        return;
+    }
+    tiles.retain(|tile| {
+        !private_committees
+            .iter()
+            .any(|committee| committee.as_str() == tile.committee)
+    });
+}
+
 fn sort_watch_tiles(tiles: &mut [crate::host::view::Session]) {
     tiles.sort_by(|a, b| {
         a.committee.cmp(&b.committee).then_with(|| {
@@ -275,7 +290,13 @@ fn local_watch_lists_native_sessions_under_their_own_committee() {
     })).unwrap();
     let west = CommitteeId::new("west").unwrap();
     let east = CommitteeId::new("east").unwrap();
-    let tiles = local_watch_tiles(inventory.clone(), &[], None, &[west], false);
+    let tiles = local_watch_tiles(
+        inventory.clone(),
+        &[],
+        None,
+        std::slice::from_ref(&west),
+        false,
+    );
     let session = &tiles[0];
     assert_eq!(session.alias, "west::lead");
     assert_eq!(session.title, "♛ west::lead · agy");
@@ -287,6 +308,12 @@ fn local_watch_lists_native_sessions_under_their_own_committee() {
     assert_eq!(all.len(), 1, "un-senated native sessions must be omitted");
     assert_eq!(all[0].primary, "agy-native");
     assert!(local_watch_tiles(inventory, &[], None, &[east], false).is_empty());
+
+    let mut filtered = all.clone();
+    filter_private_tiles(&mut filtered, std::slice::from_ref(&west), false);
+    assert_eq!(filtered.len(), 1);
+    filter_private_tiles(&mut filtered, std::slice::from_ref(&west), true);
+    assert!(filtered.is_empty());
 }
 
 #[test]
