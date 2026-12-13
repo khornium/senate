@@ -11,6 +11,10 @@
 //! - **Owed**: threads that wait on the chair's acceptance, and open
 //!   cross-committee threads where the other committee spoke last.
 //!
+//! Two marks call out what has been left: a thread waiting on acceptance
+//! for [`STALE_HOURS`] or more shows how long, and an open request to a
+//! worker that is no longer live and never answered it is orphaned.
+//!
 //! No event kind, no table and no model: [`fold`] is a pure function of its
 //! inputs, and nothing is stored. The ledger states facts with their `seq`
 //! and commit; it never says who may do what.
@@ -24,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use chrono::{DateTime, Utc};
 use senate_core::brief::BriefCheckpoint;
 use senate_core::{
     Address, CommitteeId, Locale, SenatorName, Seq, StatusState, ThreadSummary, WaitsOn,
@@ -36,6 +41,8 @@ use crate::format::one_line;
 const TITLE_CHARS: usize = 80;
 /// Characters of a commit a row shows: unambiguous, and what `git` takes.
 const SHA_CHARS: usize = 12;
+/// Hours a thread waits on acceptance before its row says how long.
+pub const STALE_HOURS: u64 = 24;
 
 /// The ledger of one committee's chair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +84,10 @@ pub struct RequestRow {
     pub state: StatusState,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_acceptance: bool,
+    /// Open (processing or active), not delivered and unanswered, while the
+    /// worker is not live: nobody is left to answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orphaned: bool,
 }
 
 /// A commit's place relative to the default branch.
@@ -109,6 +120,10 @@ pub struct OwedRow {
     pub from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_committee: Option<CommitteeId>,
+    /// Hours the thread has waited on acceptance in its current state,
+    /// set from [`STALE_HOURS`] on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_hours: Option<u64>,
 }
 
 /// A seat known to this machine: hosted here, or present on the committee.
@@ -139,6 +154,8 @@ pub struct Inputs<'a> {
     /// Whether a senator is a person (never a worker).
     pub is_person: &'a dyn Fn(&SenatorName) -> bool,
     pub default_branch: Option<String>,
+    /// The time a waiting thread's age is measured to.
+    pub now: DateTime<Utc>,
 }
 
 /// The ledger, from `inputs`; `ancestry` says where a reported commit
@@ -149,17 +166,25 @@ pub fn fold(inputs: &Inputs<'_>, mut ancestry: impl FnMut(&str) -> Merged) -> Ch
     let from_chair =
         |t: &ThreadSummary| t.on_behalf_of.as_ref().unwrap_or(&t.from) == &Address::senator(chair);
 
-    let mut requests: BTreeMap<SenatorName, Vec<RequestRow>> = BTreeMap::new();
+    // Each open request, and whether it still waits on its worker's answer.
+    let mut requests: BTreeMap<SenatorName, Vec<(RequestRow, bool)>> = BTreeMap::new();
     for t in inputs.threads {
         if t.state == StatusState::Archived || !from_chair(t) {
             continue;
         }
+        let unanswered = matches!(t.state, StatusState::Processing | StatusState::Active)
+            && !t.awaiting_acceptance
+            && (!t.answered || t.reopened);
         for agent in t.agents().filter(|a| is_worker(a)) {
-            requests.entry(agent.clone()).or_default().push(RequestRow {
-                seq: t.root,
-                state: t.state,
-                awaiting_acceptance: t.awaiting_acceptance,
-            });
+            requests.entry(agent.clone()).or_default().push((
+                RequestRow {
+                    seq: t.root,
+                    state: t.state,
+                    awaiting_acceptance: t.awaiting_acceptance,
+                    orphaned: false,
+                },
+                unanswered,
+            ));
         }
     }
     let seats: BTreeMap<&SenatorName, &Seat> = inputs
@@ -174,7 +199,15 @@ pub fn fold(inputs: &Inputs<'_>, mut ancestry: impl FnMut(&str) -> Merged) -> Ch
     for agent in &known {
         let seat = seats.get(agent);
         let live = seat.map_or_else(|| inputs.online.contains(*agent), |s| s.live);
-        let mut rows = requests.get(*agent).cloned().unwrap_or_default();
+        let mut rows: Vec<RequestRow> = requests
+            .get(*agent)
+            .into_iter()
+            .flatten()
+            .map(|(row, unanswered)| RequestRow {
+                orphaned: !live && *unanswered,
+                ..row.clone()
+            })
+            .collect();
         rows.sort_by_key(|r| r.seq);
         if live || !rows.is_empty() {
             workers.push(WorkerRow {
@@ -231,6 +264,7 @@ pub fn fold(inputs: &Inputs<'_>, mut ancestry: impl FnMut(&str) -> Merged) -> Ch
                 .unwrap_or_else(|| t.from.clone())
                 .in_text(),
             other_committee: None,
+            stale_hours: waited_hours(t.since_ts, inputs.now).filter(|h| *h >= STALE_HOURS),
         })
         .collect();
     acceptance.sort_by_key(|r| r.seq);
@@ -247,6 +281,7 @@ pub fn fold(inputs: &Inputs<'_>, mut ancestry: impl FnMut(&str) -> Merged) -> Ch
                 title: title(&t.title),
                 from: one_line(&activity.last_author),
                 other_committee: Some(other),
+                stale_hours: None,
             })
         })
         .collect();
@@ -283,6 +318,22 @@ fn spoken_here(author: &str) -> bool {
         author.parse::<Address>(),
         Ok(Address::Senator(_) | Address::Chair)
     )
+}
+
+/// Whole hours from `since` to `now`; none for a time ahead of `now`.
+fn waited_hours(since: DateTime<Utc>, now: DateTime<Utc>) -> Option<u64> {
+    u64::try_from((now - since).num_hours()).ok()
+}
+
+/// `50` hours as `2d 2h`, `5` as `5h`.
+fn duration(hours: u64, locale: Locale) -> String {
+    let (days, hours) = (hours / 24, hours % 24);
+    match (locale, days) {
+        (Locale::Zh, 0) => format!("{hours} 小时"),
+        (Locale::Zh, _) => format!("{days} 天 {hours} 小时"),
+        (Locale::En, 0) => format!("{hours}h"),
+        (Locale::En, _) => format!("{days}d {hours}h"),
+    }
 }
 
 fn title(s: &str) -> String {
@@ -477,9 +528,17 @@ fn worker_line(w: &WorkerRow, locale: Locale) -> String {
         } else {
             ""
         };
+        let orphaned = if r.orphaned {
+            locale.pick(
+                "，孤儿：承办席位已离线且未回答",
+                ", orphaned: worker offline, no answer",
+            )
+        } else {
+            ""
+        };
         line.push_str(&match locale {
-            Locale::Zh => format!(" · 请求 seq {}（{state}{accept}）", r.seq),
-            Locale::En => format!(" · request seq {} ({state}{accept})", r.seq),
+            Locale::Zh => format!(" · 请求 seq {}（{state}{accept}{orphaned}）", r.seq),
+            Locale::En => format!(" · request seq {} ({state}{accept}{orphaned})", r.seq),
         });
     }
     line
@@ -520,9 +579,16 @@ fn branch_line(b: &BranchRow, locale: Locale) -> String {
 
 fn acceptance_line(r: &OwedRow, locale: Locale) -> String {
     let (seq, title, from) = (r.seq, &r.title, &r.from);
+    let stale = r
+        .stale_hours
+        .map(|h| match locale {
+            Locale::Zh => format!("，已滞留 {}", duration(h, locale)),
+            Locale::En => format!(", stale {}", duration(h, locale)),
+        })
+        .unwrap_or_default();
     match locale {
-        Locale::Zh => format!("- seq {seq} 待你验收（来自 {from}）：{title}"),
-        Locale::En => format!("- seq {seq} awaits your acceptance (from {from}): {title}"),
+        Locale::Zh => format!("- seq {seq} 待你验收（来自 {from}{stale}）：{title}"),
+        Locale::En => format!("- seq {seq} awaits your acceptance (from {from}{stale}): {title}"),
     }
 }
 
@@ -773,6 +839,7 @@ mod tests {
             checkpoints: &checkpoints,
             is_person: &no_people,
             default_branch: Some("main".into()),
+            now: Utc::now(),
         };
         fold(&inputs, |commit| match commit {
             "aaaa1111" => Merged::Unmerged,
@@ -838,6 +905,7 @@ mod tests {
                 checkpoints: &checkpoints,
                 is_person: &no_people,
                 default_branch: None,
+                now: Utc::now(),
             },
             |_| Merged::Merged,
         );
@@ -869,6 +937,7 @@ mod tests {
                 checkpoints: &[],
                 is_person: &is_person,
                 default_branch: None,
+                now: Utc::now(),
             },
             |_| Merged::Unknown,
         );
@@ -904,6 +973,139 @@ mod tests {
         let zh = ledger.render(Locale::Zh, usize::MAX);
         assert!(zh.contains("主席台账"));
         assert!(zh.contains("待你验收"));
+    }
+
+    /// A delivery left a day or more is marked with how long; a request
+    /// whose worker is gone and never answered is orphaned. A live worker,
+    /// an answered request or a fresh delivery carries neither mark.
+    #[test]
+    fn stale_acceptance_and_orphaned_requests_are_marked() {
+        let c = committee();
+        let chair = name("main");
+        let now = Utc::now();
+        let seats = vec![
+            Seat {
+                agent: name("live"),
+                alias: None,
+                live: true,
+            },
+            Seat {
+                agent: name("gone"),
+                alias: None,
+                live: false,
+            },
+        ];
+        let delivered = |root: u64, hours: i64| {
+            let mut t = thread(root, "senator::main", "senator::gone", StatusState::Active);
+            t.awaiting_acceptance = true;
+            t.answered = true;
+            t.answered_by = Some(Address::senator(&name("gone")));
+            t.since_ts = now - chrono::Duration::hours(hours);
+            t
+        };
+        let mut answered = thread(4, "senator::main", "senator::gone", StatusState::Active);
+        answered.answered = true;
+        let mut reopened = answered.clone();
+        reopened.root = Seq(5);
+        reopened.reopened = true;
+        let threads = vec![
+            thread(1, "senator::main", "senator::gone", StatusState::Processing),
+            thread(2, "senator::main", "senator::live", StatusState::Processing),
+            thread(3, "senator::main", "senator::gone", StatusState::Suspended),
+            answered,
+            reopened,
+            delivered(6, 50),
+            delivered(7, 23),
+            delivered(8, 24),
+        ];
+        let ledger = fold(
+            &Inputs {
+                committee: &c,
+                chair: &chair,
+                head: Seq(8),
+                seats: &seats,
+                online: &BTreeSet::new(),
+                threads: &threads,
+                discussions: &[],
+                checkpoints: &[],
+                is_person: &no_people,
+                default_branch: None,
+                now,
+            },
+            |_| Merged::Unknown,
+        );
+        let orphaned = |agent: &str| -> Vec<u64> {
+            ledger
+                .workers
+                .iter()
+                .find(|w| w.agent.as_str() == agent)
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.orphaned)
+                .map(|r| r.seq.0)
+                .collect()
+        };
+        assert_eq!(orphaned("gone"), [1, 5]);
+        assert!(orphaned("live").is_empty());
+        let stale: Vec<_> = ledger
+            .acceptance
+            .iter()
+            .map(|r| (r.seq.0, r.stale_hours))
+            .collect();
+        assert_eq!(stale, [(6, Some(50)), (7, None), (8, Some(24))]);
+        // The counts the hint reads are unchanged.
+        assert_eq!(ledger.outstanding(), (3, 0, 0));
+
+        let en = ledger.render(Locale::En, usize::MAX);
+        assert!(
+            en.contains(
+                "request seq 1 (processing, orphaned: worker offline, no answer) · request seq 3 \
+             (suspended) · request seq 4 (active) · request seq 5 (active, orphaned: worker \
+             offline, no answer)"
+            ),
+            "{en}"
+        );
+        assert!(
+            en.contains("- [senator::live] · live · request seq 2 (processing)\n"),
+            "{en}"
+        );
+        assert!(
+            en.contains(
+                "- seq 6 awaits your acceptance (from [senator::gone], stale 2d 2h): task 6"
+            ),
+            "{en}"
+        );
+        assert!(
+            en.contains("- seq 7 awaits your acceptance (from [senator::gone]): task 7"),
+            "{en}"
+        );
+        assert!(
+            en.contains("(from [senator::gone], stale 1d 0h): task 8"),
+            "{en}"
+        );
+        let zh = ledger.render(Locale::Zh, usize::MAX);
+        assert!(
+            zh.contains("（processing，孤儿：承办席位已离线且未回答）"),
+            "{zh}"
+        );
+        assert!(
+            zh.contains("- seq 6 待你验收（来自 [senator::gone]，已滞留 2 天 2 小时）：task 6"),
+            "{zh}"
+        );
+
+        // The new fields are left out of the wire when unset, and an older
+        // ledger without them still reads.
+        let wire = serde_json::to_value(&ledger).unwrap();
+        assert!(wire["acceptance"][1].get("stale_hours").is_none());
+        assert_eq!(wire["acceptance"][0]["stale_hours"], 50);
+        let old = serde_json::json!({"seq": 1, "title": "t", "from": "x"});
+        assert_eq!(
+            serde_json::from_value::<OwedRow>(old).unwrap().stale_hours,
+            None
+        );
+        let old = serde_json::json!({"seq": 1, "state": "active"});
+        assert!(!serde_json::from_value::<RequestRow>(old).unwrap().orphaned);
     }
 
     #[test]

@@ -129,6 +129,10 @@ fn inlines(items: &[Inline], soft_break: &str, out: &mut String) {
             Inline::Link { url, content } if safe_url(url) => {
                 out.push_str("<a href=\"");
                 escape(url, out);
+                if let Some(path) = local_file_path(url) {
+                    out.push_str("\" title=\"");
+                    escape(&path, out);
+                }
                 out.push_str("\">");
                 inlines(content, soft_break, out);
                 out.push_str("</a>");
@@ -154,7 +158,50 @@ fn safe_url(url: &str) -> bool {
             .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
         && (scheme.eq_ignore_ascii_case("https")
             || scheme.eq_ignore_ascii_case("http")
-            || scheme.eq_ignore_ascii_case("mailto"))
+            || scheme.eq_ignore_ascii_case("mailto")
+            || local_file_path(url).is_some())
+}
+
+/// The decoded absolute path of a `file:///` URL on this machine, without its
+/// query or fragment. A URL that names a host (`file://host/share`), an empty
+/// path, raw whitespace, control characters or backslashes, or a path that
+/// decodes to a control character, a backslash or invalid UTF-8 has none.
+fn local_file_path(url: &str) -> Option<String> {
+    const PREFIX: &str = "file:///";
+    if !url.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX)
+        || url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return None;
+    }
+    let rest = &url[PREFIX.len() - 1..];
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    if path.len() < 2 {
+        return None;
+    }
+    let path = percent_decode(path)?;
+    (!path.chars().any(|ch| ch.is_control() || ch == '\\')).then_some(path)
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub(crate) fn escape(value: &str, out: &mut String) {

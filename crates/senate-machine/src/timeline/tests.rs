@@ -289,6 +289,50 @@ fn codex_normalizes_rollout_records_and_native_commands() {
     );
 }
 
+/// A turn Codex ends with an error (an OpenAI `cyber_policy` refusal, a
+/// failed request) says so only on `task_complete`; a clean one says nothing.
+#[test]
+fn codex_shows_the_error_a_turn_completed_with() {
+    let mut file = tempfile::Builder::new()
+        .suffix(".jsonl")
+        .tempfile()
+        .unwrap();
+    let lines = [
+        r#"{"type":"session_meta","payload":{"id":"root","cwd":"/work"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","error":null}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"This request was flagged.","codex_error_info":"cyber_policy"}}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"stream disconnected","codex_error_info":{"response_stream_disconnected":{"http_status_code":502}}}}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","error":"usage limit reached"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","error":{}}}"#,
+    ];
+    for line in lines {
+        append(&mut file, line);
+    }
+    let mut reader = Transcript::open(file.path().into(), Runtime::Codex).unwrap();
+    let page = reader.page(TimelineDirection::Tail, None, 60).unwrap();
+    let notices: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| match &item.kind {
+            TimelineKind::Notice { level, text } => (level.as_str(), text.as_str()),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            ("error", "[cyber_policy] This request was flagged."),
+            (
+                "error",
+                "[response_stream_disconnected] stream disconnected"
+            ),
+            ("error", "usage limit reached"),
+            ("error", "Codex turn ended with an error"),
+        ]
+    );
+}
+
 #[test]
 fn append_scans_only_new_bytes_and_detects_a_rewrite_past_the_old_offset() {
     let mut file = tempfile::Builder::new()

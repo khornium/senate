@@ -604,8 +604,12 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
             guard let id = (body["id"] as? NSNumber)?.uint64Value, diff.shows(id) else { return }
         case "link":
             guard let href = body["href"] as? String, href.utf8.count < 4096, let url = URL(string: href),
-                  let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return }
-            NSWorkspace.shared.open(url)
+                  let scheme = url.scheme?.lowercased() else { return }
+            if scheme == "file" {
+                Self.revealLocalFile(url)
+            } else if ["http", "https", "mailto"].contains(scheme) {
+                NSWorkspace.shared.open(url)
+            }
         case "copy":
             guard let text = body["text"] as? String, text.utf8.count < 4_000_000 else { return }
             NSPasteboard.general.clearContents()
@@ -630,6 +634,45 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
             if turns.activeID != id { turns.activeID = id }
         default:
             return
+        }
+    }
+
+    /// Suffixes of documents, code and images opened in their default app.
+    /// Anything else, a directory or an app, script or installer above all,
+    /// is only selected in Finder: a link in an agent's reply never runs.
+    /// `.py` is left out: its default app can be Python Launcher, which runs it.
+    static let openableFileSuffixes: Set<String> = [
+        "md", "markdown", "txt", "rs", "swift", "json", "toml", "yaml", "yml", "log", "csv",
+        "pdf", "png", "jpg", "jpeg", "gif", "html", "css", "js", "ts",
+    ]
+
+    /// The local file a `file:` link names, without query or fragment (such
+    /// as `#L10-L20`), or nil for a remote host or a relative path.
+    static func localFile(_ url: URL) -> URL? {
+        guard url.isFileURL, url.host.map({ $0.isEmpty || $0.lowercased() == "localhost" }) ?? true,
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.fragment = nil
+        parts.query = nil
+        guard let clean = parts.url, clean.path.hasPrefix("/"), clean.path.count > 1 else { return nil }
+        return URL(fileURLWithPath: clean.path).standardizedFileURL
+    }
+
+    private static func revealLocalFile(_ url: URL) {
+        // A symlink is judged by what it points to, so `notes.md -> Tool.app` is not opened.
+        guard let file = localFile(url)?.resolvingSymlinksInPath() else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory) else {
+            // Gone: show the nearest folder that is still there.
+            let parent = file.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: parent.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([parent])
+            }
+            return
+        }
+        if !isDirectory.boolValue, openableFileSuffixes.contains(file.pathExtension.lowercased()) {
+            NSWorkspace.shared.open(file)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
         }
     }
 

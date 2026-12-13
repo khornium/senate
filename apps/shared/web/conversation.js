@@ -465,6 +465,9 @@
           for (const l of s.links) {
             const a = el("a", "", l.label);
             a.setAttribute("href", l.url);
+            // A local file shows its full path on hover, as Markdown links do.
+            const path = localPath(l.url);
+            if (path) a.title = path;
             links.appendChild(a);
           }
           bodyWrap.appendChild(links);
@@ -818,6 +821,20 @@
     post({ action: "expand", id: Number(String(k).replace(/^m/, "")), open: open.has(k) });
   }
 
+  // The decoded absolute path of a `file:///` URL, or null. The host opens
+  // it only after its own checks; this is the hover text alone.
+  function localPath(href) {
+    if (!/^file:\/\/\//i.test(href)) return null;
+    try {
+      const path = decodeURIComponent(href.slice(7).split(/[?#]/)[0]);
+      return path.length > 1 ? path : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Every link, Markdown or a status card's, file:/// included, goes to the
+  // host, which decides whether and how to open it.
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a[href]");
     if (a) { e.preventDefault(); post({ action: "link", href: a.getAttribute("href") }); return; }

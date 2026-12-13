@@ -167,6 +167,9 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; -webkit-user-se
 /* Find: every match, and the one shown. */
 ::highlight(find) { background-color: color-mix(in srgb, var(--attention) 30%, transparent); }
 ::highlight(find-now) { background-color: var(--attention); color: var(--surface); }
+/* A local file link: clickable like any link, its full path on hover (the
+   title), and a long path breaks rather than widening the row. */
+:is(.md, .status-links) a[href^="file:" i] { cursor: pointer; overflow-wrap: anywhere; text-decoration-style: dotted; }
 /* Nothing is dragged out but text. */
 a, img { -webkit-user-drag: none; }
 /* A run of commands: one row that opens to them. */

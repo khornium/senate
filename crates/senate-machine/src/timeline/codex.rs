@@ -172,10 +172,38 @@ fn native_event(payload: &Value) -> Vec<Event> {
                     .unwrap_or_else(|| "Codex reported an error".into()),
             )];
         }
+        Some("task_complete") => return turn_error(&payload["error"]).into_iter().collect(),
         Some("item_started" | "item_completed") => payload["type"] == "item_completed",
         _ => return Vec::new(),
     };
     native_tool(&payload["item"], kind)
+}
+
+/// A turn that ended in an error (a policy refusal such as `cyber_policy`, a
+/// failed request) records it on `task_complete`. Codex names the kind in
+/// `codex_error_info`, a string or an object keyed by the kind; it is shown
+/// in brackets so a refusal is told apart from an outage.
+fn turn_error(error: &Value) -> Option<Event> {
+    let message = match error {
+        Value::Null => return None,
+        Value::String(text) => Some(text.clone()),
+        _ => parse::string(error, &["message"]),
+    }
+    .filter(|text| !text.trim().is_empty())
+    .unwrap_or_else(|| "Codex turn ended with an error".into());
+    let info = match &error["codex_error_info"] {
+        Value::String(kind) => Some(kind.as_str()),
+        Value::Object(kinds) => kinds.keys().next().map(String::as_str),
+        _ => None,
+    }
+    .filter(|kind| !kind.is_empty());
+    Some(parse::notice(
+        "error",
+        match info {
+            Some(kind) => format!("[{kind}] {message}"),
+            None => message,
+        },
+    ))
 }
 
 /// Codex code-mode calls put their actual shell and edit operations in

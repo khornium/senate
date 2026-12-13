@@ -289,6 +289,7 @@ fn output_from_hostile_markdown_stays_within_the_html_contract() {
         "<script>alert(1)</script>\n\n<img src=x onerror=alert(2)>\n\n\
         [x](javascript:alert%281%29) [x](JaVaScRiPt:alert%282%29) [x](jav&#x61;script:bad)\n\n\
         [x](data:text/html,bad) [x](//bad.invalid) ![alt](https://bad.invalid/a.png)\n\n\
+        [x](file://bad.invalid/share) [x](<file:///bad.invalid\\x>) [x](file:///bad.invalid%0Ax)\n\n\
         [safe](https://site.invalid/?x=\x22y\x22&z=1) <person@example.com>\n\n\
         [[[[senator::codex]]]] `<script>&\x1b]52;evil\x07`\n\n\
         ```rust\n{long}\n<svg onload=evil()>\x1b[31m\x00"
@@ -335,9 +336,10 @@ fn output_from_hostile_markdown_stays_within_the_html_contract() {
             let (value, remaining) = raw.split_once('"').unwrap();
             assert!(
                 match (name, key) {
-                    ("a", "href") => ["https:", "http:", "mailto:"]
+                    ("a", "href") => ["https:", "http:", "mailto:", "file:///"]
                         .iter()
                         .any(|scheme| value.starts_with(scheme)),
+                    ("a", "title") => value.starts_with('/'),
                     ("span", "class") => [
                         "task-marker",
                         "tok-comment",
@@ -369,6 +371,45 @@ fn output_from_hostile_markdown_stays_within_the_html_contract() {
     let plain = rendered(&text, Format::Terminal, terminal);
     assert!(!plain.contains('\x1b') && !plain.contains('\x07') && !plain.contains('\0'));
     assert!(plain.lines().all(|line| display_width(line) <= 80));
+}
+
+#[test]
+fn local_file_links_keep_their_target_and_show_the_decoded_path() {
+    let terminal = Terminal::new(80, Color::None);
+    let html = rendered(
+        "[audit.md](file:///Users/me/brain/a%20b/audit.md#L10-L20) \
+         [up](FILE:///tmp/x.rs?line=3)",
+        Format::Html,
+        terminal,
+    );
+    assert!(
+        html.contains(
+            "<a href=\"file:///Users/me/brain/a%20b/audit.md#L10-L20\" \
+             title=\"/Users/me/brain/a b/audit.md\">audit.md</a>"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("<a href=\"FILE:///tmp/x.rs?line=3\" title=\"/tmp/x.rs\">up</a>"),
+        "{html}"
+    );
+    for refused in [
+        "file://evil/share/x.md",
+        "file://localhost/etc/hosts",
+        "file:/etc/hosts",
+        "file:///",
+        "<file:///tmp/a\\b.md>",
+        "file:///tmp/a%5Cb.md",
+        "file:///tmp/a%00b.md",
+        "file:///tmp/a%1Bb.md",
+        "file:///tmp/a%ZZ.md",
+        "file:///tmp/a%FF.md",
+        "file:///tmp/a%2",
+        "<file:///tmp/a b.md>",
+    ] {
+        let html = rendered(&format!("[label]({refused})"), Format::Html, terminal);
+        assert_eq!(html, "<p>label</p>\n", "{refused}");
+    }
 }
 
 #[test]

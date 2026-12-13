@@ -40,7 +40,7 @@ The lexer recognizes common comments, strings, literals, keywords, types, and na
 The HTML renderer escapes text and attributes and emits these tags:
 
 - `p`, `h1` through `h6`, `ul`, `ol`, `li`, `pre`, `code`, `blockquote`, `table`, `thead`, `tbody`, `tr`, `th`, `td`, `hr`, `br`, `strong`, `em`, `del`, `a`, and `span`.
-- `href` on links uses HTTP, HTTPS or mailto URLs. The remaining attributes are `start` on ordered lists, `data-language` on fenced code, `data-state="done|open"` on task markers, and the classes below.
+- `href` on links uses HTTP, HTTPS, mailto or local `file:///` URLs. A `file:///` link also carries `title` with its decoded absolute path, without query or fragment; a file URL naming a host, or one with whitespace, control characters or backslashes raw or percent-encoded, renders as text. The remaining attributes are `start` on ordered lists, `data-language` on fenced code, `data-state="done|open"` on task markers, and the classes below.
 - `task-list`, `task-item` and `task-marker` style task lists. `align-left`, `align-center` and `align-right` align table cells.
 - `tok-comment`, `tok-string`, `tok-keyword`, `tok-number`, `tok-name`, `tok-type` and `tok-operator` style code. All CSS is supplied by the client.
 

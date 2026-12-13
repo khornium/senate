@@ -116,6 +116,7 @@ impl Shared {
                 checkpoints: &brief.checkpoints,
                 is_person: &is_person,
                 default_branch,
+                now: chrono::Utc::now(),
             },
             |commit| merged.get(commit).copied().unwrap_or(Merged::Unknown),
         ))
