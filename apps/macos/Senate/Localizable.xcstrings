@@ -5056,6 +5056,23 @@
         }
       }
     },
+    "settings.back": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后退"
+          }
+        }
+      }
+    },
     "settings.choose": {
       "extractionState": "manual",
       "localizations": {
@@ -5069,6 +5086,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择…"
+          }
+        }
+      }
+    },
+    "settings.forward": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forward"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前进"
           }
         }
       }
@@ -5358,6 +5392,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "允许…"
+          }
+        }
+      }
+    },
+    "settings.notify_app_section": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App Notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用通知"
           }
         }
       }
@@ -13271,6 +13322,23 @@
         }
       }
     },
+    "settings.tab_notifications": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知"
+          }
+        }
+      }
+    },
     "settings.tab_profiles": {
       "extractionState": "manual",
       "localizations": {
@@ -16414,6 +16482,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "新建启动配置"
+          }
+        }
+      }
+    },
+    "config.profile_edit_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the profile to edit it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开此配置以进行编辑。"
           }
         }
       }

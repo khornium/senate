@@ -64,6 +64,7 @@ struct SenateApp: App {
             SettingsView(app: app)
                 .onAppear { delegate.app = app }
         }
+        .windowResizability(.contentMinSize)
     }
 }
 

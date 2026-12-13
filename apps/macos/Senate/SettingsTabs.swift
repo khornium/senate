@@ -3,8 +3,8 @@ import LocalAuthentication
 import SwiftUI
 import SenateCore
 
-// The `senate.toml` tabs of Settings. Labels say what a setting does, never
-// the file's key; each tab saves through the shared `ConfigEditor`.
+// The `senate.toml` panes of Settings. Labels say what a setting does, never
+// the file's key; each pane saves through the shared `ConfigEditor`.
 
 /// General: who this Mac is on the Senate.
 struct ConnectionSection: View {
@@ -87,7 +87,6 @@ struct SessionsSettings: View {
         Group {
             if editor.draft != nil { form } else { ConfigUnavailable(editor: editor) }
         }
-        .safeAreaInset(edge: .bottom) { ConfigSaveBar(editor: editor, app: app) }
     }
 
     private var limit: Binding<Bool> {
@@ -130,20 +129,6 @@ struct SessionsSettings: View {
                 }
             } header: {
                 Text(verbatim: L("config.lifecycle"))
-            }
-            Section {
-                ReviewModePicker(title: L("config.review_all"), selection: editor.binding(\.reviewModeDefault, default: nil),
-                                 noneLabel: L("config.review_runtime_default"))
-                ReviewModePicker(title: "Claude Code", selection: editor.binding(\.reviewModeClaude, default: nil),
-                                 noneLabel: L("config.review_use_default"))
-                ReviewModePicker(title: "Codex", selection: editor.binding(\.reviewModeCodex, default: nil),
-                                 noneLabel: L("config.review_use_default"))
-                ReviewModePicker(title: "Antigravity", selection: editor.binding(\.reviewModeAgy, default: nil),
-                                 noneLabel: L("config.review_use_default"))
-            } header: {
-                Text(verbatim: L("config.review_mode"))
-            } footer: {
-                Text(verbatim: L("config.review_help"))
             }
             Section {
                 Toggle(isOn: editor.binding(\.committeeFromBranch, default: false)) {
@@ -196,7 +181,7 @@ struct SessionsSettings: View {
                 Text(verbatim: L("config.agent_names_help"))
             }
         }
-        .formStyle(.grouped)
+        .settingsPane()
     }
 
     private var prefix: String {
@@ -220,7 +205,6 @@ struct ProfilesSettings: View {
         Group {
             if editor.draft != nil { form } else { ConfigUnavailable(editor: editor) }
         }
-        .safeAreaInset(edge: .bottom) { ConfigSaveBar(editor: editor, app: app) }
         .sheet(item: $editing) { edit in
             LaunchProfileEditor(edit: edit, taken: Set(editor.profileNames).subtracting([edit.original ?? ""])) { saved in
                 commit(saved, replacing: edit.original)
@@ -237,35 +221,15 @@ struct ProfilesSettings: View {
                     Text(verbatim: L("config.profiles_none")).foregroundStyle(.secondary)
                 }
                 ForEach(profiles, id: \.name) { profile in
-                    HStack {
-                        RuntimeMark(runtime: profile.runtime, tint: .secondary, side: 16)
-                            .frame(width: 22)
-                            .accessibilityLabel(Text(verbatim: LaunchProfileEditor.runtimeName(profile.runtime)))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: profile.name).fontWeight(.medium)
-                            Text(verbatim: summary(profile))
-                                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer()
-                        Menu {
-                            Button(L("config.edit")) { editing = ProfileEdit(profile: profile, original: profile.name) }
-                            Button(L("config.duplicate")) { editing = ProfileEdit(profile: copy(of: profile), original: nil) }
-                            Divider()
-                            Button(L("config.delete"), role: .destructive) { remove(profile.name) }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help(LFallback("config.profile_actions", "Profile Actions"))
-                        .accessibilityLabel(LFallback("config.profile_actions_for", "Actions for %@", profile.name))
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { editing = ProfileEdit(profile: profile, original: profile.name) }
+                    row(profile)
                 }
+            } header: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: L("config.profiles"))
+                    Text(verbatim: L("config.profiles_help"))
+                        .font(.callout).fontWeight(.regular).foregroundStyle(.secondary)
+                }
+            } footer: {
                 HStack {
                     Spacer()
                     Button(L("config.profile_add")) {
@@ -273,13 +237,67 @@ struct ProfilesSettings: View {
                     }
                     .accessibilityIdentifier("config-profile-add")
                 }
-            } header: {
-                Text(verbatim: L("config.profiles"))
-            } footer: {
-                Text(verbatim: L("config.profiles_help"))
             }
         }
-        .formStyle(.grouped)
+        .settingsPane()
+    }
+
+    /// One profile, as Xcode lists its agents: the runtime's mark in a tile,
+    /// the name over what it starts, and a click to edit it.
+    private func row(_ profile: ProfileSettings) -> some View {
+        let edit = { editing = ProfileEdit(profile: profile, original: profile.name) }
+        return HStack(spacing: 10) {
+            Button(action: edit) {
+                HStack(spacing: 10) {
+                    RuntimeMark(runtime: profile.runtime, tint: .secondary, side: 16)
+                        .frame(width: 28, height: 28)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: profile.name)
+                        Text(verbatim: "\(LaunchProfileEditor.runtimeName(profile.runtime)) · \(summary(profile))")
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(Text(verbatim: L("config.profile_edit_hint")))
+            Menu {
+                Button(L("config.edit"), action: edit)
+                Button(L("config.duplicate")) { editing = ProfileEdit(profile: copy(of: profile), original: nil) }
+                Divider()
+                Button(L("config.delete"), role: .destructive) { remove(profile.name) }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(LFallback("config.profile_actions", "Profile Actions"))
+            .accessibilityLabel(LFallback("config.profile_actions_for", "Actions for %@", profile.name))
+            Button(action: edit) {
+                Image(systemName: "chevron.right")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 20, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            Button(L("config.edit"), action: edit)
+            Button(L("config.duplicate")) { editing = ProfileEdit(profile: copy(of: profile), original: nil) }
+            Divider()
+            Button(L("config.delete"), role: .destructive) { remove(profile.name) }
+        }
     }
 
     private func summary(_ p: ProfileSettings) -> String {
@@ -487,7 +505,8 @@ struct ReviewModePicker: View {
     }
 }
 
-/// Governance: who confirms what, and the Speaker's desk.
+/// Governance: how agents' actions are reviewed, who confirms what, and this
+/// Mac's own Senate with its Speaker's desk.
 struct GovernanceSettings: View {
     let app: AppModel
     let editor: ConfigEditor
@@ -499,6 +518,22 @@ struct GovernanceSettings: View {
 
     var body: some View {
         Form {
+            if editor.draft != nil {
+                Section {
+                    ReviewModePicker(title: L("config.review_all"), selection: editor.binding(\.reviewModeDefault, default: nil),
+                                     noneLabel: L("config.review_runtime_default"))
+                    ReviewModePicker(title: "Claude Code", selection: editor.binding(\.reviewModeClaude, default: nil),
+                                     noneLabel: L("config.review_use_default"))
+                    ReviewModePicker(title: "Codex", selection: editor.binding(\.reviewModeCodex, default: nil),
+                                     noneLabel: L("config.review_use_default"))
+                    ReviewModePicker(title: "Antigravity", selection: editor.binding(\.reviewModeAgy, default: nil),
+                                     noneLabel: L("config.review_use_default"))
+                } header: {
+                    Text(verbatim: L("config.review_mode"))
+                } footer: {
+                    Text(verbatim: L("config.review_help"))
+                }
+            }
             Section {
                 Toggle(L("settings.touch_id_approvals"), isOn: Binding(
                     get: { requireApprovalTouch },
@@ -557,6 +592,24 @@ struct GovernanceSettings: View {
                 } footer: {
                     Text(verbatim: "\(L("config.terminals_help")) \(LFallback("config.saved_with_save", "Saved to senate.toml when you click Save."))")
                 }
+                Section {
+                    Toggle(isOn: editor.binding(\.localEnabled, default: false)) {
+                        Text(verbatim: L("config.local"))
+                        Text(verbatim: L("config.local_help"))
+                    }
+                    if editor.draft?.localEnabled == true {
+                        TextField(L("config.local_name"), text: editor.text(\.localName),
+                                  prompt: Text(verbatim: L("config.local_name_prompt", editor.draft?.person ?? "")))
+                        TextField(L("config.local_speaker"), text: editor.text(\.localSpeaker),
+                                  prompt: Text(verbatim: L("config.local_speaker_prompt")))
+                        TextField(L("config.local_listen"), text: editor.text(\.localListen),
+                                  prompt: Text(verbatim: "127.0.0.1:7979"))
+                    }
+                } header: {
+                    Text(verbatim: L("config.local_section"))
+                } footer: {
+                    Text(verbatim: L("config.local_footer"))
+                }
                 if editor.draft?.localEnabled == true {
                     Section {
                         TextListEditor(items: editor.binding(\.localSecretaries, default: []), prompt: L("config.secretary_prompt"))
@@ -571,8 +624,7 @@ struct GovernanceSettings: View {
                 }
             }
         }
-        .formStyle(.grouped)
-        .safeAreaInset(edge: .bottom) { ConfigSaveBar(editor: editor, app: app) }
+        .settingsPane()
         .task(id: app.senateHome) {
             if let home = app.senateHome {
                 let security = await Task.detached { personSecurityStatus(home: home) }.value
@@ -626,7 +678,7 @@ struct GovernanceSettings: View {
     }
 }
 
-/// Advanced: the expert switches, this Mac's own Senate, and the file as text.
+/// Advanced: the expert switch, and the file as text.
 struct AdvancedSettings: View {
     let app: AppModel
     let editor: ConfigEditor
@@ -647,26 +699,6 @@ struct AdvancedSettings: View {
             } footer: {
                 Text(verbatim: "\(L("config.risky_help")) \(LFallback("settings.applies_immediately", "Changes above apply immediately."))")
             }
-            if editor.draft != nil {
-                Section {
-                    Toggle(isOn: editor.binding(\.localEnabled, default: false)) {
-                        Text(verbatim: L("config.local"))
-                        Text(verbatim: L("config.local_help"))
-                    }
-                    if editor.draft?.localEnabled == true {
-                        TextField(L("config.local_name"), text: editor.text(\.localName),
-                                  prompt: Text(verbatim: L("config.local_name_prompt", editor.draft?.person ?? "")))
-                        TextField(L("config.local_speaker"), text: editor.text(\.localSpeaker),
-                                  prompt: Text(verbatim: L("config.local_speaker_prompt")))
-                        TextField(L("config.local_listen"), text: editor.text(\.localListen),
-                                  prompt: Text(verbatim: "127.0.0.1:7979"))
-                    }
-                } header: {
-                    Text(verbatim: L("config.local_section"))
-                } footer: {
-                    Text(verbatim: L("config.local_footer"))
-                }
-            }
             Section {
                 CodeTextEditor(text: Bindable(editor).raw, editable: !editor.isDirty)
                     .frame(minHeight: 220)
@@ -686,8 +718,7 @@ struct AdvancedSettings: View {
                 Text(verbatim: L(editor.isDirty ? "config.fields_pending" : "config.raw_help"))
             }
         }
-        .formStyle(.grouped)
-        .safeAreaInset(edge: .bottom) { ConfigSaveBar(editor: editor, app: app, raw: editor.rawDirty) }
+        .settingsPane()
     }
 
     private func reveal() {
