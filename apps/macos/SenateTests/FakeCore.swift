@@ -112,8 +112,19 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         return SentNote(committee: "refund-v2", seq: 1)
     }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
-    func machines() async throws -> [MachineSummary] { [] }
+    /// What `machines()` answers: the control plane's machines.
+    var machineList: [MachineSummary] = []
+    /// How often `machines()` was asked (not among `calls`: the store asks
+    /// on its own when it connects).
+    private(set) var machinesAsked = 0
+    func machines() async throws -> [MachineSummary] {
+        lock.withLock { machinesAsked += 1 }
+        return machineList
+    }
+    /// The machine the last `spawnSession` was given.
+    var spawnedOn: String??
     func spawnSession(committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?, machine: String?) async throws -> SpawnedSession {
+        spawnedOn = .some(machine)
         throw CoreError.Invalid(message: "local core")
     }
     func updateEndpoint(at: String) throws -> Bool {
@@ -601,4 +612,14 @@ extension SessionStatus {
 /// A timeline entry: what the person said, or the agent's reply.
 func entry(_ seq: UInt64, _ text: String, user: Bool = false) -> TimelineEntry {
     TimelineEntry(seq: seq, at: nil, truncated: false, body: user ? .user(text: text) : .assistant(text: text))
+}
+
+/// A machine of the control plane, as `machines()` answers.
+func machineSummary(
+    _ name: String, controlPlane: Bool = false, here: Bool = false, online: Bool = true,
+    profiles: [LaunchProfileView] = []
+) -> MachineSummary {
+    MachineSummary(
+        name: name, isLocal: controlPlane, isHere: here, online: online, os: "macos", arch: "aarch64",
+        version: "0.34.1", sessionCount: 1, profiles: profiles)
 }

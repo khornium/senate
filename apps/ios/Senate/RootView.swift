@@ -268,6 +268,7 @@ struct SplitShell: View {
 }
 
 private struct SidebarSessionRow: View {
+    @Environment(CoreStore.self) private var store
     let line: SessionLine
 
     var body: some View {
@@ -281,6 +282,9 @@ private struct SidebarSessionRow: View {
                     .foregroundStyle(.yellow)
             }
             Spacer()
+            if let machine = store.machineBadge(for: line) {
+                MachineBadge(machine: machine)
+            }
             if line.unread > 0 {
                 Tag("\(line.unread)", tint: .blue)
             }

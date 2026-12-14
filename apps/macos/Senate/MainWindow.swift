@@ -671,7 +671,8 @@ private struct Sidebar: View {
                 session: session,
                 committee: group.committee,
                 arrival: arrivals[.session(session.sessionId)],
-                subtitle: committeeSessionSubtitle(store: store, group: group, session: session, brief: brief)
+                subtitle: committeeSessionSubtitle(store: store, group: group, session: session, brief: brief),
+                machine: store.app.machineBadge(for: session)
             )
             .padding(.leading, 18)
             .tag(CoreStore.Place.session(session.sessionId))
@@ -1072,6 +1073,8 @@ private struct SessionRow: View {
     var arrival: ContinuousClock.Instant?
     /// What it is on: its own title, else its latest checkpoint's line.
     var subtitle: String?
+    /// The machine it runs on, when more than one runs sessions.
+    var machine: MachineBadgeInfo?
     @Environment(\.backgroundProminence) private var backgroundProminence
 
     private var shownName: String {
@@ -1102,6 +1105,10 @@ private struct SessionRow: View {
                 }
             }
             Spacer(minLength: Theme.Space.xs)
+            if let machine {
+                MachinePill(info: machine, compact: true)
+                    .layoutPriority(-1)
+            }
             if session.hosted?.hostWarning != nil {
                 Image(systemName: "exclamationmark.triangle")
                     .font(.system(size: 10, weight: .medium))
@@ -1131,6 +1138,7 @@ private struct SessionRow: View {
     private var accessibilityStatus: String {
         ["\(session.statusLabel), \(session.runtime), \(session.lastActivity.formatted(.relative(presentation: .named)))",
          subtitle,
+         machine.map { L("machines.on", $0.name) },
          session.chair ? L("committees.chair") : nil,
          session.hosted?.attached == true ? L("sessions.attached") : nil,
          session.hosted?.hostWarning].compactMap { $0 }.joined(separator: ", ")
@@ -1141,6 +1149,7 @@ private struct SessionRow: View {
         var place = session.dir
         if let branch = session.branch { place += " · \(branch)" }
         lines.append(place)
+        if let machine { lines.append(L("machines.on", machine.name)) }
         lines.append(session.statusLabel)
         if let warning = session.hosted?.hostWarning { lines.append(warning) }
         return lines.joined(separator: "\n")

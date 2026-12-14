@@ -628,10 +628,11 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
             guard let href = body["href"] as? String, href.utf8.count < 4096, let url = URL(string: href),
                   let scheme = url.scheme?.lowercased() else { return }
             if scheme == "file" {
-                if store?.app.isRemote == true {
-                    // The path is on the paired Mac, not here: never open
-                    // whatever this Mac has at it. Copy it instead.
-                    copyRemotePath(url)
+                if let machine = fileLinkMachine {
+                    // The path is on another machine (a paired Mac, or the
+                    // node or control plane the session runs on), not here:
+                    // never open whatever this Mac has at it. Copy it instead.
+                    copyRemotePath(url, machine: machine)
                 } else {
                     Self.revealLocalFile(url)
                 }
@@ -685,13 +686,23 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
         return URL(fileURLWithPath: clean.path).standardizedFileURL
     }
 
-    /// A `file:` link's path while the app shows a paired Mac: copied, with
-    /// a note naming that Mac.
-    private func copyRemotePath(_ url: URL) {
+    /// The machine a `file:` link of this page names a path on, when that
+    /// is not this Mac: the session's own machine (it may run on another
+    /// machine of the control plane even when the app talks to this Mac's
+    /// daemon), else the paired Mac shown. Nil: open it here.
+    private var fileLinkMachine: String? {
+        guard let store else { return nil }
+        if case let .session(id) = source, let session = store.session(id) {
+            return store.app.remoteMachine(of: session)
+        }
+        return store.app.remoteMachine(of: nil)
+    }
+
+    /// A `file:` link's path on another machine: copied, with a note
+    /// naming that machine.
+    private func copyRemotePath(_ url: URL, machine: String) {
         guard let path = Self.remotePath(url) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
-        store?.showToast(L("remote.copied_path", path), kind: .info)
+        copyPathOnMachine(path, machine: machine, store: store)
     }
 
     /// The path a `file:` link names on whichever Mac wrote it, without

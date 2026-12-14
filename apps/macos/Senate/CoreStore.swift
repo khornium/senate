@@ -1515,6 +1515,13 @@ final class CoreStore {
         return await restore(session)
     }
 
+    /// The control plane's machines as last read (`AppModel.clusterMachines`).
+    var machines: [MachineSummary] { app.clusterMachines }
+    var hereMachineName: String? { app.hereMachineName }
+    var hasMultipleMachines: Bool { app.hasMultipleMachines }
+    func isSessionOnThisMac(_ session: SessionLine) -> Bool { app.isSessionOnThisMac(session) }
+    func refreshMachines() async { await app.refreshMachines() }
+
     /// The launch profiles the daemon's machine has (none when it cannot say).
     func launchProfiles() async -> [LaunchProfileView] {
         guard let core else { return [] }
@@ -1553,6 +1560,20 @@ final class CoreStore {
     /// where a new one starts.
     var sessionDirectories: [String] {
         Array(Set(state.sessions.map(\.dir))).sorted()
+    }
+
+    /// The directories sessions on `machine` run in (nil: the daemon's
+    /// own machine), for choosing where a new one starts there.
+    func sessionDirectories(on machine: String?) -> [String] {
+        let target = machine ?? hereMachineName
+        var dirs = Set<String>()
+        for group in state.groups {
+            for line in group.sessions where !line.dir.isEmpty {
+                let on = line.machine ?? hereMachineName
+                if on == target || (line.machine == nil && machine == nil) { dirs.insert(line.dir) }
+            }
+        }
+        return dirs.sorted()
     }
 
     private func runInTerminal(_ command: (any AppCoreProtocol) throws -> TerminalCommand) {

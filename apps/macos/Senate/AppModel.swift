@@ -147,6 +147,11 @@ final class AppModel {
     private(set) var remote: RemoteMachine?
     /// The app shows a paired Mac (a Mac Studio), not this one.
     var isRemote: Bool { remote != nil }
+    /// The machines of the control plane the core reaches, as last read
+    /// (`core.machines()`): the control plane first, then its compute
+    /// nodes. Empty until read, or when the daemon cannot say.
+    var clusterMachines: [MachineSummary] = []
+    @ObservationIgnored private var clusterSeat = ""
     /// Touch ID before a Speaker-level act or an attach on a paired Mac.
     @ObservationIgnored var verifyUserAction: (String) async throws -> Void = { try await RemoteUserVerification.verify(reason: $0) }
     @ObservationIgnored private var reach: RemoteReach?
@@ -276,6 +281,8 @@ final class AppModel {
         core = nil
         remote = nil
         state = .placeholder
+        clusterMachines = []
+        clusterSeat = ""
         for window in windows { window.restarted() }
         connect()
     }
@@ -310,6 +317,14 @@ final class AppModel {
     func refresh(report: CoreStore? = nil) {
         guard let core else { return }
         do { try core.refresh() } catch { (report ?? front)?.actionError = describe(error) }
+        Task { await refreshMachines() }
+    }
+
+    /// Read the control plane's machines again (`clusterMachines`).
+    func refreshMachines() async {
+        guard let core, state.online else { return }
+        guard let read = try? await core.machines(), self.core === core else { return }
+        if read != clusterMachines { clusterMachines = read }
     }
 
     func handle(_ event: CoreEvent) {
@@ -338,6 +353,23 @@ final class AppModel {
             secretarySeat = seat
             Task { await refreshSecretary() }
         }
+        // The machines read again on connecting and when the sessions (and
+        // so the machines they run on) come or go.
+        let cluster = next.online ? clusterSignature(next) : "offline"
+        if cluster != clusterSeat {
+            clusterSeat = cluster
+            if next.online { Task { await refreshMachines() } }
+        }
+    }
+
+    private func clusterSignature(_ state: AppState) -> String {
+        var count = 0
+        var machines = Set<String>()
+        for group in state.groups {
+            count += group.sessions.count
+            for line in group.sessions { machines.insert(line.machine ?? "") }
+        }
+        return "\(count) \(machines.sorted().joined(separator: ","))"
     }
 
     func isBusy(_ key: String) -> Bool { busy.contains(key) }

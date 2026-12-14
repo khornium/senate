@@ -404,8 +404,16 @@ pub struct MachineSummary {
     /// What [`SessionLine::machine`](crate::SessionLine::machine) and
     /// `spawn_session`'s `machine` name it by.
     pub name: String,
-    /// The control plane itself: the machine the app reaches.
+    /// The control plane (hub) itself. On a compute node (`senated --node`)
+    /// this marks the hub, not the machine the app runs beside: see
+    /// [`Self::is_here`].
     pub is_local: bool,
+    /// The machine of the daemon the app talks to (`MachinesReply::local`):
+    /// the control plane on a hub, the node itself on a node. A session
+    /// whose [`SessionLine::machine`](crate::SessionLine::machine) names it
+    /// runs beside that daemon.
+    #[uniffi(default = false)]
+    pub is_here: bool,
     /// Its node tunnel is up (the control plane always is).
     pub online: bool,
     pub os: String,
@@ -418,9 +426,10 @@ pub struct MachineSummary {
     pub profiles: Vec<LaunchProfileView>,
 }
 
-impl From<MachineInfo> for MachineSummary {
-    fn from(m: MachineInfo) -> Self {
+impl MachineSummary {
+    fn from_info(m: MachineInfo, here: &str) -> Self {
         Self {
+            is_here: m.name == here,
             name: m.name,
             is_local: m.is_local,
             online: m.online,
@@ -431,6 +440,17 @@ impl From<MachineInfo> for MachineSummary {
             profiles: m.profiles.into_iter().map(Into::into).collect(),
         }
     }
+}
+
+/// The reply's machines, each marked [`MachineSummary::is_here`] against
+/// `reply.local`.
+fn machine_summaries(reply: MachinesReply) -> Vec<MachineSummary> {
+    let here = reply.local;
+    reply
+        .machines
+        .into_iter()
+        .map(|m| MachineSummary::from_info(m, &here))
+        .collect()
 }
 
 impl From<NodeProfile> for LaunchProfileView {
@@ -478,7 +498,7 @@ impl AppCore {
         let reply: MachinesReply = self
             .on_runtime(|driver| async move { driver.read(&Request::Machines).await })
             .await?;
-        Ok(reply.machines.into_iter().map(Into::into).collect())
+        Ok(machine_summaries(reply))
     }
 
     /// Start a hosted session on `committee` in `cwd` (a directory on the
@@ -584,5 +604,62 @@ impl AppCore {
                     .into(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(name: &str, is_local: bool) -> MachineInfo {
+        MachineInfo {
+            name: name.into(),
+            is_local,
+            online: true,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            version: "0.34.1".into(),
+            connected_at: None,
+            last_seen: None,
+            profiles: vec![NodeProfile {
+                name: "opus".into(),
+                runtime: "claude".into(),
+                note: String::new(),
+            }],
+            trusted_repos: Vec::new(),
+            session_count: 2,
+        }
+    }
+
+    #[test]
+    fn on_the_hub_the_control_plane_is_both_local_and_here() {
+        let machines = machine_summaries(MachinesReply {
+            local: "studio".into(),
+            machines: vec![info("studio", true), info("air", false)],
+        });
+        assert_eq!(
+            machines
+                .iter()
+                .map(|m| (m.name.as_str(), m.is_local, m.is_here))
+                .collect::<Vec<_>>(),
+            [("studio", true, true), ("air", false, false)]
+        );
+        assert_eq!(machines[1].profiles[0].model, None);
+        assert_eq!(machines[1].session_count, 2);
+    }
+
+    #[test]
+    fn on_a_node_here_is_the_node_and_local_stays_the_control_plane() {
+        let machines = machine_summaries(MachinesReply {
+            local: "air".into(),
+            machines: vec![info("studio", true), info("air", false)],
+        });
+        assert_eq!(
+            machines
+                .iter()
+                .map(|m| (m.name.as_str(), m.is_local, m.is_here))
+                .collect::<Vec<_>>(),
+            [("studio", true, false), ("air", false, true)]
+        );
     }
 }

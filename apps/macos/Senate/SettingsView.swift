@@ -74,6 +74,7 @@ struct SettingsView: View {
         case .notifications: NotificationsSettings(app: app, editor: editor)
         case .sessions: SessionsSettings(app: app, editor: editor)
         case .profiles: ProfilesSettings(app: app, editor: editor)
+        case .machines: MachinesSettings(app: app)
         case .governance: GovernanceSettings(app: app, editor: editor)
         case .advanced: AdvancedSettings(app: app, editor: editor)
         }
@@ -97,7 +98,8 @@ struct SettingsView: View {
 }
 
 enum SettingsTab: String, CaseIterable {
-    case general, notifications, sessions, profiles, governance, advanced
+    // The raw values are what `settings.tab` keeps: never renamed.
+    case general, notifications, sessions, profiles, machines, governance, advanced
 
     static let defaultsKey = "settings.tab"
 
@@ -107,6 +109,7 @@ enum SettingsTab: String, CaseIterable {
         case .notifications: L("settings.tab_notifications")
         case .sessions: L("settings.tab_sessions")
         case .profiles: L("settings.tab_profiles")
+        case .machines: L("settings.tab_machines")
         case .governance: L("settings.tab_governance")
         case .advanced: L("settings.tab_advanced")
         }
@@ -118,6 +121,7 @@ enum SettingsTab: String, CaseIterable {
         case .notifications: "bell"
         case .sessions: "terminal"
         case .profiles: "person.2.crop.square.stack"
+        case .machines: "desktopcomputer"
         case .governance: "shield"
         case .advanced: "doc.text"
         }

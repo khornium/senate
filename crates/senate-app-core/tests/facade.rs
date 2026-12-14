@@ -1604,6 +1604,7 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
             senate_app_core::MachineSummary {
                 name: "alice-mac".into(),
                 is_local: true,
+                is_here: true,
                 online: true,
                 os: "macos".into(),
                 arch: "aarch64".into(),
@@ -1614,6 +1615,7 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
             senate_app_core::MachineSummary {
                 name: "studio".into(),
                 is_local: false,
+                is_here: false,
                 online: false,
                 os: "linux".into(),
                 arch: "x86_64".into(),

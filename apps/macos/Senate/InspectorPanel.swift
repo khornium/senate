@@ -587,9 +587,27 @@ private struct SessionFacts: View {
                 Text(verbatim: [s.runtime, s.model].compactMap { $0 }.joined(separator: " · "))
                     .textSelection(.enabled)
             }
+            if let badge = store.app.machineBadge(for: s) {
+                Fact(label: L("inspector.machine")) {
+                    HStack(spacing: Theme.Space.xs) {
+                        MachinePill(info: badge)
+                        if badge.here {
+                            Text(verbatim: L("machines.tag_this_mac"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            let elsewhere = store.app.remoteMachine(of: s)
             Fact(label: L("inspector.directory"), actionable: true) {
-                FactLink(help: L("inspector.reveal_in_finder")) {
-                    revealInFinder(s.dir)
+                FactLink(help: elsewhere.map { L("inspector.copy_remote_path", $0) } ?? L("inspector.reveal_in_finder")) {
+                    // A directory on another machine: its path, not this
+                    // Mac's folder of the same name.
+                    if let elsewhere {
+                        copyPathOnMachine(s.dir, machine: elsewhere, store: store)
+                    } else {
+                        revealInFinder(s.dir)
+                    }
                 } value: {
                     Text(verbatim: s.dir)
                         .font(InspectorFonts.mono)
