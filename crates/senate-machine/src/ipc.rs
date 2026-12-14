@@ -4602,7 +4602,7 @@ pub(crate) fn spawn_outcome_unknown(attempt_id: &str, detail: impl std::fmt::Dis
         codes::SPAWN_OUTCOME_UNKNOWN,
         format!(
             "Spawn outcome unknown (attempt {attempt_id}): {detail}. \
-             Check `senate session list`. To retry this spawn, reuse the ID with `--attempt-id` \
+             Check `senate session list`. To retrieve a recorded result without duplicating a launch, reuse the ID with `--attempt-id` \
              in the CLI or `attempt_id` in MCP."
         ),
     )

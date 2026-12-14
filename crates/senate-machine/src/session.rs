@@ -520,19 +520,62 @@ pub fn agy_conversation_open(session_id: &str) -> Option<bool> {
     agy_conversation_open_in(&dirs::home_dir()?, session_id)
 }
 
+/// A silent startup hook leaves us without a conversation ID. Discover
+/// candidates only among this actor's open files, never by directory age.
+#[cfg(target_os = "macos")]
+pub(crate) async fn agy_launch_session(
+    actor: &crate::kernel_process::BoundProcess,
+    home: &Path,
+) -> Option<String> {
+    let dir = home.join(".gemini/antigravity-cli/presence");
+    if !crate::testenv::confined(&dir) || !actor.live() {
+        return None;
+    }
+    let mut query = tokio::process::Command::new("/usr/sbin/lsof");
+    query
+        .args(["-nP", "-p", &actor.pid.to_string(), "-Fn0"])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let output = query.output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut candidates = output.stdout.split(|&byte| byte == 0).filter_map(|field| {
+        let name = field.strip_prefix(b"n")?;
+        let path = Path::new(std::str::from_utf8(name).ok()?);
+        if path.parent()? != dir {
+            return None;
+        }
+        agy_session_key(path.file_name()?.to_str()?.strip_suffix(".lock")?)
+    });
+    let key = candidates.next()?;
+    if candidates.any(|other| other != key)
+        || !agy_owned_presence_in(home, actor.pid, &key).await
+        || !actor.live()
+    {
+        return None;
+    }
+    Some(key)
+}
+
 /// Evidence for repairing an older registration without a fresh hook:
 /// the hosted TUI owns the runtime's advisory conversation lock.
 pub(crate) async fn agy_owned_presence(pid: u32, session: &str) -> bool {
-    let Some(conversation) = Runtime::Agy.native_id(session) else {
+    let Some(home) = dirs::home_dir() else {
         return false;
     };
-    let Some(home) = dirs::home_dir() else {
+    agy_owned_presence_in(&home, pid, session).await
+}
+
+async fn agy_owned_presence_in(home: &Path, pid: u32, session: &str) -> bool {
+    let Some(conversation) = Runtime::Agy.native_id(session) else {
         return false;
     };
     let lock = home
         .join(".gemini/antigravity-cli/presence")
         .join(format!("{conversation}.lock"));
-    if !crate::testenv::confined(&lock) || agy_conversation_open_in(&home, session) != Some(true) {
+    if !crate::testenv::confined(&lock) || agy_conversation_open_in(home, session) != Some(true) {
         return false;
     }
     // Darwin lsof does not label flock locks. Require the one hosted PID
@@ -561,7 +604,7 @@ pub(crate) async fn agy_owned_presence(pid: u32, session: &str) -> bool {
     output.status.success()
         && owners.next() == Some(pid)
         && owners.all(|owner| owner == pid)
-        && agy_conversation_open_in(&home, session) == Some(true)
+        && agy_conversation_open_in(home, session) == Some(true)
 }
 
 fn agy_conversation_open_in(home: &Path, session_id: &str) -> Option<bool> {

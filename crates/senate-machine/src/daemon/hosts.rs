@@ -22,12 +22,12 @@ struct Pending {
     session_id: Option<String>,
     published: watch::Sender<bool>,
     codex_restore: bool,
-    /// A new hosted agy: its conversation ID comes from its first hook.
+    /// A new hosted agy waiting for a verified conversation ID.
     unnamed: bool,
     named: watch::Sender<Option<String>>,
 }
 
-/// How long a new hosted agy has to name its conversation in a hook.
+/// Total deadline for naming a new hosted agy.
 const AGY_NAMING_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Launches {
@@ -52,7 +52,7 @@ impl Launches {
         lock(&self.0).contains_key(id)
     }
 
-    /// A hosted agy's first hook names `session_id` as the conversation of
+    /// A hosted agy's first hook or verified presence lock names `session_id` as the conversation of
     /// launch `id`. True when that is what the launch now waits on (named
     /// now, or by this same ID before).
     pub(super) fn name_agy(&self, id: &EventId, session_id: &str) -> bool {
@@ -67,6 +67,17 @@ impl Launches {
         pending.session_id = Some(session_id.to_owned());
         pending.named.send_replace(Some(session_id.to_owned()));
         true
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn identify_agy(&self, paths: &Paths, id: &EventId, home: &Path) {
+        if let Some(actor) = host::actor_owner(paths, id)
+            && let Some(key) = session::agy_launch_session(&actor, home).await
+            && host::child_pid(paths, id) == Some(actor.pid)
+            && self.name_agy(id, &key)
+        {
+            tracing::warn!(host = %id, "identified agy by its owned presence lock before receiving a hook");
+        }
     }
 
     pub(super) fn unpublished(&self, session_id: &str) -> bool {
@@ -1821,16 +1832,32 @@ impl Shared {
         let result: Result<(), IpcError> = async {
             if unnamed {
                 // A new agy names its conversation only once it runs: start
-                // it, then take the ID its first hook reports.
+                // it, then wait for verified conversation evidence.
                 let (child, errors) = start_terminal(&cwd)?;
                 let (ready, ack) = await_ready(child, errors).await?;
                 process = Some(ready);
                 publication = Some(ack);
-                let named = tokio::time::timeout(AGY_NAMING_TIMEOUT, naming.wait_for(Option::is_some))
+                // Keep the hook live throughout the original deadline. A
+                // concurrent hook and lock probe use the same first-writer gate.
+                let wait = async { naming.wait_for(Option::is_some).await.map(|id| id.clone()) };
+                #[cfg(target_os = "macos")]
+                let wait = async {
+                    tokio::pin!(wait);
+                    tokio::select! {
+                        biased;
+                        result = &mut wait => result,
+                        () = async {
+                            tokio::time::sleep(AGY_NAMING_TIMEOUT / 3).await;
+                            if let Some(home) = dirs::home_dir() {
+                                self.hosts.identify_agy(&paths, &id, &home).await;
+                            }
+                        } => wait.await,
+                    }
+                };
+                let named = tokio::time::timeout(AGY_NAMING_TIMEOUT, wait)
                     .await
-                    .map_err(|_| IpcError::new(codes::SERVER, "agy did not name its conversation in time; are Senate's agy hooks installed (senate setup install)?"))?
+                    .map_err(|_| IpcError::new(codes::SERVER, "no verified agy conversation ID arrived within 15 seconds; check hooks with senate setup doctor and repair missing hooks with senate setup install"))?
                     .map_err(IpcError::internal)?
-                    .clone()
                     .ok_or_else(|| IpcError::internal("agy named no conversation"))?;
                 session_id = named;
                 reply.session_id = session_id.clone();
@@ -2287,6 +2314,56 @@ fn restore_trust(recorded: Option<PathBuf>, person: bool, cwd: &Path) -> Option<
 mod tests {
     use super::{owns_claude_hook, profile_has_transcript, restore_directory_gone, restore_trust};
     use senate_core::Locale;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn silent_agy_needs_one_locked_conversation_owned_by_the_launch() {
+        use super::{EventId, Launches, Paths, Pending, host, watch};
+        use crate::kernel_process::{BoundProcess, inspect};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let paths = Paths::new(home.join("senate"));
+        let id = EventId::new();
+        let dir = host::directory(&paths, &id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let actor = BoundProcess::capture(inspect(pid).unwrap().identity).unwrap();
+        std::fs::write(dir.join("actor"), serde_json::to_vec(&actor).unwrap()).unwrap();
+        std::fs::write(dir.join("child-pid"), pid.to_string()).unwrap();
+        let launches = Launches::default();
+        let (named, rx) = watch::channel(None);
+        launches.0.lock().unwrap().insert(
+            id.clone(),
+            Pending {
+                session_id: None,
+                published: watch::channel(false).0,
+                codex_restore: false,
+                unnamed: true,
+                named,
+            },
+        );
+
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let conversation = uuid::Uuid::new_v4();
+        let file = std::fs::File::create(presence.join(format!("{conversation}.lock"))).unwrap();
+        launches.identify_agy(&paths, &id, &home).await;
+        assert!(rx.borrow().is_none(), "open without a lock");
+        file.lock().unwrap();
+        let other =
+            std::fs::File::create(presence.join(format!("{}.lock", uuid::Uuid::new_v4()))).unwrap();
+        other.lock().unwrap();
+        launches.identify_agy(&paths, &id, &home).await;
+        assert!(rx.borrow().is_none(), "ambiguous lock ownership");
+        drop(other);
+        launches.identify_agy(&paths, &id, &home).await;
+        let key = format!("agy:{conversation}");
+        assert_eq!(rx.borrow().as_ref(), Some(&key));
+        assert!(launches.name_agy(&id, &key));
+        assert!(!launches.name_agy(&id, "agy:other"));
+        assert_eq!(launches.pending_host(&key), Some(id));
+    }
 
     #[test]
     fn only_the_persons_restore_trusts_a_project_with_no_trust_on_record() {
