@@ -74,6 +74,9 @@ final class CoreStore {
     var setupError: String? { app.setupError }
     private(set) var toast: AppToast?
     private(set) var dismissedCoreError: String?
+    /// Files being staged in a session's drops from this window's editor,
+    /// by session: what the editor's caption says meanwhile.
+    var drops: [String: DropProgress] = [:]
 
     /// The error toast, also used by existing action handlers.
     var actionError: String? {
@@ -1459,12 +1462,7 @@ final class CoreStore {
         guard await run(key, { core in
             // Each file staged in the session's drops, one after another;
             // the note names where the agent reads them.
-            var paths: [String] = []
-            for file in files {
-                let path = try await core.sessionDrop(sessionId: id, name: file.name, bytes: file.data)
-                if file.thumbnail != nil { Thumbnails.remember(path: path, data: file.data) }
-                paths.append(path)
-            }
+            let paths = try await self.stage(files, sessionId: id, core: core)
             body = Attachment.noteBody(text, paths: paths)
             sent = try await core.say(sessionId: id, body: body)
         }), let sent else { return false }

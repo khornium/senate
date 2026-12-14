@@ -601,7 +601,7 @@ extension ConversationPageTests {
         NSColor.systemTeal.setFill()
         NSRect(origin: .zero, size: size).fill()
         image.unlockFocus()
-        let png = try #require(Attachment.picture(image)).data
+        let png = try #require(Attachment.picture(image)?.data)
         Thumbnails.remember(path: "/tmp/senate-fake/drops/fixture/shot.png", data: png)
 
         let page = ConversationPage(store: nil)

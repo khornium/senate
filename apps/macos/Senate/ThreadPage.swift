@@ -985,15 +985,21 @@ struct AttachmentChips: View {
                         }
                     } else {
                         HStack(spacing: 6) {
-                            Image(systemName: "doc")
-                                .foregroundStyle(Theme.onSurfaceVariant)
+                            Image(systemName: a.isFolder ? "folder.fill" : "doc")
+                                .foregroundStyle(a.isFolder ? Theme.primary : Theme.onSurfaceVariant)
                                 .frame(width: 28, height: 28)
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
-                            Text(verbatim: a.name)
-                                .font(Theme.Fonts.meta)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: 160, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(verbatim: a.name)
+                                    .font(Theme.Fonts.meta)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(a.size), countStyle: .file))
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.onSurfaceVariant)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: 160, alignment: .leading)
                             Button { attachments.removeAll { $0.id == a.id } } label: {
                                 Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.onSurfaceVariant)
                             }
@@ -1034,7 +1040,9 @@ private struct ImageAttachmentTile: View {
     }
 
     private var fullImage: NSImage {
-        NSImage(data: attachment.data) ?? thumbnail
+        attachment.data.flatMap(NSImage.init(data:))
+            ?? attachment.fileURL.flatMap(NSImage.init(contentsOf:))
+            ?? thumbnail
     }
 
     var body: some View {

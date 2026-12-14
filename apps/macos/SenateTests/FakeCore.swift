@@ -198,6 +198,46 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         try record("drop \(sessionId) \(name) \(bytes.count)")
         return "/tmp/senate-fake/drops/fixture/\(name)"
     }
+    /// What `sessionReadFileBytes` and `sessionFetchFile` serve, by remote
+    /// path; anything else is refused as the daemon would.
+    var remoteFiles: [String: Data] {
+        get { lock.withLock { _remoteFiles } }
+        set { lock.withLock { _remoteFiles = newValue } }
+    }
+    private var _remoteFiles: [String: Data] = [:]
+    func sessionDropPath(sessionId: String, localPath: String, fromTerminal: Bool,
+                         listener: (any TransferListener)?) async throws -> String {
+        let name = (localPath as NSString).lastPathComponent
+        try record("dropPath \(sessionId) \(name) terminal=\(fromTerminal)")
+        listener?.onProgress(transferredBytes: 0, totalBytes: 10)
+        listener?.onProgress(transferredBytes: 10, totalBytes: 10)
+        return "/tmp/senate-fake/drops/\(sessionId)/d1/\(name)"
+    }
+    func sessionDropTerminalBytes(sessionId: String, name: String, bytes: Data,
+                                  listener: (any TransferListener)?) async throws -> String {
+        try record("dropTerminal \(sessionId) \(name) \(bytes.count)")
+        listener?.onProgress(transferredBytes: UInt64(bytes.count), totalBytes: UInt64(bytes.count))
+        return "/tmp/senate-fake/drops/\(sessionId)/d2/\(name)"
+    }
+    func sessionFetchFile(sessionId: String, remotePath: String, destinationDir: String,
+                          listener: (any TransferListener)?) async throws -> FetchedSessionFile {
+        try record("fetch \(sessionId) \(remotePath)")
+        guard let data = remoteFiles[remotePath] else {
+            throw CoreError.Failed(message: "only the session's own drops and workspace files can be read")
+        }
+        let name = (remotePath as NSString).lastPathComponent
+        let local = URL(fileURLWithPath: destinationDir).appendingPathComponent(name)
+        try data.write(to: local)
+        listener?.onProgress(transferredBytes: UInt64(data.count), totalBytes: UInt64(data.count))
+        return FetchedSessionFile(localPath: local.path, name: name, size: UInt64(data.count))
+    }
+    func sessionReadFileBytes(sessionId: String, remotePath: String, maxBytes: UInt64) async throws -> Data {
+        try record("read \(sessionId) \(remotePath) \(maxBytes)")
+        guard let data = remoteFiles[remotePath], UInt64(data.count) <= maxBytes else {
+            throw CoreError.Failed(message: "only the session's own drops and workspace files can be read")
+        }
+        return data
+    }
     func unarchiveCommittee(committee: String) async throws {
         try record("unarchive:\(committee)")
         lock.withLock { archived.removeAll { $0 == committee } }

@@ -93,6 +93,12 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
     static var fixtureThreads: [String: ThreadView] = [:]
     #endif
 
+    /// Pictures of a session's drops read from the machine that runs it,
+    /// when this Mac cannot read them from its own disk.
+    private let remoteThumbs = RemoteThumbnails()
+    /// The row being encoded now: the one a picture still to read is for.
+    private var encodingRow: UInt64?
+
     /// The find bar's state, which its view reads.
     let find = PageFind()
     let turns = PageTurns()
@@ -114,6 +120,8 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
         web.allowsMagnification = false
         web.allowsLinkPreview = false
         web.pageZoom = store?.app.textZoom ?? AppModel.defaultTextZoom
+        remoteThumbs.core = { [weak store] in store?.core }
+        remoteThumbs.hydrated = { [weak self] in self?.push() }
         load()
         observe()
         trackZoom()
@@ -246,8 +254,11 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
             let pills = threadPills(rows)
             return (rows.map { row in
                 let pill = pills[row.id]
-                return Row(id: row.id, value: PilledRow(row: row, pill: pill)) { [unowned self] in
-                    encode(row, session: id, committee: t.committee, pill: pill)
+                let value = HydratedRow(row: PilledRow(row: row, pill: pill), pictures: remoteThumbs.version(of: row.id))
+                return Row(id: row.id, value: value) { [unowned self] in
+                    encodingRow = row.id
+                    defer { encodingRow = nil }
+                    return encode(row, session: id, committee: t.committee, pill: pill)
                 }
             } + pending,
                     ["hasOlder": t.hasOlder, "loadingOlder": t.loadingOlder])
@@ -467,7 +478,18 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
     /// Small pictures of the images a note names that were sent to a
     /// session (by this app, or in its drops): the page's URLs for them.
     private func thumbnails(_ text: String) -> [String] {
-        Attachment.imagePaths(in: text).compactMap { Thumbnails.url(for: $0, home: store?.senateHome) }
+        Attachment.imagePaths(in: text).compactMap { thumbnail($0) }
+    }
+
+    /// A picture's URL for the page: kept, or read from this Mac's drops;
+    /// else, on a session's page, asked of the machine that runs it (the
+    /// row is drawn again when it arrives).
+    private func thumbnail(_ path: String) -> String? {
+        if let url = Thumbnails.url(for: path, home: store?.senateHome) { return url }
+        if case let .session(id) = source {
+            remoteThumbs.request(path, session: id, row: encodingRow)
+        }
+        return nil
     }
 
     /// Resolves local drop image paths to thumbnail URLs and removes those
@@ -476,7 +498,7 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
         var urls: [String] = []
         var stripped: Set<String> = []
         for path in Attachment.imagePaths(in: text) {
-            if let url = Thumbnails.url(for: path, home: store?.senateHome) {
+            if let url = thumbnail(path) {
                 urls.append(url)
                 stripped.insert(path)
             }
@@ -631,8 +653,14 @@ final class ConversationPage: NSObject, ConversationMessageTarget {
                 if let machine = fileLinkMachine {
                     // The path is on another machine (a paired Mac, or the
                     // node or control plane the session runs on), not here:
-                    // never open whatever this Mac has at it. Copy it instead.
-                    copyRemotePath(url, machine: machine)
+                    // never open whatever this Mac has at it. On a
+                    // session's page, fetch it from there to look at (its
+                    // path is copied when it cannot be); else copy it.
+                    if case let .session(id) = source, let store, let path = Self.remotePath(url) {
+                        RemoteFilePreview.shared.open(remotePath: path, sessionId: id, machine: machine, store: store)
+                    } else {
+                        copyRemotePath(url, machine: machine)
+                    }
                 } else {
                     Self.revealLocalFile(url)
                 }
@@ -845,6 +873,13 @@ extension ConversationPage: WKNavigationDelegate, WKUIDelegate {
 }
 
 // MARK: - The web view
+
+/// A session's row with how many times its drops' pictures arrived from
+/// another machine: a new picture draws the row again.
+private struct HydratedRow: Equatable {
+    let row: PilledRow
+    let pictures: Int
+}
 
 /// The page's web view: its context menu trimmed, drops refused, and
 /// ⌘F / ⌘G / ⌘A going to the page's own find and select-all (which render
