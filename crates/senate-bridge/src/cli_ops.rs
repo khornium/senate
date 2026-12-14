@@ -348,6 +348,52 @@ pub(super) fn run_mcp(
     runtime(false)?.block_on(mcp::serve_stdio(paths.socket(), selector, locale, harness))
 }
 
+/// `senate brief`: the Senate-wide `office` agendas (best effort, as a
+/// SessionStart shows them), then the committee's brief.
+pub(super) fn run_brief(
+    committee: Option<CommitteeId>,
+    json: bool,
+    output: Output,
+) -> anyhow::Result<()> {
+    let (paths, _) = settings_here();
+    let l = cli_locale();
+    let rt = runtime(false)?;
+    let committee = rt.block_on(committee_here(committee))?;
+    let brief: senate_core::Brief = rt.block_on(daemon_call(
+        &paths,
+        &Request::Brief {
+            session: SessionSelector::default(),
+            committee: Some(committee.clone()),
+        },
+    ))?;
+    if json {
+        return print_json(&brief);
+    }
+    output.print(&brief_text(
+        &brief,
+        super::cli_agenda::office_agendas(&paths, &committee).as_ref(),
+        l,
+    ));
+    Ok(())
+}
+
+/// The brief as text, the office agendas above it when there are any.
+fn brief_text(
+    brief: &senate_core::Brief,
+    office: Option<&senate_core::api::AgendasPage>,
+    l: Locale,
+) -> String {
+    let mut text = String::new();
+    if let Some(section) =
+        office.and_then(|o| crate::host::view::governance::office_agendas_markdown(&o.agendas, l))
+    {
+        text.push_str(&section);
+        text.push('\n');
+    }
+    text.push_str(&brief.to_markdown(l, usize::MAX));
+    text
+}
+
 pub(super) fn run_status(
     scope: DisplayScope,
     full_ids: bool,
@@ -660,4 +706,38 @@ fn status_says_how_long_the_uplink_is_down_and_what_waits() {
         behind.line(now, Locale::En).unwrap(),
         "uplink: 1 event here waits for the uplink, from 2m ago"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn the_brief_puts_the_senate_wide_agendas_first() {
+    use senate_core::{AgendaRecord, AgendaSpec, AgendaState};
+    let committee = CommitteeId::new("senate").unwrap();
+    let brief =
+        senate_core::Brief::from_events(committee, std::iter::empty::<&senate_core::Event>());
+    let office = senate_core::api::AgendasPage {
+        committee: CommitteeId::new("office").unwrap(),
+        agendas: vec![AgendaRecord::new(
+            AgendaSpec {
+                name: Name::new("q1").unwrap(),
+                title: "Ship M2".into(),
+                state: AgendaState::Active,
+                body: "Governance first".into(),
+            },
+            Name::new("wendell").unwrap(),
+            None,
+        )],
+    };
+    let en = brief_text(&brief, Some(&office), Locale::En);
+    let senate_wide = en.find("## Senate Agenda (office)").unwrap();
+    let own = en.find("# Brief: senate").unwrap();
+    assert!(senate_wide < own, "{en}");
+    assert!(
+        en.contains("- **Ship M2** (`q1`): Governance first"),
+        "{en}"
+    );
+    let zh = brief_text(&brief, Some(&office), Locale::Zh);
+    assert!(zh.starts_with("## 全院议程 (office)"), "{zh}");
+    // Nothing above the brief when office has nothing active, or is unreadable.
+    assert!(brief_text(&brief, None, Locale::En).starts_with("# Brief: senate"));
 }

@@ -7,6 +7,8 @@
 // These two stay beside this file under their own names.
 #[path = "cli_a2a.rs"]
 mod cli_a2a;
+#[path = "cli_agenda.rs"]
+mod cli_agenda;
 #[path = "cli_batch.rs"]
 mod cli_batch;
 #[path = "cli_chat.rs"]
@@ -31,6 +33,10 @@ mod cli_machines;
 mod cli_observe;
 #[path = "cli_open.rs"]
 mod cli_open;
+#[path = "cli_order.rs"]
+mod cli_order;
+#[path = "cli_proposal.rs"]
+mod cli_proposal;
 #[path = "cli_node.rs"]
 mod node_cli;
 // Scene bundles are checked with openat and O_NOFOLLOW: Unix only.
@@ -626,6 +632,62 @@ stdin.")]
         #[command(flatten)]
         show: Option<ShowThread>,
     },
+    /// Read a committee's brief, the Senate-wide agendas first.
+    ///
+    /// What a coding session reads when it starts: the Senate-wide `office`
+    /// agendas (when this is another committee and they can be read), then
+    /// the committee's brief: top of mind, agendas, open proposals, standing
+    /// orders, decisions, open questions, checkpoints and members.
+    #[command(about = cli_help::locale().pick("阅读委员会简报，全院议程在前。", "Read a committee's brief, Senate-wide agendas first."))]
+    #[command(after_help = "Examples:
+  senate brief                     This directory's committee
+  senate brief --committee ops     Another committee
+  senate brief --json              The brief as JSON")]
+    Brief {
+        /// The committee (default: the one `senate committee where` shows for this directory).
+        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
+        committee: Option<CommitteeId>,
+        /// Print the brief as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read, open, revise, approve or reject proposals (议案).
+    ///
+    /// A proposal is one exact revision a person approves or rejects: a
+    /// decision, an agenda, or a standing order. Approving binds the
+    /// revision you read (`--revision`, or the one shown) and asks you to
+    /// confirm in person; a revision made after you read it is refused.
+    #[command(about = cli_help::locale().pick("阅读、提出、批准或否决议案。", "Read, open, approve or reject proposals."))]
+    #[command(after_help = "Examples:
+  senate proposal list                 Open proposals on this committee
+  senate proposal show 120             Read one whole
+  senate proposal approve 120          Approve the revision shown
+  senate proposal reject 120 --reason 'Not this quarter'")]
+    Proposal {
+        #[command(subcommand)]
+        command: cli_proposal::ProposalCmd,
+    },
+    /// List, set, close or propose agendas (议程).
+    #[command(about = cli_help::locale().pick("列出、设定、关闭或提出议程。", "List, set, close or propose agendas."))]
+    #[command(after_help = "Examples:
+  senate agenda list                   Senate-wide, then this committee's
+  senate agenda propose q1 --title 'Ship M2' --resolution 'Set the agenda'
+  senate agenda close q1")]
+    Agenda {
+        #[command(subcommand)]
+        command: cli_agenda::AgendaCmd,
+    },
+    /// List, propose, run, pause, resume or revoke standing orders (常设令).
+    #[command(about = cli_help::locale().pick("查看、提出、运行或管理常设令。", "Read, propose, run or manage standing orders."))]
+    #[command(after_help = "Examples:
+  senate order list                    How each order is running
+  senate order show nightly            Prompt, schedule, backlog
+  senate order run nightly             Run it now
+  senate order token issue nightly --label ci")]
+    Order {
+        #[command(subcommand)]
+        command: cli_order::OrderCmd,
+    },
     #[command(about = cli_help::locale().pick("打开 Senate 应用页面并管理场景。", "Open Senate app pages and manage scenes."))]
     App {
         #[command(subcommand)]
@@ -836,6 +898,10 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             }
         }
         Cmd::App { command } => run_app(command),
+        Cmd::Brief { committee, json } => run_brief(committee, json, output),
+        Cmd::Proposal { command } => cli_proposal::run(command, output),
+        Cmd::Agenda { command } => cli_agenda::run(command, output),
+        Cmd::Order { command } => cli_order::run(command, output),
         Cmd::Thread {
             command: Some(command),
             ..

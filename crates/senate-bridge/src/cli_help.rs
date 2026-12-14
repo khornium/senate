@@ -44,6 +44,11 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "治理",
+        "Governance",
+        &["brief", "proposal", "agenda", "order"],
+    ),
+    (
         "本机管理",
         "Machine",
         &["setup", "machines", "schedule", "update"],

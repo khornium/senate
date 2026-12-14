@@ -15,14 +15,24 @@
 //! | --- | --- | --- |
 //! | `↑` `↓`, `k` `j` | scroll (pane focused) | select (pane focused) |
 //! | PgUp / PgDn | scroll a page | a page of items |
-//! | Enter | the committee's sessions | jump to the item's session or committee |
-//! | `a` | | accept (archive) delivered work; answer a prompt |
+//! | Enter | the committee's sessions | jump to the item's session or committee; read a proposal |
+//! | `a` | | accept (archive) delivered work; answer a prompt; approve a proposal read |
+//!
+//! Above a committee's Brief sit the Senate-wide `office` agendas (when it
+//! is another committee and they can be read) and how its standing orders
+//! are running. The Inbox lists the watched committees' open proposals
+//! (`§`); Enter reads one whole in the Proposal reader ([`super::proposal`]),
+//! where `a` approves and `x` rejects the exact revision shown.
 use super::timeline::clip_ansi;
 use super::*;
 use crate::ipc::{InboxReply, Posted, Request, SessionSelector};
 use chrono::{DateTime, Utc};
+use senate_core::api::{
+    AgendasPage, OrderView, OrdersPage, ProposalDetail, ProposalStateFilter, ProposalsPage,
+};
 use senate_core::{
-    Address, Brief, CommitteeId, EventId, PresenceState, Seq, StatusPayload, StatusState,
+    Address, AgendaRecord, Brief, CommitteeId, EventId, PresenceState, ProposalState,
+    ProposalSummary, Seq, StatusPayload, StatusState,
 };
 use senate_markdown::{Color, Terminal};
 use std::cell::Cell;
@@ -30,6 +40,8 @@ use std::collections::BTreeSet;
 
 /// How often the Inbox is read again.
 const INBOX_EVERY: Duration = Duration::from_secs(10);
+/// How often the shown Brief's office agendas and orders are read again.
+const EXTRAS_EVERY: Duration = Duration::from_secs(30);
 const CONNECT: Duration = Duration::from_secs(3);
 const CALL: Duration = Duration::from_secs(10);
 const AMBER: &str = "\x1b[0;33m";
@@ -49,6 +61,8 @@ pub(super) enum Need {
     Prompt,
     /// An agent escalated a thread to the person.
     Escalation,
+    /// An open proposal waits on the person's vote.
+    Proposal,
     /// Delivered work waits on the person's acceptance.
     Acceptance,
     /// Something addressed to the person they have not seen.
@@ -60,6 +74,7 @@ impl Need {
         match self {
             Self::Prompt => "✋",
             Self::Escalation => "⚑",
+            Self::Proposal => "§",
             Self::Acceptance => "◆",
             Self::Unread => "●",
         }
@@ -69,6 +84,7 @@ impl Need {
         match self {
             Self::Prompt => locale.pick("待批准", "approval"),
             Self::Escalation => locale.pick("已上报", "escalated"),
+            Self::Proposal => locale.pick("待审议案", "proposal"),
             Self::Acceptance => locale.pick("待验收", "to accept"),
             Self::Unread => locale.pick("未读", "unread"),
         }
@@ -86,6 +102,16 @@ pub(super) struct NeedsYou {
     /// The session it is about, when one is listed.
     pub tile: Option<usize>,
     pub since: Option<DateTime<Utc>>,
+    /// A proposal's current revision and effect, as the list gave them.
+    pub proposal: Option<ProposalRef>,
+}
+
+/// What the Inbox knows of an open proposal before it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProposalRef {
+    pub revision: EventId,
+    /// `decision`, `agenda` or `standing_order`.
+    pub effect: String,
 }
 
 /// The Brief and Inbox panes' state.
@@ -106,6 +132,21 @@ pub(super) struct Governance {
     max_offset: Cell<usize>,
     /// What a background call said, shown in the footer until the next key.
     pub flash: Arc<Mutex<Option<String>>>,
+    /// Each watched committee's open proposals as last read.
+    pub(super) proposals: Arc<Mutex<BTreeMap<String, Vec<ProposalSummary>>>>,
+    /// Proposals resolved here, left out until the next read shows them gone.
+    pub(super) resolved: Arc<Mutex<BTreeSet<(String, Seq)>>>,
+    /// Proposals read whole in the reader, by committee and root: what `a`
+    /// on an Inbox row binds to.
+    pub(super) read: Arc<Mutex<BTreeMap<(String, Seq), ProposalDetail>>>,
+    /// The Proposal reader, open over the Inbox list.
+    pub(super) reader: Option<super::proposal::Reader>,
+    /// The Senate-wide `office` agendas, when they can be read.
+    pub(super) office: Arc<Mutex<Option<Vec<AgendaRecord>>>>,
+    /// Each shown Brief committee's standing orders and how they run.
+    pub(super) orders: Arc<Mutex<BTreeMap<String, Vec<OrderView>>>>,
+    extras_at: Option<Instant>,
+    extras_task: Option<JoinHandle<()>>,
 }
 
 impl Governance {
@@ -138,7 +179,7 @@ impl Governance {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -149,12 +190,22 @@ pub(super) async fn call<T: serde::de::DeserializeOwned>(
     source: &TimelineSource,
     request: &Request,
 ) -> anyhow::Result<T> {
+    call_within(source, request, CALL).await
+}
+
+/// [`call`], waiting up to `timeout` for the reply (a call the person
+/// confirms in person waits for them).
+pub(super) async fn call_within<T: serde::de::DeserializeOwned>(
+    source: &TimelineSource,
+    request: &Request,
+    timeout: Duration,
+) -> anyhow::Result<T> {
     match source {
         TimelineSource::Local(paths) => {
-            Ok(crate::ipc::request(&paths.socket(), request, CONNECT, CALL).await?)
+            Ok(crate::ipc::request(&paths.socket(), request, CONNECT, timeout).await?)
         }
         TimelineSource::Remote(client) => {
-            let reply = client.app_call(request, false, CALL).await?;
+            let reply = client.app_call(request, false, timeout).await?;
             match (reply.ok, reply.result, reply.error) {
                 (true, Some(value), _) => Ok(serde_json::from_value(value)?),
                 (false, _, Some(err)) => anyhow::bail!("{}", err.message),
@@ -176,7 +227,13 @@ pub(super) fn age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 /// Markdown, rendered to `width` and cut to it.
-fn markdown(lines: &mut Vec<String>, text: &str, indent: &str, width: usize, widths: Widths) {
+pub(super) fn markdown(
+    lines: &mut Vec<String>,
+    text: &str,
+    indent: &str,
+    width: usize,
+    widths: Widths,
+) {
     let text: String = text
         .chars()
         .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
@@ -405,7 +462,136 @@ pub(super) fn brief_lines(
     lines
 }
 
+/// What sits above a committee's Brief: the Senate-wide `office` agendas
+/// (not on `office` itself), then how its standing orders are running.
+/// Nothing when there is neither.
+pub(super) fn extras_lines(
+    committee: &str,
+    office: Option<&[AgendaRecord]>,
+    orders: Option<&[OrderView]>,
+    locale: Locale,
+    width: usize,
+    widths: Widths,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if committee != senate_core::api::OFFICE_COMMITTEE
+        && let Some(section) =
+            office.and_then(|agendas| super::governance::office_agendas_markdown(agendas, locale))
+    {
+        // The section's own `##` heading, rendered like the Brief's.
+        markdown(&mut lines, section.trim_end(), "", width, widths);
+    }
+    let orders: Vec<&OrderView> = orders
+        .unwrap_or_default()
+        .iter()
+        .filter(|o| o.order.spec.state != senate_core::OrderState::Revoked)
+        .collect();
+    if !orders.is_empty() {
+        heading(
+            &mut lines,
+            locale.pick("常设令", "Standing orders"),
+            Some(orders.len()),
+            width,
+            widths,
+        );
+        for view in orders {
+            let spec = &view.order.spec;
+            let alert = view.active_run.is_none()
+                && view.last_outcome == Some(senate_core::OrderRunOutcome::Failed);
+            let mark = if alert {
+                format!("{AMBER}!\x1b[0m")
+            } else if view.active_run.is_some() {
+                "\x1b[0;32m▶\x1b[0m".to_owned()
+            } else {
+                "▸".to_owned()
+            };
+            lines.push(clip_ansi(
+                &format!(
+                    "  {mark} {} {DIM}· {}\x1b[0m",
+                    spec.name,
+                    crate::format::one_line(&spec.title)
+                ),
+                width,
+                widths,
+            ));
+            quiet(
+                &mut lines,
+                &format!("  {}", super::governance::order_runtime(view, locale, now)),
+                width,
+                widths,
+            );
+        }
+    }
+    lines
+}
+
 impl Viewer {
+    /// Read the shown Brief's extras again (the office agendas, its
+    /// standing orders), at most every [`EXTRAS_EVERY`]; at once when the
+    /// committee shown has never been read. Best effort: what cannot be
+    /// read keeps what it had.
+    pub(super) fn refresh_extras(&mut self, now: Instant, cols: u16) {
+        let Some(source) = self.timeline_source.clone() else {
+            return;
+        };
+        let Some(committee) = self.brief_committee(cols) else {
+            return;
+        };
+        let unread = !lock(&self.gov.orders).contains_key(&committee);
+        if self
+            .gov
+            .extras_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            || (!unread
+                && self
+                    .gov
+                    .extras_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < EXTRAS_EVERY))
+        {
+            return;
+        }
+        self.gov.extras_at = Some(now);
+        let office = self.gov.office.clone();
+        let orders = self.gov.orders.clone();
+        let changed = self.changed.clone();
+        self.gov.extras_task = Some(tokio::spawn(async move {
+            let Ok(id) = CommitteeId::new(&committee) else {
+                return;
+            };
+            if committee != senate_core::api::OFFICE_COMMITTEE
+                && let Ok(office_id) = CommitteeId::new(senate_core::api::OFFICE_COMMITTEE)
+            {
+                let request = Request::Agendas {
+                    session: SessionSelector::default(),
+                    committee: Some(office_id),
+                };
+                // `office` private or absent (403, 404) is no agenda.
+                match call::<AgendasPage>(&source, &request).await {
+                    Ok(page) => *lock(&office) = Some(page.agendas),
+                    Err(error) if format!("{error:#}").contains(" 404 ") => *lock(&office) = None,
+                    Err(_) => {}
+                }
+            }
+            let request = Request::Orders {
+                session: SessionSelector::default(),
+                committee: Some(id),
+            };
+            // Unreadable keeps what it had (or nothing, so it is not asked
+            // again at once).
+            match call::<OrdersPage>(&source, &request).await {
+                Ok(page) => {
+                    lock(&orders).insert(committee, page.orders);
+                }
+                Err(_) => {
+                    lock(&orders).entry(committee).or_default();
+                }
+            }
+            changed.notify_one();
+        }));
+    }
+
     /// What the main pane shows instead of tiles: the Inbox when it is
     /// selected, a committee's Brief while its header row is.
     pub(super) fn pane(&self, cols: u16) -> Option<Pane<'_>> {
@@ -470,15 +656,49 @@ impl Viewer {
                         .session
                         .attention_since
                         .and_then(DateTime::<Utc>::from_timestamp_millis),
+                    proposal: None,
                 }
             })
             .collect();
+        // Open proposals: each waits on the person's vote. Its thread is
+        // listed once, as the proposal.
+        let mut listed = BTreeSet::new();
+        let resolved = lock(&self.gov.resolved);
+        for (committee, proposals) in lock(&self.gov.proposals).iter() {
+            for p in proposals {
+                if p.legacy
+                    || p.state != ProposalState::Open
+                    || resolved.contains(&(committee.clone(), p.root_seq))
+                {
+                    continue;
+                }
+                listed.insert((committee.clone(), p.root_seq));
+                items.push(NeedsYou {
+                    need: Need::Proposal,
+                    committee: committee.clone(),
+                    root: Some(p.root_seq),
+                    title: format!(
+                        "{} · {}",
+                        super::governance::effect_label(&p.effect, self.locale),
+                        crate::format::one_line(&p.title)
+                    ),
+                    tile: None,
+                    since: Some(p.updated_at),
+                    proposal: Some(ProposalRef {
+                        revision: p.revision.clone(),
+                        effect: p.effect.clone(),
+                    }),
+                });
+            }
+        }
+        drop(resolved);
         let accepted = lock(&self.gov.accepted);
         for (committee, reply) in lock(&self.gov.replies).iter() {
             let person = Address::senior(&reply.person);
             for thread in &reply.threads {
                 if thread.state == StatusState::Archived
                     || accepted.contains(&(committee.clone(), thread.root))
+                    || listed.contains(&(committee.clone(), thread.root))
                 {
                     continue;
                 }
@@ -510,6 +730,7 @@ impl Viewer {
                     title: crate::format::one_line(&thread.title),
                     tile,
                     since: Some(thread.since_ts),
+                    proposal: None,
                 });
             }
         }
@@ -546,13 +767,30 @@ impl Viewer {
             .collect();
         let replies = self.gov.replies.clone();
         let accepted = self.gov.accepted.clone();
+        let proposals = self.gov.proposals.clone();
+        let resolved = self.gov.resolved.clone();
         let changed = self.changed.clone();
         self.gov.inbox_task = Some(tokio::spawn(async move {
             let mut read = BTreeMap::new();
+            let mut open = BTreeMap::new();
             for committee in committees {
                 let Ok(id) = CommitteeId::new(&committee) else {
                     continue;
                 };
+                // Open proposals, read beside the inbox; a committee that
+                // cannot be read keeps the ones it had.
+                let listing = Request::Proposals {
+                    session: SessionSelector::default(),
+                    committee: Some(id.clone()),
+                    state: ProposalStateFilter::Open,
+                };
+                open.insert(
+                    committee.clone(),
+                    call::<ProposalsPage>(&source, &listing)
+                        .await
+                        .ok()
+                        .map(|page| page.proposals),
+                );
                 let request = Request::Inbox {
                     session: SessionSelector::default(),
                     committee: Some(id),
@@ -583,6 +821,20 @@ impl Viewer {
                     .is_some_and(|r| r.threads.iter().any(|t| t.root == *root))
             });
             drop(replies);
+            let mut proposals = lock(&proposals);
+            proposals.retain(|name, _| open.contains_key(name));
+            for (name, list) in open {
+                if let Some(list) = list {
+                    proposals.insert(name, list);
+                }
+            }
+            // Resolved here and no longer open: nothing left to hide.
+            lock(&resolved).retain(|(name, root)| {
+                proposals
+                    .get(name)
+                    .is_some_and(|list| list.iter().any(|p| p.root_seq == *root))
+            });
+            drop(proposals);
             changed.notify_one();
         }));
     }
@@ -595,6 +847,7 @@ impl Viewer {
             (Need::Prompt, _, Some(tile)) => {
                 self.prompt = Some(Prompt::Approve(self.tiles[tile].session.clone()));
             }
+            (Need::Proposal, Some(_), _) => self.approve_from_row(item),
             (Need::Acceptance, Some(root), _) => {
                 let Some(source) = self.timeline_source.clone() else {
                     self.notice = Some(l.pick("无法连接守护进程", "No daemon to ask").into());
@@ -694,6 +947,10 @@ impl Viewer {
                 }
                 _ => None,
             },
+            Pane::Inbox if self.gov.reader.is_some() => {
+                let page = usize::try_from(page).unwrap_or(1);
+                self.reader_key(key, page)
+            }
             Pane::Inbox => {
                 self.notice = None;
                 self.gov.clear_flash();
@@ -713,11 +970,11 @@ impl Viewer {
                     Key::PageUp => self.gov.selected = at.saturating_sub(step),
                     Key::PageDown => self.gov.selected = moved(at + step),
                     Key::Last if focused => self.gov.selected = last,
-                    Key::Open(Trigger::Enter | Trigger::KittyEnter) => {
-                        if let Some(item) = items.get(at) {
-                            self.jump(item);
-                        }
-                    }
+                    Key::Open(Trigger::Enter | Trigger::KittyEnter) => match items.get(at) {
+                        Some(item) if item.need == Need::Proposal => self.open_reader(item),
+                        Some(item) => self.jump(item),
+                        None => {}
+                    },
                     Key::Approve => {
                         if let Some(item) = items.get(at) {
                             self.accept(item);
@@ -779,14 +1036,27 @@ impl Viewer {
                         })
                         .unwrap_or_else(|| senate_core::alias::short_name(agent))
                 };
-                let lines = brief_lines(
+                let inner = width.saturating_sub(1).max(1);
+                let now = Utc::now();
+                let office = lock(&self.gov.office).clone();
+                let orders = lock(&self.gov.orders).get(committee).cloned();
+                let mut lines = extras_lines(
+                    committee,
+                    office.as_deref(),
+                    orders.as_deref(),
+                    self.locale,
+                    inner,
+                    self.widths,
+                    now,
+                );
+                lines.extend(brief_lines(
                     brief,
                     &name_of,
                     self.locale,
-                    width.saturating_sub(1).max(1),
+                    inner,
                     self.widths,
-                    Utc::now(),
-                );
+                    now,
+                ));
                 let rows = usize::from(body.rows);
                 self.gov.max_offset.set(lines.len().saturating_sub(rows));
                 let offset = self.gov.offset.get().min(self.gov.max_offset.get());
@@ -804,6 +1074,14 @@ impl Viewer {
             }
             Pane::Inbox => {
                 let items = self.needs_you();
+                let inbox = self.locale.pick("收件箱", "Inbox");
+                let title = match &self.gov.reader {
+                    Some(reader) => self.locale.pick(
+                        format!("{inbox} › 议案 {} #{}", reader.committee, reader.root),
+                        format!("{inbox} › Proposal {} #{}", reader.committee, reader.root),
+                    ),
+                    None => inbox.to_owned(),
+                };
                 let right = if items.is_empty() {
                     String::new()
                 } else {
@@ -813,11 +1091,15 @@ impl Viewer {
                     frame,
                     (area.row, area.col),
                     area.cols,
-                    self.locale.pick("收件箱", "Inbox"),
+                    &title,
                     &right,
                     focused,
                     self.widths,
                 );
+                if let Some(reader) = &self.gov.reader {
+                    reader.paint(frame, body, self.locale, self.widths);
+                    return;
+                }
                 if items.is_empty() {
                     // Dark cockpit: nothing lit when nothing waits.
                     paint_note(
@@ -874,7 +1156,7 @@ impl Viewer {
         } else {
             (fit_with(&left, width, widths), String::new())
         };
-        let urgent = matches!(item.need, Need::Prompt | Need::Escalation);
+        let urgent = matches!(item.need, Need::Prompt | Need::Escalation | Need::Proposal);
         let style = match (selected, focused) {
             (true, true) if urgent => "\x1b[0;1;7;33m",
             (true, true) => "\x1b[0;1;7m",
@@ -1154,5 +1436,243 @@ mod tests {
         assert!(!v.gov.inbox);
         assert_eq!(v.focus, 1);
         assert!(!v.sidebar.header);
+    }
+
+    fn order_view(now: DateTime<Utc>) -> OrderView {
+        use crate::host::view::governance::tests::order_spec;
+        OrderView {
+            order: senate_core::StandingOrderRecord {
+                spec: order_spec("Audit every crate."),
+                revision: 3,
+                approved_by: senate_core::Name::new("wendell").unwrap(),
+                proposal: Seq(60),
+                state_changed_by: None,
+                seq: Seq(61),
+                updated_at: now,
+            },
+            active_run: None,
+            last_run_at: Some(now - chrono::Duration::hours(2)),
+            last_outcome: Some(senate_core::OrderRunOutcome::Failed),
+            next_tick: Some(now + chrono::Duration::hours(1)),
+            pending: 3,
+            pending_matters: vec![],
+            rejections: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn the_brief_shows_senate_wide_agendas_and_how_orders_run() {
+        let v = grid(vec![session("a", "senate")]);
+        lock(&v.sidebar.briefs).insert("senate".into(), brief("senate"));
+        *lock(&v.gov.office) = Some(vec![AgendaRecord::new(
+            senate_core::AgendaSpec {
+                name: senate_core::Name::new("q1").unwrap(),
+                title: "Ship M2".into(),
+                state: senate_core::AgendaState::Active,
+                body: "Governance before polish".into(),
+            },
+            senate_core::Name::new("wendell").unwrap(),
+            None,
+        )]);
+        lock(&v.gov.orders).insert("senate".into(), vec![order_view(Utc::now())]);
+        let screen = text(&v, 30, 120);
+        let office = screen.find("Senate Agenda (office)").expect(&screen);
+        let decisions = screen.find("Decisions").expect(&screen);
+        assert!(office < decisions, "{screen}");
+        assert!(screen.contains("Ship M2"), "{screen}");
+        assert!(screen.contains("Governance before polish"), "{screen}");
+        assert!(screen.contains("Standing orders 1"), "{screen}");
+        assert!(screen.contains("nightly-audit · Nightly audit"), "{screen}");
+        assert!(screen.contains("last failed 2h ago"), "{screen}");
+        assert!(screen.contains("3 pending"), "{screen}");
+
+        // On `office` itself the Senate-wide agendas are its own, not above.
+        let office = lock(&v.gov.office).clone();
+        let lines = extras_lines(
+            "office",
+            office.as_deref(),
+            None,
+            Locale::Zh,
+            100,
+            v.widths,
+            Utc::now(),
+        );
+        assert!(lines.is_empty(), "{lines:?}");
+        let zh = extras_lines(
+            "senate",
+            office.as_deref(),
+            None,
+            Locale::Zh,
+            100,
+            v.widths,
+            Utc::now(),
+        )
+        .join("\n");
+        assert!(zh.contains("全院议程 (office)"), "{zh}");
+    }
+
+    #[tokio::test]
+    async fn open_proposals_wait_in_the_inbox_and_are_read_whole_before_a_vote() {
+        use crate::host::view::governance::tests::{detail, order_spec};
+        let mut v = grid(vec![session("a", "senate")]);
+        let prompt = "Audit every crate.\nReport drift as a proposal, never a commit.";
+        let d = detail(
+            senate_core::ProposalEffect::StandingOrder {
+                spec: order_spec(prompt),
+            },
+            "## Why\nDrift keeps coming back.",
+        );
+        let mut reply: InboxReply = serde_json::from_value(serde_json::json!({
+            "committee": "senate",
+            "agents": ["claude-a"],
+            "person": "wendell",
+            "threads": [],
+        }))
+        .unwrap();
+        // The proposal's own thread is listed once, as the proposal.
+        reply.threads = vec![
+            thread(7, "Brief pane landed", "senator::wendell", true),
+            thread(77, "Run the audit nightly", "senator::wendell", true),
+        ];
+        lock(&v.gov.replies).insert("senate".into(), reply);
+        lock(&v.gov.proposals).insert("senate".into(), vec![d.summary()]);
+        let items = v.needs_you();
+        assert_eq!(
+            items.iter().map(|i| i.need).collect::<Vec<_>>(),
+            [Need::Proposal, Need::Acceptance]
+        );
+        assert!(Need::Escalation < Need::Proposal && Need::Proposal < Need::Acceptance);
+        assert_eq!(items[0].root, Some(Seq(77)));
+        assert_eq!(
+            items[0].proposal.as_ref().map(|p| &p.revision),
+            Some(&d.revision)
+        );
+        v.select(sidebar::Item::Inbox);
+        let screen = text(&v, 24, 120);
+        assert!(
+            screen.contains("§ senate #77  standing order · Run the audit nightly"),
+            "{screen}"
+        );
+        assert!(screen.contains("proposal"), "{screen}");
+        assert_eq!(Need::Proposal.label(Locale::Zh), "待审议案");
+
+        // Into the pane: the footer says how to read it.
+        type_keys(&mut v, b"\r");
+        assert!(!v.sidebar_focused(120));
+        assert!(text(&v, 24, 120).contains("⏎ read proposal"));
+
+        // `a` before it was read opens the reader and approves nothing.
+        type_keys(&mut v, b"a");
+        let reader = v.gov.reader.as_ref().expect("the reader opens");
+        assert!(reader.detail().is_none(), "no daemon here");
+        assert!(reader.confirm.is_none());
+        assert!(
+            v.notice
+                .as_deref()
+                .unwrap()
+                .contains("Read the proposal first"),
+            "{:?}",
+            v.notice
+        );
+        // Esc goes back to the list.
+        type_keys(&mut v, b"\x1b");
+        assert!(v.gov.reader.is_none());
+
+        // Read whole at this revision: Enter shows it in the reader.
+        lock(&v.gov.read).insert(("senate".into(), Seq(77)), d.clone());
+        type_keys(&mut v, b"\r");
+        assert!(v.gov.reader.is_some());
+        let screen = text(&v, 40, 120);
+        assert!(screen.contains("Inbox › Proposal senate #77"), "{screen}");
+        assert!(screen.contains("Run the audit nightly"), "{screen}");
+        assert!(
+            screen.contains(&crate::host::view::governance::short_revision(&d.revision)),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Enact the nightly audit order."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("worktree oops-rs/senate @ mini"),
+            "{screen}"
+        );
+        // The standing order's prompt, every line of it.
+        assert!(screen.contains("Audit every crate."), "{screen}");
+        assert!(
+            screen.contains("Report drift as a proposal, never a commit."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("a approve · x reject · Esc back"),
+            "{screen}"
+        );
+
+        // It scrolls to the body.
+        let short = text(&v, 14, 120);
+        assert!(!short.contains("Drift keeps coming back"), "{short}");
+        type_keys(&mut v, b"\x1b[6~\x1b[6~\x1b[6~");
+        assert!(text(&v, 14, 120).contains("Drift keeps coming back"));
+        type_keys(&mut v, b"g");
+        assert!(text(&v, 14, 120).contains("Run the audit nightly"));
+
+        // The first `a` asks; Esc lets it go and keeps the reader.
+        type_keys(&mut v, b"a");
+        let asked = v.notice.clone().unwrap();
+        assert!(asked.contains("Approve proposal #77 (rev"), "{asked}");
+        assert!(text(&v, 24, 120).contains("a again to approve"));
+        type_keys(&mut v, b"\x1b");
+        assert!(v.gov.reader.as_ref().unwrap().confirm.is_none());
+        assert!(v.gov.reader.is_some());
+
+        // A revision that arrives after the first press is not approved.
+        type_keys(&mut v, b"a");
+        let mut revised = d.clone();
+        revised.revision = EventId::new();
+        revised.revision_count = 3;
+        v.gov.reader.as_ref().unwrap().set(revised);
+        type_keys(&mut v, b"a");
+        assert!(
+            v.notice.as_deref().unwrap().contains("changed"),
+            "{:?}",
+            v.notice
+        );
+        assert!(v.gov.reader.as_ref().unwrap().confirm.is_none());
+
+        // Asked twice for the revision shown: it is sent (no daemon here).
+        type_keys(&mut v, b"aa");
+        assert_eq!(v.notice.as_deref(), Some("No daemon to ask"));
+
+        // `x` rejects the same way: it asks first.
+        type_keys(&mut v, b"x");
+        assert!(v.notice.as_deref().unwrap().contains("Reject proposal #77"));
+
+        // Backspace goes back to the list too (after letting the ask go).
+        type_keys(&mut v, b"\x7f");
+        type_keys(&mut v, b"\x7f");
+        assert!(v.gov.reader.is_none());
+        // `a` on the row of a proposal read at its revision asks at once.
+        lock(&v.gov.read).insert(("senate".into(), Seq(77)), d.clone());
+        v.gov.selected = 0;
+        type_keys(&mut v, b"a");
+        assert!(v.gov.reader.is_some());
+        assert!(
+            v.notice
+                .as_deref()
+                .unwrap()
+                .contains("Approve proposal #77"),
+            "{:?}",
+            v.notice
+        );
+        // A key the reader does not take (Tab to the sidebar) lets the
+        // confirmation go: coming back, one `a` only asks again.
+        type_keys(&mut v, b"\t");
+        assert!(v.gov.reader.as_ref().unwrap().confirm.is_none());
+        type_keys(&mut v, b"\t");
+        // Resolved here, it leaves the list at once.
+        type_keys(&mut v, b"q");
+        assert!(v.gov.reader.is_none());
+        lock(&v.gov.resolved).insert(("senate".into(), Seq(77)));
+        assert!(v.needs_you().iter().all(|i| i.need != Need::Proposal));
     }
 }

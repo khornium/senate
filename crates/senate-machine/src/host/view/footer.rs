@@ -1,7 +1,14 @@
-use super::brief::Pane;
+use super::brief::{Need, Pane};
 use super::*;
 
 impl Viewer {
+    /// Why the selected Inbox item waits, when the Inbox is shown.
+    fn selected_need(&self) -> Option<Need> {
+        let items = self.needs_you();
+        let at = self.gov.selected.min(items.len().saturating_sub(1));
+        items.get(at).map(|item| item.need)
+    }
+
     pub(super) fn read_only_label(&self) -> &'static str {
         self.locale.pick("只读", "read-only")
     }
@@ -32,7 +39,18 @@ impl Viewer {
             };
         }
         if let Some(pane) = self.pane(cols) {
+            if pane == Pane::Inbox && self.gov.reader.is_some() {
+                return l.pick(
+                    "↑↓ 滚动 · a 批准 · x 否决 · Esc 返回收件箱 · ? 帮助",
+                    "↑↓ scroll · a approve · x reject · Esc back to inbox · ? help",
+                );
+            }
+            let proposal = pane == Pane::Inbox && self.selected_need() == Some(Need::Proposal);
             return match (pane, self.sidebar_focused(cols)) {
+                (Pane::Inbox, false) if proposal => l.pick(
+                    "↑↓ 选择 · ⏎ 阅读议案 · a 批准 · Tab 侧栏 · ? 帮助",
+                    "↑↓ select · ⏎ read proposal · a approve · Tab sidebar · ? help",
+                ),
                 (Pane::Brief(_), true) => l.pick(
                     "↑↓ 选择 · ⏎ 展开/折叠 · → 会话 · PgUp/PgDn 滚动 · Tab 简报 · ? 帮助",
                     "↑↓ move · ⏎ toggle group · → sessions · PgUp/PgDn scroll · Tab brief · ? help",

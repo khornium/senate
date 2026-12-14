@@ -37,6 +37,7 @@
 //! | `o`, or Enter in Terminal | attach to the focused terminal |
 //! | 1, 2, d | allow once, allow for the session, or deny a pending Chat approval |
 //! | drag, y | copy displayed text, or copy the last raw Chat reply with y |
+//! | Enter, `a`, `x` in the Inbox | read an open proposal whole, approve or reject the revision shown ([`proposal`]) |
 //! | Ctrl-K | open or collapse the Secretary composer |
 //! | `?` | the keys |
 //! | `q`, Ctrl-] | leave |
@@ -69,7 +70,9 @@ mod conference;
 mod control;
 mod finder;
 mod footer;
+pub mod governance;
 mod header;
+mod proposal;
 mod secretary;
 mod selection;
 mod sidebar;
@@ -1506,6 +1509,20 @@ impl Viewer {
             pending.clear();
             return (true, None);
         }
+        // Esc or Backspace in the Proposal reader: back to the Inbox list.
+        if !self.secretary.expanded
+            && self.prompt.is_none()
+            && self.finder.is_none()
+            && !self.help
+            && self.gov.reader.is_some()
+            && matches!(pending.as_slice(), b"\x1b" | b"\x7f" | b"\x08")
+            && self.pane(cols) == Some(brief::Pane::Inbox)
+        {
+            pending.clear();
+            self.gov.clear_flash();
+            self.reader_escape();
+            return (true, None);
+        }
         loop {
             if let Mouse::Button {
                 len,
@@ -1665,6 +1682,11 @@ impl Viewer {
         *dirty = true;
         self.notice = None;
         self.gov.clear_flash();
+        // A key the Proposal reader did not take lets its confirmation go:
+        // a vote is asked for and given in two presses in a row.
+        if let Some(reader) = self.gov.reader.as_mut() {
+            reader.confirm = None;
+        }
         if let Some(prompt) = self.prompt.take() {
             // A standalone escape may also be the beginning of an arrow. The
             // terminal input path consumes it immediately while prompting.
@@ -2398,6 +2420,7 @@ async fn stay(
                 }
                 let cols = terminal.window()?.1;
                 viewer.refresh_briefs(Instant::now(), cols);
+                viewer.refresh_extras(Instant::now(), cols);
                 viewer.refresh_inbox(Instant::now());
                 if conference_refresh.is_none() && let Some(bridge) = viewer.secretary.bridge.clone() {
                     let selected = viewer.conferences.room.as_ref().map(|room| room.id.clone());
@@ -2443,6 +2466,7 @@ async fn stay(
                 }
                 if relist.is_some() {
                     viewer.want_brief(Instant::now(), cols);
+                    viewer.refresh_extras(Instant::now(), cols);
                 }
                 if room_before.as_ref() != viewer.conferences.room.as_ref().map(|room| &room.id) {
                     conference_refresh = None;
