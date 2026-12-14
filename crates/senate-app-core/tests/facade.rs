@@ -1836,3 +1836,340 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
         .collect();
     assert_eq!(spawned, [Some("studio".to_string()), None, None]);
 }
+
+/// Open proposals are in the snapshot and the Inbox; the reader gets one
+/// whole; a vote names the revision read, and a newer one is refused as
+/// stale rather than voted on.
+#[tokio::test]
+async fn proposals_reach_the_inbox_and_a_vote_names_the_revision_read() {
+    use senate_app_core::{InboxFilter, InboxItemPayload, ProposalEffectKind, ProposalStateView};
+    let (dir, socket, world) = setup();
+    common::governance(&mut world.lock().unwrap());
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    let s = until(&listener, "two open proposals", |s| {
+        s.open_proposals.len() == 2
+    })
+    .await;
+    // Longest open first, and each is one Inbox item that needs the person.
+    assert_eq!(
+        s.open_proposals
+            .iter()
+            .map(|p| p.root_seq)
+            .collect::<Vec<_>>(),
+        [300, 310]
+    );
+    assert_eq!(s.counts.proposals, 2);
+    assert_eq!(s.inbox_feed.counts.proposals, 2);
+    let needs_me = senate_app_core::filter_inbox_items(s.inbox_feed.clone(), InboxFilter::NeedsMe);
+    let proposal_ids: Vec<_> = needs_me
+        .iter()
+        .filter(|i| matches!(i.payload, InboxItemPayload::Proposal { .. }))
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(
+        proposal_ids,
+        ["proposal:refund-v2:300", "proposal:refund-v2:310"]
+    );
+    let first = &s.open_proposals[0];
+    assert_eq!(first.effect_kind, ProposalEffectKind::StandingOrder);
+    assert_eq!(first.origin_order.as_deref(), Some("triage"));
+    assert_eq!(first.revision_short.len(), 6);
+
+    // The reader: the whole execution contract, prompt and all.
+    let detail = core.proposal_detail("refund-v2".into(), 300).await.unwrap();
+    assert_eq!(detail.state, ProposalStateView::Open);
+    assert_eq!(detail.revision_count, 1);
+    assert_eq!(detail.matters, ["REF-1"]);
+    let spec = detail.order_spec.clone().unwrap();
+    assert_eq!(spec.prompt, common::order_spec("nightly-audit").prompt);
+    assert_eq!(spec.scope_label, "Worktree: alice-mac · refund-service");
+    assert_eq!(spec.cron.as_deref(), Some("0 3 * * *"));
+    assert_eq!(spec.tz.as_deref(), Some("Europe/Berlin"));
+    assert!(spec.silent_when_green && spec.has_intake);
+    assert_eq!(
+        spec.intake_dispatch,
+        Some(senate_app_core::IntakeDispatchView::OnSchedule)
+    );
+    assert_eq!((spec.batch_limit, spec.max_pending), (5, 50));
+    assert!(detail.body_markdown.contains("## Why"));
+    assert!(
+        detail.body_html.contains("<strong>a person"),
+        "{}",
+        detail.body_html
+    );
+
+    // A newer revision arrives while the person reads the old one.
+    let read = detail.revision.clone();
+    common::revise(&mut world.lock().unwrap(), &common::committee(), 300);
+    let stale = core
+        .resolve_proposal("refund-v2".into(), 300, read.clone(), true, None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&stale, CoreError::Stale { message } if message.contains("newer revision (Rev 2)")),
+        "{stale:?}"
+    );
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::ProposalResolve { expected_revision, .. } if expected_revision.to_string() == read
+    )));
+    let again = core.proposal_detail("refund-v2".into(), 300).await.unwrap();
+    assert_eq!(again.revision_count, 2);
+    let approved = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            300,
+            again.revision.clone(),
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.state, ProposalStateView::Approved);
+    assert!(approved.vote.as_ref().unwrap().approved);
+
+    // A rejection carries its reason, trimmed, for the order's next runs.
+    let decision = core.proposal_detail("refund-v2".into(), 310).await.unwrap();
+    assert_eq!(decision.effect_kind, ProposalEffectKind::Decision);
+    assert!(decision.order_spec.is_none() && decision.agenda_spec.is_none());
+    let rejected = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            310,
+            decision.revision.clone(),
+            false,
+            Some("  not now  ".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    let vote = rejected.vote.unwrap();
+    assert!(!vote.approved);
+    assert_eq!(vote.reason.as_deref(), Some("not now"));
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::ProposalResolve {
+            action: senate_core::api::ProposalAction::Reject { reason: Some(reason) },
+            ..
+        } if reason == "not now"
+    )));
+    // Voting again on what is already resolved is stale too.
+    let late = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            310,
+            decision.revision,
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&late, CoreError::Stale { message } if message.contains("already rejected")),
+        "{late:?}"
+    );
+    let s = until(&listener, "no open proposals", |s| {
+        s.open_proposals.is_empty()
+    })
+    .await;
+    assert_eq!(s.inbox_feed.counts.proposals, 0);
+
+    // Listing by state.
+    let all = core
+        .proposals("refund-v2".into(), senate_app_core::ProposalFilterView::All)
+        .await
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|p| p.root_seq).collect::<Vec<_>>(),
+        [310, 300, 290]
+    );
+    let bad = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            300,
+            "not-a-revision".into(),
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad, CoreError::Invalid { .. }));
+}
+
+/// The Governance sheet's one read, and what the person does from it.
+#[tokio::test]
+async fn committee_governance_reads_agendas_and_orders_and_acts_on_them() {
+    use senate_app_core::{OrderLifecycleAction, OrderOutcomeView, OrderStateView};
+    let (dir, socket, world) = setup();
+    common::governance(&mut world.lock().unwrap());
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    until(&listener, "online", |s| s.online).await;
+
+    let g = core.committee_governance("refund-v2".into()).await.unwrap();
+    // The Senate-wide agendas in force only, read-only beside the committee's.
+    assert_eq!(
+        g.office_agendas
+            .iter()
+            .map(|a| (a.name.as_str(), a.read_only, a.committee.as_str()))
+            .collect::<Vec<_>>(),
+        [("security", true, "office")]
+    );
+    assert_eq!(
+        g.agendas
+            .iter()
+            .map(|a| (a.name.as_str(), a.active, a.read_only))
+            .collect::<Vec<_>>(),
+        [("q4-refunds", true, false), ("ledger", false, false)]
+    );
+    assert_eq!(g.proposals.len(), 3);
+    let order = &g.orders[0];
+    assert_eq!(order.spec.name, "nightly-audit");
+    assert_eq!(order.spec.state, OrderStateView::Active);
+    assert_eq!(order.last_outcome, Some(OrderOutcomeView::Finding));
+    assert_eq!(order.pending, 3);
+    assert_eq!(order.pending_matters, ["REF-1", "REF-2", "REF-3"]);
+    assert_eq!(order.rejections[0].reason.as_deref(), Some("too broad"));
+    assert!(order.next_tick.is_some());
+
+    // On office itself, its agendas are its own.
+    let office = core.committee_governance("office".into()).await.unwrap();
+    assert!(office.office_agendas.is_empty());
+    assert_eq!(office.agendas.len(), 2);
+
+    // An office the person cannot read leaves the committee's view whole.
+    world
+        .lock()
+        .unwrap()
+        .governance
+        .forbidden
+        .push(senate_core::CommitteeId::new("office").unwrap());
+    let g = core.committee_governance("refund-v2".into()).await.unwrap();
+    assert!(g.office_agendas.is_empty());
+    assert_eq!(g.agendas.len(), 2);
+
+    // New, edit and close an agenda.
+    core.save_agenda(
+        "refund-v2".into(),
+        "launch".into(),
+        " Launch ".into(),
+        true,
+        "Ship it.".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    core.save_agenda(
+        "refund-v2".into(),
+        "q4-refunds".into(),
+        "Q4 refunds".into(),
+        false,
+        String::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let g = core.committee_governance("refund-v2".into()).await.unwrap();
+    assert_eq!(
+        g.agendas
+            .iter()
+            .map(|a| (a.name.as_str(), a.title.as_str(), a.active))
+            .collect::<Vec<_>>(),
+        [
+            ("q4-refunds", "Q4 refunds", false),
+            ("launch", "Launch", true),
+            ("ledger", "Ledger", false)
+        ]
+    );
+    let refused = core
+        .save_agenda(
+            "refund-v2".into(),
+            "bad name!".into(),
+            "x".into(),
+            true,
+            String::new(),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, CoreError::Invalid { .. }), "{refused:?}");
+
+    // Run now, pause, the backlog and a dismissal, a new intake token.
+    let run = core
+        .run_order_now(
+            "refund-v2".into(),
+            "nightly-audit".into(),
+            vec!["REF-2".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(run, 900);
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::OrderRunNow { matters, .. } if matters == &["REF-2".to_string()]
+    )));
+    core.set_order_state(
+        "refund-v2".into(),
+        "nightly-audit".into(),
+        OrderLifecycleAction::Pause,
+        false,
+    )
+    .await
+    .unwrap();
+    let g = core.committee_governance("refund-v2".into()).await.unwrap();
+    assert_eq!(g.orders[0].spec.state, OrderStateView::Paused);
+    assert_eq!(g.orders[0].state_changed_by.as_deref(), Some("alice"));
+    let matters = core
+        .order_pending_matters("refund-v2".into(), "nightly-audit".into())
+        .await
+        .unwrap();
+    assert_eq!(matters.len(), 3);
+    assert_eq!(matters[1].body, "Refund REF-2 looks off.");
+    core.dismiss_order_matter("refund-v2".into(), "nightly-audit".into(), "REF-2".into())
+        .await
+        .unwrap();
+    let matters = core
+        .order_pending_matters("refund-v2".into(), "nightly-audit".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        matters
+            .iter()
+            .map(|m| m.matter.as_str())
+            .collect::<Vec<_>>(),
+        ["REF-1", "REF-3"]
+    );
+    let token = core
+        .issue_order_intake_token(
+            "refund-v2".into(),
+            "nightly-audit".into(),
+            Some("ci".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(token.starts_with("so1."), "{token}");
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::OrderTokenManage {
+            admin: senate_core::api::OrderTokenAdmin::Issue { label: Some(l) },
+            ..
+        } if l == "ci"
+    )));
+    let missing = core
+        .run_order_now("refund-v2".into(), "nope".into(), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&missing, CoreError::Failed { message } if message.contains("404")),
+        "{missing:?}"
+    );
+}

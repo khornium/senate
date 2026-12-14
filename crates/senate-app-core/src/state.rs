@@ -77,6 +77,10 @@ pub struct AppState {
     /// Whether this device currently hides private committees (demo/privacy mode).
     #[uniffi(default = false)]
     pub hide_private: bool,
+    /// Open proposals awaiting a person's vote, across the committees the
+    /// app watches, longest open first. Each is one Inbox item too.
+    #[uniffi(default = [])]
+    pub open_proposals: Vec<crate::governance::ProposalSummaryView>,
     /// The last failed action or read.
     pub last_error: Option<String>,
 }
@@ -422,9 +426,12 @@ pub struct Counts {
     /// their agents.
     pub for_person: u32,
     /// What waits on the person: the threads for them, approvals, terminal
-    /// prompts and what awaits a Speaker their agent holds. The number
-    /// beside the menu bar icon.
+    /// prompts, open proposals and what awaits a Speaker their agent
+    /// holds. The number beside the menu bar icon.
     pub pending: u32,
+    /// Open proposals awaiting a person's vote.
+    #[uniffi(default = 0)]
+    pub proposals: u32,
 }
 
 /// One Senate the daemon serves, and who the person is in it.
@@ -957,15 +964,35 @@ impl AppState {
         } else {
             0
         };
+        let mut open_proposals: Vec<crate::governance::ProposalSummaryView> = if model.online {
+            model
+                .proposals
+                .iter()
+                .filter(|(c, _)| !is_hidden(c.as_str()))
+                .flat_map(|(c, open)| {
+                    open.iter()
+                        .filter(|p| p.state == senate_core::ProposalState::Open)
+                        .map(|p| crate::governance::summary_view(c, p))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        open_proposals.sort_by(|a, b| {
+            (a.opened_at, &a.committee, a.root_seq).cmp(&(b.opened_at, &b.committee, b.root_seq))
+        });
         let for_person = waiting.iter().filter(|w| w.for_person).count();
         let counts = Counts {
+            proposals: count(open_proposals.len()),
             threads: count(waiting.len()),
             for_person: count(for_person),
             approvals: count(approvals.len()),
             codex: count(codex.len()),
             docket: count(docket_items),
             prompts: count(prompts),
-            pending: count(for_person + approvals.len() + prompts + docket_items),
+            pending: count(
+                for_person + approvals.len() + prompts + docket_items + open_proposals.len(),
+            ),
         };
         let offline_reason = model.offline.as_ref().map(|o| o.text(locale));
         let menu = menu(
@@ -1044,6 +1071,7 @@ impl AppState {
             people,
             private_committees,
             hide_private,
+            open_proposals,
             last_error: model.last_error.as_ref().map(|f| f.text(locale)),
         };
         state.inbox_feed = state.project_inbox(None, None);

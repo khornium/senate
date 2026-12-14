@@ -112,8 +112,17 @@ pub struct UnifiedThread {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum InboxItemPayload {
-    Gate { gate: Box<SessionGate> },
-    Thread { thread: Box<UnifiedThread> },
+    Gate {
+        gate: Box<SessionGate>,
+    },
+    /// An open proposal awaiting the person's vote. Its own thread is
+    /// not listed beside it.
+    Proposal {
+        proposal: Box<crate::governance::ProposalSummaryView>,
+    },
+    Thread {
+        thread: Box<UnifiedThread>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -126,7 +135,8 @@ impl InboxItem {
     fn matches(&self, filter: InboxFilter) -> bool {
         match (filter, &self.payload) {
             (InboxFilter::All, _)
-            | (InboxFilter::Gates | InboxFilter::NeedsMe, InboxItemPayload::Gate { .. }) => true,
+            | (InboxFilter::Gates | InboxFilter::NeedsMe, InboxItemPayload::Gate { .. })
+            | (InboxFilter::NeedsMe, InboxItemPayload::Proposal { .. }) => true,
             (InboxFilter::NeedsMe, InboxItemPayload::Thread { thread }) => thread.needs_me,
             (InboxFilter::Sent, InboxItemPayload::Thread { thread }) => thread.initiated_by_me,
             _ => false,
@@ -140,6 +150,9 @@ pub struct InboxCounts {
     pub needs_me: u32,
     pub sent: u32,
     pub gates: u32,
+    /// Open proposals awaiting the person's vote.
+    #[uniffi(default = 0)]
+    pub proposals: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
@@ -384,6 +397,30 @@ impl AppState {
             .collect();
         gates.sort_by(|a, b| (a.0, a.2.since, &a.1).cmp(&(b.0, b.2.since, &b.1)));
 
+        // `open_proposals` is already longest-open first.
+        let proposals: Vec<_> = self
+            .open_proposals
+            .iter()
+            .filter(|p| {
+                query.is_empty()
+                    || [
+                        p.title.as_str(),
+                        &p.committee,
+                        &p.author,
+                        &p.author_display,
+                        p.origin_order.as_deref().unwrap_or(""),
+                    ]
+                    .into_iter()
+                    .any(contains)
+                    || p.root_seq.to_string().contains(&query)
+            })
+            .collect();
+        let proposal_roots: std::collections::BTreeSet<(&str, u64)> = self
+            .open_proposals
+            .iter()
+            .map(|p| (p.committee.as_str(), p.root_seq))
+            .collect();
+
         let mut by_key = BTreeMap::<_, ThreadSources>::new();
         for t in &self.inbox {
             by_key
@@ -408,6 +445,10 @@ impl AppState {
         }
         let mut threads: Vec<_> = by_key
             .into_iter()
+            .filter(|(key, _)| match key {
+                ThreadKey::Root(committee, root) => !proposal_roots.contains(&(*committee, *root)),
+                ThreadKey::Docket(..) => true,
+            })
             .filter(|(_, sources)| sources.matches_agent(agent) && sources.matches_query(&query))
             .map(|(key, sources)| sources.project(key, person))
             .collect();
@@ -421,6 +462,12 @@ impl AppState {
                     gate: Box::new(gate),
                 },
             })
+            .chain(proposals.into_iter().map(|proposal| InboxItem {
+                id: format!("proposal:{}:{}", proposal.committee, proposal.root_seq),
+                payload: InboxItemPayload::Proposal {
+                    proposal: Box::new(proposal.clone()),
+                },
+            }))
             .chain(threads.into_iter().map(|thread| InboxItem {
                 id: thread.id.clone(),
                 payload: InboxItemPayload::Thread {
@@ -435,6 +482,12 @@ impl AppState {
                 needs_me: total(InboxFilter::NeedsMe),
                 sent: total(InboxFilter::Sent),
                 gates: total(InboxFilter::Gates),
+                proposals: count(
+                    items
+                        .iter()
+                        .filter(|item| matches!(item.payload, InboxItemPayload::Proposal { .. }))
+                        .count(),
+                ),
             },
             items,
         }
@@ -509,7 +562,8 @@ mod tests {
                 all: 7,
                 needs_me: 4,
                 sent: 3,
-                gates: 3
+                gates: 3,
+                proposals: 0,
             }
         );
         assert_eq!(
@@ -666,6 +720,81 @@ mod tests {
 
         state.inbox[0].unread = true;
         assert!(thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
+    }
+
+    fn open_proposal(
+        committee: &str,
+        root: u64,
+        minutes: u64,
+    ) -> crate::governance::ProposalSummaryView {
+        use crate::governance::{ProposalEffectKind, ProposalStateView, ProposalSummaryView};
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60 * minutes);
+        ProposalSummaryView {
+            committee: committee.into(),
+            root_seq: root,
+            title: format!("Proposal {root}"),
+            effect_kind: ProposalEffectKind::Decision,
+            author: "[senator::claude]".into(),
+            author_display: "claude".into(),
+            state: ProposalStateView::Open,
+            legacy: false,
+            revision: "01JF3ZKQ7Y8N2B5C9XK3QA".into(),
+            revision_short: "9xk3qa".into(),
+            revision_count: 1,
+            origin_order: Some("nightly-audit".into()),
+            vote: None,
+            opened_at: at,
+            updated_at: at,
+        }
+    }
+
+    #[test]
+    fn open_proposals_need_the_person_and_replace_their_own_thread() {
+        let mut state = fixture();
+        state.open_proposals = vec![
+            open_proposal("payments", 10, 1),
+            open_proposal("docs", 77, 2),
+        ];
+        let feed = state.project_inbox(None, None);
+        assert_eq!(feed.counts.proposals, 2);
+        // The proposal's own thread (payments #10) is the proposal item now.
+        assert!(!feed.items.iter().any(|i| i.id == "thread:payments:10"));
+        let ids = |filter| {
+            feed.filtered(filter)
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(InboxFilter::NeedsMe),
+            [
+                "prompt:screen",
+                "prompt:claude",
+                "approval:tool",
+                "proposal:payments:10",
+                "proposal:docs:77",
+            ]
+        );
+        assert!(
+            !ids(InboxFilter::Sent)
+                .iter()
+                .any(|id| id.starts_with("proposal:"))
+        );
+        assert!(
+            !ids(InboxFilter::Gates)
+                .iter()
+                .any(|id| id.starts_with("proposal:"))
+        );
+        // Searched by title, order or seq.
+        for query in ["proposal 77", "NIGHTLY", "77"] {
+            let found = state.project_inbox(None, Some(query));
+            assert!(
+                found.items.iter().any(|i| i.id == "proposal:docs:77"),
+                "{query}"
+            );
+        }
+        let none = state.project_inbox(None, Some("zzz-nothing"));
+        assert_eq!(none.counts.proposals, 0);
     }
 
     #[test]

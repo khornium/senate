@@ -210,7 +210,13 @@ impl Link {
                 | ipc::ConferenceRequest::Start { .. }
                 | ipc::ConferenceRequest::Post { .. }
                 | ipc::ConferenceRequest::Adjourn { .. },
-            ) => WRITE_TIMEOUT,
+            )
+            | Request::ProposalResolve { .. }
+            | Request::AgendaPut { .. }
+            | Request::OrderRunNow { .. }
+            | Request::OrderStatePut { .. }
+            | Request::OrderMatterDelete { .. }
+            | Request::OrderTokenManage { .. } => WRITE_TIMEOUT,
             // It waits for the agent's checkpoint (30 s by default) and snapshot.
             Request::Pause { .. } => PAUSE_TIMEOUT,
             Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
@@ -953,6 +959,15 @@ impl<S: Sink> Driver<S> {
             Refresh::Conferences => self.refresh_conferences().await,
             Refresh::Aliases => self.refresh_aliases(false).await,
             Refresh::Sessions => self.refresh_sessions().await,
+            Refresh::Proposals { committee } => {
+                let committees = match committee {
+                    Some(c) => vec![c],
+                    None => self.model().governance_committees(),
+                };
+                for committee in committees {
+                    self.refresh_proposals(&committee).await;
+                }
+            }
         }
         self.changed();
     }
@@ -1012,6 +1027,36 @@ impl<S: Sink> Driver<S> {
                 m.clear_read(&what);
             }
             Err(e) => self.read_failed(what, &e),
+        }
+    }
+
+    /// Read `committee`'s open proposals again. A committee whose
+    /// proposals cannot be read (no access, an older daemon) shows none;
+    /// one that could not be reached keeps what it showed.
+    pub(crate) async fn refresh_proposals(&self, committee: &CommitteeId) {
+        let request = Request::Proposals {
+            session: SessionSelector::default(),
+            committee: Some(committee.clone()),
+            state: senate_core::api::ProposalStateFilter::Open,
+        };
+        match self
+            .link
+            .call::<senate_core::api::ProposalsPage>(&request)
+            .await
+        {
+            Ok(page) => {
+                let open = page
+                    .proposals
+                    .into_iter()
+                    .filter(|p| p.state == senate_core::ProposalState::Open)
+                    .collect();
+                self.model().set_proposals(committee.clone(), open);
+            }
+            Err(ClientError::Remote(e)) => {
+                tracing::debug!(%committee, "reading proposals: {e}");
+                self.model().set_proposals(committee.clone(), Vec::new());
+            }
+            Err(e) => tracing::debug!(%committee, "reading proposals: {e}"),
         }
     }
 
