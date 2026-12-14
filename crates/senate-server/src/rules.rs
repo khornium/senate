@@ -33,7 +33,7 @@ pub(crate) fn check_bridge_origin(event: &NewEvent, local: bool) -> Result<(), S
 
 /// Keys only the Speaker writes. A senator carrying one, whatever its value,
 /// is refused, so no event in the log looks like one the Speaker wrote.
-pub(crate) const SPEAKER_KEYS: [&str; 7] = [
+pub(crate) const SPEAKER_KEYS: [&str; 8] = [
     meta::BRIEF_TOP,
     meta::DIGEST,
     meta::TRIAGE,
@@ -42,6 +42,8 @@ pub(crate) const SPEAKER_KEYS: [&str; 7] = [
     meta::PROVISIONAL,
     // It takes a question for an offline child Senate off the desk.
     meta::CHILD_OFFLINE,
+    // A forged step could steer or close a person's orchestration.
+    meta::ORCHESTRATION,
 ];
 
 /// Kinds that change state: a binding, a decision, a presence transition, a

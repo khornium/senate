@@ -342,7 +342,7 @@ impl SeatNames<'_> {
         })
     }
 
-    fn recipients(&self, l: Locale, event: &Event) -> Vec<String> {
+    pub(crate) fn recipients(&self, l: Locale, event: &Event) -> Vec<String> {
         let intended = senate_core::locator::intended(event);
         event
             .to
@@ -415,6 +415,70 @@ fn relay_ack_to(l: Locale, whom: &str, seq: Seq) -> String {
     match l {
         Locale::Zh => format!("已转给 {whom}（seq {seq}）"),
         Locale::En => format!("Passed to {whom} (seq {seq})"),
+    }
+}
+
+/// The hand-off line of an orchestration's later hop, under the person's
+/// message: `继续跟进：已转给 [senator::codex]（seq 12）` and the Speaker's
+/// one line on why.
+pub(crate) fn orchestration_handoff(
+    l: Locale,
+    whom: &[String],
+    seq: Seq,
+    note: Option<&str>,
+) -> String {
+    let whom = join(l, whom.iter().cloned());
+    let line = match l {
+        Locale::Zh => format!("继续跟进：已转给 {whom}（seq {seq}）"),
+        Locale::En => format!("Following up: passed to {whom} (seq {seq})"),
+    };
+    match note.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(note) => format!("{line}\n{note}"),
+        None => line,
+    }
+}
+
+/// An orchestration's close without the Brain's synthesis: each answer's
+/// start, by who gave it (the answers themselves are in the thread).
+pub(crate) fn orchestration_fallback(l: Locale, answered: &[(String, String)]) -> String {
+    if answered.is_empty() {
+        return l
+            .pick("还没有收到任何席位的回复。", "No seat has answered yet.")
+            .to_owned();
+    }
+    let lines: Vec<String> = answered
+        .iter()
+        .map(|(who, said)| format!("- {who}：{said}"))
+        .collect();
+    let lines = if l == Locale::En {
+        lines
+            .into_iter()
+            .map(|line| line.replacen('：', ": ", 1))
+            .collect()
+    } else {
+        lines
+    };
+    format!(
+        "{}\n{}",
+        l.pick(
+            "汇总如下（完整回复见上方）：",
+            "In short (full answers above):"
+        ),
+        lines.join("\n")
+    )
+}
+
+/// An orchestration's closing post: the synthesis, and the seats still
+/// owed an answer when it closed.
+pub(crate) fn orchestration_conclusion(l: Locale, summary: &str, pending: &[String]) -> String {
+    let summary = summary.trim();
+    if pending.is_empty() {
+        return summary.to_owned();
+    }
+    let pending = join(l, pending.iter().cloned());
+    match l {
+        Locale::Zh => format!("{summary}\n仍在等待 {pending} 的回复。"),
+        Locale::En => format!("{summary}\nStill waiting on {pending}."),
     }
 }
 

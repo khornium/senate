@@ -548,6 +548,92 @@ pub trait Brain: Send + Sync + 'static {
         let _ = input;
         Ok(None)
     }
+
+    /// Whether this Brain carries a person's question on past its first
+    /// relay on `committee` ([`orchestrate_followup`](Self::orchestrate_followup)):
+    /// the relays the Speaker writes for a person there are then
+    /// orchestrated, and each closes with a synthesis that mentions them.
+    /// The default is no: relays stay one hop, as they always were.
+    fn orchestrates(&self, committee: &CommitteeId) -> bool {
+        let _ = committee;
+        false
+    }
+
+    /// A hop of an orchestrated question is in: every seat it went to
+    /// answered (or the wait ran out). Dispatch the next hop to the seat
+    /// whose duty the rest of the question needs, or conclude with a short
+    /// synthesis for the person who asked. With
+    /// [`must_conclude`](OrchestrationFollowup::must_conclude) set, only a
+    /// conclusion is taken. An error makes the Speaker close with what it
+    /// has, in its own words.
+    async fn orchestrate_followup(
+        &self,
+        input: OrchestrationFollowup,
+    ) -> Result<FollowupDecision, BrainError> {
+        let _ = input;
+        Err(BrainError::Unavailable(
+            "this brain does not orchestrate".into(),
+        ))
+    }
+}
+
+/// One hop of an orchestration as the Brain is shown it: what a seat was
+/// asked, and what it answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageAnswer {
+    /// 1-based.
+    pub hop: u32,
+    /// The seat as a relay names it ([`CommitteeSeat::target`]).
+    pub seat: String,
+    /// The seat as people are shown it.
+    pub shown: String,
+    /// What the seat was asked.
+    pub asked: String,
+    /// Its answer; `None` while it has not answered.
+    pub answer: Option<String>,
+}
+
+/// Everything the Brain needs to decide the next step of an orchestration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrchestrationFollowup {
+    pub committee: CommitteeId,
+    /// The language of what people read.
+    pub locale: Locale,
+    /// Who asked.
+    pub asker: Address,
+    /// What they asked, as said.
+    pub question: String,
+    /// Every hop so far, oldest first, each seat's answer or none.
+    pub stages: Vec<StageAnswer>,
+    /// Every seat on the committee with its duty and presence: where a next
+    /// hop may go.
+    pub seats: Vec<CommitteeSeat>,
+    /// The hop just finished (1-based).
+    pub hop: u32,
+    /// The most hops this orchestration may take.
+    pub max_hops: u32,
+    /// Seats (as people are shown them) that did not answer in time.
+    pub pending: Vec<String>,
+    /// No further hop is allowed (the hops are used up, or the wait ran
+    /// out): conclude.
+    pub must_conclude: bool,
+    /// The committee's most recent events, oldest first.
+    pub context: Vec<Event>,
+}
+
+/// What [`Brain::orchestrate_followup`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FollowupDecision {
+    /// Put `body` to `targets` (seat relay targets, as listed) as the next
+    /// hop, with `note` as the one line people read on the hand-off.
+    Dispatch {
+        targets: Vec<String>,
+        kind: RelayKind,
+        body: String,
+        note: Option<String>,
+    },
+    /// Close with this short synthesis for the person who asked.
+    Conclude { summary: String },
 }
 
 /// A burst of discussion in one group, to check for an agreement worth

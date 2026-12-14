@@ -100,6 +100,7 @@ pub mod locale;
 pub mod locator;
 pub mod memory;
 pub mod mention;
+pub mod orchestration;
 pub mod roster;
 pub mod seat_grant;
 pub mod secretary_work;
@@ -166,6 +167,7 @@ pub use memory::{
     MemoryPoint, PointKind, Retired,
 };
 pub use mention::{Found, Mention, MentionParseError};
+pub use orchestration::{MAX_HOPS_LIMIT, OrchestrationMeta, OrchestrationStage};
 pub use roster::{
     Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, ExecutionProxyGrant, Office, People,
     PersonNames, Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError,

@@ -550,21 +550,50 @@ impl Engine {
         person: &Name,
         text: &str,
     ) -> Result<(), Stall> {
+        self.post_mention_address(event, to, target, &Address::senior(person), text)
+            .await
+    }
+
+    /// [`post_mention_as`](Self::post_mention_as) for whoever `who` is: a
+    /// person on the roster is mentioned by their account on this platform,
+    /// a guest of this platform by their own id there; anyone else, or a
+    /// surface without mentions, gets `@<name>` written out.
+    pub(super) async fn post_mention_address(
+        &self,
+        event: &Event,
+        to: PostTarget,
+        target: String,
+        who: &Address,
+        text: &str,
+    ) -> Result<(), Stall> {
         if self.has_copy(&event.committee, event.seq, &target).await? {
             return Ok(());
         }
         let operation = self.op_id(&event.committee, event.seq, &target)?;
-        // Without a native mention, the person's name as text: what people
-        // call them where the roster says.
-        let name = self
-            .seat_names()
-            .person(person)
-            .map_or_else(|| person.to_string(), str::to_owned);
-        let platform_id = self
-            .roster
-            .principal(person)
-            .and_then(|s| s.account_ids(self.surface.platform()).next())
-            .map(str::to_owned);
+        let platform = self.surface.platform();
+        // Without a native mention, the name as text: what people call a
+        // person where the roster says, a guest's own id.
+        let (name, platform_id) = match who {
+            Address::Guest(guest) => (
+                guest.id().to_owned(),
+                (guest.platform() == platform).then(|| guest.id().to_owned()),
+            ),
+            other => match other.as_senator() {
+                Some(senator) => {
+                    let person = senator.name();
+                    (
+                        self.seat_names()
+                            .person(person)
+                            .map_or_else(|| person.to_string(), str::to_owned),
+                        self.roster
+                            .principal(person)
+                            .and_then(|s| s.account_ids(platform).next())
+                            .map(str::to_owned),
+                    )
+                }
+                None => (other.in_text(), None),
+            },
+        };
         self.before_reply(&to).await;
         let to_replied = to.clone();
         let posted = match platform_id {

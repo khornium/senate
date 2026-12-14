@@ -108,11 +108,14 @@ pub use basis_brain::{
 };
 pub use brain::{
     AgentCandidate, AgentTurn, Agreement, AgreementInput, Answer, Brain, BrainError, CommitteeSeat,
-    Conversation, Crossing, CrossingInput, DigestInput, DigestOut, GroupRef, Intent, MemoryDraft,
-    Offline, OfflineInput, Pick, PickInput, Question, RelayKind, Takeover, TriageInput, Turn,
-    Utterance, apply_threshold, rule_crossing, rule_offline, rule_pick, triage_verdict,
+    Conversation, Crossing, CrossingInput, DigestInput, DigestOut, FollowupDecision, GroupRef,
+    Intent, MemoryDraft, Offline, OfflineInput, OrchestrationFollowup, Pick, PickInput, Question,
+    RelayKind, StageAnswer, Takeover, TriageInput, Turn, Utterance, apply_threshold, rule_crossing,
+    rule_offline, rule_pick, triage_verdict,
 };
-pub use config::{DEFAULT_BOT_NAME, MemorySettings, SpeakerConfig, SpeakerMode, WorkConfig};
+pub use config::{
+    DEFAULT_BOT_NAME, MemorySettings, OrchestrationSettings, SpeakerConfig, SpeakerMode, WorkConfig,
+};
 pub use engine::{CURSOR, TAKEOVER_META};
 pub use external::{
     ExternalToolCall, ExternalToolContext, ExternalToolDef, ExternalToolError, ExternalToolOutcome,

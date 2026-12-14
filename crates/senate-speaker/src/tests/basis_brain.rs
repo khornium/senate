@@ -30,8 +30,8 @@ use super::rig::{
     roster, runner_of, user,
 };
 use crate::basis_brain::prompt::{
-    AGENT_TURN_DESCRIPTION, AGREEMENT_DESCRIPTION, DIGEST_DESCRIPTION, INTENT_DESCRIPTION,
-    PICK_DESCRIPTION, TRIAGE_DESCRIPTION,
+    AGENT_TURN_DESCRIPTION, AGREEMENT_DESCRIPTION, DIGEST_DESCRIPTION, FOLLOWUP_DESCRIPTION,
+    INTENT_DESCRIPTION, PICK_DESCRIPTION, TRIAGE_DESCRIPTION,
 };
 use crate::basis_brain::{
     AGENT_TOOLS, CHECKPOINT, COMMITTEE_BRIEF, COMMITTEE_STATUS, MAX_CORRECTIONS, PRESENCE, TASKS,
@@ -107,6 +107,7 @@ impl Provider for ScriptedModel {
                             | PICK_DESCRIPTION
                             | DIGEST_DESCRIPTION
                             | AGREEMENT_DESCRIPTION
+                            | FOLLOWUP_DESCRIPTION
                     )
                 )
             })
@@ -2516,4 +2517,202 @@ mod external {
         let zero = wrap_up_hint(0).expect("hint at 0 remaining");
         assert!(zero.contains("reached the tool-call limit"), "{zero}");
     }
+}
+
+// ---- Orchestration follow-up --------------------------------------------
+
+fn followup_input(must_conclude: bool) -> crate::OrchestrationFollowup {
+    crate::OrchestrationFollowup {
+        committee: refund(),
+        locale: Locale::Zh,
+        asker: user("pm"),
+        question: "@Speaker 退款服务为什么失败，修复部署了吗？".into(),
+        stages: vec![crate::StageAnswer {
+            hop: 1,
+            seat: "codex".into(),
+            shown: "[senator::codex]".into(),
+            asked: "退款服务为什么失败？".into(),
+            answer: Some("重试路径把幂等键丢了，见 retry.rs:42。".into()),
+        }],
+        seats: seats(),
+        hop: 1,
+        max_hops: 3,
+        pending: Vec::new(),
+        must_conclude,
+        context: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn followup_dispatches_by_duty_with_every_seat_and_stage_in_the_prompt() {
+    let fixture = fixture(vec![Round::Answer(json!({
+        "decision": "dispatch",
+        "targets": ["carol-desk::responder"],
+        "kind": "question",
+        "body": "codex 发现重试路径把幂等键丢了（retry.rs:42）；修复部署了吗？",
+        "note": "codex 找到了原因，接下来请负责部署的 refund-dev 确认。",
+        "summary": null
+    }))])
+    .await;
+    let decision = fixture
+        .brain
+        .orchestrate_followup(followup_input(false))
+        .await
+        .expect("decision");
+    assert_eq!(
+        decision,
+        crate::FollowupDecision::Dispatch {
+            targets: vec!["carol-desk::responder".into()],
+            kind: RelayKind::Question,
+            body: "codex 发现重试路径把幂等键丢了（retry.rs:42）；修复部署了吗？".into(),
+            note: Some("codex 找到了原因，接下来请负责部署的 refund-dev 确认。".into()),
+        }
+    );
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 1);
+    let prompt = format!("{:?}", requests[0].messages);
+    for needle in [
+        "退款服务为什么失败，修复部署了吗？",
+        "[senator::pm]",
+        "- hop 1 · codex (shown to people as [senator::codex])",
+        "重试路径把幂等键丢了，见 retry.rs:42。",
+        "- codex · online · duty: owns the retry path",
+        DEPLOY_DUTY,
+        "- carol-desk::archivist · away · duty: none set",
+        "Hop 1 of at most 3 is done.",
+        "Never put the same thing to a seat that was already asked it",
+        "Write the note or the summary in Chinese.",
+    ] {
+        assert!(prompt.contains(needle), "{needle} in {prompt}");
+    }
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(system.contains("Write everything people will read in Chinese."));
+}
+
+#[tokio::test]
+async fn followup_concludes_and_a_forced_close_refuses_another_hop() {
+    let fixture = fixture(vec![
+        Round::Answer(json!({
+            "decision": "conclude", "targets": null, "kind": null, "body": null,
+            "note": null, "summary": "原因已找到：幂等键丢失。"
+        })),
+        // Forced: a dispatch is out of shape and corrected in the same turn.
+        Round::Answer(json!({
+            "decision": "dispatch", "targets": ["codex"], "kind": "question",
+            "body": "再看看？", "note": null, "summary": null
+        })),
+        Round::Answer(json!({
+            "decision": "conclude", "targets": null, "kind": null, "body": null,
+            "note": null, "summary": "已到上限：原因已找到，部署情况未确认。"
+        })),
+    ])
+    .await;
+    assert_eq!(
+        fixture
+            .brain
+            .orchestrate_followup(followup_input(false))
+            .await,
+        Ok(crate::FollowupDecision::Conclude {
+            summary: "原因已找到：幂等键丢失。".into()
+        })
+    );
+    assert_eq!(
+        fixture
+            .brain
+            .orchestrate_followup(followup_input(true))
+            .await,
+        Ok(crate::FollowupDecision::Conclude {
+            summary: "已到上限：原因已找到，部署情况未确认。".into()
+        })
+    );
+    let requests = fixture.model.requests();
+    let forced = format!("{:?}", requests[1].messages);
+    assert!(forced.contains("No further hop is allowed now"), "{forced}");
+    let schema = requests[1]
+        .tools
+        .iter()
+        .find(|t| t.description.as_deref() == Some(FOLLOWUP_DESCRIPTION))
+        .map(|t| serde_json::to_string(t).expect("tool"))
+        .expect("the answering tool");
+    assert!(schema.contains(r#""enum":["conclude"]"#), "{schema}");
+    assert!(
+        rejections(&requests[2])
+            .iter()
+            .any(|r| r.contains("no further hop is allowed now")),
+        "{:?}",
+        rejections(&requests[2])
+    );
+}
+
+#[tokio::test]
+async fn followup_corrects_an_unknown_seat_and_a_repeated_question() {
+    let fixture = fixture(vec![
+        Round::Answer(json!({
+            "decision": "dispatch", "targets": ["nobody"], "kind": "question",
+            "body": "部署了吗？", "note": null, "summary": null
+        })),
+        Round::Answer(json!({
+            "decision": "dispatch", "targets": ["codex"], "kind": "question",
+            "body": "退款服务为什么失败？", "note": null, "summary": null
+        })),
+        Round::Answer(json!({
+            "decision": "conclude", "targets": null, "kind": null, "body": null,
+            "note": null, "summary": "原因已找到。"
+        })),
+    ])
+    .await;
+    assert_eq!(
+        fixture
+            .brain
+            .orchestrate_followup(followup_input(false))
+            .await,
+        Ok(crate::FollowupDecision::Conclude {
+            summary: "原因已找到。".into()
+        })
+    );
+    let requests = fixture.model.requests();
+    let said: Vec<String> = requests.iter().flat_map(|r| rejections(r)).collect();
+    assert!(
+        said.iter()
+            .any(|r| r.contains("\"nobody\" is not a listed seat")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|r| r.contains("codex was already asked exactly this")),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_basis_brain_orchestrates_unless_turned_off() {
+    let on = fixture(Vec::new()).await;
+    assert!(on.brain.orchestrates(&refund()));
+    let off = fixture_with(Vec::new(), |c| c.orchestration.enabled = false).await;
+    assert!(!off.brain.orchestrates(&refund()));
+}
+
+#[test]
+fn seats_show_presence_when_away() {
+    let mut seats = seats();
+    seats[2].presence = Some(senate_core::PresenceState::Absent);
+    let shown = crate::basis_brain::prompt::render_seats(&seats);
+    assert!(
+        shown.contains("- carol-desk::archivist · away (absent) · duty: none set"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("- codex · online · duty: owns the retry path"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_duty_rule_relays_a_sequential_task_one_step_at_a_time() {
+    let system = crate::basis_brain::prompt::persona(Some(&refund()), "Speaker", Locale::En);
+    assert!(
+        system.contains("When a request runs through several duties one after another"),
+        "{system}"
+    );
+    assert!(system.contains("relay only its first step, to the seat whose duty starts it"));
 }
