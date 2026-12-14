@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use senate_core::Name;
 use senate_machine::Paths;
-use senate_machine::ipc::{HostedRuntime, Request, SpawnProfile, SpawnReply};
+use senate_machine::ipc::{
+    HostedRuntime, MachineInfo, MachinesReply, NodeProfile, Request, SpawnProfile, SpawnReply,
+};
 use senate_machine::remote::{self, Credentials, viewer};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -395,6 +397,53 @@ pub struct LaunchProfileView {
     pub note: String,
 }
 
+/// One machine of the control plane the app reaches: the machine itself
+/// first, then each compute node paired with it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MachineSummary {
+    /// What [`SessionLine::machine`](crate::SessionLine::machine) and
+    /// `spawn_session`'s `machine` name it by.
+    pub name: String,
+    /// The control plane itself: the machine the app reaches.
+    pub is_local: bool,
+    /// Its node tunnel is up (the control plane always is).
+    pub online: bool,
+    pub os: String,
+    pub arch: String,
+    /// Its Senate's version.
+    pub version: String,
+    /// The hosted sessions it runs.
+    pub session_count: u32,
+    /// The launch profiles it offers (a node reports no model).
+    pub profiles: Vec<LaunchProfileView>,
+}
+
+impl From<MachineInfo> for MachineSummary {
+    fn from(m: MachineInfo) -> Self {
+        Self {
+            name: m.name,
+            is_local: m.is_local,
+            online: m.online,
+            os: m.os,
+            arch: m.arch,
+            version: m.version,
+            session_count: u32::try_from(m.session_count).unwrap_or(u32::MAX),
+            profiles: m.profiles.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<NodeProfile> for LaunchProfileView {
+    fn from(p: NodeProfile) -> Self {
+        Self {
+            name: p.name,
+            runtime: p.runtime,
+            model: None,
+            note: p.note,
+        }
+    }
+}
+
 /// A session just started.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpawnedSession {
@@ -423,10 +472,23 @@ impl AppCore {
             .collect())
     }
 
+    /// The machines the daemon's control plane knows: itself first, then
+    /// its compute nodes, online or not.
+    pub async fn machines(&self) -> Result<Vec<MachineSummary>, CoreError> {
+        let reply: MachinesReply = self
+            .on_runtime(|driver| async move { driver.read(&Request::Machines).await })
+            .await?;
+        Ok(reply.machines.into_iter().map(Into::into).collect())
+    }
+
     /// Start a hosted session on `committee` in `cwd` (a directory on the
     /// daemon's machine), as the person: with a launch `profile`, or a
     /// `runtime` (`claude`, `codex`, `agy`), and optionally an `alias` and a
-    /// first `prompt`. It may take as long as the runtime takes to start.
+    /// first `prompt`, on `machine` ([`MachineSummary::name`]; `None`: the
+    /// daemon's own). It may take as long as the runtime takes to start.
+    // One argument per field of the spawn sheet, as Swift calls it.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(machine = None))]
     pub async fn spawn_session(
         &self,
         committee: String,
@@ -435,6 +497,7 @@ impl AppCore {
         cwd: String,
         alias: Option<String>,
         prompt: Option<String>,
+        machine: Option<String>,
     ) -> Result<SpawnedSession, CoreError> {
         let committee = self.committee_id(&committee)?;
         let runtime = runtime
@@ -451,6 +514,14 @@ impl AppCore {
             .map(|a| {
                 a.trim().parse().map_err(|e| CoreError::Invalid {
                     message: format!("alias {a:?}: {e}"),
+                })
+            })
+            .transpose()?;
+        let machine = machine
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| {
+                Name::new(m.trim()).map_err(|e| CoreError::Invalid {
+                    message: format!("machine {m:?}: {e}"),
                 })
             })
             .transpose()?;
@@ -478,7 +549,7 @@ impl AppCore {
             cwd: cwd.into(),
             prompt: prompt.filter(|p| !p.trim().is_empty()),
             model: Default::default(),
-            machine: None,
+            machine,
         };
         let reply: SpawnReply = self
             .on_runtime(move |driver| async move {

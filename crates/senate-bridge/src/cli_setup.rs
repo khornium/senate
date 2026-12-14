@@ -57,6 +57,12 @@ pub(super) enum SetupCmd {
         #[command(subcommand)]
         command: remote_cli::Command,
     },
+    /// Make this machine a compute node of a control plane, or show how
+    /// it stands.
+    Node {
+        #[command(subcommand)]
+        command: node_cli::Command,
+    },
     /// Print shell completion registration for sourcing.
     Completions {
         /// Shell to register with (zsh, bash or fish).
@@ -767,10 +773,14 @@ pub(super) fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()>
             | SetupCmd::Guard { .. }
             | SetupCmd::Doctor { fix: true, .. }
             | SetupCmd::Clean { yes: true, .. }
+            | SetupCmd::Node {
+                command: node_cli::Command::Join { .. }
+            }
     ) {
         require_host_operator()?;
     }
     match command {
+        SetupCmd::Node { command } => node_cli::run(command),
         SetupCmd::Completions { shell } => completion::register(shell),
         SetupCmd::Remote { command } => remote_cli::run(command),
         SetupCmd::Init {

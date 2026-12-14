@@ -296,6 +296,29 @@ impl ApiClient {
         &self.base
     }
 
+    /// Send a request another machine made, as this client's own: `path`
+    /// (with its query) on this client's server, `headers` as given but
+    /// for any credential (this client's own goes instead), and `body`.
+    /// No timeout: the response may be a stream that never ends; the
+    /// caller bounds what it waits for. The status is the server's, not
+    /// checked here.
+    pub async fn forward(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        mut headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<Response, ApiClientError> {
+        headers.remove(reqwest::header::AUTHORIZATION);
+        headers.remove(reqwest::header::HOST);
+        let request = self
+            .streaming
+            .request(method, self.url(path))
+            .headers(headers)
+            .body(body);
+        self.prepare(request).send().await
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
     }

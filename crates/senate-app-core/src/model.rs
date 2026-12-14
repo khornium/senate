@@ -1019,6 +1019,7 @@ mod tests {
             speaker: None,
             roles: None,
             unsafe_ignore_execution_auth: false,
+            node: None,
         }
     }
 

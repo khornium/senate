@@ -4223,6 +4223,21 @@ pub struct StatusReply {
     /// Local explicit opt-in receiver bypass for cross-committee execution auth.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unsafe_ignore_execution_auth: bool,
+    /// When this machine is a compute node (`[node]`): its control plane
+    /// and whether it is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeStatus>,
+}
+
+/// A compute node's place in `status` ([`StatusReply::node`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    /// Its control plane, as paired here.
+    pub hub: String,
+    /// This machine's name among the control plane's machines.
+    pub machine: String,
+    /// Whether its tunnel to the control plane is up now.
+    pub connected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

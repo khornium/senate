@@ -76,7 +76,7 @@ use async_trait::async_trait;
 use senate_core::{
     EventId, Locale, Name, Principal, RosterConfig, SenatePath, SenatorName, SpeakerName,
 };
-use senate_machine::config::{Hosted, OfficeNote, Uplink};
+use senate_machine::config::{Hosted, NodeConfig, OfficeNote, Uplink};
 use senate_machine::daemon::{self, DaemonOptions, Timing};
 use senate_machine::paths::HOSTED_KEY;
 use senate_machine::{BridgeConfig, Paths};
@@ -233,6 +233,25 @@ impl Machine {
         Self::start_full(paths, config, hosted, timing, None, Some(brain), true).await
     }
 
+    /// `senated --node`: start as the compute node `[node]` in senate.toml
+    /// configures, which it must.
+    pub async fn start_node_desktop(
+        paths: Paths,
+        timing: Timing,
+        desktop: Option<senate_machine::notify::Desktop>,
+    ) -> Result<Self, MachineError> {
+        let path = paths.config();
+        let Some(node) = NodeConfig::load(&path)? else {
+            return Err(MachineError::Invalid(format!(
+                "--node needs [node] hub in {}: join a control plane first with `senate setup node join <code>`",
+                path.display()
+            )));
+        };
+        let config = BridgeConfig::load_unchecked(&path)?;
+        let hosted = Hosted::load(&path)?;
+        Self::start_as_node(paths, config, hosted, node, timing, desktop, false).await
+    }
+
     async fn start_full(
         paths: Paths,
         mut config: BridgeConfig,
@@ -242,6 +261,11 @@ impl Machine {
         brain: Option<Arc<dyn senate_speaker::Brain>>,
         fixture: bool,
     ) -> Result<Self, MachineError> {
+        // `[node]`: the machine is a compute node of a control plane.
+        if let Some(node) = NodeConfig::load(&paths.config())? {
+            return Self::start_as_node(paths, config, hosted, node, timing, desktop, fixture)
+                .await;
+        }
         config
             .managed
             .validate_machine(&config.person)
@@ -477,6 +501,66 @@ impl Machine {
             bridge,
             uplink,
             watches,
+            pauser,
+        })
+    }
+
+    /// Start as a compute node of the control plane `node` names: no
+    /// Senate hosted here and none above (either would be a second place
+    /// deciding for the person), only the developer-machine side, its
+    /// Senate the control plane's, with the node's tunnel beside it
+    /// ([`daemon::start_node`]).
+    async fn start_as_node(
+        paths: Paths,
+        config: BridgeConfig,
+        hosted: Hosted,
+        node: NodeConfig,
+        timing: Timing,
+        desktop: Option<senate_machine::notify::Desktop>,
+        fixture: bool,
+    ) -> Result<Self, MachineError> {
+        config
+            .managed
+            .validate_machine(&config.person)
+            .map_err(MachineError::Invalid)?;
+        node.validate(&hosted, &config)
+            .map_err(MachineError::Invalid)?;
+        if !config.triggers.schedules.is_empty() || !config.triggers.webhooks.is_empty() {
+            return Err(MachineError::Invalid(
+                "a compute node runs no triggers: configure them on the control plane".into(),
+            ));
+        }
+        paths
+            .check_socket(config.locale)
+            .map_err(|e| MachineError::Invalid(e.to_string()))?;
+        paths.ensure_home().map_err(|source| MachineError::Io {
+            path: paths.home().to_path_buf(),
+            source,
+        })?;
+        // The paired control plane must be there before anything starts.
+        daemon::NodeOptions::open(&paths, &node)
+            .map_err(|e| MachineError::Invalid(format!("{e:#}")))?;
+        tracing::info!(hub = %node.hub, "starting as a compute node");
+        let pauser = Pauser::default();
+        let side = Arc::new(NodeMachine {
+            node,
+            fixture,
+            pauser: pauser.clone(),
+            options: DaemonOptions {
+                paths,
+                config: config.clone(),
+                timing,
+                desktop,
+            },
+        });
+        Ok(Self {
+            senates: Vec::new(),
+            #[cfg(test)]
+            observe: None,
+            alone: Some(Supervisor::start(crate::empty_hub::empty(), vec![side])),
+            bridge: config,
+            uplink: None,
+            watches: Vec::new(),
             pauser,
         })
     }
@@ -957,6 +1041,45 @@ impl Component for DeveloperMachine {
             daemon::start_with_host_binary(options, host_binary).await?
         } else {
             daemon::start(options).await?
+        };
+        let set = |pauser| {
+            *self
+                .pauser
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = pauser;
+        };
+        set(Some(handle.shutdown_pauser()));
+        ctx.shutdown.cancelled().await;
+        set(None);
+        handle.shutdown().await;
+        Ok(())
+    }
+}
+
+/// A compute node's developer-machine side: the daemon over its control
+/// plane's Senate, with the node's tunnel ([`daemon::start_node`]).
+struct NodeMachine {
+    node: NodeConfig,
+    fixture: bool,
+    options: DaemonOptions,
+    pauser: Pauser,
+}
+
+#[async_trait]
+impl Component for NodeMachine {
+    fn name(&self) -> &str {
+        "compute-node"
+    }
+
+    async fn run(&self, ctx: ComponentContext) -> anyhow::Result<()> {
+        let options = self.options.clone();
+        let node = daemon::NodeOptions::open(&options.paths, &self.node)?;
+        let handle = if self.fixture {
+            let host_binary = std::env::current_exe()?
+                .with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
+            daemon::start_node_with_host_binary(options, node, host_binary, true).await?
+        } else {
+            daemon::start_node(options, node).await?
         };
         let set = |pauser| {
             *self

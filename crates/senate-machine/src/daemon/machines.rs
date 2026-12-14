@@ -702,7 +702,19 @@ impl Front {
         Reply::ok(&sessions)
     }
 
-    async fn spawn_on_node(self: &Arc<Self>, mut request: Request) -> Reply {
+    async fn spawn_on_node(self: &Arc<Self>, request: Request) -> Reply {
+        let caller_is_agent =
+            selector_of(&request).is_some_and(|selector| *selector != SessionSelector::default());
+        self.spawn_on_node_as(request, caller_is_agent).await
+    }
+
+    /// A spawn naming another machine, for the person or (`caller_is_agent`)
+    /// one of their agents.
+    async fn spawn_on_node_as(
+        self: &Arc<Self>,
+        mut request: Request,
+        caller_is_agent: bool,
+    ) -> Reply {
         let Request::Spawn {
             session,
             machine,
@@ -717,7 +729,6 @@ impl Front {
         let Some(target) = machine.take() else {
             return Reply::err(IpcError::bad_request("no machine named"));
         };
-        let caller_is_agent = *session != SessionSelector::default();
         if caller_is_agent {
             let paths = Paths::new(&self.primary().home);
             if !crate::remote::agent_spawn_allowed(&paths, target.as_str()) {
@@ -734,7 +745,7 @@ impl Front {
                     "Only a person may start a chair or a secretary on another machine.",
                 ));
             }
-            if let Some(refused) = self.primary().refuse_agent_acp_override(session, model) {
+            if let Some(refused) = self.primary().refuse_agent_acp_override_for(true, model) {
                 return refused;
             }
         }
@@ -750,6 +761,112 @@ impl Front {
             self.machines.publish();
         }
         reply
+    }
+
+    /// A compute node's request to this machine's Senate server, sent as
+    /// this machine's own ([`crate::remote::node_api`]).
+    pub(crate) async fn node_api(
+        &self,
+        request: crate::remote::node_api::ApiRequest,
+    ) -> Result<reqwest::Response, String> {
+        self.primary()
+            .api
+            .forward(request.method, &request.path, request.headers, request.body)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// One of compute node `node`'s own requests (`node_call`): what its
+    /// person (or, for a spawn and the listings, one of its agents) asks of
+    /// every machine: the machines, every machine's sessions, a spawn on
+    /// another machine, a request about a session the node does not have.
+    /// `Err` refuses it.
+    pub(crate) async fn node_up_call(
+        self: &Arc<Self>,
+        node: &str,
+        mut request: Request,
+        user_verified: bool,
+        caller_is_agent: bool,
+    ) -> Result<Reply, String> {
+        let admitted = match &request {
+            Request::Machines | Request::Sessions | Request::Spawn { .. } => true,
+            Request::Timeline { .. }
+            | Request::Stop { .. }
+            | Request::ApproveSession { .. }
+            | Request::FindSession { .. } => !caller_is_agent,
+            _ => false,
+        };
+        if !admitted {
+            return Err("this request is not served for a compute node".into());
+        }
+        let user_verified = user_verified && !caller_is_agent;
+        if crate::remote::app_requires_verification(&request) && !user_verified && !caller_is_agent
+        {
+            return Err(
+                "confirm this Speaker action with your person on the compute node first".into(),
+            );
+        }
+        if let Some(selector) = super::front::selector_mut(&mut request) {
+            // A selector names a session on the node, not here.
+            *selector = SessionSelector::default();
+        }
+        tracing::info!(
+            node,
+            kind = %crate::remote::app_kind(&request),
+            user_verified,
+            caller_is_agent,
+            "serving a compute node's request"
+        );
+        let person = !caller_is_agent;
+        let call = approval_guard::VERIFIED_ORIGIN.scope(super::remote_app::REMOTE_APP, async {
+            match request {
+                Request::Sessions => self.with_node_sessions(
+                    wrap(self.primary().on_sessions(person).await),
+                    person,
+                ),
+                Request::Spawn {
+                    machine: Some(ref target),
+                    ..
+                } if target.as_str() != self.machines.local() => {
+                    self.spawn_on_node_as(request, caller_is_agent).await
+                }
+                Request::Spawn {
+                    ref mut machine,
+                    secretary,
+                    chair,
+                    ref model,
+                    ..
+                } => {
+                    *machine = None;
+                    if caller_is_agent {
+                        let local = self.machines.local().to_owned();
+                        let paths = Paths::new(&self.primary().home);
+                        if !crate::remote::agent_spawn_allowed(&paths, &local) {
+                            return Reply::err(IpcError::new(
+                                codes::NOT_A_PERSON,
+                                format!(
+                                    "An agent on compute node {node} may not start a session on {local} on its own. Ask the person, or add \"{local}\" to [remote] allow_agent_spawn_from in {local}'s senate.toml."
+                                ),
+                            ));
+                        }
+                        if secretary || chair {
+                            return Reply::err(IpcError::new(
+                                codes::NOT_A_PERSON,
+                                "Only a person may start a chair or a secretary on another machine.",
+                            ));
+                        }
+                        if let Some(refused) =
+                            self.primary().refuse_agent_acp_override_for(true, model)
+                        {
+                            return refused;
+                        }
+                    }
+                    Box::pin(self.dispatch_authorized(request)).await
+                }
+                request => Box::pin(self.dispatch_authorized(request)).await,
+            }
+        });
+        Ok(USER_VERIFIED.scope(user_verified, call).await)
     }
 
     /// This machine, then each compute node: online, and paired with the

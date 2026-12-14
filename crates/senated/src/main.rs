@@ -3,6 +3,7 @@
 //! ```text
 //! senated --config senated.toml     # a Senate server
 //! senated --machine                 # a developer machine: $SENATE_HOME/senate.toml
+//! senated --node                    # a compute node of a control plane ([node] hub)
 //! senated flatten-log --database-url postgres://…   # convert an old Postgres log, once
 //! senated secretary show [--config senated.toml | --home DIR] [--committee ID]
 //! senated check-model [--config senated.toml | --home DIR] [--committee ID] [--json]
@@ -31,6 +32,12 @@
 //! the Senate hosted there and the machine's side of the Senate it serves
 //! ([`senated::machine`]).
 //!
+//! With `--node` (or `--machine` when senate.toml has `[node]`) it runs as
+//! a compute node of the control plane `[node] hub` names: no Senate of its
+//! own and none above; its sessions' Senate is the control plane's, reached
+//! over the node's paired mutually authenticated connection, which the
+//! control plane also uses to reach the sessions here.
+//!
 //! `flatten-log` converts a log written when senators were paths
 //! (`senator::alice/claude`) to flat names, once, keeping a copy of each
 //! table ([`senate_log::PgStore::flatten_names`]). An embedded (SQLite)
@@ -51,6 +58,7 @@ use tracing_subscriber::EnvFilter;
 mod rotating_log;
 
 #[derive(Debug, Parser)]
+#[command(group = clap::ArgGroup::new("home_user").args(["machine", "node"]).multiple(false))]
 #[command(
     name = "senated",
     version,
@@ -58,13 +66,19 @@ mod rotating_log;
 )]
 struct Cli {
     /// Path to senated.toml: run a Senate server.
-    #[arg(long, env = "SENATED_CONFIG", conflicts_with_all = ["machine", "home"])]
+    #[arg(long, env = "SENATED_CONFIG", conflicts_with_all = ["machine", "home", "node"])]
     config: Option<PathBuf>,
     /// Run as a developer machine, from senate.toml in the Senate home.
     #[arg(long)]
     machine: bool,
-    /// The Senate home for --machine (default: $SENATE_HOME, else ~/.senate).
-    #[arg(long, value_name = "DIR", requires = "machine")]
+    /// Run as a compute node of the control plane `[node] hub` in
+    /// senate.toml names (`senate setup node join`): no Senate of its own.
+    /// `--machine` does too when `[node]` is set.
+    #[arg(long, conflicts_with_all = ["config", "machine"])]
+    node: bool,
+    /// The Senate home for --machine or --node (default: $SENATE_HOME,
+    /// else ~/.senate).
+    #[arg(long, value_name = "DIR", requires = "home_user")]
     home: Option<PathBuf>,
     /// Write daemon logs to this file, rotating at 10 MiB with one backup.
     #[arg(long, value_name = "PATH")]
@@ -186,6 +200,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         None => {}
     }
     senate_machine::fd::raise_daemon_limit();
+    if cli.node {
+        let paths = match cli.home {
+            Some(home) => Paths::new(home),
+            None => Paths::from_env()?,
+        };
+        let machine = Machine::start_node_desktop(
+            paths.clone(),
+            Timing::default(),
+            Some(senate_machine::notify::Desktop::system()),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "starting the compute node from {}",
+                paths.config().display()
+            )
+        })?;
+        return machine.run_until_signal().await;
+    }
     if cli.machine {
         let paths = match cli.home {
             Some(home) => Paths::new(home),
@@ -378,5 +411,15 @@ mod tests {
         assert!(cli.machine);
         assert_eq!(cli.home, Some(PathBuf::from("/tmp/senate")));
         assert_eq!(cli.log_file, Some(PathBuf::from("/tmp/senate/senated.log")));
+    }
+
+    #[test]
+    fn node_takes_home_and_refuses_config_and_machine() {
+        let cli = Cli::try_parse_from(["senated", "--node", "--home", "/tmp/senate"])
+            .expect("parse --node --home");
+        assert!(cli.node && !cli.machine);
+        assert!(Cli::try_parse_from(["senated", "--node", "--config", "x.toml"]).is_err());
+        assert!(Cli::try_parse_from(["senated", "--node", "--machine"]).is_err());
+        assert!(Cli::try_parse_from(["senated", "--home", "/tmp/senate"]).is_err());
     }
 }

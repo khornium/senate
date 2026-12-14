@@ -45,6 +45,8 @@ pub(crate) struct Front {
     app_clients: Arc<std::sync::atomic::AtomicUsize>,
     /// The compute nodes connected to this machine ([`machines`]).
     pub(super) machines: Arc<machines::MachineRegistry>,
+    /// On a compute node, its control plane ([`node_mode`]).
+    pub(super) hub: Option<Arc<node_mode::HubLink>>,
 }
 
 impl Front {
@@ -61,6 +63,7 @@ impl Front {
         ));
         Self {
             machines,
+            hub: None,
             observe: None,
             #[cfg(target_os = "macos")]
             observe_consent: None,
@@ -135,7 +138,9 @@ impl Front {
 
     /// The daemon's status.
     pub(crate) fn status(&self) -> Result<StatusReply, IpcError> {
-        self.primary().on_status()
+        let mut status = self.primary().on_status()?;
+        status.node = self.node_status();
+        Ok(status)
     }
 
     fn hosted_actor(
@@ -591,6 +596,9 @@ impl Front {
     /// ([`machines`]): a `spawn` naming another machine, a session this
     /// machine does not have; and every node's sessions in `sessions`.
     pub(super) async fn dispatch_authorized(self: &Arc<Self>, mut request: Request) -> Reply {
+        if let Some(reply) = Box::pin(self.route_to_hub(&mut request)).await {
+            return reply;
+        }
         if let Some(reply) = Box::pin(self.route_to_node(&mut request)).await {
             return reply;
         }
@@ -605,6 +613,14 @@ impl Front {
                 return reply;
             }
             return self.node_fallback(&node, again).await;
+        }
+        if let Some(hub) = self.hub_fallback(&request) {
+            let again = request.clone();
+            let reply = Box::pin(self.dispatch_here(request)).await;
+            if reply.ok {
+                return reply;
+            }
+            return self.hub_call(&hub, &again).await;
         }
         Box::pin(self.dispatch_here(request)).await
     }

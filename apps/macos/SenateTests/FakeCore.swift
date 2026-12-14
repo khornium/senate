@@ -112,7 +112,8 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         return SentNote(committee: "refund-v2", seq: 1)
     }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
-    func spawnSession(committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?) async throws -> SpawnedSession {
+    func machines() async throws -> [MachineSummary] { [] }
+    func spawnSession(committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?, machine: String?) async throws -> SpawnedSession {
         throw CoreError.Invalid(message: "local core")
     }
     func updateEndpoint(at: String) throws -> Bool {

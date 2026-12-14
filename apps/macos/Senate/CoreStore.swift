@@ -1522,15 +1522,18 @@ final class CoreStore {
     }
 
     /// Start a hosted session on `committee` in `cwd`, as the person: with a
-    /// launch profile or a runtime, an optional alias and first prompt. Nil
-    /// when it did not start (`actionError` says why).
+    /// launch profile or a runtime, an optional alias and first prompt, on
+    /// `machine` (nil: the daemon's own). Nil when it did not start
+    /// (`actionError` says why).
     func spawnSession(
-        committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?
+        committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?,
+        machine: String? = nil
     ) async -> SpawnedSession? {
         var spawned: SpawnedSession?
         _ = await run("spawn:\(committee)") { core in
             spawned = try await core.spawnSession(
-                committee: committee, profile: profile, runtime: runtime, cwd: cwd, alias: alias, prompt: prompt)
+                committee: committee, profile: profile, runtime: runtime, cwd: cwd, alias: alias, prompt: prompt,
+                machine: machine)
         }
         if let warning = spawned?.modelWarning { actionError = warning }
         return spawned

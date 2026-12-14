@@ -105,6 +105,7 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
         speaker: Some(SpeakerSeat::Senator(path("claude"))),
         roles: None,
         unsafe_ignore_execution_auth: false,
+        node: None,
     }
 }
 
@@ -365,6 +366,8 @@ pub struct World {
     /// Roots of threads that are settled: readable, in no inbox.
     pub settled: Vec<u64>,
     pub conferences: Vec<senate_core::ConferenceDetail>,
+    /// The `machines` reply: this machine alone unless a world sets more.
+    pub machines: senate_machine::ipc::MachinesReply,
 }
 
 /// One step of a watched timeline: an item appended, or one replaced in
@@ -417,6 +420,22 @@ impl World {
             hold_says: false,
             settled: Vec::new(),
             conferences: Vec::new(),
+            machines: senate_machine::ipc::MachinesReply {
+                local: "alice-mac".into(),
+                machines: vec![senate_machine::ipc::MachineInfo {
+                    name: "alice-mac".into(),
+                    is_local: true,
+                    online: true,
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    version: "0.0.0".into(),
+                    connected_at: None,
+                    last_seen: None,
+                    profiles: Vec::new(),
+                    trusted_repos: Vec::new(),
+                    session_count: 0,
+                }],
+            },
         }
     }
 }
@@ -1052,6 +1071,24 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             Reply::ok(&senate_core::alias::KnownAliases::Scoped(table))
         }
         Request::Sessions => Reply::ok(&w.sessions),
+        Request::Machines => Reply::ok(&w.machines),
+        // A session started where it was asked: on the machine named, or here.
+        Request::Spawn {
+            committee,
+            alias,
+            machine,
+            ..
+        } => {
+            let senator = alias.clone().unwrap_or_else(|| path("spawned"));
+            Reply::ok(&serde_json::json!({
+                "senator": senator,
+                "session_id": format!(
+                    "s-spawned@{}",
+                    machine.as_ref().map_or("here", |m| m.as_str())
+                ),
+                "committee": committee,
+            }))
+        }
         Request::Timeline {
             session_id,
             direction,

@@ -50,6 +50,10 @@ pub(super) struct SpawnArgs {
     /// Attach to the new terminal after it is ready. Requires a TTY.
     #[arg(short = 'a', long)]
     attach: bool,
+    /// The compute node to start it on, as `senate machines` lists it
+    /// (default: this machine). --dir is then a directory on that node.
+    #[arg(long, value_name = "NAME", conflicts_with = "attach")]
+    machine: Option<Name>,
     #[command(flatten)]
     model: ModelArgs,
     #[command(flatten)]
@@ -1494,6 +1498,7 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
         model,
         acp,
         attach,
+        machine,
     } = args;
     if harness.is_none() && profile.is_none() {
         let profiles = Paths::from_env()
@@ -1556,7 +1561,7 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
             session: caller.map(|c| c.selector()).unwrap_or_default(),
             prompt,
             model: crate::ipc::HostedModel::from(model).with_acp(acp.into()),
-            machine: None,
+            machine,
         },
         output,
         attach,

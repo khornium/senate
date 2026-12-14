@@ -9,7 +9,17 @@ impl Shared {
         session: &SessionSelector,
         model: &ipc::HostedModel,
     ) -> Option<Reply> {
-        if *session != SessionSelector::default()
+        self.refuse_agent_acp_override_for(*session != SessionSelector::default(), model)
+    }
+
+    /// [`Self::refuse_agent_acp_override`] for a caller known to be an
+    /// agent (`caller_is_agent`) or not.
+    pub(super) fn refuse_agent_acp_override_for(
+        &self,
+        caller_is_agent: bool,
+        model: &ipc::HostedModel,
+    ) -> Option<Reply> {
+        if caller_is_agent
             && (model.acp.permission_mode.is_some()
                 || model.acp.trust_senate_tools
                 || !model.acp.command.is_empty())
@@ -1269,6 +1279,9 @@ async fn serve_connection(
                         Ok(()) if shared.node_of_session(&session_id).is_some() => {
                             Box::pin(shared.node_timeline_watch(&session_id, after, reader, write, shutdown)).await;
                         }
+                        Ok(()) if let Some(hub) = shared.hub_of_session(&session_id) => {
+                            Box::pin(shared.hub_timeline_watch(&hub, session_id, after, reader, write, shutdown)).await;
+                        }
                     Ok(()) => {
                             session_timeline::serve(
                                 shared.primary(),
@@ -1343,8 +1356,7 @@ async fn serve_connection(
                                 .refuse_agent_caller(person_peer, "sessions", "Read session transcript titles from your own terminal or the Senate app")
                                 .await
                                 .is_ok();
-                        let reply = wrap(shared.primary().on_sessions(person).await);
-                        (shared.with_node_sessions(reply, person), false)
+                        (Box::pin(shared.sessions_view(person)).await, false)
                     }
                     Ok(Request::DeskDecide {
                         committee,

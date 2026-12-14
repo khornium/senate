@@ -18,13 +18,23 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 }
 
 async fn test_front(home: &std::path::Path) -> Front {
+    test_front_with(home, "studio", None).await
+}
+
+/// A front of machine `name`, its Senate server reached through `local`
+/// when given.
+async fn test_front_with(
+    home: &std::path::Path,
+    name: &str,
+    local: Option<crate::client::LocalTransport>,
+) -> Front {
     let paths = Paths::new(home);
     paths.ensure_home().unwrap();
     let mut config =
         crate::BridgeConfig::new("http://127.0.0.1:1", "tok", "alice".parse().unwrap());
     config.locale = senate_core::Locale::En;
     let mut toml = toml::to_string(&config).unwrap();
-    toml.push_str("\n[remote]\nmachine_name = \"studio\"\n");
+    toml.push_str(&format!("\n[remote]\nmachine_name = \"{name}\"\n"));
     std::fs::write(paths.senate_toml(), toml).unwrap();
     let timing = Timing::default();
     let (watch, _) = broadcast::channel(WATCH_CAPACITY);
@@ -43,7 +53,7 @@ async fn test_front(home: &std::path::Path) -> Front {
     ));
     let common = Common {
         scope_fixture: false,
-        local: None,
+        local,
         owned_codex_backends: false,
         #[cfg(target_os = "macos")]
         protected_hosting: false,
@@ -72,8 +82,13 @@ struct Hub {
 
 impl Hub {
     async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// A control plane whose Senate server is `local`.
+    async fn start_with(local: Option<crate::client::LocalTransport>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut front = test_front(&dir.path().join("home")).await;
+        let mut front = test_front_with(&dir.path().join("home"), "studio", local).await;
         let (service, listener) = Service::for_test(&dir.path().join("remote")).await.unwrap();
         front.remote = Some(service.clone());
         let front = Arc::new(front);
@@ -890,4 +905,392 @@ async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_po
     .err()
     .unwrap();
     assert!(refused.contains("no registered session"), "{refused}");
+}
+
+// ---- a node's way to its control plane's Senate server -----------------
+
+/// What a control plane's Senate server was asked through `node_api`.
+type Asked = Arc<Mutex<Vec<(String, String, bool)>>>;
+
+/// A Senate server in the control plane's process: `/v1/me` answers at
+/// once, `/v1/stream` sends what `events` gives it, as it comes.
+fn senate_server(
+    events: tokio::sync::mpsc::Receiver<&'static str>,
+) -> (crate::client::LocalTransport, Asked) {
+    let asked = Asked::default();
+    let events = Arc::new(tokio::sync::Mutex::new(Some(events)));
+    let seen = asked.clone();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+        let (seen, events) = (seen.clone(), events.clone());
+        Box::pin(async move {
+            lock(&seen).push((
+                request.method().to_string(),
+                request.url().path().to_owned(),
+                request
+                    .headers()
+                    .contains_key(reqwest::header::AUTHORIZATION),
+            ));
+            let response = if request.url().path() == "/v1/stream" {
+                let events = events.lock().await.take().expect("one stream");
+                let body = futures::stream::unfold(events, |mut events| async move {
+                    let next = events.recv().await?;
+                    Some((Ok::<_, std::io::Error>(bytes::Bytes::from(next)), events))
+                });
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(reqwest::Body::wrap_stream(body))
+            } else {
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(reqwest::Body::from(r#"{"echo":true}"#))
+            };
+            Ok(response.map_err(std::io::Error::other)?.into())
+        })
+    });
+    (transport, asked)
+}
+
+/// A node's daemon reaches the control plane's Senate server over its
+/// mutually authenticated connection: a request, its credential left out;
+/// an event stream, each event as it is sent; nothing outside the API, and
+/// nothing for a device without the node grant.
+#[tokio::test]
+async fn machines_a_node_reaches_the_control_planes_senate_api_and_its_streams_over_mtls() {
+    let (events, inbox) = tokio::sync::mpsc::channel(4);
+    let (server, asked) = senate_server(inbox);
+    let hub = Hub::start_with(Some(server)).await;
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let transport = crate::remote::node_api::transport(client);
+    let http = reqwest::Client::new();
+
+    let me = http
+        .get("http://studio.node.invalid/v1/me")
+        .bearer_auth("the-node-must-not-send-this")
+        .build()
+        .unwrap();
+    let response = within(transport(me)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), r#"{"echo":true}"#);
+    assert_eq!(
+        lock(&asked).last().cloned(),
+        Some(("GET".into(), "/v1/me".into(), false))
+    );
+
+    let stream = http
+        .get("http://studio.node.invalid/v1/stream")
+        .header("accept", "text/event-stream")
+        .build()
+        .unwrap();
+    let mut response = within(transport(stream)).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    events.send("data: one\n\n").await.unwrap();
+    assert_eq!(
+        within(response.chunk()).await.unwrap().as_deref(),
+        Some(&b"data: one\n\n"[..])
+    );
+    events.send("data: two\n\n").await.unwrap();
+    assert_eq!(
+        within(response.chunk()).await.unwrap().as_deref(),
+        Some(&b"data: two\n\n"[..])
+    );
+    drop(events);
+    assert_eq!(within(response.chunk()).await.unwrap(), None);
+
+    let outside = http
+        .get("http://studio.node.invalid/admin")
+        .build()
+        .unwrap();
+    let response = within(transport(outside)).await.unwrap();
+    assert_eq!(response.status(), 403);
+    assert!(!lock(&asked).iter().any(|(_, path, _)| path == "/admin"));
+
+    let (_, app) = hub.device(
+        "phone",
+        Scopes {
+            app_read: true,
+            ..Scopes::default()
+        },
+    );
+    let refused = within(crate::remote::node_api::transport(app)(
+        http.get("http://studio.node.invalid/v1/me")
+            .build()
+            .unwrap(),
+    ))
+    .await
+    .unwrap_err();
+    assert!(refused.to_string().contains("no node grant"), "{refused}");
+}
+
+// ---- a daemon in node mode ----------------------------------------------
+
+/// A compute node (`laptop`, a daemon's own front) connected to the
+/// control plane `hub`: its front, its link, and the sender that stops it.
+async fn node_daemon(
+    hub: &Hub,
+    dir: &std::path::Path,
+) -> (
+    Arc<Front>,
+    Arc<super::super::node_mode::HubLink>,
+    watch::Sender<bool>,
+) {
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let link = Arc::new(super::super::node_mode::HubLink::new(
+        "studio".into(),
+        client.clone(),
+    ));
+    let mut front = test_front_with(dir, "laptop", None).await;
+    front.hub = Some(link.clone());
+    let front = Arc::new(front);
+    let (stop, shutdown) = watch::channel(false);
+    let handler = Arc::new(super::super::node_mode::FrontNode::new(
+        front.clone(),
+        "studio".into(),
+    ));
+    let connector = NodeConnector::new(client, handler)
+        .with_status(link.connected.clone())
+        .with_backoff(Duration::from_millis(50), Duration::from_millis(200));
+    tokio::spawn(connector.run(shutdown));
+    (front, link, stop)
+}
+
+async fn until_linked(link: &super::super::node_mode::HubLink, up: bool) {
+    tokio::time::timeout(WAIT, async {
+        while link.connected.load(std::sync::atomic::Ordering::SeqCst) != up {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for the link to be {up}"));
+}
+
+async fn ask_node<T: serde::de::DeserializeOwned>(front: &Arc<Front>, request: Request) -> T {
+    let reply = Box::pin(front.dispatch_authorized(request)).await;
+    assert!(reply.ok, "{reply:?}");
+    serde_json::from_value(reply.result.unwrap()).unwrap()
+}
+
+fn local_session(front: &Front, id: &str) {
+    front
+        .primary()
+        .store
+        .upsert_session(&crate::state::SessionUpsert {
+            session_id: id.into(),
+            cwd: PathBuf::from("/laptop/work"),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: Vec::new(),
+            runtime: crate::session::Runtime::Claude,
+            agent: "claude".parse().unwrap(),
+            agent_source: crate::agent::AgentSource::Session,
+        })
+        .unwrap();
+}
+
+/// On a node's own socket, what is every machine's or another's goes to
+/// the control plane, what is the node's stays with no hop, and what the
+/// control plane sent never goes back to it.
+#[tokio::test]
+async fn machines_a_node_routes_every_machines_requests_through_its_control_plane() {
+    let hub = Hub::start().await;
+    let desk = TestNode::new();
+    let (_desk, _desk_stop) = hub.connect("desk", desk.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+    hub.until("both nodes online", |hub| {
+        hub.front.machines().online("desk") && hub.front.machines().online("laptop")
+    })
+    .await;
+    until_linked(&link, true).await;
+    local_session(&laptop, "laptop-session-1");
+
+    // Every machine's sessions, each with its machine.
+    let sessions: SessionsReply = ask_node(&laptop, Request::Sessions).await;
+    let theirs = sessions
+        .rows
+        .iter()
+        .find(|row| row.session_id == "node-session-1")
+        .expect("desk's session through the control plane");
+    assert_eq!(theirs.machine.as_deref(), Some("desk"));
+    let machines: MachinesReply = ask_node(&laptop, Request::Machines).await;
+    let names: Vec<_> = machines.machines.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.contains(&"studio") && names.contains(&"desk") && names.contains(&"laptop"));
+    assert!(machines.machines.iter().all(|m| m.online));
+    assert_eq!(machines.local, "laptop");
+    assert!(
+        machines
+            .machines
+            .iter()
+            .any(|m| m.name == "studio" && m.is_local)
+    );
+
+    // A session another machine has: through the control plane to it.
+    let timeline = Request::Timeline {
+        session_id: "node-session-1".into(),
+        direction: Default::default(),
+        cursor: None,
+        limit: None,
+    };
+    let reply: serde_json::Value = ask_node(&laptop, timeline).await;
+    assert_eq!(reply["from"], "macbook");
+    assert_eq!(desk.calls().len(), 1);
+    // This machine's own: here, no hop.
+    let mine = Request::Timeline {
+        session_id: "laptop-session-1".into(),
+        direction: Default::default(),
+        cursor: None,
+        limit: None,
+    };
+    let _ = Box::pin(laptop.dispatch_authorized(mine)).await;
+    assert_eq!(
+        desk.calls().len(),
+        1,
+        "a local session's timeline left the node"
+    );
+
+    // A person's spawn on another machine; an agent's only where allowed.
+    let reply: serde_json::Value =
+        ask_node(&laptop, spawn(Some("desk"), SessionSelector::default())).await;
+    assert_eq!(reply["on"], "macbook");
+    let (_, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
+    assert!(verified && !caller_is_agent);
+    let refused = Box::pin(laptop.dispatch_authorized(spawn(Some("desk"), agent()))).await;
+    assert_eq!(refused.error.unwrap().code, codes::NOT_A_PERSON);
+    hub.allow_agent_spawns_on("desk");
+    let _: serde_json::Value = ask_node(&laptop, spawn(Some("desk"), agent())).await;
+    let (_, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
+    assert!(!verified && caller_is_agent);
+
+    // What the control plane sends is served here, never sent back.
+    let from_hub = super::super::node_mode::FrontNode::new(laptop.clone(), "studio".into());
+    let reply = from_hub
+        .call(Request::Sessions, false, false)
+        .await
+        .unwrap();
+    let here: SessionsReply = serde_json::from_value(reply.result.unwrap()).unwrap();
+    assert!(
+        here.rows
+            .iter()
+            .all(|row| row.session_id != "node-session-1")
+    );
+
+    // The node says where it is.
+    let status = laptop.status().unwrap().node.unwrap();
+    assert_eq!(
+        (
+            status.hub.as_str(),
+            status.machine.as_str(),
+            status.connected
+        ),
+        ("studio", "laptop", true)
+    );
+}
+
+/// When the control plane goes, the node goes on with its own: its
+/// sessions listed as its own, the control plane shown not connected;
+/// when it comes back, the node connects again on its own.
+#[tokio::test]
+async fn machines_a_node_goes_on_alone_while_its_control_plane_is_gone_and_reconnects() {
+    let hub = Hub::start().await;
+    let desk = TestNode::new();
+    let (_desk, _desk_stop) = hub.connect("desk", desk.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+    hub.until("the laptop online", |hub| {
+        hub.front.machines().online("laptop") && hub.front.machines().online("desk")
+    })
+    .await;
+    until_linked(&link, true).await;
+    let at = link.client.at();
+
+    // The control plane goes.
+    hub._stop.send(true).unwrap();
+    until_linked(&link, false).await;
+    let sessions: SessionsReply = ask_node(&laptop, Request::Sessions).await;
+    assert!(
+        sessions
+            .rows
+            .iter()
+            .all(|row| row.machine.as_deref() == Some("laptop"))
+    );
+    let machines: MachinesReply = ask_node(&laptop, Request::Machines).await;
+    let studio = machines
+        .machines
+        .iter()
+        .find(|m| m.name == "studio")
+        .unwrap();
+    assert!(!studio.online);
+    assert!(
+        machines
+            .machines
+            .iter()
+            .any(|m| m.name == "laptop" && m.online)
+    );
+    let spawned =
+        Box::pin(laptop.dispatch_authorized(spawn(Some("desk"), SessionSelector::default()))).await;
+    assert_eq!(spawned.error.unwrap().code, codes::MACHINE_OFFLINE);
+    assert!(!laptop.status().unwrap().node.unwrap().connected);
+
+    // It comes back at the same address: the node connects again.
+    let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+    let (_again, shutdown) = watch::channel(false);
+    tokio::spawn(
+        hub.service
+            .clone()
+            .serve(listener, hub.front.clone(), shutdown),
+    );
+    until_linked(&link, true).await;
+    hub.until("the laptop back", |hub| {
+        hub.front.machines().online("laptop")
+    })
+    .await;
+}
+
+/// A node reaches its control plane at a fallback address when the paired
+/// one does not answer.
+#[tokio::test]
+async fn machines_a_node_reaches_its_control_plane_at_a_fallback_address() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let at = client.at();
+    let closed = {
+        let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        spare.local_addr().unwrap()
+    };
+    let client = client
+        .with_endpoint(closed)
+        .with_fallbacks(vec!["nowhere.invalid:1".into(), at.to_string()]);
+    let transport = crate::remote::node_api::transport(client);
+    let me = reqwest::Client::new()
+        .get("http://studio.node.invalid/v1/me")
+        .build()
+        .unwrap();
+    // The control plane's server (unreachable in this fixture) answers
+    // through it: reached, whatever the server said.
+    let response = within(transport(me)).await.unwrap();
+    assert!(response.status().as_u16() >= 200);
 }

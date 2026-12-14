@@ -465,7 +465,7 @@ struct SpawnView: View {
                 _ = try await core.spawnSession(
                     committee: committee, profile: profile.isEmpty ? nil : profile,
                     runtime: profile.isEmpty ? runtime : nil, cwd: cwd,
-                    alias: alias.isEmpty ? nil : alias, prompt: prompt.isEmpty ? nil : prompt)
+                    alias: alias.isEmpty ? nil : alias, prompt: prompt.isEmpty ? nil : prompt, machine: nil)
             }
             starting = false
             if ok { dismiss() }

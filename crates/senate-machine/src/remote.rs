@@ -17,6 +17,7 @@ mod bonjour;
 pub mod fake;
 mod limits;
 pub mod node;
+pub mod node_api;
 mod session;
 mod terminal;
 mod tls;
@@ -55,6 +56,8 @@ const NODE: u8 = 7;
 use authority::MAX_VALID_SECS;
 pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
 const HANDSHAKE: Duration = Duration::from_secs(6);
+/// How long one address may take to connect before the next is tried.
+const CONNECT_ATTEMPT: Duration = Duration::from_secs(3);
 const ATTACH_HANDSHAKE: Duration = Duration::from_secs(70);
 const OFFER_TTL: Duration = Duration::from_secs(authority::OFFER_SECONDS);
 const MAX_REQUEST: usize = 4096;
@@ -171,6 +174,23 @@ enum Call {
     NodeStream {
         stream_id: String,
     },
+    /// One request of a compute node's daemon to this machine's Senate
+    /// server ([`node_api`]): its head and body follow the `stream` reply,
+    /// the response's after.
+    NodeApi {},
+    /// One of a compute node's own requests this machine serves for it
+    /// ([`crate::daemon`]'s node routing): the listing of every machine's
+    /// sessions, its machines, a spawn on another machine, a request about
+    /// a session the node does not have. `caller_is_agent`: one of the
+    /// node's agents asked; `user_verified`: the node's person confirmed
+    /// it there.
+    NodeRequest {
+        request: Box<crate::ipc::Request>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_verified: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        caller_is_agent: bool,
+    },
 }
 
 impl Envelope {
@@ -192,7 +212,10 @@ impl Call {
             | Self::TimelineWatch { .. }
             | Self::ActivityWatch { .. } => APP,
             Self::AppSession {} => SESSION,
-            Self::NodeSession {} | Self::NodeStream { .. } => NODE,
+            Self::NodeSession {}
+            | Self::NodeStream { .. }
+            | Self::NodeApi {}
+            | Self::NodeRequest { .. } => NODE,
         }
     }
 }
@@ -1223,6 +1246,25 @@ async fn send<T: Serialize, S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Forget paired machine `name` here: its address, pin and this device's
+/// key for it. The machine keeps its grant until revoked there.
+pub fn forget(paths: &Paths, name: &Name) -> anyhow::Result<()> {
+    let dir = state_dir(paths);
+    let path = dir.join("machines").join(format!("{name}.json"));
+    let machine: Machine = read(&path).with_context(|| format!("paired machine {name}"))?;
+    machine.identity.remove(&dir);
+    std::fs::remove_file(&path)?;
+    Ok(())
+}
+
+/// Whether machine `name` is paired here.
+pub fn paired(paths: &Paths, name: &Name) -> bool {
+    state_dir(paths)
+        .join("machines")
+        .join(format!("{name}.json"))
+        .exists()
+}
+
 pub fn names(paths: &Paths) -> Vec<Name> {
     std::fs::read_dir(state_dir(paths).join("machines"))
         .into_iter()
@@ -1331,6 +1373,13 @@ pub struct Client {
     /// Until when this machine is taken for one from before protocol v7
     /// (it closed a v7 call unanswered).
     before_node: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// Other addresses the machine may answer at (`host:port`), tried in
+    /// order when `at` does not connect: a Mac Studio's mesh address when
+    /// the laptop is away from its network.
+    fallbacks: Arc<Vec<String>>,
+    /// The address that last connected, tried first: shared by the
+    /// client's clones.
+    reached: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 /// An app stream's connection, after the machine accepted it.
@@ -1348,6 +1397,8 @@ impl Client {
             config,
             legacy: Arc::default(),
             before_node: Arc::default(),
+            fallbacks: Arc::default(),
+            reached: Arc::default(),
         })
     }
 
@@ -1364,6 +1415,8 @@ impl Client {
             config,
             legacy: Arc::default(),
             before_node: Arc::default(),
+            fallbacks: Arc::default(),
+            reached: Arc::default(),
         })
     }
 
@@ -1379,8 +1432,68 @@ impl Client {
             at,
             legacy: Arc::default(),
             before_node: Arc::default(),
+            reached: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// The same machine, tried at `addresses` (`host:port`, in order) too
+    /// when its paired address does not connect; the one that connected
+    /// last is tried first after.
+    pub fn with_fallbacks(&self, addresses: Vec<String>) -> Self {
+        Self {
+            fallbacks: Arc::new(addresses),
+            reached: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// A connection to the machine: where it was reached last, its paired
+    /// address, then each fallback. Its key is checked after, wherever it
+    /// was reached.
+    async fn connect(&self) -> anyhow::Result<TcpStream> {
+        if self.fallbacks.is_empty() {
+            return Ok(TcpStream::connect(self.at).await?);
+        }
+        let reached = *locked(&self.reached);
+        let mut tried = Vec::new();
+        let mut last = None;
+        let known = reached.into_iter().chain(std::iter::once(self.at));
+        for at in known {
+            if tried.contains(&at) {
+                continue;
+            }
+            tried.push(at);
+            match tokio::time::timeout(CONNECT_ATTEMPT, TcpStream::connect(at)).await {
+                Ok(Ok(socket)) => {
+                    *locked(&self.reached) = Some(at);
+                    return Ok(socket);
+                }
+                Ok(Err(error)) => last = Some(anyhow::Error::from(error)),
+                Err(_) => last = Some(anyhow!("connecting to {at} timed out")),
+            }
+        }
+        for address in self.fallbacks.iter() {
+            let Ok(found) = tokio::net::lookup_host(address.as_str()).await else {
+                last = Some(anyhow!("could not resolve {address}"));
+                continue;
+            };
+            for at in found {
+                if tried.contains(&at) {
+                    continue;
+                }
+                tried.push(at);
+                match tokio::time::timeout(CONNECT_ATTEMPT, TcpStream::connect(at)).await {
+                    Ok(Ok(socket)) => {
+                        *locked(&self.reached) = Some(at);
+                        return Ok(socket);
+                    }
+                    Ok(Err(error)) => last = Some(anyhow::Error::from(error)),
+                    Err(_) => last = Some(anyhow!("connecting to {at} timed out")),
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow!("no address to reach the machine at")))
     }
 
     /// Whether this machine is taken for one from before protocol v6 now.
@@ -1414,7 +1527,7 @@ impl Client {
         timeout: Duration,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
         tokio::time::timeout(timeout, async {
-            let socket = TcpStream::connect(self.at).await?;
+            let socket = self.connect().await?;
             socket.set_nodelay(true)?;
             let server = if pairing { tls::PAIR } else { tls::HOST };
             let tls = tokio_rustls::TlsConnector::from(self.config.clone())
@@ -1722,6 +1835,8 @@ impl Client {
                 config: tls::client(&dir, &machine)?,
                 legacy: Arc::default(),
                 before_node: Arc::default(),
+                fallbacks: Arc::default(),
+                reached: Arc::default(),
             };
             let own = machine.identity.cert.clone();
             let device = client
@@ -1903,10 +2018,10 @@ impl Service {
         }
         let changes = self.changes.subscribe();
         let device = self.device(&id).context("device expired or revoked")?;
-        let _slot = if matches!(request, Call::NodeSession {} | Call::NodeStream { .. }) {
-            limits.node(id.clone())
-        } else {
-            limits.device(id.clone())
+        let _slot = match request {
+            Call::NodeSession {} | Call::NodeStream { .. } => limits.node(id.clone()),
+            Call::NodeApi {} | Call::NodeRequest { .. } => limits.node_api(id.clone()),
+            _ => limits.device(id.clone()),
         }
         .context("remote request budget exhausted")?;
         drop(admission);
@@ -2019,6 +2134,50 @@ impl Service {
                 return self
                     .node_stream(wire, front, device, peer, &stream_id)
                     .await;
+            }
+            Call::NodeApi {} => return self.node_api(wire, front, device, peer).await,
+            Call::NodeRequest {
+                request,
+                user_verified,
+                caller_is_agent,
+            } => {
+                let answer = if device.scopes.node {
+                    let kind = app::kind(&request);
+                    match front
+                        .node_up_call(&device.name, *request, user_verified, caller_is_agent)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let outcome = if reply.ok { "ok" } else { "failed" };
+                            self.audit.app_call(
+                                device,
+                                peer,
+                                &kind,
+                                "node",
+                                user_verified,
+                                outcome,
+                            );
+                            Reply::App { reply }
+                        }
+                        Err(message) => {
+                            self.audit.app_call(
+                                device,
+                                peer,
+                                &kind,
+                                "node",
+                                user_verified,
+                                "refused",
+                            );
+                            Reply::Refused { message }
+                        }
+                    }
+                } else {
+                    self.audit.record(device, "node_denied", Some(peer), None);
+                    Reply::Refused {
+                        message: "device has no node grant".into(),
+                    }
+                };
+                return reply(&mut wire, answer).await;
             }
         };
         let (allowed, attach, session, report_views, device_verified) = stream;
@@ -2137,7 +2296,10 @@ impl Service {
             AppStream::Activity { .. } => "activity_watch",
         };
         let read = app::AppScope::Read;
-        if !read.granted(&device.scopes) {
+        // A compute node reads its control plane's sessions' timelines for
+        // its own person, as `node_request` lists them.
+        let node_reads = device.scopes.node && matches!(stream, AppStream::Timeline { .. });
+        if !read.granted(&device.scopes) && !node_reads {
             let refusal = app::Refusal::NoGrant(read);
             self.audit
                 .app_call(device, peer, kind, read.as_str(), false, refusal.outcome());
@@ -2235,6 +2397,27 @@ impl Service {
         let _ = ready.send(());
         let _ = tokio::io::copy_bidirectional(&mut wire, &mut end).await;
         Ok(())
+    }
+
+    /// One of a compute node's requests to this machine's Senate server
+    /// ([`node_api`]): only for a device with the `node` grant, and only
+    /// the Senate API; sent as this machine's own, its credential never
+    /// leaving it.
+    async fn node_api(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+    ) -> anyhow::Result<()> {
+        if !device.scopes.node {
+            self.audit.record(device, "node_denied", Some(peer), None);
+            let message = "device has no node grant".to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        node_api::serve(&mut wire, |request| front.node_api(request)).await
     }
 
     /// The app's multiplexed session: many requests on one connection,

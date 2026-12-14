@@ -61,6 +61,56 @@ The Senate app for macOS pairs on its own (the account menu's **Remote Machines�
 
 A remote attach selects an already-running hosted session (one interactive viewer at a time). Reconnecting to `watch` fetches a fresh snapshot; reconnecting to `attach` replays bounded history once; input is never retried; quiet streams close after 30 minutes.
 
+## A Control Plane and Its Compute Nodes (Mac Studio + MacBook)
+
+One machine can be the **control plane** (a Mac Studio, say): it runs `senated --machine` with its `[local]` Senate (and the parent `uplink`, if any), as before. Other machines join it as **compute nodes** (a MacBook): `senated --node` runs their sessions, hooks, MCP tools and terminals locally, but has no Senate of its own. Their committees, threads and inbox are the control plane's.
+
+**On the Mac Studio (control plane).** Enable remote access as above, then make a node pairing code from your own terminal:
+
+```sh
+senate setup remote pair --node --expires never
+```
+
+Optionally name it among its machines, and let its agents start sessions on a node (a person always may):
+
+```toml
+[remote]
+experimental = true
+machine_name = "studio"
+allow_agent_spawn_from = ["laptop"]   # optional
+```
+
+**On the MacBook (node).** `senate.toml` needs `person = "<you>"` (the same person as on the Mac Studio) and no `[local]`, `server_url` or `token`. Join with the code, naming the control plane and any fixed fallback addresses (a mesh address for when you are away):
+
+```sh
+senate setup node join <code> --name studio --address studio.mesh:9443
+# A machine set up with `senate setup init --local` first: add --replace-local
+senate setup service restart
+senate setup node status
+```
+
+`join` pairs (confirm the comparison code on the Mac Studio as for any device), refuses a grant without `--node`, and writes:
+
+```toml
+[node]
+hub = "studio"
+addresses = ["studio.mesh:9443"]
+
+[remote]
+machine_name = "laptop"   # only when --device differs from the host name
+```
+
+`senated --machine` with `[node]` (or `senated --node`) then runs in node mode. It refuses `[local]` and `server_url`/`token` beside `[node]`, so there is never a second Senate. The MacBook's daemon reaches the Mac Studio's Senate API through the node's mutually authenticated connection (`node_api`, `/v1/…` only). The Mac Studio sends each request to its own loopback server with its own credential, which never leaves it; committee event streams pass through as they come. The node keeps one tunnel open (25 s keepalive, 60 s silence limit) and reconnects with backoff. While the Mac Studio is unreachable, local hosted sessions keep running.
+
+On the MacBook, `senate`, the TUI and Senate.app keep using the local socket:
+
+- `senate machines`, `senate session list` and `senate setup node status` show every machine. Each session carries its machine, and `session list` adds a MACHINE column. When the control plane cannot be reached, you get this machine's own sessions and the control plane shows as offline.
+- `senate spawn claude --machine studio` (or MCP `spawn(machine=…)`) starts a session on another machine through the control plane. An agent's cross-machine spawn needs the control plane's `[remote] allow_agent_spawn_from`.
+- A request about a session this machine has (timeline, stop, approve, find) is served here with no network hop. A session it does not have goes to the control plane, which sends it on to its machine. A request the control plane sent to the node is always served there and never sent back.
+- Each machine still decides for itself: its trusted repositories, session limit, review modes, and a writable attach's confirmation.
+
+Revoke a node like any device: `senate setup remote revoke <device-id>` on the control plane ends its tunnel and API access at once.
+
 ## Revoking and Disabling
 
 - List grants on the target: `senate setup remote devices`

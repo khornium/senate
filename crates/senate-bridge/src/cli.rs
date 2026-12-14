@@ -25,10 +25,14 @@ mod cli_history;
 mod cli_joint;
 #[path = "cli_legacy.rs"]
 mod cli_legacy;
+#[path = "cli_machines.rs"]
+mod cli_machines;
 #[path = "cli_observe.rs"]
 mod cli_observe;
 #[path = "cli_open.rs"]
 mod cli_open;
+#[path = "cli_node.rs"]
+mod node_cli;
 // Scene bundles are checked with openat and O_NOFOLLOW: Unix only.
 #[cfg(unix)]
 #[path = "cli_scene.rs"]
@@ -276,6 +280,20 @@ enum Cmd {
         #[command(subcommand)]
         action: cli_seat::SeatCmd,
     },
+    /// List this control plane and its compute nodes.
+    ///
+    /// Each machine's name, whether it is online, its role, OS and
+    /// architecture, how many hosted sessions it runs and its launch
+    /// profiles. Pass a node's name to `senate spawn --machine`.
+    #[command(after_help = "Examples:
+  senate machines                     Every machine, this one first
+  senate machines --json              The daemon's reply as JSON
+  senate spawn claude --machine mini  Start a senator on node mini")]
+    Machines {
+        /// Print JSON: the machines as the daemon reports them.
+        #[arg(long)]
+        json: bool,
+    },
     /// Set up and verify this machine.
     #[command(after_help = cli_help::locale().pick("示例：\n  senate setup                  预览并在终端中确认\n  senate setup --dry-run        仅预览\n  senate setup --local --person alice --yes", "Examples:\n  senate setup                  Preview setup and confirm on a terminal\n  senate setup --dry-run        Preview without prompting\n  senate setup --local --person alice --yes"))]
     #[command(args_conflicts_with_subcommands = true)]
@@ -497,6 +515,7 @@ stdin.")]
                                          An Antigravity CLI senator
   senate spawn acp -- opencode acp       Any Agent Client Protocol agent
   senate spawn acp --agent gemini --permission-mode auto_edits
+  senate spawn claude --machine mini     On compute node mini
   senate attach reviewer                 Open its terminal (Ctrl-] detaches)")]
     Spawn(SpawnArgs),
     /// Open a hosted terminal, starting it if needed.
@@ -905,6 +924,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             json,
         } => run_reply(thread, text, committee, json, output),
         Cmd::Spawn(args) => run_spawn(args, output),
+        Cmd::Machines { json } => cli_machines::run(json),
         Cmd::Attach {
             machine,
             local,

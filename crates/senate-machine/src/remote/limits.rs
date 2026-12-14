@@ -17,7 +17,21 @@ pub(super) struct Limits {
     /// requests. One node holds its tunnel and up to
     /// [`super::node::MAX_NODE_STREAMS`] streams.
     nodes: Budget<String>,
+    /// Compute nodes' requests to this machine's Senate server and their
+    /// own requests (`node_api`, `node_call`): a third budget, so a node's
+    /// committee streams (each held open) never starve its tunnel, its
+    /// reverse streams or the app. A node keeps itself under it
+    /// ([`super::node_api::transport`]).
+    node_api: Budget<String>,
 }
+
+/// One node's `node_api` and `node_call` connections at once: its event
+/// streams and other requests, and room for its own calls and a
+/// reconnect's overlap.
+const NODE_API_PER_NODE: usize = super::node_api::MAX_STREAMS + super::node_api::MAX_SHORT + 8;
+// A node keeps its own requests under the budget, so it never meets it.
+const _: () =
+    assert!(super::node_api::MAX_STREAMS + super::node_api::MAX_SHORT < NODE_API_PER_NODE);
 
 impl Default for Limits {
     fn default() -> Self {
@@ -26,6 +40,7 @@ impl Default for Limits {
             reserve: Arc::new(Semaphore::new(1)),
             requests: Budget::new(64, 16),
             nodes: Budget::new(128, super::node::MAX_NODE_STREAMS + 4),
+            node_api: Budget::new(512, NODE_API_PER_NODE),
         }
     }
 }
@@ -78,6 +93,11 @@ impl Limits {
     /// A compute node's tunnel or reverse stream.
     pub(super) fn node(&self, id: String) -> Option<Admission<String>> {
         self.nodes.enter(id)
+    }
+
+    /// A compute node's request to the Senate server, or its own call.
+    pub(super) fn node_api(&self, id: String) -> Option<Admission<String>> {
+        self.node_api.enter(id)
     }
 }
 
@@ -203,6 +223,24 @@ mod tests {
             .collect();
         assert_eq!(app.len(), 16);
         assert!(limits.node("other-node".into()).is_some());
+    }
+
+    /// A node's daemon holding every committee stream it may, and every
+    /// other request, still leaves its tunnel, its reverse streams and the
+    /// app their budgets; and it never meets the limit itself.
+    #[test]
+    fn a_nodes_api_streams_do_not_starve_its_tunnel() {
+        let limits = Limits::default();
+        let api: Vec<_> = (0..200)
+            .filter_map(|_| limits.node_api("laptop".into()))
+            .collect();
+        assert_eq!(api.len(), NODE_API_PER_NODE);
+        let tunnel: Vec<_> = (0..64)
+            .filter_map(|_| limits.node("laptop".into()))
+            .collect();
+        assert_eq!(tunnel.len(), super::super::node::MAX_NODE_STREAMS + 4);
+        assert!(limits.device("laptop".into()).is_some());
+        assert!(limits.node_api("other-node".into()).is_some());
     }
 }
 

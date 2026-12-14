@@ -1,14 +1,110 @@
-//! A daemon serving as a compute node ([`crate::remote::node`]): what its
-//! control plane asks, run on its own front. `senated --node` (multi-machine
-//! phase 2.2) runs a [`crate::remote::node::NodeConnector`] with it; until
-//! then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
+//! A daemon serving as a compute node ([`crate::remote::node`]).
+//!
+//! `senated --node` (or `senated --machine` with `[node]` in senate.toml)
+//! starts the daemon with [`super::start_node`]: its Senate is its control
+//! plane's, reached through [`crate::remote::node_api`], and a
+//! [`NodeConnector`] serves what the control plane asks ([`FrontNode`]) on
+//! the node's own front, reconnecting when the control plane comes back.
+//! The node's sessions run on whether it is connected or not.
+//!
+//! The node's own socket routes what is every machine's, or another's, to
+//! the control plane ([`HubLink`]): the machines; every machine's sessions
+//! (this machine's own when the control plane cannot be reached); a spawn
+//! naming another machine; a request about a session this machine does not
+//! have. What is this machine's stays here with no hop, and what the
+//! control plane sent is always served here: it never goes back.
 
 use super::front::selector_mut;
+use super::front::selector_of;
 use super::*;
+use crate::ipc::{MachineInfo, MachinesReply, NodeStatus, SessionsReply};
 use crate::remote::node::{
-    self, NodeHandler, NodeHello, NodeSessions, NodeStreamConn, NodeStreamTarget,
+    self, NodeConnector, NodeHandler, NodeHello, NodeSessions, NodeStreamConn, NodeStreamTarget,
 };
+use std::sync::atomic::AtomicBool;
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+/// How long a node waits for its control plane's answer to a spawn.
+const HUB_SPAWN_TIMEOUT: Duration = Duration::from_secs(180);
+/// Any other request.
+const HUB_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A compute node's control plane: its name here, the way to reach it,
+/// and whether the node's tunnel to it is up now.
+pub(crate) struct HubLink {
+    pub(crate) name: String,
+    pub(crate) client: crate::remote::Client,
+    pub(crate) connected: Arc<AtomicBool>,
+}
+
+impl HubLink {
+    pub(crate) fn new(name: String, client: crate::remote::Client) -> Self {
+        Self {
+            name,
+            client,
+            connected: Arc::default(),
+        }
+    }
+
+    fn online(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    fn offline(&self) -> IpcError {
+        IpcError::new(
+            codes::MACHINE_OFFLINE,
+            format!(
+                "the control plane {} cannot be reached now; this machine's own sessions keep running",
+                self.name
+            ),
+        )
+    }
+
+    /// `request` answered by the control plane for this machine's person
+    /// (or, `caller_is_agent`, one of its agents).
+    async fn call(&self, request: &Request, caller_is_agent: bool) -> Reply {
+        if !self.online() {
+            return Reply::err(self.offline());
+        }
+        // A person's own request on this socket was confirmed here.
+        let user_verified =
+            !caller_is_agent && machines::USER_VERIFIED.try_with(|v| *v).unwrap_or(true);
+        let timeout = if matches!(request, Request::Spawn { .. }) {
+            HUB_SPAWN_TIMEOUT
+        } else {
+            HUB_CALL_TIMEOUT
+        };
+        match self
+            .client
+            .node_call(request, user_verified, caller_is_agent, timeout)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => match error.downcast_ref::<crate::remote::Refused>() {
+                Some(refused) => Reply::err(IpcError::bad_request(refused.0.clone())),
+                None => {
+                    tracing::debug!(error = %format!("{error:#}"), "the control plane did not answer");
+                    Reply::err(self.offline())
+                }
+            },
+        }
+    }
+}
+
+/// Run the node's side of its control plane's tunnel for `front` until
+/// `shutdown`: connect, serve, and connect again with backoff when it is
+/// lost, keeping `hub`'s `connected` up to date.
+pub(crate) async fn run_connector(
+    front: Arc<Front>,
+    hub: Arc<HubLink>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let handler = Arc::new(FrontNode::new(front, hub.name.clone()));
+    NodeConnector::new(hub.client.clone(), handler)
+        .with_status(hub.connected.clone())
+        .run(shutdown)
+        .await;
+}
 
 /// A daemon serving as a compute node: what its control plane asks, run
 /// on its own front.
@@ -220,3 +316,232 @@ impl FrontNode {
 
 /// The origin the log records for a control plane's act on a node.
 pub(crate) const NODE_ORIGIN: &str = "remote-node";
+
+impl Front {
+    /// The control plane to route through: on a compute node, for a
+    /// request that did not come from that control plane (which is always
+    /// served here).
+    fn hub_route(&self) -> Option<&Arc<HubLink>> {
+        let from_hub = approval_guard::VERIFIED_ORIGIN
+            .try_with(|origin| *origin == NODE_ORIGIN)
+            .unwrap_or(false);
+        self.hub.as_ref().filter(|_| !from_hub)
+    }
+
+    /// Whether this machine has session `session_id`: then it is served
+    /// here, with no hop.
+    pub(super) fn has_local_session(&self, session_id: &str) -> bool {
+        let store = &self.primary().store;
+        store.session(session_id).ok().flatten().is_some()
+            || store.session_host(session_id).ok().flatten().is_some()
+    }
+
+    /// The control plane that has session `session_id`, for a stream
+    /// asked on this node's socket: `None` serves it here.
+    pub(super) fn hub_of_session(&self, session_id: &str) -> Option<Arc<HubLink>> {
+        let hub = self.hub_route()?;
+        (!self.has_local_session(session_id)).then(|| hub.clone())
+    }
+
+    /// On a compute node, answer `request` through the control plane when
+    /// it is every machine's or another's; `None` serves it here.
+    pub(super) async fn route_to_hub(self: &Arc<Self>, request: &mut Request) -> Option<Reply> {
+        let hub = self.hub_route()?.clone();
+        let caller_is_agent =
+            selector_of(request).is_some_and(|selector| *selector != SessionSelector::default());
+        match request {
+            Request::Machines => Some(self.hub_machines(&hub, caller_is_agent).await),
+            Request::Sessions => Some(self.hub_sessions(&hub, !caller_is_agent).await),
+            Request::Spawn {
+                machine: Some(target),
+                ..
+            } if target.as_str() != self.machines.local() => {
+                Some(hub.call(request, caller_is_agent).await)
+            }
+            Request::Timeline { session_id, .. }
+                if !caller_is_agent && !self.has_local_session(session_id) =>
+            {
+                Some(hub.call(request, false).await)
+            }
+            _ => None,
+        }
+    }
+
+    /// The control plane to try a person's request about a session on
+    /// when this machine fails it: one named by a senator this machine
+    /// may not have.
+    pub(super) fn hub_fallback(&self, request: &Request) -> Option<Arc<HubLink>> {
+        let hub = self.hub_route()?;
+        let person =
+            selector_of(request).is_none_or(|selector| *selector == SessionSelector::default());
+        let about_a_session = matches!(
+            request,
+            Request::Stop { .. } | Request::ApproveSession { .. } | Request::FindSession { .. }
+        );
+        (person && about_a_session && hub.online()).then(|| hub.clone())
+    }
+
+    /// `request` on the control plane, after this machine failed it.
+    pub(super) async fn hub_call(&self, hub: &HubLink, request: &Request) -> Reply {
+        hub.call(request, false).await
+    }
+
+    /// The listing of sessions for this socket: on a compute node, every
+    /// machine's from the control plane (this machine's own when it cannot
+    /// be reached); on a control plane, its own and its nodes'.
+    pub(super) async fn sessions_view(self: &Arc<Self>, person: bool) -> Reply {
+        if let Some(hub) = self.hub_route().cloned() {
+            return self.hub_sessions(&hub, person).await;
+        }
+        let reply = wrap(self.primary().on_sessions(person).await);
+        self.with_node_sessions(reply, person)
+    }
+
+    /// Every machine's sessions, as the control plane lists them, with
+    /// this machine's own as they are now; this machine's alone, each
+    /// tagged with its name, when the control plane cannot be reached.
+    async fn hub_sessions(self: &Arc<Self>, hub: &HubLink, person: bool) -> Reply {
+        let local = match self.primary().on_sessions(person).await {
+            Ok(reply) => reply,
+            Err(error) => return Reply::err(error),
+        };
+        let here = self.machines.local().to_owned();
+        let mut merged = SessionsReply {
+            rows: Vec::new(),
+            local_rows: Vec::new(),
+            ..local.clone()
+        };
+        let reply = hub.call(&Request::Sessions, !person).await;
+        if let Some(theirs) = reply
+            .ok
+            .then_some(reply.result)
+            .flatten()
+            .and_then(|value| serde_json::from_value::<SessionsReply>(value).ok())
+        {
+            let mine = |machine: &Option<String>| machine.as_deref() == Some(here.as_str());
+            for mut row in theirs.rows.into_iter().filter(|row| !mine(&row.machine)) {
+                row.machine.get_or_insert_with(|| hub.name.clone());
+                merged.rows.push(row);
+            }
+            for mut row in theirs
+                .local_rows
+                .into_iter()
+                .filter(|row| !mine(&row.machine))
+            {
+                row.machine.get_or_insert_with(|| hub.name.clone());
+                merged.local_rows.push(row);
+            }
+        } else if reply.ok {
+            tracing::warn!(
+                "the control plane's session listing did not read; listing this machine's own"
+            );
+        }
+        for mut row in local.rows {
+            row.machine = Some(here.clone());
+            merged.rows.push(row);
+        }
+        for mut row in local.local_rows {
+            row.machine = Some(here.clone());
+            merged.local_rows.push(row);
+        }
+        Reply::ok(&merged)
+    }
+
+    /// The control plane's machines; when it cannot be reached, it (as
+    /// not connected) and this machine.
+    async fn hub_machines(self: &Arc<Self>, hub: &HubLink, caller_is_agent: bool) -> Reply {
+        let reply = hub.call(&Request::Machines, caller_is_agent).await;
+        if let Some(mut theirs) = reply
+            .ok
+            .then(|| reply.result.clone())
+            .flatten()
+            .and_then(|value| serde_json::from_value::<MachinesReply>(value).ok())
+        {
+            // This machine answered; the control plane is the one marked
+            // `is_local`.
+            theirs.local = self.machines.local().to_owned();
+            return Reply::ok(&theirs);
+        }
+        let mut mine = match self.on_machines().await {
+            Ok(mine) => mine,
+            Err(error) => return Reply::err(error),
+        };
+        for machine in &mut mine.machines {
+            machine.is_local = false;
+        }
+        let mut machines = vec![MachineInfo {
+            name: hub.name.clone(),
+            is_local: true,
+            online: false,
+            os: String::new(),
+            arch: String::new(),
+            version: String::new(),
+            connected_at: None,
+            last_seen: None,
+            profiles: Vec::new(),
+            trusted_repos: Vec::new(),
+            session_count: 0,
+        }];
+        machines.extend(mine.machines);
+        Reply::ok(&MachinesReply {
+            local: self.machines.local().to_owned(),
+            machines,
+        })
+    }
+
+    /// This node's place in `status`: its control plane and whether it is
+    /// connected.
+    pub(super) fn node_status(&self) -> Option<NodeStatus> {
+        self.hub.as_ref().map(|hub| NodeStatus {
+            hub: hub.name.clone(),
+            machine: self.machines.local().to_owned(),
+            connected: hub.online(),
+        })
+    }
+
+    /// `timeline_watch` for a session of the control plane's, on this
+    /// node's socket: its lines, relayed from the control plane's stream.
+    pub(super) async fn hub_timeline_watch(
+        &self,
+        hub: &HubLink,
+        session_id: String,
+        after: u64,
+        mut reader: impl tokio::io::AsyncBufRead + Unpin + Send,
+        mut write: impl AsyncWrite + Unpin + Send,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let stream = crate::remote::AppStream::Timeline { session_id, after };
+        let (stream, keepalive) = match hub.client.app_stream_kept_alive(stream).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                let error = match error.downcast_ref::<crate::remote::Refused>() {
+                    Some(refused) => IpcError::bad_request(refused.0.clone()),
+                    None => hub.offline(),
+                };
+                send_ipc_line(&mut write, &Reply::err(error)).await;
+                return;
+            }
+        };
+        let mut lines = stream.lines();
+        let mut byte = [0u8; 1];
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) if keepalive && line.trim().is_empty() => {}
+                    Ok(Some(line)) => {
+                        if write.write_all(line.as_bytes()).await.is_err()
+                            || write.write_all(b"\n").await.is_err()
+                            || write.flush().await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    _ => return,
+                },
+                // A dedicated stream accepts no further input; a close ends it.
+                _ = tokio::io::AsyncReadExt::read(&mut reader, &mut byte) => return,
+                () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return,
+            }
+        }
+    }
+}

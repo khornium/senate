@@ -27,6 +27,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -309,6 +310,7 @@ pub struct NodeConnector<H> {
     handler: Arc<H>,
     timing: (Duration, Duration),
     backoff: (Duration, Duration),
+    status: Arc<AtomicBool>,
 }
 
 impl<H: NodeHandler> NodeConnector<H> {
@@ -318,7 +320,15 @@ impl<H: NodeHandler> NodeConnector<H> {
             handler,
             timing: (KEEPALIVE, SILENCE_LIMIT),
             backoff: (Duration::from_secs(1), Duration::from_secs(60)),
+            status: Arc::default(),
         }
+    }
+
+    /// Keep `connected` true while the tunnel is up (from its hello until
+    /// it is lost), false otherwise.
+    pub fn with_status(mut self, connected: Arc<AtomicBool>) -> Self {
+        self.status = connected;
+        self
     }
 
     /// Keepalive every `every`, and the tunnel called dead after `silence`.
@@ -340,9 +350,13 @@ impl<H: NodeHandler> NodeConnector<H> {
         loop {
             let started = tokio::time::Instant::now();
             let result = tokio::select! {
-                result = run_node_session(&self.client, &self.handler, self.timing) => result,
-                _ = shutdown.wait_for(|stopping| *stopping) => return,
+                result = serve_tunnel(&self.client, &self.handler, self.timing, &self.status) => result,
+                _ = shutdown.wait_for(|stopping| *stopping) => {
+                    self.status.store(false, Ordering::SeqCst);
+                    return;
+                }
             };
+            self.status.store(false, Ordering::SeqCst);
             match result {
                 Ok(()) => tracing::info!("compute node tunnel closed; connecting again"),
                 Err(error) => {
@@ -366,7 +380,17 @@ impl<H: NodeHandler> NodeConnector<H> {
 pub async fn run_node_session<H: NodeHandler>(
     client: &Client,
     handler: &Arc<H>,
+    timing: (Duration, Duration),
+) -> anyhow::Result<()> {
+    serve_tunnel(client, handler, timing, &AtomicBool::new(false)).await
+}
+
+/// [`run_node_session`], `connected` set once the hello is sent.
+async fn serve_tunnel<H: NodeHandler>(
+    client: &Client,
+    handler: &Arc<H>,
     (every, silence): (Duration, Duration),
+    connected: &AtomicBool,
 ) -> anyhow::Result<()> {
     let (stream, reply) = client
         .call(Call::NodeSession {}, false, HANDSHAKE)
@@ -388,6 +412,8 @@ pub async fn run_node_session<H: NodeHandler>(
     })?)
     .await
     .context("the compute node tunnel closed")?;
+    connected.store(true, Ordering::SeqCst);
+    tracing::info!("compute node tunnel up");
     let keepalive = frame(&NodeUp::Keepalive {})?;
     let calls = Arc::new(Semaphore::new(MAX_NODE_CALLS));
     let streams = Arc::new(Semaphore::new(MAX_NODE_STREAMS));

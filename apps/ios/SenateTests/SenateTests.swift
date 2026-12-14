@@ -210,6 +210,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func deskDecide(committee _: String, seq _: UInt64, itemId _: String, id _: String, decision _: DeskChoice, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
+    func machines() async throws -> [MachineSummary] { [] }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
     func newDeskActionId() -> String { "id" }
     func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener, userVerified _: Bool) throws -> TerminalStream { fatalError() }
@@ -232,7 +233,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         record("alias \(senator)=\(alias)@\(committee ?? "-")")
     }
     func setUnsafeIgnoreExecutionAuth(enabled _: Bool, userVerified _: Bool) async throws -> Bool { false }
-    func spawnSession(committee _: String, profile _: String?, runtime _: String?, cwd _: String, alias _: String?, prompt _: String?) async throws -> SpawnedSession { fatalError() }
+    func spawnSession(committee _: String, profile _: String?, runtime _: String?, cwd _: String, alias _: String?, prompt _: String?, machine _: String?) async throws -> SpawnedSession { fatalError() }
     func startConference(id _: String) async throws -> ConferenceSummaryView { fatalError() }
     func stopActivity(id _: UInt64) {}
     func stopSession(label _: String) async throws {}

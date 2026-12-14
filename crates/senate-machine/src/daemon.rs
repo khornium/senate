@@ -1001,7 +1001,7 @@ pub async fn run(options: DaemonOptions) -> anyhow::Result<()> {
 pub async fn start(options: DaemonOptions) -> anyhow::Result<DaemonHandle> {
     let host_binary =
         std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
-    start_bridge(options, host_binary, false, None, None, false, None).await
+    start_bridge(options, host_binary, false, None, None, false, None, None).await
 }
 
 /// Start the bridge against the owning process's private Senate router.
@@ -1021,6 +1021,7 @@ pub async fn start_in_process(
         observe_consent,
         false,
         Some(local),
+        None,
     )
     .await
 }
@@ -1044,6 +1045,78 @@ pub async fn start_in_process_fixture(
         observe_consent,
         true,
         Some(local),
+        None,
+    )
+    .await
+}
+
+/// A compute node's control plane ([`node_mode`]): the paired machine
+/// `hub` names here, reached through `client`.
+pub struct NodeOptions {
+    pub hub: Name,
+    pub client: crate::remote::Client,
+}
+
+impl NodeOptions {
+    /// The control plane `[node]` in senate.toml names: its paired profile,
+    /// tried at `[node] addresses` too.
+    pub fn open(paths: &Paths, node: &crate::config::NodeConfig) -> anyhow::Result<Self> {
+        let client = crate::remote::Client::open(paths, &node.hub)
+            .with_context(|| {
+                format!(
+                    "[node] hub = \"{}\" is not paired here; join it with `senate setup node join`",
+                    node.hub
+                )
+            })?
+            .with_fallbacks(node.addresses.clone());
+        Ok(Self {
+            hub: node.hub.clone(),
+            client,
+        })
+    }
+}
+
+/// Start the daemon as a compute node of `node`'s control plane: its
+/// Senate is the control plane's, reached through the node's mutually
+/// authenticated connection ([`crate::remote::node_api`]); nothing serves
+/// a Senate here or above. The node's tunnel to the control plane is kept
+/// up beside it, reconnecting when it is lost; the sessions here run on
+/// either way.
+pub async fn start_node(options: DaemonOptions, node: NodeOptions) -> anyhow::Result<DaemonHandle> {
+    let host_binary =
+        std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
+    start_node_with_host_binary(options, node, host_binary, false).await
+}
+
+/// [`start_node`] with a companion Senate CLI at an explicit path, as a
+/// disposable fixture when `fixture`.
+#[doc(hidden)]
+pub async fn start_node_with_host_binary(
+    mut options: DaemonOptions,
+    node: NodeOptions,
+    host_binary: PathBuf,
+    fixture: bool,
+) -> anyhow::Result<DaemonHandle> {
+    ensure!(
+        options.config.server_url.is_empty(),
+        "a compute node reaches the Senate through its control plane: remove server_url and token from senate.toml"
+    );
+    // Only a name for what the daemon serves: every request goes through
+    // the control plane.
+    options.config.server_url = format!("http://{}.node.invalid", node.hub);
+    options.config.token.clear();
+    options.config.uplink = None;
+    let local = crate::remote::node_api::transport(node.client.clone());
+    let hub = node_mode::HubLink::new(node.hub.to_string(), node.client);
+    start_bridge(
+        options,
+        host_binary,
+        true,
+        None,
+        None,
+        fixture,
+        Some(local),
+        Some(hub),
     )
     .await
 }
@@ -1053,7 +1126,7 @@ pub async fn start_with_host_binary(
     options: DaemonOptions,
     host_binary: PathBuf,
 ) -> anyhow::Result<DaemonHandle> {
-    start_bridge(options, host_binary, false, None, None, true, None).await
+    start_bridge(options, host_binary, false, None, None, true, None, None).await
 }
 
 fn debug_scope_fixture(home: &Path, fixture_bootstrap: bool) -> bool {
@@ -1076,6 +1149,7 @@ fn debug_scope_fixture(home: &Path, fixture_bootstrap: bool) -> bool {
         && crate::testenv::confined(home)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_bridge(
     options: DaemonOptions,
     host_binary: PathBuf,
@@ -1084,6 +1158,7 @@ async fn start_bridge(
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     fixture_bootstrap: bool,
     local: Option<crate::client::LocalTransport>,
+    hub: Option<node_mode::HubLink>,
 ) -> anyhow::Result<DaemonHandle> {
     #[cfg(not(target_os = "macos"))]
     let _ = observe_consent;
@@ -1259,6 +1334,7 @@ async fn start_bridge(
     front.scope_fixture = fixture;
     front.observe = observe;
     front.remote = remote.as_ref().map(|(service, _)| service.clone());
+    front.hub = hub.map(Arc::new);
     let front = Arc::new(front);
 
     let listener =
@@ -1309,6 +1385,14 @@ async fn start_bridge(
         front.primary().clone(),
         rx.clone(),
     )));
+    if let Some(hub) = front.hub.clone() {
+        tracing::info!(hub = %hub.name, "serving as a compute node of the control plane");
+        tasks.push(tokio::spawn(node_mode::run_connector(
+            front.clone(),
+            hub,
+            rx.clone(),
+        )));
+    }
     if let Some((service, listener)) = remote {
         let front = front.clone();
         let shutdown = rx.clone();

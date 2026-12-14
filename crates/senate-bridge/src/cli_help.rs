@@ -43,7 +43,11 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "app",
         ],
     ),
-    ("本机管理", "Machine", &["setup", "schedule", "update"]),
+    (
+        "本机管理",
+        "Machine",
+        &["setup", "machines", "schedule", "update"],
+    ),
 ];
 
 const FOOTER: &str = "\
@@ -154,6 +158,7 @@ fn command(terminal: Option<Terminal>) -> Command {
             ("batch", "授予或撤销批次计划。"),
             ("seat", "授予、撤销或查看席位协作者授权。"),
             ("setup", "配置本机并检查运行状态。"),
+            ("machines", "列出控制平面及其计算节点。"),
             ("update", "检查并安装 Senate 更新。"),
         ] {
             command = command.mut_subcommand(name, |sub| sub.about(about));

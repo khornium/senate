@@ -315,6 +315,7 @@ mod tests {
                 a2a_skills: Vec::new(),
                 allowed_committees: Vec::new(),
                 a2a_on_desk: false,
+                machine: None,
             }],
         }
     }

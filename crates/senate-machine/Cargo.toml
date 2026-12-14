@@ -34,6 +34,8 @@ senate-acp = { workspace = true }
 senate-a2a = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 futures = { workspace = true }
+bytes = { workspace = true }
+http = "1"
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 eventsource-stream = { workspace = true }

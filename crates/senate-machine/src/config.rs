@@ -774,6 +774,135 @@ pub struct LocalSenate {
     pub secretary_profile: Option<String>,
 }
 
+/// `[node]`: this machine is a compute node of a control plane, the paired
+/// machine (`senate setup node join`) it names. `senated --machine` then
+/// runs in node mode: no Senate of its own (`[local]`) and no Senate above
+/// (`server_url`, `token`), since the control plane serves both; the
+/// machine's daemon reaches the control plane's Senate through it, and the
+/// control plane reaches the machine's sessions.
+///
+/// ```toml
+/// [node]
+/// hub = "studio"
+/// addresses = ["studio.mesh:7443", "10.144.0.2:7443"]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// The control plane: a machine paired here (`~/.senate/remote/machines/<hub>.json`).
+    pub hub: Name,
+    /// Other `host:port` addresses it answers at, tried in order when its
+    /// paired address does not connect (a mesh or VPN address for when this
+    /// machine is away from the local network).
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+impl NodeConfig {
+    /// `[node]` of the file at `path`, if it has one.
+    pub fn load(path: &Path) -> Result<Option<Self>, ConfigError> {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            node: Option<NodeConfig>,
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let file: File = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(file.node)
+    }
+
+    /// What node mode refuses: a Senate of the machine's own or one above
+    /// it, either of which would make two places decide for one person.
+    pub fn validate(&self, hosted: &Hosted, config: &BridgeConfig) -> Result<(), String> {
+        if hosted.local.is_some() {
+            return Err(format!(
+                "[node] hub = \"{}\" and [local] are both set: a compute node serves its control plane's Senate, not one of its own. Remove [local] (or [node]) from senate.toml.",
+                self.hub
+            ));
+        }
+        if !config.server_url.is_empty() || !config.token.is_empty() {
+            return Err(format!(
+                "[node] hub = \"{}\" and server_url/token are both set: a compute node reaches the Senate through its control plane. Remove server_url and token (or [node]) from senate.toml.",
+                self.hub
+            ));
+        }
+        for address in &self.addresses {
+            let fits = address
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            if !fits {
+                return Err(format!("[node] addresses: {address:?} is not host:port"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// senate.toml's text `text` with `[node]` set to `node` (for `senate setup
+/// node join`), and `[remote] machine_name` to `machine` when given. A
+/// `[local]` Senate is refused unless `replace_local` (then it is removed),
+/// and a Senate above (`server_url`, `token`) always is: a compute node has
+/// neither.
+pub fn join_node(
+    text: &str,
+    node: &NodeConfig,
+    machine: Option<&Name>,
+    replace_local: bool,
+) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("senate.toml does not read: {e}"))?;
+    if doc.get("local").is_some() {
+        if !replace_local {
+            return Err("senate.toml has a [local] Senate: a compute node serves its control plane's Senate instead. Pass --replace-local to remove [local] (its log stays on disk under senates/top/), or keep this machine as it is.".into());
+        }
+        doc.remove("local");
+    }
+    let set = |key: &str| {
+        doc.get(key)
+            .and_then(|item| item.as_str())
+            .is_some_and(|value| !value.is_empty())
+    };
+    if set("server_url") || set("token") {
+        return Err("senate.toml connects to a Senate above (server_url, token): a compute node reaches the Senate through its control plane. Remove server_url and token first.".into());
+    }
+    if doc.get("person").is_none() {
+        return Err("senate.toml names no person: add `person = \"<your handle>\"` (the same as on the control plane) first".into());
+    }
+    let mut table = toml_edit::Table::new();
+    table.insert("hub", toml_edit::value(node.hub.as_str()));
+    if !node.addresses.is_empty() {
+        let mut addresses = toml_edit::Array::new();
+        for address in &node.addresses {
+            addresses.push(address.as_str());
+        }
+        table.insert("addresses", toml_edit::value(addresses));
+    }
+    doc.insert("node", toml_edit::Item::Table(table));
+    if let Some(machine) = machine {
+        let remote = doc
+            .entry("remote")
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        let Some(remote) = remote.as_table_like_mut() else {
+            return Err("senate.toml's remote is not a table".into());
+        };
+        remote.insert("machine_name", toml_edit::value(machine.as_str()));
+    }
+    Ok(doc.to_string())
+}
+
 /// `[[preside]]`, as an older file wrote it: a Senate one level down,
 /// presided over by `agent`. No longer hosted.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -2229,5 +2358,58 @@ trusted_terminals = [
                 team: Some("TEAM123456".into()),
             }
         );
+    }
+
+    #[test]
+    fn joining_as_a_node_sets_node_and_refuses_a_senate_of_its_own_or_above() {
+        let node = NodeConfig {
+            hub: "studio".parse().unwrap(),
+            addresses: vec!["studio.mesh:7443".into()],
+        };
+        let laptop: Name = "laptop".parse().unwrap();
+        let plain = "person = \"alice\"\n";
+        let joined = join_node(plain, &node, Some(&laptop), false).unwrap();
+        let back: toml::Value = toml::from_str(&joined).unwrap();
+        assert_eq!(back["node"]["hub"].as_str(), Some("studio"));
+        assert_eq!(back["remote"]["machine_name"].as_str(), Some("laptop"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.toml");
+        std::fs::write(&path, &joined).unwrap();
+        assert_eq!(NodeConfig::load(&path).unwrap(), Some(node.clone()));
+
+        let local = "person = \"alice\"\n[local]\nname = \"desk\"\n";
+        let refused = join_node(local, &node, None, false).unwrap_err();
+        assert!(refused.contains("--replace-local"), "{refused}");
+        let replaced = join_node(local, &node, None, true).unwrap();
+        assert!(!replaced.contains("[local]"));
+        let above = "person = \"alice\"\nserver_url = \"https://x\"\ntoken = \"t\"\n";
+        assert!(join_node(above, &node, None, true).is_err());
+        assert!(join_node("", &node, None, false).is_err());
+    }
+
+    #[test]
+    fn node_mode_refuses_a_senate_of_its_own_or_above() {
+        let node = NodeConfig {
+            hub: "studio".parse().unwrap(),
+            addresses: Vec::new(),
+        };
+        let config = BridgeConfig::new("", "", "alice".parse().unwrap());
+        assert!(node.validate(&Hosted::default(), &config).is_ok());
+        let hosted = Hosted {
+            local: Some(LocalSenate::default()),
+            preside: Vec::new(),
+        };
+        assert!(
+            node.validate(&hosted, &config)
+                .unwrap_err()
+                .contains("[local]")
+        );
+        let above = BridgeConfig::new("https://x", "t", "alice".parse().unwrap());
+        assert!(node.validate(&Hosted::default(), &above).is_err());
+        let bad = NodeConfig {
+            addresses: vec!["no-port".into()],
+            ..node
+        };
+        assert!(bad.validate(&Hosted::default(), &config).is_err());
     }
 }

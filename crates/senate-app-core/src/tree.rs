@@ -252,6 +252,11 @@ pub struct SessionLine {
     /// answers but may not start, restore or stop anything.
     #[uniffi(default = false)]
     pub a2a_on_desk: bool,
+    /// The compute node it runs on, as the control plane names it
+    /// ([`crate::MachineSummary::name`]); `None`: the machine the app
+    /// reaches.
+    #[uniffi(default = None)]
+    pub machine: Option<String>,
 }
 
 impl SessionLine {
@@ -479,6 +484,7 @@ fn hosted_line(
         a2a_skills: Vec::new(),
         allowed_committees: Vec::new(),
         a2a_on_desk: false,
+        machine: r.machine.clone(),
     }
 }
 
@@ -521,6 +527,7 @@ fn local_line(r: &LocalSessionRow, waiting: &[Waiting], locale: Locale) -> Sessi
         a2a_skills: Vec::new(),
         allowed_committees: Vec::new(),
         a2a_on_desk: false,
+        machine: r.machine.clone(),
     }
 }
 
@@ -579,6 +586,7 @@ fn a2a_secretary_line(r: &A2aSecretaryRow, waiting: &[Waiting], locale: Locale) 
             .unwrap_or_default(),
         allowed_committees: r.allowed_committees.clone(),
         a2a_on_desk: r.on_desk,
+        machine: None,
     }
 }
 
@@ -654,6 +662,7 @@ mod tests {
             a2a_skills: Vec::new(),
             allowed_committees: Vec::new(),
             a2a_on_desk: false,
+            machine: None,
         }
     }
 
@@ -781,6 +790,45 @@ mod tests {
         inventory.rows.reverse();
         inventory.local_rows.reverse();
         assert_eq!(order(&model), expected);
+    }
+
+    /// A line says which compute node its session runs on, hosted or
+    /// native; `None` is the machine that answered.
+    #[test]
+    fn lines_name_the_machine_their_session_runs_on() {
+        let mut model = Model::new(Locale::En);
+        model.sessions = Some(
+            serde_json::from_value(serde_json::json!({
+                "rows": [{
+                    "host_id": senate_core::EventId::new(),
+                    "session_id": "on-studio", "primary": "hosted", "committee": "build",
+                    "runtime": "claude", "state": "running", "dir": "/repo", "tty": "/repo/tty",
+                    "machine": "studio"
+                }, {
+                    "host_id": senate_core::EventId::new(),
+                    "session_id": "here", "primary": "local", "committee": "build",
+                    "runtime": "claude", "state": "running", "dir": "/repo", "tty": "/repo/tty"
+                }],
+                "local_rows": [{
+                    "session_id": "native-on-linux", "primary": "native", "committee": "build",
+                    "runtime": "codex", "dir": "/repo", "chair": false, "working": false,
+                    "last_activity": "2026-01-04T00:00:00Z", "machine": "linux-box"
+                }]
+            }))
+            .unwrap(),
+        );
+        let lines = groups(&model, &[]).remove(0).sessions;
+        let machine = |id: &str| {
+            lines
+                .iter()
+                .find(|l| l.session_id == id)
+                .unwrap()
+                .machine
+                .clone()
+        };
+        assert_eq!(machine("on-studio").as_deref(), Some("studio"));
+        assert_eq!(machine("here"), None);
+        assert_eq!(machine("native-on-linux").as_deref(), Some("linux-box"));
     }
 
     #[test]

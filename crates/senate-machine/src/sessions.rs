@@ -176,7 +176,7 @@ pub fn render_with_ids(
             )
             .to_owned();
     }
-    let header = [
+    let mut header = vec![
         locale.pick("名称", "NAME"),
         locale.pick("委员会", "COMMITTEE"),
         locale.pick("运行时", "RUNTIME"),
@@ -188,11 +188,11 @@ pub fn render_with_ids(
         locale.pick("待读", "WAITING"),
         locale.pick("目录", "DIR"),
     ];
-    let lines: Vec<[String; 10]> = reply
+    let mut lines: Vec<Vec<String>> = reply
         .rows
         .iter()
         .map(|row| {
-            [
+            vec![
                 row.display_name(verbose),
                 row.committee
                     .as_ref()
@@ -216,7 +216,21 @@ pub fn render_with_ids(
             ]
         })
         .collect();
-    let mut widths = header.map(textwrap::core::display_width);
+    // Rows from more than one machine: say which, after the name.
+    if reply.rows.iter().any(|row| row.machine.is_some()) {
+        header.insert(1, locale.pick("机器", "MACHINE"));
+        for (line, row) in lines.iter_mut().zip(&reply.rows) {
+            let machine = row
+                .machine
+                .clone()
+                .unwrap_or_else(|| locale.pick("本机", "local").to_owned());
+            line.insert(1, machine);
+        }
+    }
+    let mut widths: Vec<usize> = header
+        .iter()
+        .map(|cell| textwrap::core::display_width(cell))
+        .collect();
     for line in &lines {
         for (w, cell) in widths.iter_mut().zip(line) {
             *w = (*w).max(textwrap::core::display_width(cell));
@@ -225,7 +239,7 @@ pub fn render_with_ids(
     let mut out = String::new();
     let mut row = |cells: &[&str]| {
         let mut line = String::new();
-        for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
+        for (i, (cell, w)) in cells.iter().zip(&widths).enumerate() {
             if i + 1 == cells.len() {
                 line.push_str(cell);
             } else {
@@ -238,7 +252,7 @@ pub fn render_with_ids(
     };
     row(&header);
     for line in &lines {
-        row(&line.each_ref().map(String::as_str));
+        row(&line.iter().map(String::as_str).collect::<Vec<_>>());
     }
     if verbose {
         for row in &reply.rows {
@@ -805,6 +819,47 @@ pub(crate) mod tests {
         assert_eq!(cell(line("review"), waiting, dir), "-");
         assert_eq!(cell(line("old"), activity, waiting), "-", "not running");
         assert!(line("triage").ends_with("/work/refund"), "{text}");
+    }
+
+    /// Rows from a compute node add a MACHINE column after the name; with
+    /// none, the table is as it always was.
+    #[test]
+    fn a_machine_column_appears_only_for_rows_from_another_machine() {
+        let now = Utc::now();
+        let here = row("claude-1", Some("reviewer"), HostState::Running);
+        let mut reply = SessionsReply {
+            rows: vec![here],
+            ..SessionsReply::default()
+        };
+        let text = render(&reply, now, Locale::En);
+        assert!(!text.contains("MACHINE"), "{text}");
+        let before = text.lines().next().unwrap().to_owned();
+        let mut there = row("codex-1", Some("builder"), HostState::Running);
+        there.machine = Some("mini".to_owned());
+        reply.rows.push(there);
+        let text = render(&reply, now, Locale::En);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().take(3).collect::<Vec<_>>(),
+            ["NAME", "MACHINE", "COMMITTEE"]
+        );
+        let (machine, committee) = (
+            lines[0].find("MACHINE").unwrap(),
+            lines[0].find("COMMITTEE").unwrap(),
+        );
+        assert_eq!(lines[1][machine..committee].trim(), "local", "{text}");
+        assert_eq!(lines[2][machine..committee].trim(), "mini", "{text}");
+        assert_eq!(
+            lines[0]
+                .replace("MACHINE  ", "")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            before.split_whitespace().collect::<Vec<_>>()
+        );
+        // JSON stays the daemon's reply: `machine` only where it is set.
+        let json = serde_json::to_value(&reply).unwrap();
+        assert!(json["rows"][0].get("machine").is_none());
+        assert_eq!(json["rows"][1]["machine"], "mini");
     }
 
     #[test]

@@ -430,6 +430,7 @@ impl Shared {
             speaker: self.speaker_seat(),
             roles: Some(self.roles_now()),
             unsafe_ignore_execution_auth: self.unsafe_ignore_execution_auth(),
+            node: None,
         })
     }
 

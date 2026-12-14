@@ -1548,3 +1548,119 @@ async fn step_counts_auto_resume_notes_and_status_details_reach_the_app() {
     assert_eq!((t131.steps_done, t131.steps_total), (0, 0));
     drop(daemon);
 }
+
+/// Multi-machine groundwork: each line names the compute node its session
+/// runs on, `machines` lists the control plane's machines, and a session
+/// is started on the machine asked for.
+#[tokio::test]
+async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
+    let (dir, socket, world) = setup();
+    {
+        let mut w = world.lock().unwrap();
+        w.sessions = common::hosted_sessions();
+        w.sessions.rows[1].machine = Some("studio".into());
+        w.machines.machines.push(senate_machine::ipc::MachineInfo {
+            name: "studio".into(),
+            is_local: false,
+            online: false,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            version: "0.35.0".into(),
+            connected_at: None,
+            last_seen: Some(1_700_000_000),
+            profiles: vec![senate_machine::ipc::NodeProfile {
+                name: "deep".into(),
+                runtime: "claude".into(),
+                note: "long reviews".into(),
+            }],
+            trusted_repos: vec!["/srv/repo".into()],
+            session_count: 1,
+        });
+    }
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    let s = until(&listener, "the session tree", |s| {
+        s.groups.iter().flat_map(|g| &g.sessions).count() == 2
+    })
+    .await;
+    let machine = |id: &str| {
+        s.groups
+            .iter()
+            .flat_map(|g| &g.sessions)
+            .find(|l| l.session_id == id)
+            .unwrap()
+            .machine
+            .clone()
+    };
+    assert_eq!(machine("s-claude"), None, "on the machine that answered");
+    assert_eq!(machine("s-reviewer").as_deref(), Some("studio"));
+
+    let machines = core.machines().await.unwrap();
+    assert_eq!(
+        machines,
+        vec![
+            senate_app_core::MachineSummary {
+                name: "alice-mac".into(),
+                is_local: true,
+                online: true,
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                version: "0.0.0".into(),
+                session_count: 0,
+                profiles: vec![],
+            },
+            senate_app_core::MachineSummary {
+                name: "studio".into(),
+                is_local: false,
+                online: false,
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: "0.35.0".into(),
+                session_count: 1,
+                profiles: vec![senate_app_core::LaunchProfileView {
+                    name: "deep".into(),
+                    runtime: "claude".into(),
+                    model: None,
+                    note: "long reviews".into(),
+                }],
+            },
+        ]
+    );
+
+    let spawn = |machine: Option<&str>| {
+        core.spawn_session(
+            "refund-v2".into(),
+            None,
+            Some("claude".into()),
+            "/srv/repo".into(),
+            None,
+            None,
+            machine.map(Into::into),
+        )
+    };
+    assert_eq!(
+        spawn(Some("studio")).await.unwrap().session_id,
+        "s-spawned@studio"
+    );
+    assert_eq!(spawn(None).await.unwrap().session_id, "s-spawned@here");
+    assert_eq!(
+        spawn(Some("  ")).await.unwrap().session_id,
+        "s-spawned@here",
+        "a blank machine is the daemon's own"
+    );
+    assert!(matches!(
+        spawn(Some("no such/machine")).await,
+        Err(CoreError::Invalid { message }) if message.contains("machine")
+    ));
+    let spawned: Vec<_> = daemon
+        .requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::Spawn { machine, .. } => Some(machine.map(|m| m.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawned, [Some("studio".to_string()), None, None]);
+}
