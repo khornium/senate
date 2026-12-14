@@ -1230,7 +1230,7 @@ async fn restoring_an_unseated_senator_requires_explicit_rejoin_before_capacity(
                 id: senate_core::EventId::new(),
                 acted_by: None,
                 duty: None,
-                keep_alias: false,
+                keep_alias: true,
             },
         };
         let _: CommitteeSeatInfo = desk.ipc(seat(CommitteeSeatAction::Unseat)).await;

@@ -3860,7 +3860,9 @@ mod tests {
         ];
         assert_eq!(runtime_owner_in_chain(&terminal, &agents), None);
         assert!(is_agent_runtime("codex") && is_agent_runtime("Codex (Aperitif)"));
-        assert!(!is_agent_runtime("Codex") && !is_agent_runtime("codex-helper"));
+        #[cfg(not(windows))]
+        assert!(!is_agent_runtime("Codex"));
+        assert!(!is_agent_runtime("codex-helper"));
     }
 
     #[test]

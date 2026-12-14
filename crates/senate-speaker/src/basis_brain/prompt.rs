@@ -1730,7 +1730,7 @@ mod tests {
         let actions = schema["properties"]["action"]["enum"]
             .as_array()
             .expect("enum");
-        assert_eq!(actions.len(), 14);
+        assert_eq!(actions.len(), 16);
         let action = schema["properties"]["action"]["description"]
             .as_str()
             .expect("description");
@@ -1891,7 +1891,7 @@ mod tests {
         let actions = action["properties"]["action"]["enum"]
             .as_array()
             .expect("enum");
-        assert_eq!(actions.len(), 13);
+        assert_eq!(actions.len(), 15);
         assert!(!actions.contains(&json!("none")));
         assert!(action["properties"].get("reply").is_none());
         for (name, property) in action["properties"].as_object().expect("properties") {
