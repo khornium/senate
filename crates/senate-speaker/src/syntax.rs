@@ -156,6 +156,9 @@ pub(crate) fn parse_command(text: &str, locale: Locale) -> Option<Result<Intent,
                 args: args.trim().to_owned(),
             })
         }
+        "bot-seat" | "bot_seat" | "bot-seats" | "外部席位" => Ok(Intent::BotSeat {
+            args: args.trim().to_owned(),
+        }),
         "tell" => match args.find(char::is_whitespace) {
             Some(at) if !args[at..].trim().is_empty() => {
                 let body = args[at..].trim();

@@ -92,6 +92,7 @@ pub mod continuity;
 pub mod docket;
 pub mod duty;
 pub mod event;
+pub mod external_bot_seat;
 pub mod flatten;
 pub mod hub;
 pub mod ids;
@@ -155,6 +156,10 @@ pub use event::{
     BindingAction, BindingPayload, Carried, CarriedHow, Event, ExecutionAuthMode,
     ExecutionAuthPayload, GroupRole, Kind, Mirror, NewEvent, PROPOSAL_DECISION, Refs, Source,
     StatusState, is_companion, is_provisional, is_takeover, meta, thread_participants,
+};
+pub use external_bot_seat::{
+    DEFAULT_BOT_REPLY_TIMEOUT_SECS, ExternalBotSeat, ExternalBotSeatChange, ExternalBotSeatError,
+    ExternalBotSeatFold, bot_call_id, bot_call_id_of,
 };
 pub use hub::{
     Appended, Hub, HubError, MirrorRef, ReassignRefused, reassign_event, reassign_transition,

@@ -3,12 +3,12 @@ use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use senate_core::api::{
     CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeSeatPolicyInfo, CommitteeSeatStatus,
-    CommitteeVisibilityInfo, SetCommitteeArchive, SetCommitteeSeat, SetCommitteeSeatPolicy,
-    SetCommitteeVisibility,
+    CommitteeVisibilityInfo, ExternalBotSeatInfo, ExternalBotSeatsPage, SetCommitteeArchive,
+    SetCommitteeSeat, SetCommitteeSeatPolicy, SetCommitteeVisibility, SetExternalBotSeat,
 };
 use senate_core::{
     Address, CommitteeArchive, CommitteeSeatChange, CommitteeSeatPolicyChange, CommitteeVisibility,
-    Name, SenatorKind, SenatorName,
+    ExternalBotSeatChange, Name, SenatorKind, SenatorName,
 };
 use serde::Deserialize;
 
@@ -178,6 +178,77 @@ pub(super) async fn put_seat_policy(
         state
             .hub
             .set_committee_seat_policy(&committee, change, id)
+            .await?,
+    ))
+}
+
+/// `GET /v1/committees/{committee}/bot-seats`: the committee's seated
+/// external bots ([`senate_core::ExternalBotSeat`]).
+pub(super) async fn get_bot_seats(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<ExternalBotSeatsPage>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
+    let fold = state.hub.external_bot_seats(&committee).await?;
+    Ok(Json(ExternalBotSeatsPage {
+        committee,
+        seats: fold.seats().cloned().collect(),
+    }))
+}
+
+/// `PUT /v1/committees/{committee}/bot-seats`: register or unseat an
+/// external bot seat. Only a person (never an agent) who may govern the
+/// committee; the authenticated person is recorded as the one who answers
+/// for it, whatever the body says.
+pub(super) async fn put_bot_seat(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<SetExternalBotSeat>, JsonRejection>,
+) -> Result<Json<ExternalBotSeatInfo>, ApiFailure> {
+    let committee = committee_path(path)?;
+    if caller.0.is_some() {
+        return Err(ApiFailure::forbidden(
+            "agents may not change a committee's external bot seats",
+        ));
+    }
+    if !state
+        .hub
+        .roster_now()
+        .principal(&person.0)
+        .is_some_and(|p| p.kind.is_person())
+    {
+        return Err(ApiFailure::forbidden(
+            "only a human principal may change a committee's external bot seats",
+        ));
+    }
+    state
+        .require_committee_access(&person, &committee, None)
+        .await?;
+    let SetExternalBotSeat { change, id } = json_body(body)?;
+    let change = match change {
+        ExternalBotSeatChange::Register(mut seat) => {
+            seat.registered_by = person.0;
+            ExternalBotSeatChange::Register(seat)
+        }
+        ExternalBotSeatChange::Unseat {
+            platform, bot_id, ..
+        } => ExternalBotSeatChange::Unseat {
+            platform,
+            bot_id,
+            by: person.0,
+        },
+    };
+    Ok(Json(
+        state
+            .hub
+            .set_external_bot_seat(&committee, change, id)
             .await?,
     ))
 }

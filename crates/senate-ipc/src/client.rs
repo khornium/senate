@@ -1015,6 +1015,30 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    /// `GET .../bot-seats`: the committee's seated external bots.
+    pub async fn external_bot_seats(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<api::ExternalBotSeatsPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::external_bot_seats_path(committee));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `PUT .../bot-seats`: register or unseat an external bot seat, as the
+    /// authenticated person.
+    pub async fn set_external_bot_seat(
+        &self,
+        committee: &CommitteeId,
+        request: &api::SetExternalBotSeat,
+    ) -> Result<api::ExternalBotSeatInfo, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::external_bot_seats_path(committee));
+        let resp = self.authed(self.http.put(url)).json(request).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn set_committee_seat(
         &self,
         committee: &CommitteeId,

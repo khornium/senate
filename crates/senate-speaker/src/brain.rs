@@ -315,6 +315,14 @@ pub enum Intent {
         #[serde(default)]
         args: String,
     },
+    /// List, register or remove the bound committee's external bot seats
+    /// (`args` empty / `list` = read-only; mutations require a committee or
+    /// Senate owner and confirmation).
+    #[serde(rename = "bot_seat")]
+    BotSeat {
+        #[serde(default)]
+        args: String,
+    },
     /// Nothing to do but say `reply` (which may be empty: say nothing).
     None { reply: String },
 }
@@ -336,6 +344,7 @@ impl Intent {
                 let trimmed = args.trim();
                 !(trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") || trimmed == "查看")
             }
+            Self::BotSeat { args } => !crate::engine::bot_seat_is_list(args),
             _ => true,
         }
     }

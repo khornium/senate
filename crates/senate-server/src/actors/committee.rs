@@ -38,15 +38,17 @@ use std::time::Instant;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort, SupervisionEvent};
 use senate_core::api::{
-    CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeVisibilityInfo, Heartbeat,
+    CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeVisibilityInfo, ExternalBotSeatInfo,
+    Heartbeat,
 };
 use senate_core::hub::SCAN_PAGE;
 use senate_core::{
     Address, AgentPresence, Appended, ArchiveFold, ChairPayload, CommitteeArchive, CommitteeId,
     CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy, CommitteeSeatPolicyChange,
-    CommitteeSeats, CommitteeVisibility, Event, EventId, HubError, Kind, Locale, Name, NewEvent,
-    People, PresenceBoard, PresencePayload, SeatPolicyFold, SenatorName, Seq, VisibilityFold,
-    presence_event, reassign_event,
+    CommitteeSeats, CommitteeVisibility, Event, EventId, ExternalBotSeatChange,
+    ExternalBotSeatFold, HubError, Kind, Locale, Name, NewEvent, People, PresenceBoard,
+    PresencePayload, SeatPolicyFold, SenatorName, Seq, VisibilityFold, presence_event,
+    reassign_event,
 };
 use senate_log::{LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -131,6 +133,16 @@ pub(crate) enum CommitteeMsg {
         locale: Locale,
         reply: RpcReplyPort<Result<SeatPolicySnapshot, LogError>>,
     },
+    /// The committee's external bot seats, folded from its log.
+    ExternalBotSeats(RpcReplyPort<ExternalBotSeatFold>),
+    /// Register or unseat an external bot seat (authorization, alias and
+    /// quota checked by the caller); the generation is set here.
+    SetExternalBotSeat {
+        change: ExternalBotSeatChange,
+        id: EventId,
+        locale: Locale,
+        reply: RpcReplyPort<Result<ExternalBotSeatInfo, LogError>>,
+    },
     SetSeat {
         change: CommitteeSeatChange,
         id: EventId,
@@ -180,6 +192,8 @@ pub(crate) struct CommitteeState {
     visibility: VisibilityFold,
     /// Runtime seat admission & duplicate-duty policy override ([`CommitteeSeatPolicyChange`]).
     seat_policy: SeatPolicyFold,
+    /// External bot seats ([`ExternalBotSeatChange`]).
+    bot_seats: ExternalBotSeatFold,
     ticker: Option<JoinHandle<()>>,
     /// Whether the log already shows an agent's seat (a `presence`, or an
     /// event written as an agent). The first agent's seat makes it the
@@ -267,6 +281,7 @@ impl CommitteeState {
             self.archive.observe(&appended.event);
             self.visibility.observe(&appended.event);
             self.seat_policy.observe(&appended.event);
+            self.bot_seats.observe(&appended.event);
             if !appended.duplicate && seq != self.fanned.next() {
                 tracing::warn!(
                     committee = %self.args.committee,
@@ -563,6 +578,150 @@ impl CommitteeState {
         Ok(self.seat_policy_snapshot())
     }
 
+    /// Whether a bot-sourced `answer` replies to a call the Speaker made:
+    /// its thread's root is the Speaker's `question` to this very bot, and
+    /// the root (or a Speaker dispatch in that thread to the bot) carries
+    /// the same [`senate_core::meta::BOT_CALL_ID`].
+    async fn is_solicited_bot_answer(&self, event: &NewEvent) -> Result<bool, LogError> {
+        let (Some(root_seq), Some(bot), Some(call)) = (
+            event.thread,
+            event
+                .on_behalf_of
+                .as_ref()
+                .filter(|a| a.as_guest().is_some()),
+            event
+                .meta
+                .get(senate_core::meta::BOT_CALL_ID)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) else {
+            return Ok(false);
+        };
+        let committee = &self.args.committee;
+        let Some(root) = self.args.store.get(committee, root_seq).await? else {
+            return Ok(false);
+        };
+        let targets = |e: &Event| {
+            e.to.contains(bot)
+                || e.meta
+                    .get(senate_core::meta::INTENDED)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|intended| intended == bot.to_string())
+        };
+        if root.from != Address::Speaker || !matches!(root.kind, Kind::Question) || !targets(&root)
+        {
+            return Ok(false);
+        }
+        if senate_core::bot_call_id_of(&root) == Some(call) {
+            return Ok(true);
+        }
+        Ok(self
+            .args
+            .store
+            .thread(committee, root_seq)
+            .await?
+            .iter()
+            .any(|e| {
+                e.thread == Some(root_seq)
+                    && e.from == Address::Speaker
+                    && targets(e)
+                    && senate_core::bot_call_id_of(e) == Some(call)
+            }))
+    }
+
+    /// Register or unseat an external bot seat. A registration gets the
+    /// next generation of its `(platform, bot_id)`; a retry (same `id`)
+    /// answers with what was recorded.
+    async fn set_external_bot_seat(
+        &mut self,
+        change: ExternalBotSeatChange,
+        id: EventId,
+        locale: Locale,
+    ) -> Result<ExternalBotSeatInfo, LogError> {
+        let committee = self.args.committee.clone();
+        let receipt = |appended: Appended| -> Result<ExternalBotSeatInfo, LogError> {
+            let recorded = ExternalBotSeatChange::of(&appended.event).ok_or_else(|| {
+                LogError::Invalid("event id belongs to a different operation".into())
+            })?;
+            Ok(ExternalBotSeatInfo {
+                committee: committee.clone(),
+                change: recorded,
+                seq: appended.event.seq,
+                duplicate: appended.duplicate,
+            })
+        };
+        let change = match change {
+            ExternalBotSeatChange::Register(seat) => {
+                let mut seat = seat
+                    .normalized()
+                    .map_err(|e| LogError::Invalid(e.to_string()))?;
+                seat.generation = self.bot_seats.next_generation(&seat.platform, &seat.bot_id);
+                ExternalBotSeatChange::Register(seat)
+            }
+            ExternalBotSeatChange::Unseat {
+                platform,
+                bot_id,
+                by,
+            } => {
+                let platform = platform.trim().to_ascii_lowercase();
+                let bot_id = bot_id.trim().to_owned();
+                if self.bot_seats.get(&platform, &bot_id).is_none() {
+                    // A retry of an unseat already recorded.
+                    if let Some(existing) = self.args.store.get_by_id(&committee, &id).await?
+                        && ExternalBotSeatChange::of(&existing).is_some()
+                    {
+                        return receipt(Appended {
+                            event: existing,
+                            duplicate: true,
+                        });
+                    }
+                    return Err(LogError::Invalid(format!(
+                        "no external bot seat guest::{platform}/{bot_id} on {committee}"
+                    )));
+                }
+                ExternalBotSeatChange::Unseat {
+                    platform,
+                    bot_id,
+                    by,
+                }
+            }
+        };
+        let by = change.by().clone();
+        let body = match (&change, locale) {
+            (ExternalBotSeatChange::Register(seat), Locale::Zh) => format!(
+                "{by} 为外部机器人 guest::{}/{} 登记了委员会 `{committee}` 的只读席位 `{}`（职责：{}）。",
+                seat.platform, seat.bot_id, seat.alias, seat.duty
+            ),
+            (ExternalBotSeatChange::Register(seat), Locale::En) => format!(
+                "{by} registered external bot guest::{}/{} on `{committee}` as `{}` (duty: {}).",
+                seat.platform, seat.bot_id, seat.alias, seat.duty
+            ),
+            (
+                ExternalBotSeatChange::Unseat {
+                    platform, bot_id, ..
+                },
+                Locale::Zh,
+            ) => {
+                format!(
+                    "{by} 移除了外部机器人 guest::{platform}/{bot_id} 在委员会 `{committee}` 的席位。"
+                )
+            }
+            (
+                ExternalBotSeatChange::Unseat {
+                    platform, bot_id, ..
+                },
+                Locale::En,
+            ) => {
+                format!("{by} removed external bot guest::{platform}/{bot_id} from `{committee}`.")
+            }
+        };
+        let appended = self
+            .commit(change.event(committee.clone(), id, body))
+            .await?;
+        receipt(appended)
+    }
+
     fn seat_receipt(
         &self,
         change: CommitteeSeatChange,
@@ -721,6 +880,7 @@ async fn restore_views(
         ArchiveFold,
         VisibilityFold,
         SeatPolicyFold,
+        ExternalBotSeatFold,
     ),
     LogError,
 > {
@@ -730,6 +890,7 @@ async fn restore_views(
     let mut archive = ArchiveFold::default();
     let mut visibility = VisibilityFold::default();
     let mut seat_policy = SeatPolicyFold::default();
+    let mut bot_seats = ExternalBotSeatFold::default();
     let mut after = Seq::ZERO;
     loop {
         let page = store.read(committee, after, SCAN_PAGE).await?;
@@ -746,9 +907,18 @@ async fn restore_views(
             archive.observe(event);
             visibility.observe(event);
             seat_policy.observe(event);
+            bot_seats.observe(event);
         }
     }
-    Ok((board, authors, chair, archive, visibility, seat_policy))
+    Ok((
+        board,
+        authors,
+        chair,
+        archive,
+        visibility,
+        seat_policy,
+        bot_seats,
+    ))
 }
 
 impl Actor for CommitteeActor {
@@ -764,7 +934,7 @@ impl Actor for CommitteeActor {
         let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
         let people = args.seats.snapshot().people();
-        let (board, authors, chair, archive, visibility, seat_policy) =
+        let (board, authors, chair, archive, visibility, seat_policy, bot_seats) =
             restore_views(args.store.as_ref(), &args.committee, &people).await?;
         let seats = board.seats().clone();
         let active = board.agents();
@@ -819,6 +989,7 @@ impl Actor for CommitteeActor {
             archive,
             visibility,
             seat_policy,
+            bot_seats,
             ticker: None,
             seat_logged,
         })
@@ -895,6 +1066,28 @@ impl Actor for CommitteeActor {
                         ))),
                     );
                     return Ok(());
+                }
+                // A bot-sourced answer is only ever the Speaker's record of
+                // a reply to a call it made to that bot.
+                if event.kind == Kind::Answer
+                    && event.source.as_ref().is_some_and(|s| s.sender_is_bot)
+                {
+                    match state.is_solicited_bot_answer(&event).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            reply_or_log(
+                                reply,
+                                Err(LogError::Invalid(
+                                    "unsolicited external bot answers are refused".into(),
+                                )),
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            reply_or_log(reply, Err(error));
+                            return Ok(());
+                        }
+                    }
                 }
                 // An event written as an agent is its seat too: the first
                 // one needs no `presence` beside it.
@@ -1015,6 +1208,18 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_seat_policy(change, id, locale).await;
+                reply_or_log(reply, result);
+            }
+            CommitteeMsg::ExternalBotSeats(reply) => {
+                reply_or_log(reply, state.bot_seats.clone());
+            }
+            CommitteeMsg::SetExternalBotSeat {
+                change,
+                id,
+                locale,
+                reply,
+            } => {
+                let result = state.set_external_bot_seat(change, id, locale).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SetSeat {

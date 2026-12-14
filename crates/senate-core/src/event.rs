@@ -970,6 +970,15 @@ pub mod meta {
     /// written by the server on conference state events (`convening`,
     /// `in_session`, `adjourned`).
     pub const CONFERENCE_STATE: &str = "conference_state";
+    /// A server-authored external bot seat change
+    /// ([`ExternalBotSeatChange`](crate::ExternalBotSeatChange)): a `note`
+    /// from `committee`, never anyone else's.
+    pub const EXTERNAL_BOT_SEAT: &str = "external_bot_seat";
+    /// The Speaker's correlation token for one solicited call to an external
+    /// bot seat: on the Speaker's outbound `question` to the bot guest, and
+    /// on the `answer` the Speaker records for that bot's reply. Carries no
+    /// state, so a bot-sourced answer may hold it.
+    pub const BOT_CALL_ID: &str = "bot_call_id";
 }
 
 fn flag(event: &Event, key: &str) -> bool {

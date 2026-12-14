@@ -7,13 +7,20 @@
 //!   the bound committee's seat admission and duplicate-duty policy. Viewing is
 //!   open to committee members; mutating requires a committee owner or Senate
 //!   owner (never agents, guests, or simulated chat) and human confirmation.
+//! - `/bot-seat [list | add <alias> <bot_id> <duty> [timeout=60] [group=…] |
+//!   remove <alias-or-bot_id>]` (`/外部席位`): the bound committee's external
+//!   bot seats ([`senate_core::ExternalBotSeat`]). Listing is open to
+//!   committee members; registering and removing require a committee owner or
+//!   Senate owner (never bots, guests, or simulated chat) and human
+//!   confirmation. The person who confirms answers for the bot.
 //! - Auto-seeding initial committee owner on `/bind` when the committee has no
 //!   configured or recorded owners yet.
 
 use senate_core::api::CommitteeSeatPolicyInfo;
 use senate_core::{
     Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
-    CommitteeSeatPolicyChange, DuplicateDutyPolicy, Event, HubError, Locale, Name, SenatorName,
+    CommitteeSeatPolicyChange, DuplicateDutyPolicy, Event, ExternalBotSeat, ExternalBotSeatChange,
+    HubError, Locale, Name, SenatorName,
 };
 
 use super::{ActionError, Engine, Flow, PendingAction, Settled, Stall, Waiting, derived_event_id};
@@ -347,6 +354,140 @@ pub(super) fn simulated_seat_governance(l: Locale) -> &'static str {
         "模拟消息不能除席 Agent 或修改委员会席位策略；请在真实群聊中操作。",
         "Simulated messages cannot unseat agents or change committee seat policies; do this in a real chat.",
     )
+}
+
+/// What `/bot-seat <args>` asks to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BotSeatCommand {
+    List,
+    Add {
+        alias: Name,
+        bot_id: String,
+        duty: String,
+        timeout: Option<u64>,
+        group: Option<String>,
+    },
+    Remove(String),
+}
+
+/// Whether `/bot-seat <args>` only lists.
+pub(crate) fn bot_seat_is_list(args: &str) -> bool {
+    let trimmed = args.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("list")
+        || trimmed.eq_ignore_ascii_case("show")
+        || trimmed == "查看"
+        || trimmed == "列表"
+}
+
+fn bot_seat_usage(l: Locale) -> &'static str {
+    l.pick(
+        "用法：/外部席位 [list] | add <别名> <bot_id> <职责> [timeout=60] [group=<群>] | remove <别名或 bot_id>",
+        "Usage: /bot-seat [list] | add <alias> <bot_id> <duty> [timeout=60] [group=<group>] | remove <alias-or-bot_id>",
+    )
+}
+
+pub(super) fn parse_bot_seat_args(raw: &str, l: Locale) -> Result<BotSeatCommand, String> {
+    if bot_seat_is_list(raw) {
+        return Ok(BotSeatCommand::List);
+    }
+    let trimmed = raw.trim();
+    let (verb, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(v, r)| (v, r.trim()));
+    match verb.to_ascii_lowercase().as_str() {
+        "add" | "register" | "添加" | "登记" => {
+            let mut timeout = None;
+            let mut group = None;
+            let mut words = Vec::new();
+            for word in rest.split_whitespace() {
+                if let Some(value) = word.strip_prefix("timeout=") {
+                    timeout = Some(value.parse::<u64>().map_err(|_| {
+                        l.pick(
+                            format!("无效的超时 `{value}`。{}", bot_seat_usage(l)),
+                            format!("invalid timeout `{value}`. {}", bot_seat_usage(l)),
+                        )
+                    })?);
+                } else if let Some(value) = word.strip_prefix("group=") {
+                    group = Some(value.to_owned());
+                } else {
+                    words.push(word);
+                }
+            }
+            let [alias, bot_id, duty @ ..] = words.as_slice() else {
+                return Err(bot_seat_usage(l).to_owned());
+            };
+            if duty.is_empty() {
+                return Err(bot_seat_usage(l).to_owned());
+            }
+            let alias = Name::new(alias.trim_start_matches('@')).map_err(|e| {
+                l.pick(
+                    format!("无效的别名 `{alias}`：{e}"),
+                    format!("invalid alias `{alias}`: {e}"),
+                )
+            })?;
+            Ok(BotSeatCommand::Add {
+                alias,
+                bot_id: bot_id.trim_start_matches('@').to_owned(),
+                duty: duty.join(" "),
+                timeout,
+                group,
+            })
+        }
+        "remove" | "rm" | "unseat" | "移除" | "删除" if !rest.is_empty() => Ok(
+            BotSeatCommand::Remove(rest.trim_start_matches('@').to_owned()),
+        ),
+        _ => Err(bot_seat_usage(l).to_owned()),
+    }
+}
+
+fn format_bot_seat(l: Locale, seat: &ExternalBotSeat) -> String {
+    let timeout = seat.effective_timeout_secs();
+    let group = seat
+        .group_id
+        .as_deref()
+        .map(|g| l.pick(format!("，群 {g}"), format!(", group {g}")))
+        .unwrap_or_default();
+    let actions = if seat.is_query_only() {
+        l.pick("只读".to_owned(), "query-only".to_owned())
+    } else {
+        seat.actions.join(", ")
+    };
+    l.pick(
+        format!(
+            "- `{}`（guest::{}/{}，第 {} 代，{actions}，超时 {timeout}s{group}，负责人 {}）：{}",
+            seat.alias, seat.platform, seat.bot_id, seat.generation, seat.registered_by, seat.duty
+        ),
+        format!(
+            "- `{}` (guest::{}/{}, generation {}, {actions}, timeout {timeout}s{group}, answered for by {}): {}",
+            seat.alias, seat.platform, seat.bot_id, seat.generation, seat.registered_by, seat.duty
+        ),
+    )
+}
+
+pub(super) fn describe_bot_seat(
+    l: Locale,
+    committee: &CommitteeId,
+    change: &ExternalBotSeatChange,
+) -> String {
+    match change {
+        ExternalBotSeatChange::Register(seat) => l.pick(
+            format!(
+                "为委员会 `{committee}` 登记外部机器人只读席位，并由你为它负责：\n{}",
+                format_bot_seat(l, seat)
+            ),
+            format!(
+                "register a query-only external bot seat on `{committee}`, answered for by you:\n{}",
+                format_bot_seat(l, seat)
+            ),
+        ),
+        ExternalBotSeatChange::Unseat {
+            platform, bot_id, ..
+        } => l.pick(
+            format!("移除外部机器人 guest::{platform}/{bot_id} 在委员会 `{committee}` 的席位"),
+            format!("remove external bot guest::{platform}/{bot_id} from `{committee}`"),
+        ),
+    }
 }
 
 impl Engine {
@@ -840,5 +981,190 @@ impl Engine {
                 other => ActionError::Retry(Stall::Hub(other)),
             })?;
         Ok(render_policy_info(l, &info))
+    }
+
+    pub(super) async fn request_bot_seat(
+        &mut self,
+        chat: &Event,
+        args: &str,
+    ) -> Result<Flow, Stall> {
+        let committee = chat.committee.clone();
+        let l = self.locale(&committee);
+        let cmd = match parse_bot_seat_args(args, l) {
+            Ok(cmd) => cmd,
+            Err(msg) => return self.say(chat, &msg).await,
+        };
+        if matches!(cmd, BotSeatCommand::List) {
+            let fold = self.hub.external_bot_seats(&committee).await?;
+            let now = chrono::Utc::now();
+            let lines: Vec<String> = fold
+                .active(now)
+                .map(|seat| format_bot_seat(l, seat))
+                .collect();
+            let text = if lines.is_empty() {
+                l.pick(
+                    format!("委员会 `{committee}` 没有外部机器人席位。"),
+                    format!("`{committee}` has no external bot seats."),
+                )
+            } else {
+                l.pick(
+                    format!(
+                        "委员会 `{committee}` 的外部机器人席位：\n{}",
+                        lines.join("\n")
+                    ),
+                    format!("External bot seats on `{committee}`:\n{}", lines.join("\n")),
+                )
+            };
+            return self.say(chat, &text).await;
+        }
+        if chat.is_simulated() {
+            return self.say(chat, simulated_seat_governance(l)).await;
+        }
+        let Some(person) = self.human_person(&chat.from) else {
+            return self
+                .say(
+                    chat,
+                    l.pick(
+                        "只有已认证的人类管理员可以登记或移除外部机器人席位。",
+                        "Only an authenticated human owner may register or remove external bot seats.",
+                    ),
+                )
+                .await;
+        };
+        if !self.hub.may_govern_committee(&person, &committee).await? {
+            let msg = l.pick(
+                format!(
+                    "无权修改委员会 `{committee}` 的外部机器人席位：只有当前 Senate 负责人或本委员会管理员可以操作。"
+                ),
+                format!(
+                    "You are not authorized to change `{committee}`'s external bot seats: only a Senate owner or committee owner may do so."
+                ),
+            );
+            return self.say(chat, &msg).await;
+        }
+        let platform = self.surface.platform().to_owned();
+        let change = match cmd {
+            BotSeatCommand::List => return Ok(Flow::Done),
+            BotSeatCommand::Add {
+                alias,
+                bot_id,
+                duty,
+                timeout,
+                group,
+            } => {
+                let seat = ExternalBotSeat {
+                    platform,
+                    bot_id,
+                    alias,
+                    display_name: None,
+                    duty,
+                    group_id: group,
+                    registered_by: person,
+                    generation: 0,
+                    expires_at: None,
+                    actions: Vec::new(),
+                    reply_timeout_secs: timeout,
+                };
+                match seat.normalized() {
+                    Ok(seat) => ExternalBotSeatChange::Register(seat),
+                    Err(error) => {
+                        let msg = format!("{error}. {}", bot_seat_usage(l));
+                        return self.say(chat, &msg).await;
+                    }
+                }
+            }
+            BotSeatCommand::Remove(target) => {
+                let fold = self.hub.external_bot_seats(&committee).await?;
+                let found = fold
+                    .seats()
+                    .find(|seat| seat.alias.as_str() == target || seat.bot_id == target)
+                    .cloned();
+                let Some(seat) = found else {
+                    let msg = l.pick(
+                        format!("委员会 `{committee}` 没有外部机器人席位 `{target}`。"),
+                        format!("`{committee}` has no external bot seat `{target}`."),
+                    );
+                    return self.say(chat, &msg).await;
+                };
+                ExternalBotSeatChange::Unseat {
+                    platform: seat.platform,
+                    bot_id: seat.bot_id,
+                    by: person,
+                }
+            }
+        };
+        self.restate_or_run(chat, PendingAction::BotSeat { committee, change }, true)
+            .await?;
+        Ok(Flow::Done)
+    }
+
+    pub(super) async fn execute_bot_seat(
+        &self,
+        committee: &CommitteeId,
+        change: &ExternalBotSeatChange,
+        requester: &Address,
+        trigger: &str,
+    ) -> Result<String, ActionError> {
+        let l = self.locale(committee);
+        let Some(person) = self.human_person(requester) else {
+            return Err(ActionError::Refused);
+        };
+        if !self
+            .hub
+            .may_govern_committee(&person, committee)
+            .await
+            .map_err(|e| ActionError::Retry(Stall::Hub(e)))?
+        {
+            return Err(ActionError::Refused);
+        }
+        // Whoever confirms answers for it.
+        let change = match change.clone() {
+            ExternalBotSeatChange::Register(mut seat) => {
+                seat.registered_by = person;
+                ExternalBotSeatChange::Register(seat)
+            }
+            ExternalBotSeatChange::Unseat {
+                platform, bot_id, ..
+            } => ExternalBotSeatChange::Unseat {
+                platform,
+                bot_id,
+                by: person,
+            },
+        };
+        let id = derived_event_id(&["speaker-bot-seat", committee.as_str(), trigger]);
+        let info = self
+            .hub
+            .set_external_bot_seat(committee, change, id)
+            .await
+            .map_err(|e| match e {
+                HubError::Rejected(msg) => ActionError::NotRun(msg),
+                other => ActionError::Retry(Stall::Hub(other)),
+            })?;
+        Ok(match info.change {
+            ExternalBotSeatChange::Register(seat) => l.pick(
+                format!(
+                    "已登记外部机器人席位（seq {}）：\n{}",
+                    info.seq,
+                    format_bot_seat(l, &seat)
+                ),
+                format!(
+                    "Registered the external bot seat (seq {}):\n{}",
+                    info.seq,
+                    format_bot_seat(l, &seat)
+                ),
+            ),
+            ExternalBotSeatChange::Unseat {
+                platform, bot_id, ..
+            } => l.pick(
+                format!(
+                    "已移除外部机器人 guest::{platform}/{bot_id} 的席位（seq {}）。",
+                    info.seq
+                ),
+                format!(
+                    "Removed external bot guest::{platform}/{bot_id} (seq {}).",
+                    info.seq
+                ),
+            ),
+        })
     }
 }

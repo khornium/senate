@@ -3182,6 +3182,15 @@ pub(crate) fn crossing_refused(l: Locale, to: &senate_core::Locator, reason: &st
     }
 }
 
+/// An external bot seat's duty as the Brain is shown it: what it answers
+/// for, and that it only answers.
+pub(crate) fn bot_seat_duty(l: Locale, duty: &str) -> String {
+    match l {
+        Locale::Zh => format!("{duty}（外部机器人，只读：只能提问）"),
+        Locale::En => format!("{duty} (external bot, query-only: questions only)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

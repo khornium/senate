@@ -276,6 +276,38 @@ pub trait Hub: Send + Sync + 'static {
         Ok(false)
     }
 
+    /// The committee's external bot seats ([`crate::ExternalBotSeatFold`]).
+    /// The default scans; the server keeps the fold in the committee's
+    /// writer.
+    async fn external_bot_seats(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<crate::ExternalBotSeatFold, HubError> {
+        scan(
+            self,
+            committee,
+            crate::ExternalBotSeatFold::new(),
+            crate::ExternalBotSeatFold::observe,
+        )
+        .await
+    }
+
+    /// Register or unseat an external bot seat on `committee`, as the
+    /// person the change names (`registered_by` / `by`). The server checks
+    /// that person may govern the committee, the alias is free, and the
+    /// per-owner seat cap.
+    async fn set_external_bot_seat(
+        &self,
+        committee: &CommitteeId,
+        change: crate::ExternalBotSeatChange,
+        id: crate::EventId,
+    ) -> Result<crate::api::ExternalBotSeatInfo, HubError> {
+        let _ = (committee, change, id);
+        Err(HubError::Unavailable(
+            "this hub does not support external bot seats".into(),
+        ))
+    }
+
     /// The committee's chair ([`crate::chair`]), when it has one. The
     /// default scans the log, which tells a chair that was set, the first
     /// agent seated, or the committee's creator; the server keeps the fold.
