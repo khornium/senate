@@ -173,7 +173,10 @@ impl Shared {
                 self.api
                     .remove_alias(&primary, &alias, committee.as_ref())
                     .await
-                    .map(|()| serde_json::json!({}))
+                    .map(|()| {
+                        self.forget_aliases();
+                        serde_json::json!({})
+                    })
                     .map_err(|error| match error.status() {
                         // No such route: a server from before aliases could be removed.
                         Some(404 | 405) => IpcError::bad_request(self.locale.pick(

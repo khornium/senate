@@ -329,6 +329,8 @@ async fn piped_node(
         sessions: vec![row("piped-1", "claude-piped", "writer")],
         local_sessions: Vec::new(),
         hardware: None,
+        // A node from before packed listings (protocol v7).
+        packed: false,
     };
     write
         .write_all(&node::frame(&hello).unwrap())
@@ -1511,4 +1513,380 @@ async fn machines_unseated_paused_session_is_pruned_from_sessions_and_roster() {
         "still-seated paused member should stay active in roster: {:?}",
         webway.members
     );
+}
+
+// ---- bandwidth: pooled, gzipped, quiet when idle, one hop ---------------
+
+/// A Senate server in the control plane's process: `/v1/big` answers with
+/// a large JSON body, anything else with a small one; what it was asked is
+/// kept.
+fn json_server(big: Vec<u8>) -> (crate::client::LocalTransport, Asked) {
+    let asked = Asked::default();
+    let seen = asked.clone();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+        let (seen, big) = (seen.clone(), big.clone());
+        Box::pin(async move {
+            lock(&seen).push((
+                request.method().to_string(),
+                request.url().path().to_owned(),
+                request
+                    .headers()
+                    .contains_key(reqwest::header::AUTHORIZATION),
+            ));
+            let body = if request.url().path() == "/v1/big" {
+                big
+            } else {
+                br#"{"echo":true}"#.to_vec()
+            };
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body))
+                .map_err(std::io::Error::other)?;
+            Ok(response.into())
+        })
+    });
+    (transport, asked)
+}
+
+fn big_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "threads": (0..2000).map(|i| serde_json::json!({
+            "seq": i, "title": "a thread on the committee", "state": "active"
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap()
+}
+
+/// Requests a node's daemon makes one after another, `GET` and `POST`
+/// alike, a large body included, go on one pooled connection over the
+/// control plane's real mutually authenticated listener; the large body
+/// arrives whole.
+#[tokio::test]
+async fn machines_a_nodes_api_requests_share_one_pooled_connection_over_mtls() {
+    let big = big_json();
+    let (server, asked) = json_server(big.clone());
+    let hub = Hub::start_with(Some(server)).await;
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let (transport, pool) = crate::remote::node_api::pooled_transport(client);
+    let http = reqwest::Client::new();
+    for path in ["/v1/me", "/v1/big", "/v1/me", "/v1/big"] {
+        let request = http
+            .get(format!("http://studio.node.invalid{path}"))
+            .bearer_auth("the-node-must-not-send-this")
+            .build()
+            .unwrap();
+        let response = within(transport(request)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.bytes().await.unwrap();
+        if path == "/v1/big" {
+            assert_eq!(body.as_ref(), big.as_slice());
+        } else {
+            assert_eq!(body.as_ref(), br#"{"echo":true}"#);
+        }
+    }
+    let post = http
+        .post("http://studio.node.invalid/v1/committees/c/messages")
+        .body("hello")
+        .build()
+        .unwrap();
+    assert_eq!(within(transport(post)).await.unwrap().status(), 200);
+    let outside = http
+        .get("http://studio.node.invalid/admin")
+        .build()
+        .unwrap();
+    assert_eq!(within(transport(outside)).await.unwrap().status(), 403);
+    assert_eq!(pool.opened(), 1, "every request after the first reused it");
+    let asked = lock(&asked).clone();
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    assert!(asked.iter().all(|(_, _, auth)| !auth));
+    assert_eq!(asked[4].0, "POST");
+}
+
+/// A control plane from before pooled connections (protocol v7) closes on
+/// the call; its node then sends each request on a connection of its own,
+/// as before, and answers the same.
+#[tokio::test]
+async fn machines_a_node_falls_back_to_one_connection_a_request_for_a_v7_control_plane() {
+    let big = big_json();
+    let (server, asked) = json_server(big.clone());
+    let hub = Hub::start_with(Some(server)).await;
+    hub.service.speak_at_most(7);
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let (transport, pool) = crate::remote::node_api::pooled_transport(client);
+    let http = reqwest::Client::new();
+    for path in ["/v1/me", "/v1/big", "/v1/me"] {
+        let request = http
+            .get(format!("http://studio.node.invalid{path}"))
+            .build()
+            .unwrap();
+        let response = within(transport(request)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.bytes().await.unwrap();
+        if path == "/v1/big" {
+            assert_eq!(body.as_ref(), big.as_slice());
+        }
+    }
+    assert_eq!(pool.opened(), 0);
+    assert_eq!(lock(&asked).len(), 3);
+
+    // Its tunnel still comes up: a v7 control plane reads the hello's
+    // `packed` as nothing it knows, and never sends `pack_sessions`.
+    let node = TestNode::new();
+    let (_device, _stop) = hub.connect("macbook", node);
+    hub.until("the node online", |hub| {
+        hub.front.machines().online("macbook")
+    })
+    .await;
+}
+
+/// A node with nothing going on sends no listing when only the clock in
+/// `typed_secs_ago` moved; a real change goes, packed once the control
+/// plane said it reads that; the control plane ages what it holds.
+#[tokio::test]
+async fn machines_an_idle_node_sends_no_listing_and_a_change_goes_packed_over_mtls() {
+    let hub = Hub::start().await;
+    let node = TestNode::new();
+    // Each fixture row has a host id of its own: made once.
+    let base: Vec<SessionRow> = (0..40)
+        .map(|i| row(&format!("idle-{i}"), "claude-node-1", "docs"))
+        .collect();
+    let rows = |typed: u64, title: &str| -> Vec<SessionRow> {
+        base.iter()
+            .cloned()
+            .map(|mut row| {
+                row.title = Some(title.to_owned());
+                row.typed_secs_ago = Some(typed);
+                row
+            })
+            .collect()
+    };
+    lock(&node.sessions).sessions = rows(5, "first");
+    let (_device, _stop) = hub.connect("macbook", node.clone());
+    hub.until("the node online", |hub| {
+        hub.front.machines().online("macbook")
+    })
+    .await;
+    let registry = hub.front.machines().clone();
+    let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+
+    // A real change goes; once `pack_sessions` reached the node, packed.
+    let mut round = 0;
+    while read(&registry.packed_read) == 0 {
+        round += 1;
+        assert!(round < 50, "no packed listing arrived");
+        lock(&node.sessions).sessions = rows(5, &format!("change {round}"));
+        node.changes.notify_one();
+        let want = format!("change {round}");
+        hub.until("the change", |hub| {
+            hub.front.machines().sessions().0[0].title.as_deref() == Some(want.as_str())
+        })
+        .await;
+    }
+
+    // Only the typed clock moves: nothing is sent.
+    let before = read(&registry.listings_read);
+    for typed in [5, 6, 6, 7] {
+        lock(&node.sessions).sessions = rows(typed, &format!("change {round}"));
+        node.changes.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        read(&registry.listings_read),
+        before,
+        "an idle node sent a listing"
+    );
+
+    // The control plane ages what it last heard.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let aged = hub.front.machines().sessions().0[0].typed_secs_ago.unwrap();
+    assert!(aged >= 6, "{aged}");
+
+    // A keystroke is a change.
+    lock(&node.sessions).sessions = rows(0, &format!("change {round}"));
+    node.changes.notify_one();
+    hub.until("the keystroke", |hub| {
+        hub.front.machines().sessions().0[0].typed_secs_ago == Some(0)
+            || hub.front.machines().sessions().0[0].typed_secs_ago == Some(1)
+    })
+    .await;
+    assert_eq!(read(&registry.listings_read), before + 1);
+}
+
+/// A node's person asks for the roster and the aliases in one hop to the
+/// control plane (its own Senate requests, per committee, would each cross
+/// to it), with the node's own sessions and pauses merged in as they are
+/// there; an agent's is refused; a control plane's refusal for a request it
+/// does not serve a node is what leaves it to the node.
+#[tokio::test]
+async fn machines_node_roster_and_aliases_go_in_one_hop_with_its_own_sessions_merged() {
+    let scribe: SenatorName = "claude-00000000-0000-4000-8000-000000000001"
+        .parse()
+        .unwrap();
+    let live: SenatorName = "claude-00000000-0000-4000-8000-000000000002"
+        .parse()
+        .unwrap();
+    let resting: SenatorName = "agy-00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let committee = CommitteeId::new("webway").unwrap();
+    let scribe_name = scribe.to_string();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+        let scribe_name = scribe_name.clone();
+        Box::pin(async move {
+            let (status, body) = match request.url().path() {
+                "/v1/me" => (
+                    200,
+                    serde_json::json!({
+                        "name": "wendell",
+                        "person": "wendell",
+                        "role": "person",
+                        "committees": ["webway"],
+                        "agents": [],
+                        "private": []
+                    })
+                    .to_string(),
+                ),
+                "/v1/committee-aliases" => (
+                    200,
+                    serde_json::json!({ "webway": { "scribe": scribe_name } }).to_string(),
+                ),
+                "/v1/committees/webway/presence" => {
+                    (200, r#"{"agents":[],"head":1,"duties":{}}"#.into())
+                }
+                "/v1/committees/webway/threads" => (
+                    200,
+                    serde_json::to_string(&senate_core::api::ThreadsPage {
+                        head: senate_core::Seq(1),
+                        threads: Vec::new(),
+                    })
+                    .unwrap(),
+                ),
+                _ => (404, r#"{"error":"not found"}"#.into()),
+            };
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body))
+                .map_err(std::io::Error::other)?;
+            Ok(response.into())
+        })
+    });
+    let hub = Hub::start_with(Some(transport)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+    until_linked(&link, true).await;
+    let shared = laptop.primary();
+    let model = crate::ipc::HostedModel::default();
+    for (sid, agent) in [
+        ("claude:00000000-0000-4000-8000-000000000002", &live),
+        ("agy:00000000-0000-4000-8000-000000000003", &resting),
+    ] {
+        let upsert = crate::state::SessionUpsert {
+            session_id: sid.into(),
+            cwd: dir.path().to_path_buf(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: Vec::new(),
+            runtime: crate::session::Runtime::Claude,
+            agent: agent.clone(),
+            agent_source: crate::agent::AgentSource::Session,
+        };
+        shared
+            .store
+            .register_hosted_session(
+                &upsert,
+                &senate_core::EventId::new(),
+                &committee,
+                crate::state::HostedRegistration {
+                    cursor: None,
+                    model: &model,
+                    review_mode: None,
+                    private_codex: false,
+                    project: crate::state::HostedProject {
+                        trusted_common: None,
+                        worktree: None,
+                    },
+                },
+            )
+            .unwrap();
+    }
+    let resting_id = "agy:00000000-0000-4000-8000-000000000003";
+    shared
+        .store
+        .set_session_state(resting_id, crate::session::SessionState::Ended)
+        .unwrap();
+    shared
+        .store
+        .mark_paused(&resting, &committee, chrono::Utc::now(), None)
+        .unwrap();
+    // The node's own Senate is out of reach: only the hop answers.
+    assert!(shared.on_roster().await.is_err());
+
+    let roster: Vec<crate::ipc::RosterCommittee> = ask_node(&laptop, Request::Roster).await;
+    let webway = roster.iter().find(|c| c.committee == committee).unwrap();
+    let member = |senator: &SenatorName| {
+        webway
+            .members
+            .iter()
+            .find(|m| m.senator == *senator)
+            .unwrap_or_else(|| panic!("{senator} missing: {:?}", webway.members))
+    };
+    assert_eq!(member(&scribe).display_name, "scribe");
+    let paused = member(&resting);
+    assert!(paused.active);
+    assert_eq!(paused.session_state.as_deref(), Some("paused"));
+    let running = member(&live);
+    assert_eq!(
+        running.session_id.as_deref(),
+        Some("claude:00000000-0000-4000-8000-000000000002")
+    );
+    assert!(matches!(
+        running.session_state.as_deref(),
+        Some("idle" | "working")
+    ));
+    let mut sorted = webway.members.clone();
+    sorted.sort_by(|a, b| a.senator.cmp(&b.senator));
+    assert_eq!(sorted, webway.members);
+
+    let aliases: senate_core::alias::KnownAliases = ask_node(&laptop, Request::Aliases).await;
+    assert!(matches!(
+        aliases,
+        senate_core::alias::KnownAliases::Scoped(_)
+    ));
+    assert!(
+        lock(&shared.display_aliases).is_some(),
+        "the hop fills the cache"
+    );
+
+    for request in [Request::Roster, Request::Aliases] {
+        let denied = hub.front.node_up_call("laptop", request, false, true).await;
+        assert!(denied.is_err(), "an agent's must be refused: {denied:?}");
+    }
+    // What a control plane says of a request it does not serve a node,
+    // as the node reads it: left to the node.
+    let refused = hub
+        .front
+        .node_up_call("laptop", Request::Status, false, false)
+        .await
+        .unwrap_err();
+    assert!(super::node_mode::not_served_for_a_node(&Reply::err(
+        IpcError::bad_request(refused)
+    )));
 }

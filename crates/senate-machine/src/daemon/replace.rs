@@ -325,6 +325,7 @@ impl Shared {
                 if aliases.alias_of(&committee, &new) != Some(&alias) {
                     timed(self.api.remove_alias(&record.old, &alias, Some(&committee))).await?;
                     timed(self.api.set_alias(&new, &alias, Some(&committee), false)).await?;
+                    self.forget_aliases();
                 }
                 Ok(format!("{committee}::{alias} -> {new}"))
             }
@@ -407,6 +408,7 @@ impl Shared {
                     keep_alias: false,
                 };
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
+                self.forget_aliases();
                 self.seed_chair(&record.committee).await;
                 Ok(format!(
                     "{} ({})",

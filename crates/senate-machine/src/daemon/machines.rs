@@ -49,6 +49,9 @@ struct Node {
     hello: NodeHello,
     sessions: Vec<SessionRow>,
     local_sessions: Vec<LocalSessionRow>,
+    /// When the node last sent its sessions: each one's `typed_secs_ago`
+    /// has grown by the time since, as an idle node does not send again.
+    listed_at: Instant,
     connected_at: i64,
     last_seen: i64,
 }
@@ -74,6 +77,12 @@ pub(crate) struct MachineRegistry {
     watch: broadcast::Sender<WatchEvent>,
     state: Mutex<Nodes>,
     next: AtomicU64,
+    /// How many listings, and how many of them packed, were read, for a
+    /// test.
+    #[cfg(test)]
+    pub(super) listings_read: AtomicU64,
+    #[cfg(test)]
+    pub(super) packed_read: AtomicU64,
 }
 
 fn tagged_rows(name: &str, mut sessions: Vec<SessionRow>) -> Vec<SessionRow> {
@@ -156,6 +165,10 @@ impl MachineRegistry {
             watch,
             state: Mutex::new(Nodes::default()),
             next: AtomicU64::new(1),
+            #[cfg(test)]
+            listings_read: AtomicU64::new(0),
+            #[cfg(test)]
+            packed_read: AtomicU64::new(0),
         }
     }
 
@@ -242,11 +255,18 @@ impl MachineRegistry {
             sessions,
             local_sessions,
             hardware,
+            packed,
         } = hello
         else {
             return None;
         };
         let (down, lines) = mpsc::channel(node::MAX_NODE_CALLS * 2);
+        if packed {
+            // The channel is new and empty: this fits.
+            if let Ok(line) = node::frame(&NodeDown::PackSessions {}) {
+                let _ = down.try_send(line);
+            }
+        }
         let kick = Arc::new(Notify::new());
         let mut state = lock(&self.state);
         if let Some(previous) = state.nodes.get(name) {
@@ -278,6 +298,7 @@ impl MachineRegistry {
                 },
                 sessions: tagged_rows(name, sessions),
                 local_sessions: tagged_local(name, local_sessions),
+                listed_at: Instant::now(),
                 connected_at: now,
                 last_seen: now,
             },
@@ -317,6 +338,23 @@ impl MachineRegistry {
             return;
         };
         node.last_seen = chrono::Utc::now().timestamp();
+        let frame = match frame {
+            NodeUp::SessionsPacked { gzip } => match node::NodeSessions::unpacked(&gzip) {
+                Ok(listed) => {
+                    #[cfg(test)]
+                    self.packed_read.fetch_add(1, Ordering::Relaxed);
+                    NodeUp::SessionsUpdated {
+                        sessions: listed.sessions,
+                        local_sessions: listed.local_sessions,
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(node = name, %error, "a compute node's packed sessions did not read");
+                    return;
+                }
+            },
+            frame => frame,
+        };
         match frame {
             NodeUp::Hello {
                 sessions,
@@ -329,9 +367,13 @@ impl MachineRegistry {
             } => {
                 node.sessions = tagged_rows(name, sessions);
                 node.local_sessions = tagged_local(name, local_sessions);
+                node.listed_at = Instant::now();
+                #[cfg(test)]
+                self.listings_read.fetch_add(1, Ordering::Relaxed);
                 drop(state);
                 self.publish();
             }
+            NodeUp::SessionsPacked { .. } => {}
             NodeUp::Reply { id, reply } => {
                 if let Some(answer) = node.pending.remove(&id) {
                     let _ = answer.send(Ok(reply));
@@ -404,7 +446,13 @@ impl MachineRegistry {
         let rows = state
             .nodes
             .values()
-            .flat_map(|node| node.sessions.iter().cloned())
+            .flat_map(|node| {
+                let aged = node.listed_at.elapsed().as_secs();
+                node.sessions.iter().cloned().map(move |mut row| {
+                    row.typed_secs_ago = row.typed_secs_ago.map(|ago| ago.saturating_add(aged));
+                    row
+                })
+            })
             .collect();
         let local = state
             .nodes
@@ -795,6 +843,8 @@ impl Front {
             Request::Machines | Request::Sessions | Request::Spawn { .. } => true,
             Request::Timeline { .. }
             | Request::Docket { .. }
+            | Request::Roster
+            | Request::Aliases
             | Request::Stop { .. }
             | Request::ApproveSession { .. }
             | Request::FindSession { .. } => !caller_is_agent,

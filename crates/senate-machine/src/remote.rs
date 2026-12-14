@@ -5,7 +5,9 @@
 //! 5 adds the Senate app's own requests and streams ([`app`]), for a paired
 //! phone or tablet; version 6 adds the app's multiplexed request session
 //! and the keepalive of its long streams ([`session`]); version 7 adds the
-//! compute nodes' persistent tunnel and their reverse streams ([`node`]).
+//! compute nodes' persistent tunnel and their reverse streams ([`node`]);
+//! version 8 adds a node's pooled, gzipped Senate API connections
+//! ([`node_api`]) and its packed session listings.
 //! A call is sent at its own version, so an older machine still serves the
 //! calls it has.
 mod app;
@@ -18,6 +20,7 @@ pub mod fake;
 mod limits;
 pub mod node;
 pub mod node_api;
+mod pack;
 mod session;
 mod terminal;
 mod tls;
@@ -42,7 +45,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = NODE;
+const VERSION: u8 = POOL;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -53,6 +56,8 @@ const SESSION: u8 = 6;
 /// A compute node's tunnel and reverse streams, and the machine of each
 /// listed session.
 const NODE: u8 = 7;
+/// A compute node's pooled Senate API connections.
+const POOL: u8 = 8;
 use authority::MAX_VALID_SECS;
 pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
 const HANDSHAKE: Duration = Duration::from_secs(6);
@@ -178,6 +183,14 @@ enum Call {
     /// server ([`node_api`]): its head and body follow the `stream` reply,
     /// the response's after.
     NodeApi {},
+    /// Many requests of a compute node's daemon to this machine's Senate
+    /// server, one after another on one connection ([`node_api`]), each
+    /// response's body whole and its length said; gzipped when `gzip` and
+    /// that saves anything.
+    NodeApiPool {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
     /// One of a compute node's own requests this machine serves for it
     /// ([`crate::daemon`]'s node routing): the listing of every machine's
     /// sessions, its machines, a spawn on another machine, a request about
@@ -216,6 +229,7 @@ impl Call {
             | Self::NodeStream { .. }
             | Self::NodeApi {}
             | Self::NodeRequest { .. } => NODE,
+            Self::NodeApiPool { .. } => POOL,
         }
     }
 }
@@ -854,6 +868,9 @@ pub(crate) struct Service {
     /// The administrator profile is not read again (an in-process test's
     /// listener, whose devices it sets itself).
     fixed_authority: bool,
+    /// The newest protocol version served: [`VERSION`], or an older one for
+    /// a test that stands in for an older machine.
+    speaks: std::sync::atomic::AtomicU8,
 }
 
 async fn accept_remote(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -915,8 +932,17 @@ impl Service {
             changes: watch::channel(()).0,
             audit,
             fixed_authority: false,
+            speaks: VERSION.into(),
         });
         Ok(Some((service, listener)))
+    }
+
+    /// Serve as a machine that speaks protocol `version` at most, as one
+    /// from before the newer ones does.
+    #[cfg(test)]
+    pub(crate) fn speak_at_most(&self, version: u8) {
+        self.speaks
+            .store(version, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A listener on loopback with a fresh host key in `dir` and no
@@ -945,6 +971,7 @@ impl Service {
             changes: watch::channel(()).0,
             audit: audit::Audit::open(dir)?,
             fixed_authority: true,
+            speaks: VERSION.into(),
         });
         Ok((service, listener))
     }
@@ -1970,7 +1997,11 @@ impl Service {
                 MAX_APP_REQUEST
             };
             let request = read_message::<Envelope, _>(&mut wire, limit).await?;
-            ensure!(request.supported(), "unknown remote protocol version");
+            ensure!(
+                request.supported()
+                    && request.version <= self.speaks.load(std::sync::atomic::Ordering::Relaxed),
+                "unknown remote protocol version"
+            );
             Ok::<_, anyhow::Error>((pairing, wire, id, request))
         })
         .await
@@ -2020,7 +2051,9 @@ impl Service {
         let device = self.device(&id).context("device expired or revoked")?;
         let _slot = match request {
             Call::NodeSession {} | Call::NodeStream { .. } => limits.node(id.clone()),
-            Call::NodeApi {} | Call::NodeRequest { .. } => limits.node_api(id.clone()),
+            Call::NodeApi {} | Call::NodeApiPool { .. } | Call::NodeRequest { .. } => {
+                limits.node_api(id.clone())
+            }
             _ => limits.device(id.clone()),
         }
         .context("remote request budget exhausted")?;
@@ -2135,7 +2168,10 @@ impl Service {
                     .node_stream(wire, front, device, peer, &stream_id)
                     .await;
             }
-            Call::NodeApi {} => return self.node_api(wire, front, device, peer).await,
+            Call::NodeApi {} => return self.node_api(wire, front, device, peer, None).await,
+            Call::NodeApiPool { gzip } => {
+                return self.node_api(wire, front, device, peer, Some(gzip)).await;
+            }
             Call::NodeRequest {
                 request,
                 user_verified,
@@ -2400,15 +2436,16 @@ impl Service {
     }
 
     /// One of a compute node's requests to this machine's Senate server
-    /// ([`node_api`]): only for a device with the `node` grant, and only
-    /// the Senate API; sent as this machine's own, its credential never
-    /// leaving it.
+    /// ([`node_api`]), or (`pooled`: `Some(gzip)`) many one after another:
+    /// only for a device with the `node` grant, and only the Senate API;
+    /// sent as this machine's own, its credential never leaving it.
     async fn node_api(
         &self,
         mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
         front: &Arc<crate::daemon::Front>,
         device: &Device,
         peer: SocketAddr,
+        pooled: Option<bool>,
     ) -> anyhow::Result<()> {
         if !device.scopes.node {
             self.audit.record(device, "node_denied", Some(peer), None);
@@ -2417,7 +2454,12 @@ impl Service {
                 .await?;
         }
         tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
-        node_api::serve(&mut wire, |request| front.node_api(request)).await
+        match pooled {
+            Some(gzip) => {
+                node_api::serve_pooled(&mut wire, gzip, |request| front.node_api(request)).await
+            }
+            None => node_api::serve(&mut wire, |request| front.node_api(request)).await,
+        }
     }
 
     /// The app's multiplexed session: many requests on one connection,
@@ -2613,7 +2655,8 @@ mod tests {
         assert!(!parse(r#"{"version":3,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":7,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":8,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":8,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
         let app = parse(r#"{"version":5,"call":{"op":"app_call","request":{"op":"status"}}}"#)?;
         assert!(app.supported());
         assert!(matches!(
@@ -2652,6 +2695,13 @@ mod tests {
         assert!(parse(r#"{"version":7,"call":{"op":"node_session"}}"#)?.supported());
         assert!(parse(r#"{"version":7,"call":{"op":"node_stream","stream_id":"x"}}"#)?.supported());
         assert!(parse(r#"{"version":7,"call":{"op":"node_session","extra":1}}"#).is_err());
+        // Pooled `node_api` connections are version 8's: a v7 control plane
+        // closes on the call, and its node falls back to `node_api`.
+        assert_eq!(Call::NodeApiPool { gzip: true }.version(), 8);
+        assert_eq!(Call::NodeApi {}.version(), 7);
+        assert!(!parse(r#"{"version":7,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
+        assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
+        assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool"}}"#)?.supported());
         assert_eq!(Call::AppSession {}.version(), 6);
         assert_eq!(Call::List { attention: true }.version(), 4);
         Ok(())

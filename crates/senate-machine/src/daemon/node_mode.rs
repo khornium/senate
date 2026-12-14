@@ -315,6 +315,16 @@ impl FrontNode {
     }
 }
 
+/// Whether the control plane refused `reply`'s request as one it does not
+/// serve for a compute node: one from before it did.
+pub(super) fn not_served_for_a_node(reply: &Reply) -> bool {
+    reply.error.as_ref().is_some_and(|error| {
+        error
+            .message
+            .contains("this request is not served for a compute node")
+    })
+}
+
 /// The origin the log records for a control plane's act on a node.
 pub(crate) const NODE_ORIGIN: &str = "remote-node";
 
@@ -364,23 +374,61 @@ impl Front {
             {
                 Some(hub.call(request, false).await)
             }
-            Request::Docket { .. } if !caller_is_agent && hub.online() => {
-                // One hop to the control plane avoids N per-committee node_api
-                // handshakes; fall back to local parallelized reads if an older
-                // control plane does not serve Docket for compute nodes.
+            Request::Docket { .. } | Request::Roster | Request::Aliases
+                if !caller_is_agent && hub.online() =>
+            {
+                // One hop to the control plane avoids the Senate requests
+                // each would make through it (per committee, for a docket
+                // and a roster); an older control plane that does not serve
+                // them for a compute node leaves them to this machine.
                 let reply = hub.call(request, false).await;
-                match &reply.error {
-                    Some(error)
-                        if error
-                            .message
-                            .contains("this request is not served for a compute node") =>
-                    {
-                        None
-                    }
-                    _ => Some(reply),
+                if not_served_for_a_node(&reply) {
+                    return None;
                 }
+                Some(match request {
+                    Request::Roster => self.with_local_roster(reply),
+                    Request::Aliases => {
+                        if let Some(aliases) = reply
+                            .ok
+                            .then(|| reply.result.clone())
+                            .flatten()
+                            .and_then(|value| {
+                                serde_json::from_value::<senate_core::alias::KnownAliases>(value)
+                                    .ok()
+                            })
+                        {
+                            *lock(&self.primary().display_aliases) =
+                                Some((Instant::now(), aliases));
+                        }
+                        reply
+                    }
+                    _ => reply,
+                })
             }
             _ => None,
+        }
+    }
+
+    /// The control plane's roster, with this machine's own sessions and
+    /// pauses merged in as they are here.
+    fn with_local_roster(&self, reply: Reply) -> Reply {
+        let Some(mut committees) =
+            reply
+                .ok
+                .then(|| reply.result.clone())
+                .flatten()
+                .and_then(|value| {
+                    serde_json::from_value::<Vec<crate::ipc::RosterCommittee>>(value).ok()
+                })
+        else {
+            return reply;
+        };
+        match self.primary().with_local_roster(&mut committees) {
+            Ok(()) => Reply::ok(&committees),
+            Err(error) => {
+                tracing::warn!(%error, "this machine's sessions did not merge into the roster");
+                reply
+            }
         }
     }
 

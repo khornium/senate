@@ -1986,7 +1986,7 @@ impl Shared {
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => self.forget_aliases(),
                     Ok(Err(error)) => {
                         alias_may_have_landed = error.status().is_none_or(|status| status >= 500);
                         return Err(server_error(error));

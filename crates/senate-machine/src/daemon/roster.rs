@@ -142,6 +142,100 @@ impl Shared {
         })
     }
 
+    /// `committees` as the control plane listed them, with this compute
+    /// node's own sessions and pauses as they are here: the control plane
+    /// knows them only by their presence. Nothing is asked of the Senate:
+    /// a member new to a committee is named with the aliases last known.
+    pub(super) fn with_local_roster(
+        &self,
+        committees: &mut [RosterCommittee],
+    ) -> Result<(), IpcError> {
+        let local = self.on_status()?;
+        let paused = self.store.all_paused().map_err(internal)?;
+        let aliases = lock(&self.display_aliases)
+            .as_ref()
+            .map(|(_, aliases)| aliases.clone());
+        for roster in committees {
+            let committee = roster.committee.clone();
+            let here: BTreeSet<&SenatorName> = local
+                .sessions
+                .iter()
+                .filter(|s| s.committee() == Some(&committee))
+                .map(|s| &s.agent)
+                .chain(
+                    paused
+                        .iter()
+                        .filter(|p| p.committee == committee)
+                        .map(|p| &p.agent),
+                )
+                .collect();
+            let mut added = false;
+            for senator in here {
+                let sessions: Vec<_> = local
+                    .sessions
+                    .iter()
+                    .filter(|s| s.agent == *senator && s.committee() == Some(&committee))
+                    .collect();
+                let is_paused = paused
+                    .iter()
+                    .any(|p| p.agent == *senator && p.committee == committee);
+                let running = sessions
+                    .iter()
+                    .any(|s| local.hosted.contains_key(&s.session_id));
+                let active = is_paused
+                    || sessions.iter().any(|s| {
+                        roster_active(None, local.hosted.contains_key(&s.session_id), false)
+                    });
+                roster.chair_live |= running && roster.chair.as_ref() == Some(senator);
+                let live = sessions
+                    .iter()
+                    .copied()
+                    .max_by_key(|s| (s.is_live(), s.last_seen))
+                    .filter(|s| s.is_live());
+                let state = if is_paused {
+                    Some("paused")
+                } else {
+                    live.map(|s| {
+                        if self.session_working(s) {
+                            "working"
+                        } else {
+                            "idle"
+                        }
+                    })
+                };
+                let index = match roster.members.iter().position(|m| m.senator == *senator) {
+                    Some(index) => index,
+                    None => {
+                        added = true;
+                        roster.members.push(RosterMember {
+                            display_name: display_name(aliases.as_ref(), Some(&committee), senator),
+                            runtime: native_runtime(senator),
+                            senator: senator.clone(),
+                            active: false,
+                            session_state: None,
+                            status_title: None,
+                            session_id: None,
+                        });
+                        roster.members.len() - 1
+                    }
+                };
+                let member = &mut roster.members[index];
+                member.active |= active;
+                if let Some(state) = state {
+                    member.session_state = Some(state.into());
+                }
+                if let Some(session) = live {
+                    member.session_id = Some(session.session_id.clone());
+                    member.runtime = Some(session.runtime);
+                }
+            }
+            if added {
+                roster.members.sort_by(|a, b| a.senator.cmp(&b.senator));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn on_set_alias(
         &self,
         senator: AliasName,
@@ -182,7 +276,7 @@ impl Shared {
             .set_alias(&primary, &alias, committee.as_ref(), false)
             .await
             .map_err(server_error)?;
-        *lock(&self.display_aliases) = None;
+        self.forget_aliases();
         Ok(alias)
     }
 }

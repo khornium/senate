@@ -12,19 +12,35 @@
 //! back the response's head ([`ApiResponseHead`]) and then its body as it
 //! comes, a committee's event stream included, until it ends.
 //!
+//! A control plane that speaks protocol v8 also serves many requests on
+//! one connection (`node_api_pool`, [`serve_pooled`]): after each request
+//! it writes a [`PooledResponseHead`] that says how long the body is, then
+//! the body whole, gzipped when the node asked for that and it saves
+//! anything; then it waits for the node's next request. A node sends its
+//! requests other than event streams that way, so a burst of them costs one
+//! handshake, not one each. An event stream keeps a connection of its own,
+//! and a control plane from before v8 gets one connection per request, as
+//! it always did.
+//!
 //! [`transport`] is the node's side: an in-process transport for the
 //! daemon's [`crate::client::ApiClient`], as a hosted Senate's own bridge
 //! is, so nothing listens on the node for it.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
-use super::{Call, Client, HANDSHAKE, Pipe, Reply, read_message, send};
+use super::{
+    Call, Client, Closed, HANDSHAKE, Pipe, RemoteStream, Reply, closed_early, pack, read_message,
+    send, session,
+};
 
 /// The longest head either side writes.
 const MAX_HEAD: usize = 64 * 1024;
@@ -40,6 +56,20 @@ pub(crate) const MAX_SHORT: usize = 24;
 /// The most connections a node opens at once, within what its control
 /// plane admits from one address while their handshakes run.
 const MAX_CONNECTING: usize = 8;
+/// The largest response body a pooled connection carries: it comes whole.
+pub(crate) const MAX_POOLED_BODY: usize = 64 * 1024 * 1024;
+/// How long the control plane reads a response's body for a pooled
+/// connection, at most.
+const POOLED_BODY_READ: Duration = Duration::from_secs(120);
+/// How long the control plane keeps a pooled connection with no request.
+const POOL_IDLE_SERVED: Duration = Duration::from_secs(120);
+/// How long a node keeps a pooled connection idle: well within the
+/// control plane's own wait, so it is not closed while being reused.
+const POOL_IDLE: Duration = Duration::from_secs(50);
+/// The most idle pooled connections a node keeps.
+const MAX_POOL_IDLE: usize = 4;
+/// The encoding a gzipped body is named by.
+const GZIP: &str = "gzip";
 
 /// A request's head, as the node writes it; `body` bytes follow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +92,20 @@ pub(crate) struct ApiResponseHead {
     pub status: u16,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+}
+
+/// A response's head on a pooled connection: `body` bytes follow, then
+/// the connection is ready for the next request. `encoding`: the body is
+/// gzipped (`"gzip"`), only when the node asked for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PooledResponseHead {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub body: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 /// Headers that belong to one connection, not to the request or response:
@@ -217,17 +261,159 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// On the node: send `request` on `stream` (accepted for `node_api`) and
-/// return the response, its body read as it comes. `permit` is held until
-/// the body ends.
-pub(crate) async fn exchange<S>(
-    mut stream: Pipe<S>,
-    request: reqwest::Request,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+/// On the control plane: serve the requests a node sends on `stream`
+/// (after its `stream` reply) one after another, each answered by
+/// `forward`, until the node closes it or sends nothing for
+/// [`POOL_IDLE_SERVED`]. Each response's body is read whole, at most
+/// [`MAX_POOLED_BODY`], and gzipped when `gzip` and that saves anything.
+pub(crate) async fn serve_pooled<S, F, Fut>(
+    stream: &mut Pipe<S>,
+    gzip: bool,
+    forward: F,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(ApiRequest) -> Fut,
+    Fut: Future<Output = Result<reqwest::Response, String>>,
+{
+    loop {
+        let head = match tokio::time::timeout(
+            POOL_IDLE_SERVED,
+            read_message::<ApiHead, _>(stream, MAX_HEAD),
+        )
+        .await
+        {
+            Err(_) => return Ok(()),
+            Ok(Err(error)) if closed_early(&error) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(head)) => head,
+        };
+        let method = check(&head);
+        if head.body > MAX_BODY {
+            bail!("request body too large");
+        }
+        let mut body = vec![0; head.body];
+        tokio::time::timeout(REQUEST_READ, stream.read_exact(&mut body))
+            .await
+            .context("the node's request did not arrive in time")??;
+        let (status, headers, body) = match method {
+            Err(message) => refusal(403, &message)?,
+            Ok(method) => {
+                let request = ApiRequest {
+                    method,
+                    headers: request_headers(&head),
+                    path: head.path,
+                    body,
+                };
+                match forward(request).await {
+                    Err(message) => refusal(502, &message)?,
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let headers = response_headers(&response);
+                        let body = tokio::time::timeout(POOLED_BODY_READ, whole_body(response))
+                            .await
+                            .context("the Senate server's response did not end in time")??;
+                        (status, headers, body)
+                    }
+                }
+            }
+        };
+        let (body, encoding) = match gzip && body.len() >= pack::MIN_PACKED {
+            true => match pack::gzip(&body) {
+                Ok(packed) if packed.len() < body.len() => (packed, Some(GZIP.to_owned())),
+                _ => (body, None),
+            },
+            false => (body, None),
+        };
+        let head = PooledResponseHead {
+            status,
+            headers,
+            body: body.len(),
+            encoding,
+        };
+        tokio::time::timeout(HANDSHAKE, send(stream, &head)).await??;
+        stream.write_all(&body).await?;
+        stream.flush().await?;
+    }
+}
+
+/// A response's headers, but for the connection's own.
+fn response_headers(response: &reqwest::Response) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !hop_by_hop(name.as_str()))
+        .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
+        .collect()
+}
+
+/// A response's status, headers and whole body, for a pooled connection.
+type Whole = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// A refusal's status, headers and Senate API error body.
+fn refusal(status: u16, message: &str) -> anyhow::Result<Whole> {
+    let body = serde_json::json!({ "code": "node_api_refused", "message": message });
+    Ok((
+        status,
+        vec![("content-type".into(), "application/json".into())],
+        serde_json::to_vec(&body)?,
+    ))
+}
+
+/// `response`'s body whole, at most [`MAX_POOLED_BODY`].
+async fn whole_body(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= MAX_POOLED_BODY,
+            "the Senate server's response is too large for a pooled connection"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// On the node: send one request (`head`, `body`) on pooled connection
+/// `stream` and read its response whole; the connection is then ready for
+/// the next.
+pub(crate) async fn exchange_pooled<S>(
+    stream: &mut Pipe<S>,
+    head: &ApiHead,
+    body: &[u8],
 ) -> anyhow::Result<reqwest::Response>
 where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
+    send(stream, head).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    let reply: PooledResponseHead = read_message(stream, MAX_HEAD)
+        .await
+        .context("the control plane did not answer the request")?;
+    ensure!(
+        reply.body <= MAX_POOLED_BODY,
+        "the control plane's response is too large"
+    );
+    let mut bytes = vec![0; reply.body];
+    stream.read_exact(&mut bytes).await?;
+    let bytes = match reply.encoding.as_deref() {
+        None => bytes,
+        Some(GZIP) => pack::gunzip(&bytes, MAX_POOLED_BODY)?,
+        Some(other) => bail!("the control plane's response is in an unknown encoding ({other})"),
+    };
+    let mut response = http::Response::builder().status(reply.status);
+    for (name, value) in &reply.headers {
+        response = response.header(name.as_str(), value.as_str());
+    }
+    Ok(response
+        .body(reqwest::Body::from(bytes))
+        .context("the control plane's response head")?
+        .into())
+}
+
+/// `request`'s head and its buffered body, as a node sends them; any
+/// credential is left out.
+fn head_of(request: &reqwest::Request) -> anyhow::Result<(ApiHead, Vec<u8>)> {
     let body = match request.body() {
         None => Vec::new(),
         Some(body) => body
@@ -254,6 +440,21 @@ where
             .collect(),
         body: body.len(),
     };
+    Ok((head, body))
+}
+
+/// On the node: send `request` on `stream` (accepted for `node_api`) and
+/// return the response, its body read as it comes. `permit` is held until
+/// the body ends.
+pub(crate) async fn exchange<S>(
+    mut stream: Pipe<S>,
+    request: reqwest::Request,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> anyhow::Result<reqwest::Response>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (head, body) = head_of(&request)?;
     send(&mut stream, &head).await?;
     stream.write_all(&body).await?;
     stream.flush().await?;
@@ -297,33 +498,153 @@ fn is_stream(request: &reqwest::Request) -> bool {
         || request.url().path().ends_with("/stream")
 }
 
+/// A node's idle pooled connections to its control plane, and whether
+/// that control plane is taken for one from before them.
+#[derive(Default)]
+pub(crate) struct Pool {
+    idle: Mutex<Vec<(Instant, RemoteStream)>>,
+    before_pool: Mutex<Option<Instant>>,
+    opened: AtomicUsize,
+}
+
+impl Pool {
+    /// An idle connection still open, the most recent first.
+    fn take(&self) -> Option<RemoteStream> {
+        let mut idle = super::locked(&self.idle);
+        while let Some((since, mut stream)) = idle.pop() {
+            if since.elapsed() < POOL_IDLE && still_open(&mut stream) {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    /// Keep `stream` for the next request, if there is room.
+    fn put(&self, stream: RemoteStream) {
+        let mut idle = super::locked(&self.idle);
+        if idle.len() < MAX_POOL_IDLE {
+            idle.push((Instant::now(), stream));
+        }
+    }
+
+    fn before_pool(&self) -> bool {
+        super::locked(&self.before_pool).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Take the control plane for one from before pooled connections for
+    /// a while; it is asked again after (it may have been upgraded).
+    fn mark_before_pool(&self) {
+        *super::locked(&self.before_pool) = Some(Instant::now() + session::LEGACY_RETRY);
+    }
+
+    /// How many pooled connections were opened.
+    #[cfg(test)]
+    pub(crate) fn opened(&self) -> usize {
+        self.opened.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether an idle connection is still open: nothing is due on it, so
+/// anything to read now is the control plane closing it.
+fn still_open(stream: &mut RemoteStream) -> bool {
+    let mut byte = [0u8; 1];
+    stream.read(&mut byte).now_or_never().is_none()
+}
+
 /// The node's daemon's way to its control plane's Senate server, through
-/// `client`: each request on a `node_api` connection of its own, at most
+/// `client`: event streams each on a `node_api` connection of its own,
+/// other requests on pooled connections ([`serve_pooled`]) or, to a
+/// control plane from before them, each on its own; at most
 /// [`MAX_STREAMS`] event streams and [`MAX_SHORT`] other requests at once
 /// (more wait), so the control plane's budget for the node is never
 /// exceeded.
 pub fn transport(client: Client) -> crate::client::LocalTransport {
+    pooled_transport(client).0
+}
+
+/// [`transport`], and its pool.
+pub(crate) fn pooled_transport(client: Client) -> (crate::client::LocalTransport, Arc<Pool>) {
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
     let short = Arc::new(Semaphore::new(MAX_SHORT));
     let connecting = Arc::new(Semaphore::new(MAX_CONNECTING));
-    Arc::new(move |request: reqwest::Request| {
-        let (client, connecting) = (client.clone(), connecting.clone());
-        let slots = if is_stream(&request) {
+    let pool = Arc::new(Pool::default());
+    let pooled = pool.clone();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+        let (client, connecting, pool) = (client.clone(), connecting.clone(), pooled.clone());
+        let stream = is_stream(&request);
+        let slots = if stream {
             streams.clone()
         } else {
             short.clone()
         };
         Box::pin(async move {
             let permit = slots.acquire_owned().await.map_err(std::io::Error::other)?;
-            client
-                .node_api(request, permit, &connecting)
-                .await
-                .map_err(|error| std::io::Error::other(format!("{error:#}")))
+            let response = if stream {
+                client.node_api(request, permit, &connecting).await
+            } else {
+                client
+                    .node_api_short(request, permit, &connecting, &pool)
+                    .await
+            };
+            response.map_err(|error| std::io::Error::other(format!("{error:#}")))
         })
-    })
+    });
+    (transport, pool)
 }
 
 impl Client {
+    /// Send one API request other than an event stream to the control
+    /// plane's Senate server on a pooled connection, its response gzipped
+    /// when that helps; to a control plane from before them, on one of its
+    /// own.
+    pub(crate) async fn node_api_short(
+        &self,
+        request: reqwest::Request,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        connecting: &Semaphore,
+        pool: &Pool,
+    ) -> anyhow::Result<reqwest::Response> {
+        if pool.before_pool() {
+            return self.node_api(request, permit, connecting).await;
+        }
+        let (head, body) = head_of(&request)?;
+        if let Some(mut stream) = pool.take() {
+            match exchange_pooled(&mut stream, &head, &body).await {
+                Ok(response) => {
+                    pool.put(stream);
+                    return Ok(response);
+                }
+                // Lost while idle: a request that may be sent again is,
+                // on a new connection; another may have reached the server.
+                Err(error) if !matches!(head.method.as_str(), "GET" | "HEAD") => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        let opening = connecting.acquire().await?;
+        let opened = self
+            .call(Call::NodeApiPool { gzip: true }, false, HANDSHAKE)
+            .await;
+        drop(opening);
+        match opened {
+            Ok((mut stream, Reply::Stream)) => {
+                pool.opened.fetch_add(1, Ordering::Relaxed);
+                let response = exchange_pooled(&mut stream, &head, &body).await?;
+                pool.put(stream);
+                drop(permit);
+                Ok(response)
+            }
+            Ok(_) => bail!("unexpected remote reply"),
+            // A control plane from before v8 closes on the call.
+            Err(error) if error.is::<Closed>() => {
+                pool.mark_before_pool();
+                self.node_api(request, permit, connecting).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Send one API request to the control plane's Senate server through
     /// `node_api` ([`transport`]).
     pub(crate) async fn node_api(
@@ -469,6 +790,110 @@ mod tests {
         );
         drop(more_tx);
         assert_eq!(response.chunk().await?, None);
+        server.await??;
+        Ok(())
+    }
+
+    /// On a pooled connection the node's requests go one after another,
+    /// each response whole with its length said: a large one gzipped when
+    /// the node asked, a small one plain, a refused path answered without
+    /// reaching the server and without ending the connection.
+    #[tokio::test]
+    async fn pooled_requests_share_a_connection_and_large_bodies_are_gzipped() -> anyhow::Result<()>
+    {
+        let big = serde_json::to_vec(&serde_json::json!({
+            "rows": (0..400).map(|i| format!("session {i} of a committee")).collect::<Vec<_>>()
+        }))?;
+        let (node, hub) = tokio::io::duplex(1 << 20);
+        let served = big.clone();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let server = tokio::spawn(async move {
+            let mut hub = Pipe::new(hub);
+            serve_pooled(&mut hub, true, |request| {
+                let (served, seen) = (served.clone(), seen.clone());
+                async move {
+                    super::super::locked(&seen).push(request.path.clone());
+                    let body = if request.path == "/v1/big" {
+                        served
+                    } else {
+                        br#"{"small":true}"#.to_vec()
+                    };
+                    let response = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(reqwest::Body::from(body))
+                        .map_err(|e| e.to_string())?;
+                    Ok(response.into())
+                }
+            })
+            .await
+        });
+        let mut node = Pipe::new(node);
+        let http = reqwest::Client::new();
+        for _ in 0..2 {
+            let (head, body) = head_of(&http.get("http://hub/v1/big").build()?)?;
+            send(&mut node, &head).await?;
+            node.write_all(&body).await?;
+            let reply: PooledResponseHead = read_message(&mut node, MAX_HEAD).await?;
+            assert_eq!(reply.encoding.as_deref(), Some(GZIP));
+            assert!(
+                reply.body * 5 < big.len(),
+                "{} vs {}",
+                reply.body,
+                big.len()
+            );
+            let mut packed = vec![0; reply.body];
+            node.read_exact(&mut packed).await?;
+            assert_eq!(pack::gunzip(&packed, MAX_POOLED_BODY)?, big);
+        }
+        let (head, body) = head_of(&http.post("http://hub/v1/small").body("x").build()?)?;
+        let small = exchange_pooled(&mut node, &head, &body).await?;
+        assert_eq!(small.status(), 200);
+        assert_eq!(small.text().await?, r#"{"small":true}"#);
+        let (head, body) = head_of(&http.get("http://hub/admin").build()?)?;
+        let refused = exchange_pooled(&mut node, &head, &body).await?;
+        assert_eq!(refused.status(), 403);
+        let (head, body) = head_of(&http.get("http://hub/v1/big").build()?)?;
+        let again = exchange_pooled(&mut node, &head, &body).await?;
+        assert_eq!(again.bytes().await?.as_ref(), big.as_slice());
+        drop(node);
+        server.await??;
+        assert_eq!(
+            *super::super::locked(&asked),
+            ["/v1/big", "/v1/big", "/v1/small", "/v1/big"]
+        );
+        Ok(())
+    }
+
+    /// A node that did not ask for gzip gets every body plain.
+    #[tokio::test]
+    async fn a_pooled_body_stays_plain_unless_asked() -> anyhow::Result<()> {
+        let big = vec![b'a'; 64 * 1024];
+        let (node, hub) = tokio::io::duplex(1 << 20);
+        let served = big.clone();
+        let server = tokio::spawn(async move {
+            let mut hub = Pipe::new(hub);
+            serve_pooled(&mut hub, false, |_| {
+                let served = served.clone();
+                async move {
+                    let response = http::Response::builder()
+                        .status(200)
+                        .body(reqwest::Body::from(served))
+                        .map_err(|e| e.to_string())?;
+                    Ok(response.into())
+                }
+            })
+            .await
+        });
+        let mut node = Pipe::new(node);
+        let (head, body) = head_of(&reqwest::Client::new().get("http://hub/v1/me").build()?)?;
+        send(&mut node, &head).await?;
+        node.write_all(&body).await?;
+        let reply: PooledResponseHead = read_message(&mut node, MAX_HEAD).await?;
+        assert_eq!(reply.encoding, None);
+        assert_eq!(reply.body, big.len());
+        drop(node);
         server.await??;
         Ok(())
     }

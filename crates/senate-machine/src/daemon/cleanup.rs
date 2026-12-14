@@ -939,6 +939,7 @@ impl Shared {
                 .remove_alias(senator, alias, Some(committee))
                 .await
                 .map_err(server_error)?;
+            self.forget_aliases();
             report.committee(committee).aliases += 1;
         }
         if seat.followed {
