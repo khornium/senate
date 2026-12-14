@@ -65,6 +65,16 @@ struct AccountSheet: View {
                 }
             }
 
+            if store.online {
+                Section {
+                    NavigationLink {
+                        ProfileStatsView()
+                    } label: {
+                        Label(String(localized: "Activity"), systemImage: "chart.bar.xaxis")
+                    }
+                }
+            }
+
             Section(String(localized: "Macs")) {
                 MachineSwitcher()
                 NavigationLink {

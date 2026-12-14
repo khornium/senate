@@ -39,6 +39,9 @@ final class CoreStore {
     var banner: String?
     /// An action running, by what it is about (a button shows progress).
     private(set) var busy: Set<String> = []
+    /// Notes sent to each session from the composer, until its transcript
+    /// carries them: shown as pending bubbles at its foot.
+    private(set) var sentNotes: [String: [SentLocal]] = [:]
 
     /// Whether inactive committees, stopped sessions, and adjourned conferences are shown.
     var showInactive: Bool {
@@ -160,6 +163,7 @@ final class CoreStore {
         state = nil
         machine = nil
         busy = []
+        sentNotes = [:]
         secretary = nil
         secretaryStarting = false
         secretaryError = nil
@@ -205,6 +209,31 @@ final class CoreStore {
         case let .person(note): notifier?.person(note)
         case let .prompt(session): notifier?.prompt(session)
         }
+    }
+
+    // MARK: Sent notes
+
+    /// A note went to `sessionId`: pending at its foot until it lands, then
+    /// queued when it has not after a while.
+    func noteSent(_ note: SentNote, text: String, to sessionId: String, at: Date = Date()) {
+        sentNotes[sessionId, default: []].append(SentLocal(committee: note.committee, seq: note.seq, text: text, at: at))
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(21))
+            // Read again: a note still pending now says it is queued.
+            if let notes = self?.sentNotes[sessionId] { self?.sentNotes[sessionId] = notes }
+        }
+    }
+
+    /// The notes sent to `sessionId` its transcript `items` does not carry
+    /// yet; those it carries are forgotten (on the next turn, not during
+    /// the view update that asked).
+    func unconfirmed(_ sessionId: String, in items: [TimelineEntry]) -> [SentLocal] {
+        guard let notes = sentNotes[sessionId], !notes.isEmpty else { return [] }
+        let left = SentLocal.unconfirmed(notes, in: items)
+        if left.count != notes.count {
+            Task { @MainActor in self.sentNotes[sessionId] = left.isEmpty ? nil : left }
+        }
+        return left
     }
 
     // MARK: Secretary
@@ -302,9 +331,11 @@ final class CoreStore {
             secretaryError = String(localized: "Your secretary started, but its session hasn't appeared here yet. Try again in a moment.")
             return
         }
+        var sent: SentNote?
         let ok = await control("say:\(line.sessionId)") { core in
-            _ = try await core.say(sessionId: line.sessionId, body: body)
+            sent = try await core.say(sessionId: line.sessionId, body: body)
         }
+        if ok, let sent { noteSent(sent, text: body, to: line.sessionId) }
         if ok {
             secretaryDraft = ""
             await refreshSecretary()

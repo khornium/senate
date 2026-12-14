@@ -336,12 +336,16 @@ extension CoreStore {
             banner = String(localized: "Write a message first.")
             return false
         }
-        return await control("say") { core in
+        var sent: SentNote?
+        var body = text
+        let ok = await control("say:\(sessionId)") { core in
             let paths = try await AttachmentUpload.send(files, sessionId: sessionId, core: core, terminal: false, progress: progress)
-            let body = Attachment.noteBody(text, paths: paths)
-            _ = asking ? try await core.askSession(sessionId: sessionId, body: body)
+            body = Attachment.noteBody(text, paths: paths)
+            sent = asking ? try await core.askSession(sessionId: sessionId, body: body)
                 : try await core.say(sessionId: sessionId, body: body)
         }
+        if ok, let sent { noteSent(sent, text: body, to: sessionId) }
+        return ok
     }
 
     /// Stage `files` for the session's terminal and return their paths, or
@@ -513,7 +517,10 @@ struct AttachmentMenu: View {
             Button(String(localized: "Paste Image"), systemImage: "doc.on.clipboard", action: paste)
                 .disabled(!UIPasteboard.general.hasImages)
         } label: {
-            Image(systemName: symbol).font(.title2)
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
         }
         .disabled(disabled)
         .accessibilityLabel(String(localized: "Attach"))
@@ -593,9 +600,19 @@ struct AttachmentStrip: View {
                     chip(file)
                 }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
+            .padding(.vertical, 2)
         }
+    }
+
+    /// Its size, when it is bytes or a file (a folder's is not read).
+    private func size(_ file: Attachment) -> String? {
+        let bytes: Int64?
+        switch file.content {
+        case let .bytes(data): bytes = Int64(data.count)
+        case let .file(url, _, _):
+            bytes = file.isFolder ? nil : (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        }
+        return bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
     }
 
     private func chip(_ file: Attachment) -> some View {
@@ -609,7 +626,12 @@ struct AttachmentStrip: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 28, height: 28)
             }
-            Text(file.name).font(.caption).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(file.name).font(.caption).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140, alignment: .leading)
+                if let size = size(file) {
+                    Text(size).font(.caption2).foregroundStyle(Theme.onSurfaceVariant)
+                }
+            }
             Button {
                 file.discard()
                 attachments.removeAll { $0.id == file.id }
@@ -623,7 +645,7 @@ struct AttachmentStrip: View {
         .padding(.leading, 4)
         .padding(.trailing, 8)
         .padding(.vertical, 4)
-        .background(.background.secondary, in: Capsule())
+        .background(Theme.containerHigh, in: Capsule())
     }
 }
 

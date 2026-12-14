@@ -434,9 +434,10 @@ struct ProposalReaderView: View {
                 Section { Text(error).foregroundStyle(Theme.danger) }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if detail.state == .open {
-                VStack(spacing: 6) {
+                ComposerDock {
+                VStack(spacing: 8) {
                     if !store.canSpeak {
                         Text(String(localized: "Voting needs this device's Speaker grant."))
                             .font(.caption).foregroundStyle(.secondary)
@@ -468,8 +469,9 @@ struct ProposalReaderView: View {
                         .disabled(!reader.canVote)
                     }
                 }
-                .padding()
-                .background(.bar)
+                .padding(14)
+                .floatingGlass(in: RoundedRectangle(cornerRadius: ComposerCard.cornerRadius, style: .continuous))
+                }
             }
         }
     }

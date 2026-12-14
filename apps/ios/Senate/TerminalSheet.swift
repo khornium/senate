@@ -18,15 +18,60 @@ enum TerminalMode: String, Identifiable {
 /// terminal in iPad Split View) are staged on the session's machine and
 /// their paths pasted at the prompt.
 struct TerminalSheet: View {
-    @Environment(CoreStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let sessionId: String
     let title: String
     @State var mode: TerminalMode
+
+    var body: some View {
+        NavigationStack {
+            TerminalPane(sessionId: sessionId, mode: $mode, header: false)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(String(localized: "Done")) { dismiss() }
+                    }
+                    ToolbarItem(placement: .principal) {
+                        TerminalModePicker(mode: $mode)
+                    }
+                }
+        }
+    }
+}
+
+/// Watch | Attach, segmented.
+struct TerminalModePicker: View {
+    @Environment(CoreStore.self) private var store
+    @Binding var mode: TerminalMode
+
+    var body: some View {
+        Picker(String(localized: "Mode"), selection: $mode) {
+            Text("Watch").tag(TerminalMode.watch)
+            Text("Attach").tag(TerminalMode.attach).disabled(!store.canAttach)
+        }
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 200)
+        .accessibilityIdentifier("terminal-mode")
+    }
+}
+
+/// The terminal itself, dark as on the Mac: the session's screen, its
+/// status over it, an upload's progress, the key bar when attached. With
+/// `header`, a compact floating Watch | Attach and paperclip of its own
+/// (inline in a session page); else the host's toolbar has them.
+struct TerminalPane: View {
+    @Environment(CoreStore.self) private var store
+    let sessionId: String
+    @Binding var mode: TerminalMode
+    var header = true
     @State private var controller = TerminalController()
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
     @State private var upload = UploadMeter()
+
+    /// The Mac's terminal background (`rgb(0.09, 0.09, 0.10)`).
+    static let background = Color(red: 0.09, green: 0.09, blue: 0.10)
 
     /// Whether files can be put into the terminal now.
     private var canDrop: Bool {
@@ -34,67 +79,55 @@ struct TerminalSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                TerminalRepresentable(controller: controller)
-                    .background(Color.black)
-                    .overlay {
-                        if let status = controller.status {
-                            Text(status)
-                                .font(.callout)
-                                .padding()
-                                .background(.regularMaterial, in: .rect(cornerRadius: 12))
-                                .padding()
-                        }
+        VStack(spacing: 0) {
+            TerminalRepresentable(controller: controller)
+                .background(Self.background)
+                .overlay {
+                    if let status = controller.status {
+                        Text(status)
+                            .font(.callout)
+                            .padding()
+                            .floatingGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .padding()
                     }
-                    .overlay(alignment: .top) {
+                }
+                .overlay(alignment: .top) {
+                    VStack(spacing: 8) {
+                        if header {
+                            HStack(spacing: 8) {
+                                TerminalModePicker(mode: $mode)
+                                if mode == .attach && (store.canAttach || store.canControl) {
+                                    attachMenu
+                                }
+                            }
+                            .padding(6)
+                            .floatingGlass(in: Capsule())
+                        }
                         if upload.running {
                             UploadProgressView(meter: upload)
                                 .frame(maxWidth: 280)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
-                                .background(.regularMaterial, in: Capsule())
-                                .padding(.top, 10)
+                                .floatingGlass(in: Capsule())
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
                     }
-                    .animation(.default, value: upload.running)
-                    .attachmentDrop(enabled: canDrop) { put($0) }
-                if mode == .attach {
-                    KeyBar { controller.send($0) }
+                    .padding(.top, 10)
                 }
+                .animation(.default, value: upload.running)
+                .attachmentDrop(enabled: canDrop) { put($0) }
+            if mode == .attach {
+                KeyBar { controller.send($0) }
             }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Done")) { dismiss() }
-                }
-                ToolbarItem(placement: .principal) {
-                    Picker(String(localized: "Mode"), selection: $mode) {
-                        Text("Watch").tag(TerminalMode.watch)
-                        Text("Attach").tag(TerminalMode.attach).disabled(!store.canAttach)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 220)
-                }
-                if mode == .attach && (store.canAttach || store.canControl) {
-                    ToolbarItem(placement: .primaryAction) {
-                        AttachmentMenu(
-                            symbol: "paperclip", disabled: upload.running,
-                            photos: { pickingPhotos = true },
-                            files: { pickingFiles = true },
-                            paste: {
-                                if let image = Attachment.pasted() { put([image]) }
-                                else { store.banner = String(localized: "There is no image on the clipboard.") }
-                            }
-                        )
-                    }
-                }
-            }
-            .attachmentPickers(photos: $pickingPhotos, files: $pickingFiles) { put($0) }
         }
-        .task(id: mode) {
+        .background(Self.background)
+        .toolbar {
+            if !header, mode == .attach && (store.canAttach || store.canControl) {
+                ToolbarItem(placement: .primaryAction) { attachMenu }
+            }
+        }
+        .attachmentPickers(photos: $pickingPhotos, files: $pickingFiles) { put($0) }
+        .task(id: "\(sessionId):\(mode.rawValue)") {
             guard let core = store.core else { return }
             // Confirmed here (Face ID / Touch ID), the Mac attaches at once;
             // otherwise it asks its own person.
@@ -102,6 +135,19 @@ struct TerminalSheet: View {
             controller.open(core: core, sessionId: sessionId, mode: mode, userVerified: verified)
         }
         .onDisappear { controller.close() }
+        .accessibilityIdentifier("terminal-pane")
+    }
+
+    private var attachMenu: some View {
+        AttachmentMenu(
+            symbol: "paperclip", disabled: upload.running,
+            photos: { pickingPhotos = true },
+            files: { pickingFiles = true },
+            paste: {
+                if let image = Attachment.pasted() { put([image]) }
+                else { store.banner = String(localized: "There is no image on the clipboard.") }
+            }
+        )
     }
 
     /// Stage `files` for the session and paste their paths at its prompt.

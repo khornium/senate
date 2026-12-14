@@ -22,13 +22,19 @@ struct InboxSections {
     /// needs the person, then what they sent).
     var threads: [UnifiedThread] { needsAction + inProgress + done }
 
-    static func build(feed: InboxFeed, filter: Router.InboxFilter) -> InboxSections {
+    /// The Speaker's desk requests the person may decide now: what a batch
+    /// approval covers.
+    var deskBatch: [DocketEntry] { needsAction.compactMap(\.docket).filter(\.canDecide) }
+
+    static func build(feed: InboxFeed, filter: Router.InboxFilter, committee: String? = nil,
+                      kind: InboxKind = .all) -> InboxSections {
         var gates: [SessionGate] = []
         var proposals: [ProposalSummaryView] = []
         var needsAction: [UnifiedThread] = []
         var inProgress: [UnifiedThread] = []
         var done: [UnifiedThread] = []
-        for item in filterInboxItems(feed: feed, filter: filter.core) {
+        for item in filterInboxItems(feed: feed, filter: filter.core)
+            where kind.admits(item.payload) && (committee == nil || item.payload.committee == committee) {
             switch item.payload {
             case let .gate(gate):
                 gates.append(gate)
@@ -44,6 +50,65 @@ struct InboxSections {
         }
         return InboxSections(gates: gates, proposals: proposals, needsAction: needsAction, inProgress: inProgress, done: done,
                              counts: feed.counts)
+    }
+}
+
+/// What kind of item the Inbox's filter menu narrows to (the Mac's Type
+/// filter).
+enum InboxKind: String, CaseIterable, Identifiable, Hashable {
+    case all, gates, proposals, escalations, threads
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: String(localized: "All")
+        case .gates: String(localized: "Approvals & Gates")
+        case .proposals: String(localized: "Proposals")
+        case .escalations: String(localized: "Escalations & Desk")
+        case .threads: String(localized: "Threads")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: "tray"
+        case .gates: "checkmark.shield"
+        case .proposals: "building.columns"
+        case .escalations: "arrow.up.forward.circle"
+        case .threads: "number"
+        }
+    }
+
+    func admits(_ payload: InboxItemPayload) -> Bool {
+        switch (self, payload) {
+        case (.all, _): true
+        case (.gates, .gate): true
+        case (.proposals, .proposal): true
+        case let (.escalations, .thread(t)): t.docket != nil || t.needsAuthorization
+        case let (.threads, .thread(t)): t.docket == nil && !t.needsAuthorization
+        default: false
+        }
+    }
+}
+
+extension InboxItemPayload {
+    /// The committee an item is on; nil for a Codex approval (no committee).
+    var committee: String? {
+        switch self {
+        case let .gate(gate):
+            if case let .prompt(hosted) = gate.kind { return hosted.committee }
+            return nil
+        case let .proposal(p): return p.committee
+        case let .thread(t): return t.committee
+        }
+    }
+}
+
+extension InboxFeed {
+    /// The committees the feed's items are on, sorted.
+    var committees: [String] {
+        Array(Set(items.compactMap(\.payload.committee))).sorted()
     }
 }
 
@@ -107,7 +172,8 @@ struct InboxView: View {
         @Bindable var router = router
         Group {
             if let state = store.state, state.online {
-                let sections = InboxSections.build(feed: state.inboxFeed, filter: router.inboxFilter)
+                let sections = InboxSections.build(feed: state.inboxFeed, filter: router.inboxFilter,
+                                                   committee: router.inboxCommittee, kind: router.inboxKind)
                 List {
                     Section {
                         InboxFilterBar(selection: $router.inboxFilter, counts: sections.counts)
@@ -116,6 +182,11 @@ struct InboxView: View {
                             .listRowSeparator(.hidden)
                     }
 
+                    if sections.deskBatch.count >= 2 {
+                        Section {
+                            DeskBatchRow(entries: sections.deskBatch)
+                        }
+                    }
                     if !sections.gates.isEmpty {
                         Section(String(localized: "Approvals & Prompts")) {
                             ForEach(sections.gates, id: \.gateKey) { GateRow(gate: $0) }
@@ -153,7 +224,41 @@ struct InboxView: View {
             if showsProfileButton {
                 ToolbarItem(placement: .topBarLeading) { ProfileAvatarButton() }
             }
+            ToolbarItem(placement: .primaryAction) { filterMenu }
         }
+    }
+
+    /// Committee and Type, inline in one menu, tinted while either narrows
+    /// the list (as the Mac's).
+    private var filterMenu: some View {
+        @Bindable var router = router
+        let active = router.inboxCommittee != nil || router.inboxKind != .all
+        return Menu {
+            Picker(String(localized: "Type"), selection: $router.inboxKind) {
+                ForEach(InboxKind.allCases) { kind in
+                    Label(kind.title, systemImage: kind.symbol).tag(kind)
+                }
+            }
+            .pickerStyle(.inline)
+            Picker(String(localized: "Committee"), selection: $router.inboxCommittee) {
+                Text(String(localized: "All Committees")).tag(String?.none)
+                ForEach(store.state?.inboxFeed.committees ?? [], id: \.self) { c in
+                    Text(c).tag(String?.some(c))
+                }
+            }
+            .pickerStyle(.inline)
+            if active {
+                Divider()
+                Button(String(localized: "Clear Filters")) {
+                    router.inboxCommittee = nil
+                    router.inboxKind = .all
+                }
+            }
+        } label: {
+            Label(String(localized: "Filter"), systemImage: FilterSymbol.name(active: active))
+        }
+        .tint(active ? Theme.primary : nil)
+        .accessibilityIdentifier("inbox-filter")
     }
 
     @ViewBuilder
@@ -204,14 +309,14 @@ private struct InboxFilterBar: View {
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(active ? Color.white.opacity(0.24) : Color.secondary.opacity(0.2), in: .capsule)
+                        .background(active ? Theme.onPrimary.opacity(0.24) : Theme.containerHigh, in: .capsule)
                 }
             }
             .font(.subheadline.weight(active ? .semibold : .regular))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(active ? Theme.primary : Color.secondary.opacity(0.14), in: .capsule)
-            .foregroundStyle(active ? Theme.onPrimary : .primary)
+            .background(active ? Theme.primary : Theme.container, in: .capsule)
+            .foregroundStyle(active ? Theme.onPrimary : Theme.onSurface)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -374,11 +479,11 @@ struct InboxThreadRow: View {
                     if let seq = thread.rootSeq ?? thread.docket?.seq {
                         Text("#\(seq)").font(.caption2.monospaced()).foregroundStyle(.secondary)
                     }
-                    if let entry = thread.docket { Tag(entry.kindLabel, tint: .purple) }
-                    if thread.needsAuthorization { Tag(String(localized: "to decide"), tint: .purple) }
-                    if thread.awaitingAcceptance { Tag(String(localized: "to accept"), tint: .orange) }
-                    if let status = thread.statusLabel { Tag(status, tint: .gray) }
-                    if let phase = thread.phase { Tag(phase, tint: .blue) }
+                    if let entry = thread.docket { Chip(entry.kindLabel, tone: .agent) }
+                    if thread.needsAuthorization { Chip(String(localized: "to decide"), tone: .attention) }
+                    if thread.awaitingAcceptance { Chip(String(localized: "to accept"), tone: .attention) }
+                    if let status = thread.statusLabel { Chip(status) }
+                    if let phase = thread.phase { Chip(phase, tone: .accent) }
                     Spacer(minLength: 0)
                     Text(thread.since, style: .relative)
                         .font(.caption2)
@@ -391,6 +496,9 @@ struct InboxThreadRow: View {
     }
 }
 
+/// A small state chip, its tint read as one of the Theme's meanings (an
+/// orange that waits is attention, a green that is live is success), so
+/// every list reads in the same semantic colours as the Mac.
 struct Tag: View {
     let text: String
     let tint: Color
@@ -401,12 +509,18 @@ struct Tag: View {
     }
 
     var body: some View {
-        Text(text)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.15), in: .capsule)
-            .foregroundStyle(tint)
+        Chip(text, tone: tone)
+    }
+
+    private var tone: Chip.Tone {
+        switch tint {
+        case .orange, .yellow: .attention
+        case .red: .danger
+        case .green, .mint: .success
+        case .blue, .accentColor, .indigo, .cyan: .accent
+        case .purple: .agent
+        default: .neutral
+        }
     }
 }
 
@@ -455,8 +569,8 @@ struct ApprovalRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(approval.summary).font(.headline)
             if let command = approval.command {
-                Text(command).font(.footnote.monospaced()).lineLimit(4)
-                    .padding(6).background(.quaternary, in: .rect(cornerRadius: 6))
+                Text(command).font(Theme.Fonts.code).lineLimit(4)
+                    .padding(8).background(Theme.containerHigh, in: .rect(cornerRadius: Theme.Radius.code))
             }
             if let cwd = approval.cwd { Text(cwd).font(.caption.monospaced()).foregroundStyle(.secondary) }
             if let reason = approval.reason { Text(reason).font(.subheadline) }

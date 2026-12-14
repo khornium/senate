@@ -1,34 +1,51 @@
 import SenateCore
 import SwiftUI
 
+/// A session in a list: its mark (runtime and status), its name with the
+/// chair's crown, what it is doing, where it runs, how long ago.
 struct SessionRow: View {
     @Environment(CoreStore.self) private var store
     let line: SessionLine
     var shortName = false
 
     var body: some View {
-        HStack(spacing: 10) {
-            StatusDot(status: line.status)
+        HStack(spacing: 12) {
+            SessionMark(runtime: line.runtime, status: line.status, size: 26)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(shortName ? line.shortName : line.displayName).font(.headline)
-                    if line.chair { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
-                    if line.unread > 0 { Tag("\(line.unread)", tint: .blue) }
-                    if let machine = store.machineBadge(for: line) { MachineBadge(machine: machine) }
+                HStack(spacing: 5) {
+                    Text(shortName ? line.shortName : line.displayName)
+                        .font(Theme.Fonts.heading)
+                        .foregroundStyle(line.active ? Theme.onSurface : Theme.onSurfaceVariant)
+                        .lineLimit(1)
+                    if line.chair {
+                        Image(systemName: "crown.fill").font(.caption2).foregroundStyle(Theme.speaker)
+                            .accessibilityLabel(String(localized: "Chair"))
+                    }
+                    if line.status == .needsYou {
+                        Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(Theme.attention)
+                    }
+                    if line.unread > 0 { Chip("\(line.unread)", tone: .accent) }
                 }
-                Text(line.title ?? line.statusLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(line.duty ?? line.title ?? line.statusLabel)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .lineLimit(1)
                 HStack(spacing: 4) {
                     Text(line.runtime)
                     if let model = line.model { Text("· \(model)") }
                     if let branch = line.branch { Text("· \(branch)") }
                 }
                 .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.onSurfaceVariant)
                 .lineLimit(1)
             }
-            Spacer()
-            Text(line.lastActivity, style: .relative).font(.caption2).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(line.lastActivity, style: .relative).font(.caption2).foregroundStyle(Theme.onSurfaceVariant)
+                if let machine = store.machineBadge(for: line) { MachineBadge(machine: machine) }
+            }
         }
+        .padding(.vertical, 2)
     }
 }
 
@@ -61,10 +78,10 @@ struct MachineBadge: View {
         }
         .labelStyle(.titleAndIcon)
         .font(.caption2.weight(.medium))
-        .foregroundStyle(machine.online ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+        .foregroundStyle(machine.online ? Theme.onSurfaceVariant : Theme.attention)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
-        .background(.quaternary, in: Capsule())
+        .background(Theme.containerHigh, in: Capsule())
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(machine.online
@@ -73,30 +90,29 @@ struct MachineBadge: View {
     }
 }
 
-struct StatusDot: View {
-    let status: SessionStatus
+/// Chat | Terminal: a running session's conversation, or its terminal
+/// right in the page (as the Mac's session page).
+enum SessionViewMode: String, CaseIterable, Identifiable {
+    case chat, terminal
 
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 10, height: 10)
-            .accessibilityLabel(String(describing: status))
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .chat: String(localized: "Chat")
+        case .terminal: String(localized: "Terminal")
+        }
     }
 
-    private var color: Color {
-        switch status {
-        case .needsYou: .orange
-        case .notResponding: .red
-        case .working: .green
-        case .unread: .blue
-        case .idle: .gray
-        case .paused: .yellow
-        case .stopped: .secondary
+    var symbol: String {
+        switch self {
+        case .chat: "bubble.left.and.bubble.right"
+        case .terminal: "apple.terminal"
         }
     }
 }
 
-/// A session's conversation, compact header, info popover, and composer.
+/// A session's page, opened from Committees, the sidebar or a link.
 struct SessionDetailView: View {
     let sessionId: String
 
@@ -105,7 +121,11 @@ struct SessionDetailView: View {
     }
 }
 
-/// Shared session conversation body used by both `SessionDetailView` and `SecretaryView`.
+/// A session's page (Secretary's too): its conversation on the shared page
+/// under the floating composer — or, while it runs, its terminal (Chat |
+/// Terminal) — what holds it at a permission just above the card, the
+/// working verb while it works, Find and the turn scrubber, and its
+/// controls in the title's menu.
 struct SessionDetailBody: View {
     @Environment(CoreStore.self) private var store
     @Environment(Router.self) private var router
@@ -114,19 +134,26 @@ struct SessionDetailBody: View {
     var showsProfileButton = false
 
     @State private var follower = TimelineFollower()
+    @State private var box = PageBox()
     /// A thread opened from a reply pill or a Senate card, over the page.
     @State private var focusedThread: Router.ThreadRef?
     @State private var text = ""
-    @State private var asking = false
-    @State private var terminal: TerminalMode?
-    @State private var mentions = false
+    @State private var mode: ComposerMode = .say
+    @State private var viewMode: SessionViewMode = .chat
+    @State private var terminalMode: TerminalMode = .watch
     @State private var showInfo = false
+    @State private var unseating = false
     /// Photos, files and folders to send with the next note.
     @State private var attachments: [Attachment] = []
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
     @State private var upload = UploadMeter()
     @State private var opener = RemoteFileOpener()
+    /// The safe area under the page: the composer dock, the home indicator,
+    /// the keyboard.
+    @State private var bottomInset: CGFloat = 0
+
+    private var page: ConversationPage { box.page }
 
     private var line: SessionLine? {
         store.state?.groups.lazy.flatMap(\.sessions).first { $0.sessionId == sessionId }
@@ -136,109 +163,183 @@ struct SessionDetailBody: View {
         titleOverride ?? line?.shortName ?? ""
     }
 
+    private var working: Bool {
+        line?.status == .working || follower.timeline?.working == true
+    }
+
+    /// What holds the session at a permission now: its gate in the Inbox
+    /// (a prompt or a Codex approval), else its hosted prompt.
+    private var gate: SessionGate? {
+        store.state?.inboxFeed.items.lazy.compactMap { item -> SessionGate? in
+            guard case let .gate(gate) = item.payload, gate.session == sessionId else { return nil }
+            return gate
+        }.first
+    }
+
+    private var showsTerminal: Bool {
+        viewMode == .terminal && line?.terminalAvailable == true
+    }
+
     var body: some View {
-        ConversationView(
+        Group {
+            if showsTerminal {
+                TerminalPane(sessionId: sessionId, mode: $terminalMode)
+                    .transition(.opacity)
+            } else if let line, line.isA2A {
+                A2AThreadTimeline(session: line) { focusedThread = $0 }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { dock }
+            } else {
+                chat
+            }
+        }
+        .navigationTitle(shownTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { toolbar }
+        .background { shortcuts }
+        .attachmentPickers(photos: $pickingPhotos, files: $pickingFiles) { attachments += $0 }
+        .task(id: sessionId) {
+            guard let core = store.core else { return }
+            await follower.follow(sessionId, committee: line?.committee, core: core) { [store] in store.state?.person }
+        }
+        .onDisappear { follower.stop() }
+        .onAppear(perform: openRequestedTerminal)
+        .onChange(of: router.terminal) { openRequestedTerminal() }
+        .onChange(of: line?.terminalAvailable) { _, available in
+            if available != true, viewMode == .terminal { viewMode = .chat }
+        }
+        .sheet(item: $focusedThread) { ref in
+            ThreadSheet(ref: ref)
+        }
+        .confirmationDialog(String(localized: "Unseat \(shownTitle)?"), isPresented: $unseating, titleVisibility: .visible) {
+            Button(String(localized: "Unseat"), role: .destructive) { Task { await unseat() } }
+        } message: {
+            Text("The senator leaves \(line?.committee ?? "its committee"). Its session keeps running; seat it again to bring it back.")
+        }
+    }
+
+    // MARK: Chat
+
+    private var chat: some View {
+        let pending = follower.timeline.map { store.unconfirmed(sessionId, in: $0.items) } ?? []
+        // The last row ends 12 above the card (and above the working line
+        // while it shows).
+        let clear = bottomInset + 12 + (working && gate == nil ? 34 : 0)
+        return ConversationView(
             content: follower.timeline.map { .session($0) },
             person: store.state?.person,
             openThread: { committee, root in focusedThread = Router.ThreadRef(committee: committee, root: root) },
             loadOlder: { Task { await follower.loadOlder() } },
             core: store.core,
-            openFile: { [store, opener, sessionId] path in opener.open(path, sessionId: sessionId, store: store) }
+            openFile: { [store, opener, sessionId] path in opener.open(path, sessionId: sessionId, store: store) },
+            page: page,
+            bottomInset: clear,
+            pending: pending,
+            pageShowsWorking: false
         )
-            .ignoresSafeArea(edges: .bottom)
-            .overlay { RemoteFileHUD(opener: opener).animation(.default, value: opener.loading) }
-            .overlay {
-                if let t = follower.timeline, !t.loading, let why = t.available ? t.error : (t.unavailable ?? "") {
-                    ContentUnavailableView(
-                        String(localized: "No conversation to show"),
-                        systemImage: "text.bubble",
-                        description: Text(why.isEmpty ? String(localized: "Senate cannot read this session's transcript.") : why)
-                    )
-                }
+        .underBottomBars($bottomInset)
+        .overlay(alignment: .trailing) {
+            if page.turns.markers.count >= 2 {
+                TurnScrubber(markers: page.turns.markers, activeID: page.turns.activeID) { page.jumpToTurn($0) }
+                    .frame(width: 44)
+                    .padding(.vertical, 12)
+                    .padding(.bottom, clear)
+                    .ignoresSafeArea(.all, edges: .bottom)
             }
-            .safeAreaInset(edge: .top) {
-                if let hosted = line?.hosted, hosted.promptAnswerable {
-                    PromptRow(session: hosted)
-                        .padding()
-                        .background(.orange.opacity(0.12))
-                }
+        }
+        .overlay(alignment: .top) {
+            if page.find.visible {
+                FindBar(find: page.find, search: { page.search($0, forward: $1, again: $2) }, close: page.closeFind)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 0) {
-                    Picker(String(localized: "Kind"), selection: $asking) {
-                        Text("Say").tag(false)
-                        Text("Ask").tag(true)
+        }
+        .overlay { RemoteFileHUD(opener: opener).animation(.default, value: opener.loading) }
+        .overlay {
+            if let t = follower.timeline, !t.loading, let why = t.available ? t.error : (t.unavailable ?? "") {
+                ContentUnavailableView(
+                    String(localized: "No conversation to show"),
+                    systemImage: "text.bubble",
+                    description: Text(why.isEmpty ? String(localized: "Senate cannot read this session's transcript.") : why)
+                )
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { dock }
+        .animation(.snappy(duration: 0.2), value: page.find.visible)
+    }
+
+    // MARK: The dock
+
+    private var dock: some View {
+        ComposerDock {
+            if let gate {
+                SessionGateCard(gate: gate, openTerminal: openTerminal)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let hosted = line?.hosted, hosted.promptSince != nil {
+                SessionGateCard(hosted: hosted, openTerminal: openTerminal)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        } card: {
+            ComposerCard(
+                text: $text,
+                placeholder: mode == .ask
+                    ? String(localized: "Ask \(shownTitle)")
+                    : String(localized: "Say to \(shownTitle)"),
+                enabled: store.canControl,
+                caption: caption,
+                mode: line?.isA2A == true ? nil : $mode,
+                attachments: $attachments,
+                upload: upload,
+                attach: ComposerAttach(
+                    photos: { pickingPhotos = true },
+                    files: { pickingFiles = true },
+                    paste: {
+                        if let image = Attachment.pasted() { attachments.append(image) }
+                        else { store.banner = String(localized: "There is no image on the clipboard.") }
                     }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal)
-                    .padding(.top, 6)
-                    if !attachments.isEmpty {
-                        AttachmentStrip(attachments: $attachments, disabled: upload.running)
-                    }
-                    if upload.running {
-                        UploadProgressView(meter: upload)
-                            .padding(.horizontal)
-                            .padding(.top, 4)
-                    }
-                    Composer(
-                        text: $text,
-                        placeholder: asking
-                            ? String(localized: "Ask \(shownTitle)")
-                            : String(localized: "Say to \(shownTitle)"),
-                        canSend: store.canControl,
-                        hasAttachments: !attachments.isEmpty
-                    ) {
-                        AttachmentMenu(
-                            disabled: !store.canControl || upload.running,
-                            photos: { pickingPhotos = true },
-                            files: { pickingFiles = true },
-                            paste: {
-                                if let image = Attachment.pasted() { attachments.append(image) }
-                                else { store.banner = String(localized: "There is no image on the clipboard.") }
-                            }
-                        )
-                        .padding(.bottom, 4)
-                    } send: {
-                        await send()
-                    }
-                }
-                .background(.bar)
-                .attachmentDrop(enabled: store.canControl && !upload.running) { attachments += $0 }
+                ),
+                mentions: mentions
+            ) {
+                await send()
             }
-            .attachmentPickers(photos: $pickingPhotos, files: $pickingFiles) { attachments += $0 }
-            .navigationTitle(shownTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbar }
-            .task(id: sessionId) {
-                guard let core = store.core else { return }
-                await follower.follow(sessionId, committee: line?.committee, core: core) { [store] in store.state?.person }
-            }
-            .onDisappear { follower.stop() }
-            .onAppear {
-                if router.session == sessionId, let mode = router.terminal {
-                    router.terminal = nil
-                    terminal = mode
+            .overlay(alignment: .topTrailing) {
+                if working && gate == nil && line?.hosted?.promptSince == nil {
+                    Color.clear.frame(height: 0)
+                        .overlay(alignment: .bottomTrailing) {
+                            WorkingLine(seed: sessionId)
+                                .padding(.bottom, 8)
+                                .padding(.trailing, 4)
+                                .transition(.opacity)
+                        }
                 }
             }
-            .sheet(item: $focusedThread) { ref in
-                ThreadSheet(ref: ref)
-            }
-            .sheet(item: $terminal) { mode in
-                TerminalSheet(sessionId: sessionId, title: shownTitle, mode: mode)
-            }
-            .sheet(isPresented: $mentions) {
-                MentionPicker { mention in
-                    text += (text.isEmpty || text.hasSuffix(" ") ? "" : " ") + mention + " "
-                    mentions = false
-                }
-            }
+            .attachmentDrop(enabled: store.canControl && !upload.running) { attachments += $0 }
+        }
+        .animation(.snappy(duration: 0.2), value: gate?.summary)
+        .animation(.easeInOut(duration: 0.25), value: working)
+    }
+
+    private var caption: String? {
+        if upload.running { return upload.label }
+        if line?.hosted?.paused == true { return String(localized: "Paused · a note resumes it") }
+        if line?.active == false { return String(localized: "Stopped") }
+        return nil
+    }
+
+    private var mentions: [MentionCandidate] {
+        let committee = line?.committee
+        return ComposerMentions.candidates(
+            groups: store.state?.groups ?? [],
+            committee: committee,
+            roster: store.state?.senates.first?.roster.first { $0.committee == committee }
+        ).filter { $0.insert != line?.mention }
     }
 
     /// Say or ask what is written, with the staged attachments uploaded
-    /// first (their progress over the composer).
+    /// first (their progress in the card).
     private func send() async {
         let body = text
-        let question = asking
+        let question = mode == .ask
         let files = attachments
         let meter = upload
         if !files.isEmpty { meter.start(files) }
@@ -253,6 +354,24 @@ struct SessionDetailBody: View {
         }
     }
 
+    // MARK: Terminal
+
+    private func openTerminal() {
+        guard line?.terminalAvailable == true else { return }
+        if gate != nil || line?.hosted?.promptSince != nil, store.canAttach { terminalMode = .attach }
+        withAnimation(.easeInOut(duration: 0.2)) { viewMode = .terminal }
+    }
+
+    /// A link (`?terminal=watch|attach`) asked for the terminal.
+    private func openRequestedTerminal() {
+        guard let mode = router.terminal, router.session == sessionId || router.session == nil else { return }
+        router.terminal = nil
+        terminalMode = mode
+        viewMode = .terminal
+    }
+
+    // MARK: Toolbar
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         if showsProfileButton {
@@ -261,41 +380,83 @@ struct SessionDetailBody: View {
             }
         }
         ToolbarItem(placement: .principal) {
-            VStack(spacing: 1) {
-                HStack(spacing: 5) {
-                    if let line { StatusDot(status: line.status) }
+            Button { showInfo = true } label: { titleBlock }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showInfo) {
+                    if let line {
+                        SessionInfoPopover(line: line)
+                            .presentationCompactAdaptation(.popover)
+                    }
+                }
+                .accessibilityHint(String(localized: "Shows the session's details"))
+        }
+        if line?.terminalAvailable == true {
+            ToolbarItem(placement: .topBarTrailing) {
+                Picker(String(localized: "View"), selection: Binding(
+                    get: { viewMode },
+                    set: { next in withAnimation(.easeInOut(duration: 0.2)) { viewMode = next } }
+                )) {
+                    ForEach(SessionViewMode.allCases) { m in
+                        Image(systemName: m.symbol).accessibilityLabel(m.title).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .accessibilityIdentifier("session-mode")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            menu
+        }
+    }
+
+    private var titleBlock: some View {
+        HStack(spacing: 8) {
+            if let line {
+                SessionMark(runtime: line.runtime, status: line.status, size: 22)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 4) {
                     Text(shownTitle).font(.headline).lineLimit(1)
                     if line?.chair == true {
-                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
+                        Image(systemName: "crown.fill").font(.caption2).foregroundStyle(Theme.speaker)
                     }
                 }
                 if let line {
                     HStack(spacing: 4) {
                         if let committee = line.committee, titleOverride == nil {
-                            Text(committee).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                            Text("·").font(.caption2).foregroundStyle(.secondary)
+                            Text(committee).font(.caption2.monospaced())
+                            Text("·").font(.caption2)
                         }
-                        Text(line.statusLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Text(line.statusLabel).font(.caption2).lineLimit(1)
                     }
+                    .foregroundStyle(Theme.onSurfaceVariant)
                 }
             }
         }
-        ToolbarItemGroup(placement: .primaryAction) {
+    }
+
+    private var menu: some View {
+        Menu {
+            if !showsTerminal, line?.isA2A != true {
+                Button(String(localized: "Find in Conversation…"), systemImage: "magnifyingglass") { page.showFind() }
+            }
             if let line {
                 Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
-                    .popover(isPresented: $showInfo) {
-                        SessionInfoPopover(line: line)
-                            .presentationCompactAdaptation(.popover)
-                    }
-            }
-            Button(String(localized: "Mention"), systemImage: "at") { mentions = true }
-            Menu {
-                if let hosted = line?.hosted {
-                    Section(String(localized: "Terminal")) {
-                        Button(String(localized: "Watch"), systemImage: "eye") { terminal = .watch }
-                            .disabled(!store.canWatch || !hosted.running)
-                        Button(String(localized: "Attach"), systemImage: "keyboard") { terminal = .attach }
-                            .disabled(!store.canAttach || !hosted.running)
+                if let hosted = line.hosted {
+                    if line.terminalAvailable {
+                        Section(String(localized: "Terminal")) {
+                            Button(String(localized: "Watch"), systemImage: "eye") {
+                                terminalMode = .watch
+                                viewMode = .terminal
+                            }
+                            .disabled(!store.canWatch)
+                            Button(String(localized: "Attach"), systemImage: "keyboard") {
+                                terminalMode = .attach
+                                viewMode = .terminal
+                            }
+                            .disabled(!store.canAttach)
+                        }
                     }
                     Section {
                         if hosted.paused {
@@ -314,10 +475,36 @@ struct SessionDetailBody: View {
                         }
                     }
                 }
-            } label: {
-                Image(systemName: "ellipsis.circle")
+                Section {
+                    Button(String(localized: "Copy Mention"), systemImage: "at") {
+                        UIPasteboard.general.string = line.mention
+                    }
+                    if line.committee != nil {
+                        Button(String(localized: "Unseat…"), systemImage: "person.fill.xmark", role: .destructive) {
+                            unseating = true
+                        }
+                        .disabled(!store.canSpeak)
+                    }
+                }
             }
+        } label: {
+            Image(systemName: "ellipsis")
         }
+        .accessibilityLabel(String(localized: "More"))
+    }
+
+    /// The hardware keyboard's: ⌘F finds, ⌃⌘1 chat, ⌃⌘2 terminal.
+    private var shortcuts: some View {
+        ZStack {
+            Button("") { if !showsTerminal { page.showFind() } }
+                .keyboardShortcut("f", modifiers: .command)
+            Button("") { viewMode = .chat }
+                .keyboardShortcut("1", modifiers: [.control, .command])
+            Button("") { if line?.terminalAvailable == true { viewMode = .terminal } }
+                .keyboardShortcut("2", modifiers: [.control, .command])
+        }
+        .opacity(0)
+        .accessibilityHidden(true)
     }
 
     private func lifecycle(_ title: String, _ symbol: String, role: ButtonRole? = nil,
@@ -326,6 +513,137 @@ struct SessionDetailBody: View {
             Task { await store.control(sessionId, op) }
         }
         .disabled(!store.canControl)
+    }
+
+    /// Take the senator off its committee (a Speaker act, after Face ID).
+    private func unseat() async {
+        guard let line, let committee = line.committee else { return }
+        let senator = Mentions.id(line.mention)
+        await store.speaker("unseat:\(senator)", reason: String(localized: "Unseat \(line.shortName) from \(committee)")) { core in
+            try await core.unseatSenator(committee: committee, senator: senator, userVerified: true)
+        }
+    }
+}
+
+/// What holds a session at a permission, just above the composer, in the
+/// card's own curve: what it asks, and its answers (Allow once, Always,
+/// Deny — each a Speaker act after Face ID — and Terminal).
+struct SessionGateCard: View {
+    @Environment(CoreStore.self) private var store
+    let title: String
+    let detail: String?
+    let since: Date?
+    let actions: [SessionGateAction]
+    let answer: (SessionGateAction, ApprovalDecision) -> (key: String, reason: String,
+                                                          op: (any AppCoreProtocol) async throws -> Void)
+    let openTerminal: () -> Void
+
+    init(gate: SessionGate, openTerminal: @escaping () -> Void) {
+        switch gate.kind {
+        case let .prompt(hosted):
+            title = hosted.promptTool.map { String(localized: "Asks to run \($0)") } ?? String(localized: "Asks for permission")
+            detail = gate.summary.isEmpty ? nil : gate.summary
+            since = hosted.promptSince ?? gate.since
+            answer = { action, decision in
+                (hosted.sessionId, String(localized: "\(action.title) for \(hosted.displayName)"),
+                 { try await $0.approveSession(label: hosted.label, decision: decision, userVerified: true) })
+            }
+        case let .toolApproval(approval):
+            title = approval.summary
+            detail = approval.command ?? approval.reason
+            since = approval.receivedAt
+            answer = { action, decision in
+                (approval.id, String(localized: "\(action.title) for \(approval.summary)"),
+                 { try await $0.approve(id: approval.id, decision: decision, userVerified: true) })
+            }
+        }
+        actions = gate.actions
+        self.openTerminal = openTerminal
+    }
+
+    init(hosted: HostedSession, openTerminal: @escaping () -> Void) {
+        title = hosted.promptTool.map { String(localized: "Asks to run \($0)") } ?? String(localized: "Asks for permission")
+        detail = hosted.statusDetail
+        since = hosted.promptSince
+        actions = (hosted.promptAnswerable ? [.allow, .allowForSession, .deny] : []) + (hosted.running ? [.openTerminal] : [])
+        answer = { action, decision in
+            (hosted.sessionId, String(localized: "\(action.title) for \(hosted.displayName)"),
+             { try await $0.approveSession(label: hosted.label, decision: decision, userVerified: true) })
+        }
+        self.openTerminal = openTerminal
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "hand.raised.fill")
+                    .foregroundStyle(Theme.attention)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: title)
+                        .font(Theme.Fonts.heading)
+                        .foregroundStyle(Theme.onSurface)
+                        .lineLimit(2)
+                    if let detail, !detail.isEmpty {
+                        Text(verbatim: detail)
+                            .font(Theme.Fonts.code)
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                            .lineLimit(3)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let since {
+                    Text(since, style: .relative)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+            }
+            if actions.contains(where: { $0.decision != nil }) || actions.contains(.openTerminal) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(actions, id: \.self) { action in
+                            button(action)
+                        }
+                    }
+                }
+                .scrollClipDisabled()
+            } else {
+                Text("Attach on the Mac to answer this prompt.")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .floatingGlass(in: RoundedRectangle(cornerRadius: ComposerCard.cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: ComposerCard.cornerRadius, style: .continuous)
+                .strokeBorder(Theme.attention.opacity(0.35), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("session-gate")
+    }
+
+    @ViewBuilder private func button(_ action: SessionGateAction) -> some View {
+        if let decision = action.decision {
+            let (key, reason, op) = answer(action, decision)
+            Button {
+                Task { await store.speaker(key, reason: reason, op) }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(action.title)
+                    if !store.canSpeak { Image(systemName: "lock.fill").font(.caption2) }
+                }
+            }
+            .buttonStyle(.pill(action == .allow ? .filled : action == .deny || action == .denyAndStop ? .danger : .tonal))
+            .disabled(store.busy.contains(key))
+        } else {
+            Button(action: openTerminal) {
+                Label(action.title, systemImage: "apple.terminal")
+            }
+            .buttonStyle(.pill)
+            .disabled(!store.canWatch)
+        }
     }
 }
 
@@ -342,8 +660,8 @@ private struct SessionInfoPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                StatusDot(status: line.status)
+            HStack(spacing: 8) {
+                SessionMark(runtime: line.runtime, status: line.status, size: 22)
                 Text(line.displayName).font(.headline)
             }
             if let title = line.title, !title.isEmpty {
@@ -424,38 +742,6 @@ private struct SessionInfoPopover: View {
         Task {
             saved = await store.control("alias:\(senator)") { core in
                 try await core.setAlias(senator: senator, alias: next, committee: committee)
-            }
-        }
-    }
-}
-
-/// Who can be mentioned: the senators on the session's committee, the
-/// Speaker, the committee.
-struct MentionPicker: View {
-    @Environment(CoreStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    let pick: (String) -> Void
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(store.state?.groups ?? [], id: \.title) { group in
-                    Section(group.title) {
-                        ForEach(group.sessions, id: \.sessionId) { line in
-                            Button {
-                                pick(line.mention)
-                            } label: {
-                                LabeledContent(line.shortName, value: line.mention)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle(String(localized: "Mention"))
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel")) { dismiss() }
-                }
             }
         }
     }

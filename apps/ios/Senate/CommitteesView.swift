@@ -7,6 +7,9 @@ import SwiftUI
 struct CommitteesView: View {
     @Environment(CoreStore.self) private var store
     @State private var spawning = false
+    @State private var newCommittee = false
+    @State private var showArchived = false
+    @State private var archived: [String]?
     var showsProfileButton = true
 
     var body: some View {
@@ -40,6 +43,7 @@ struct CommitteesView: View {
                                 NavigationLink(value: line.sessionId) {
                                     SessionRow(line: line, shortName: group.committee != nil)
                                 }
+                                .contextMenu { SessionContextMenu(line: line) }
                             }
                         } header: {
                             if group.committee == nil {
@@ -57,8 +61,36 @@ struct CommitteesView: View {
                             }
                         }
                     }
+
+                    Section(isExpanded: $showArchived) {
+                        if let archived {
+                            if archived.isEmpty {
+                                Text("No archived committees.").foregroundStyle(Theme.onSurfaceVariant)
+                            }
+                            ForEach(archived, id: \.self) { committee in
+                                HStack {
+                                    Label(committee, systemImage: "archivebox")
+                                        .foregroundStyle(Theme.onSurfaceVariant)
+                                    Spacer()
+                                    Button(String(localized: "Unarchive")) {
+                                        Task { await unarchive(committee) }
+                                    }
+                                    .buttonStyle(.pill)
+                                    .disabled(!store.canControl || store.busy.contains("unarchive:\(committee)"))
+                                }
+                            }
+                        } else {
+                            ProgressView()
+                        }
+                    } header: {
+                        Text(String(localized: "Archived"))
+                    }
+                    .task(id: showArchived) { if showArchived { await loadArchived() } }
                 }
-                .refreshable { store.refresh() }
+                .refreshable {
+                    store.refresh()
+                    if showArchived { await loadArchived() }
+                }
             } else {
                 OfflineNotice()
             }
@@ -69,11 +101,121 @@ struct CommitteesView: View {
                 ToolbarItem(placement: .topBarLeading) { ProfileAvatarButton() }
             }
             ToolbarItem(placement: .primaryAction) {
-                Button(String(localized: "New session"), systemImage: "plus") { spawning = true }
-                    .disabled(!store.canControl || !store.online)
+                Menu {
+                    Button(String(localized: "New Session…"), systemImage: "plus.bubble") { spawning = true }
+                    Button(String(localized: "New Committee…"), systemImage: "person.3") { newCommittee = true }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .disabled(!store.canControl || !store.online)
+                .accessibilityLabel(String(localized: "New"))
             }
         }
         .sheet(isPresented: $spawning) { NavigationStack { SpawnView() } }
+        .sheet(isPresented: $newCommittee) { NavigationStack { OpenCommitteeView() } }
+    }
+
+    private func loadArchived() async {
+        archived = (try? await store.read { try await $0.archivedCommittees() }) ?? []
+    }
+
+    private func unarchive(_ committee: String) async {
+        let ok = await store.control("unarchive:\(committee)") { core in
+            try await core.unarchiveCommittee(committee: committee)
+        }
+        if ok { await loadArchived() }
+    }
+}
+
+/// A new committee: its name and whether it is private.
+struct OpenCommitteeView: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    var opened: (String) -> Void = { _ in }
+    @State private var name = ""
+    @State private var isPrivate = false
+    @State private var working = false
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Form {
+            Section {
+                TextField(String(localized: "Name"), text: $name)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.body.monospaced())
+            } footer: {
+                Text("Lowercase letters, digits and dashes, as in `senate open`.")
+            }
+            Section {
+                Toggle(isOn: $isPrivate) {
+                    Label(String(localized: "Private"), systemImage: "lock.fill")
+                }
+            } footer: {
+                Text("A private committee is seen only by its members.")
+            }
+        }
+        .navigationTitle(String(localized: "New Committee"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(String(localized: "Cancel")) { dismiss() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                if working {
+                    ProgressView()
+                } else {
+                    Button(String(localized: "Open")) {
+                        working = true
+                        let committee = trimmed
+                        let hidden = isPrivate
+                        Task {
+                            let ok = await store.control("open-committee") { core in
+                                try await core.openCommittee(committee: committee, private: hidden)
+                            }
+                            working = false
+                            if ok {
+                                opened(committee)
+                                dismiss()
+                            }
+                        }
+                    }
+                    .disabled(trimmed.isEmpty)
+                }
+            }
+        }
+    }
+}
+
+/// A session's own actions, in a list's context menu: pause, resume, stop
+/// or restore; copy its mention.
+struct SessionContextMenu: View {
+    @Environment(CoreStore.self) private var store
+    let line: SessionLine
+
+    var body: some View {
+        if let hosted = line.hosted {
+            if hosted.paused {
+                Button(String(localized: "Resume"), systemImage: "play") {
+                    Task { await store.control(line.sessionId) { try await $0.resumeSession(label: hosted.label) } }
+                }
+            } else if hosted.running {
+                Button(String(localized: "Pause"), systemImage: "pause") {
+                    Task { await store.control(line.sessionId) { try await $0.pauseSession(label: hosted.label) } }
+                }
+            }
+            if hosted.running || hosted.paused {
+                Button(String(localized: "Stop"), systemImage: "stop", role: .destructive) {
+                    Task { await store.control(line.sessionId) { try await $0.stopSession(label: hosted.label) } }
+                }
+            } else {
+                Button(String(localized: "Restore"), systemImage: "arrow.clockwise") {
+                    Task { await store.control(line.sessionId) { try await $0.restoreSession(label: hosted.label) } }
+                }
+            }
+        }
+        Button(String(localized: "Copy Mention"), systemImage: "at") { UIPasteboard.general.string = line.mention }
     }
 }
 
@@ -85,9 +227,9 @@ private struct CommitteeHeaderRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "person.3")
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 20)
+            Image(systemName: roster?.chairLive == true || (roster?.activeMembers ?? 0) > 0 ? "door.left.hand.open" : "door.left.hand.closed")
+                .foregroundStyle(Theme.committee)
+                .frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(committee).font(.headline)
@@ -97,13 +239,15 @@ private struct CommitteeHeaderRow: View {
                             .foregroundStyle(.secondary)
                             .accessibilityLabel(String(localized: "Private"))
                     }
-                    if waiting > 0 { Tag(String(localized: "\(waiting) waiting"), tint: .orange) }
+                    if waiting > 0 { Chip(String(localized: "\(waiting) waiting"), tone: .attention) }
                 }
                 if let roster {
                     HStack(spacing: 6) {
                         if let chairName = roster.chairDisplayName {
-                            Circle().fill(roster.chairLive ? .green : .gray).frame(width: 6, height: 6)
-                            Text(String(localized: "Chair: \(chairName)"))
+                            Image(systemName: "crown.fill")
+                                .font(.caption2)
+                                .foregroundStyle(roster.chairLive ? Theme.speaker : Theme.onSurfaceVariant)
+                            Text(chairName)
                         }
                         if roster.activeMembers > 0 {
                             Text("·")
@@ -124,8 +268,8 @@ private struct ConferenceRow: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "bubble.left.and.bubble.right")
-                .foregroundStyle(conference.state == "adjourned" ? Color.secondary : Color.accentColor)
-                .frame(width: 20)
+                .foregroundStyle(conference.state == "adjourned" ? Theme.onSurfaceVariant : Theme.committee)
+                .frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
                 Text(conference.topic).font(.headline).lineLimit(2)
                 HStack(spacing: 6) {
@@ -176,7 +320,9 @@ struct CommitteeDetailView: View {
     var body: some View {
         List {
             if let brief {
-                BriefSection(brief: brief, committee: committee)
+                BriefSection(brief: brief, committee: committee) { note in
+                    Task { await confirm(note) }
+                }
             }
 
             if !shownSessions.isEmpty {
@@ -185,6 +331,7 @@ struct CommitteeDetailView: View {
                         NavigationLink(value: line.sessionId) {
                             SessionRow(line: line, shortName: true)
                         }
+                        .contextMenu { SessionContextMenu(line: line) }
                     }
                 }
             }
@@ -240,10 +387,12 @@ struct CommitteeDetailView: View {
                     Section(String(localized: "Members")) {
                         ForEach(members, id: \.senatorId) { member in
                             HStack(spacing: 8) {
-                                Circle().fill(member.active ? .green : .gray).frame(width: 8, height: 8)
+                                Circle().fill(member.active ? Theme.success : Theme.onSurfaceVariant.opacity(0.5))
+                                    .frame(width: 8, height: 8)
                                 Text(member.displayName)
                                 if member.senatorId == roster.chairId {
-                                    Tag(String(localized: "Chair"), tint: .blue)
+                                    Image(systemName: "crown.fill").font(.caption2).foregroundStyle(Theme.speaker)
+                                        .accessibilityLabel(String(localized: "Chair"))
                                 }
                                 Spacer()
                                 if let runtime = member.runtime {
@@ -353,6 +502,17 @@ struct CommitteeDetailView: View {
         brief = try? await committeeBrief(core: core, committee: committee)
     }
 
+    /// An agent's note of a decision, confirmed by the person as theirs
+    /// (`recordDecision` with its text, on its thread), then the brief again.
+    private func confirm(_ note: BriefLine) async {
+        let committee = committee
+        let ok = await store.control("decision:\(committee):\(note.seq)") { core in
+            guard let app = core as? AppCore else { return }
+            try await SenateCore.recordDecision(core: app, committee: committee, thread: nil, summary: note.text)
+        }
+        if ok { await loadBrief() }
+    }
+
     /// The person's decision on the committee (`recordDecision`), then its
     /// brief again.
     private func recordDecision() async {
@@ -397,11 +557,14 @@ struct CommitteeDetailView: View {
 /// seat's work stands (its checkpoints, stale when a question came after
 /// them unanswered), and what is still open.
 private struct BriefSection: View {
+    @Environment(CoreStore.self) private var store
     let brief: CommitteeBrief
     let committee: String
+    let confirm: (BriefLine) -> Void
 
     var body: some View {
-        if brief.top != nil || !brief.decisions.isEmpty || !brief.checkpoints.isEmpty || !brief.openQuestions.isEmpty {
+        if brief.top != nil || !brief.decisions.isEmpty || !brief.decisionNotes.isEmpty
+            || !brief.checkpoints.isEmpty || !brief.openQuestions.isEmpty {
             Section(String(localized: "Brief")) {
                 if let top = brief.top, !top.isEmpty {
                     Text(Mentions.shared.markdown(top, committee: committee))
@@ -409,7 +572,18 @@ private struct BriefSection: View {
                         .lineLimit(6)
                 }
                 ForEach(brief.decisions.prefix(3), id: \.seq) { line in
-                    BriefLineRow(line: line, committee: committee, symbol: "checkmark.seal", tint: Theme.success)
+                    BriefLineRow(line: line, committee: committee, symbol: "checkmark.seal.fill", tint: Theme.success)
+                }
+                ForEach(brief.decisionNotes.prefix(4), id: \.seq) { line in
+                    HStack(alignment: .center, spacing: 8) {
+                        BriefLineRow(line: line, committee: committee, symbol: "questionmark.circle", tint: Theme.attention,
+                                     note: String(localized: "Noted by an agent · unconfirmed"))
+                        Button(String(localized: "Record")) { confirm(line) }
+                            .buttonStyle(.pill(.tonal))
+                            .disabled(!store.canControl || store.busy.contains("decision:\(committee):\(line.seq)")
+                                      || !(store.core is AppCore))
+                            .accessibilityHint(String(localized: "Records this as your decision"))
+                    }
                 }
                 ForEach(brief.checkpoints, id: \.seq) { checkpoint in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -422,18 +596,18 @@ private struct BriefSection: View {
                             HStack(spacing: 6) {
                                 Text(Mentions.shared.plain(checkpoint.agent, committee: committee))
                                 if let branch = checkpoint.branch { Text(branch).monospaced() }
-                                if checkpoint.stale { Tag(String(localized: "stale"), tint: .orange) }
+                                if checkpoint.stale { Chip(String(localized: "stale"), tone: .attention) }
                                 Spacer(minLength: 0)
                                 Text(checkpoint.at, style: .relative)
                             }
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.onSurfaceVariant)
                             .lineLimit(1)
                         }
                     }
                 }
                 ForEach(brief.openQuestions.prefix(3), id: \.seq) { line in
-                    BriefLineRow(line: line, committee: committee, symbol: "questionmark.circle", tint: Theme.attention)
+                    BriefLineRow(line: line, committee: committee, symbol: "questionmark.bubble", tint: Theme.attention)
                 }
             }
         }
@@ -445,6 +619,7 @@ private struct BriefLineRow: View {
     let committee: String
     let symbol: String
     let tint: Color
+    var note: String? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -455,6 +630,7 @@ private struct BriefLineRow: View {
                     .lineLimit(3)
                 HStack(spacing: 6) {
                     Text(Mentions.shared.plain(line.by, committee: committee))
+                    if let note { Text("· \(note)") }
                     Spacer(minLength: 0)
                     Text(line.at, style: .relative)
                 }
@@ -543,12 +719,15 @@ struct ConferenceDetail: View {
     @State private var text = ""
     @State private var showInfo = false
     @State private var adjourning = false
+    @State private var box = PageBox()
+    @State private var bottomInset: CGFloat = 0
 
     private var state: String? { detail?.summary.state }
 
     var body: some View {
-        ConversationView(content: detail.map { .conference($0) }, person: store.state?.person)
-            .ignoresSafeArea(edges: .bottom)
+        ConversationView(content: detail.map { .conference($0) }, person: store.state?.person,
+                         page: box.page, bottomInset: bottomInset + 12)
+            .underBottomBars($bottomInset)
             .overlay {
                 if detail == nil {
                     if let problem {
@@ -559,37 +738,40 @@ struct ConferenceDetail: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 0) {
-                    if state == "adjourned" {
-                        VStack(spacing: 4) {
-                            Text(String(localized: "This conference is adjourned."))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if state == "adjourned" {
+                    ComposerDock {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(String(localized: "This conference is adjourned."), systemImage: "checkmark.seal")
+                                .font(Theme.Fonts.label)
+                                .foregroundStyle(Theme.onSurfaceVariant)
                             if let report = detail?.summary.report {
                                 Text(Mentions.shared.plain(report.summary, committee: nil))
                                     .font(.footnote)
                                     .lineLimit(3)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    } else {
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .floatingGlass(in: RoundedRectangle(cornerRadius: ComposerCard.cornerRadius, style: .continuous))
+                    }
+                } else if detail != nil {
+                    ComposerDock {
                         controls
-                        Composer(text: $text, placeholder: String(localized: "Post"), canSend: store.canControl) {
+                    } card: {
+                        ComposerCard(text: $text, placeholder: String(localized: "Post"), enabled: store.canControl) {
                             let body = text
                             var posted: ConferenceDetailView?
                             let ok = await store.control("conference") { core in
                                 posted = try await core.postConferenceMessage(id: id, body: body)
                             }
                             if ok {
-                                text = ""
+                                if text == body { text = "" }
                                 detail = posted ?? detail
                             }
                         }
                     }
                 }
-                .background(.bar)
             }
             .navigationTitle(detail?.summary.topic ?? "")
             .navigationBarTitleDisplayMode(.inline)
@@ -635,29 +817,31 @@ struct ConferenceDetail: View {
             .task(id: id) { await load() }
     }
 
-    /// Start (while convening) and Adjourn (while convening or in session).
+    /// Start (while convening) and Adjourn (while convening or in session):
+    /// glass capsules just above the card.
     @ViewBuilder private var controls: some View {
         if state == "convening" || state == "in_session" {
             HStack(spacing: 8) {
                 if state == "convening" {
-                    Button(String(localized: "Start"), systemImage: "play.fill") {
+                    Button {
                         Task {
                             let ok = await store.control("conference-start") { core in
                                 _ = try await core.startConference(id: id)
                             }
                             if ok { await load() }
                         }
+                    } label: {
+                        Label(String(localized: "Start"), systemImage: "play.fill")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.pill(.filled))
                 }
                 Spacer(minLength: 0)
-                Button(String(localized: "Adjourn"), systemImage: "stop.circle") { adjourning = true }
-                    .buttonStyle(.bordered)
+                Button { adjourning = true } label: {
+                    Label(String(localized: "Adjourn"), systemImage: "stop.circle")
+                }
+                .buttonStyle(.pill(.glass))
             }
-            .controlSize(.small)
             .disabled(!store.canControl || store.busy.contains { $0.hasPrefix("conference-") })
-            .padding(.horizontal)
-            .padding(.top, 8)
         }
     }
 
