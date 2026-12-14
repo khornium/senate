@@ -8,7 +8,7 @@
 //!
 //! - **Who said it.** A platform user is `senator::<handle>` when the roster
 //!   knows that account ([`Roster::by_account`]), and
-//!   `guest::<platform>/<id>` otherwise. Platform ids stay out of the log.
+//!   `guest::<platform>/<id>` otherwise. External bots are always guests.
 //! - **Bound groups** (the log's `binding` events from the Speaker, for this
 //!   platform): a message becomes a `chat` event with `source`, `mirror`,
 //!   `meta.addressing`, `to: [speaker]` when the bot was mentioned, and,
@@ -146,6 +146,11 @@ pub struct Inbound {
     pub group_name: Option<String>,
     /// The platform's id of the sender.
     pub sender: String,
+    /// Set by the platform adapter from the authenticated sender kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sender_is_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_bot_id: Option<String>,
     pub message_ref: String,
     /// The platform thread holding the message, and that thread's root.
     pub thread_ref: Option<String>,
@@ -163,6 +168,20 @@ pub struct Inbound {
 }
 
 impl Inbound {
+    fn author(
+        &self,
+        roster: &Roster,
+        platform: &str,
+    ) -> Result<(Address, Option<String>), HubError> {
+        if self.sender_is_bot {
+            let id = self.sender_bot_id.as_ref().unwrap_or(&self.sender);
+            let guest = Guest::new(platform, id)
+                .map_err(|_| HubError::Rejected("invalid bot identity".into()))?;
+            return Ok((Address::Guest(guest), Some(id.clone())));
+        }
+        Ok((sender_address(roster, platform, &self.sender), None))
+    }
+
     fn refs(&self) -> impl Iterator<Item = &str> {
         [&self.reply_to, &self.thread_root, &self.thread_ref]
             .into_iter()
@@ -438,6 +457,11 @@ impl ChatGateway {
         inbound: Inbound,
         simulated_by: Option<&Name>,
     ) -> Result<Delivered, GatewayError> {
+        if (inbound.sender_is_bot && inbound.is_direct)
+            || (!inbound.sender_is_bot && inbound.sender_bot_id.is_some())
+        {
+            return Ok(Delivered::Dropped);
+        }
         let hub = self.inner.hub().await?;
         if inbound.is_direct {
             // A one-to-one chat is no group: never remembered as one, never
@@ -646,6 +670,7 @@ impl Inner {
         if !(answers_us || matches!(inbound.addressing, Addressing::Mention | Addressing::Reply)) {
             return Ok(Delivered::Dropped);
         }
+        let (sender, sender_bot_id) = inbound.author(roster, &self.platform)?;
         let mention = UnboundMention {
             platform: self.platform.clone(),
             group_id: inbound.group_id,
@@ -655,7 +680,9 @@ impl Inner {
             reply_to_message_ref: inbound.reply_to,
             thread_root_message_ref: inbound.thread_root,
             addressing: inbound.addressing.as_str().to_owned(),
-            sender: sender_address(roster, &self.platform, &inbound.sender),
+            sender,
+            sender_is_bot: inbound.sender_is_bot,
+            sender_bot_id,
             text: inbound.text,
         };
         self.unbound_tx
@@ -743,13 +770,15 @@ impl Inner {
         inbound: &Inbound,
         simulated_by: Option<&Name>,
     ) -> Result<NewEvent, HubError> {
-        let from = sender_address(roster, &self.platform, &inbound.sender);
+        let (from, sender_bot_id) = inbound.author(roster, &self.platform)?;
         let mut chat = NewEvent::new(committee.clone(), Kind::Chat, from, inbound.text.clone())
             .with_source(Source {
                 platform: self.platform.clone(),
                 group_id: inbound.group_id.clone(),
                 group_name: inbound.group_name.clone(),
                 simulated: simulated_by.is_some(),
+                sender_is_bot: inbound.sender_is_bot,
+                sender_bot_id,
                 simulated_by: simulated_by.cloned(),
             })
             .with_mirror(Mirror {
@@ -764,7 +793,7 @@ impl Inner {
         if let Some(root) = &inbound.thread_root {
             chat = chat.with_meta(meta::THREAD_ROOT, json!(root));
         }
-        if !inbound.mentions.is_empty() {
+        if !inbound.sender_is_bot && !inbound.mentions.is_empty() {
             let mentioned: Vec<Value> = inbound
                 .mentions
                 .iter()
@@ -787,7 +816,10 @@ impl Inner {
             {
                 chat = chat.with_meta(meta::OVERRIDES, json!(answer.0));
             }
-            to.extend(thread.agents);
+            // Only the Speaker may route an admitted bot question to agents.
+            if !inbound.sender_is_bot {
+                to.extend(thread.agents);
+            }
         }
         if inbound.addressing == Addressing::Mention {
             to.push(Address::Speaker);
@@ -1366,5 +1398,117 @@ mod tests {
             odd,
             sender_address(&roster, "chat", "has spaces / and slashes")
         );
+    }
+
+    #[tokio::test]
+    async fn external_bot_never_inherits_a_roster_account() -> anyhow::Result<()> {
+        let config = crate::SenatedConfig::from_toml_str(
+            r#"
+listen = "127.0.0.1:0"
+database_url = "memory:"
+[[roster.principals]]
+handle = "alice"
+accounts = [{platform = "none", id = "ou_bot"}]
+"#,
+        )?;
+        let gateway = ChatGateway::new(Arc::new(crate::NoChat));
+        let mut mount = gateway.mount().unwrap();
+        let daemon = crate::Assembly::new(config)
+            .component(gateway.clone())
+            .start()
+            .await?;
+        let hub = daemon.hub();
+        let roster = hub.roster().await?;
+        assert!(roster.by_account("none", "ou_bot").is_some());
+        let legacy = json!({
+            "group_id":"g", "sender":"ou_bot", "message_ref":"m",
+            "addressing":"mention", "mentions":[], "text":"/bind refund",
+            "thread_root":null, "thread_ref":null, "reply_to":null, "group_name":null
+        });
+        let mut inbound: Inbound = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(&inbound)?, legacy);
+        inbound.sender_is_bot = true;
+        inbound.is_direct = true;
+        inbound.reply_to = Some("approval".into());
+        assert_eq!(gateway.deliver(inbound.clone()).await?, Delivered::Dropped);
+        inbound.is_direct = false;
+        inbound.reply_to = None;
+        assert_eq!(gateway.deliver(inbound.clone()).await?, Delivered::Unbound);
+        let mention = mount.unbound.try_recv()?;
+        assert!(mention.sender_is_bot);
+        assert_eq!(mention.sender_bot_id.as_deref(), Some("ou_bot"));
+        assert_eq!(mention.sender.to_string(), "guest::none/ou_bot");
+        let committee = CommitteeId::new("refund")?;
+        hub.append(
+            NewEvent::new(committee.clone(), Kind::Binding, Address::Speaker, "bound")
+                .with_binding(&BindingPayload {
+                    action: BindingAction::Bind,
+                    platform: "none".into(),
+                    group_id: "g".into(),
+                    group_name: None,
+                    role: senate_core::GroupRole::People,
+                }),
+        )
+        .await?;
+        let worker: Address = "senator::worker".parse()?;
+        let relay = hub
+            .append(
+                NewEvent::new(committee.clone(), Kind::Question, Address::Speaker, "ETA?")
+                    .on_behalf_of(mention.sender.clone())
+                    .to(worker.clone())
+                    .with_source(Source {
+                        platform: "none".into(),
+                        group_id: "g".into(),
+                        group_name: None,
+                        sender_is_bot: true,
+                        sender_bot_id: Some("ou_bot".into()),
+                        simulated: false,
+                        simulated_by: None,
+                    }),
+            )
+            .await?
+            .event;
+        hub.put_mirror(senate_core::MirrorRef {
+            committee: committee.clone(),
+            seq: relay.seq,
+            platform: "none".into(),
+            target: "g".into(),
+            message_ref: "ack".into(),
+            thread_ref: None,
+        })
+        .await?;
+        inbound.reply_to = Some("ack".into());
+        for id in [None, Some("ou_bot".to_owned())] {
+            inbound.message_ref.push('x');
+            inbound.sender_bot_id = id;
+            let Delivered::Recorded(chat) = gateway.deliver(inbound.clone()).await? else {
+                panic!("expected bound chat");
+            };
+            assert_eq!(chat.from, mention.sender);
+            assert!(!roster.is_person_address(&chat.from));
+            assert_eq!(chat.thread, Some(relay.seq));
+            assert_eq!(chat.to, vec![Address::Speaker]);
+            let source = chat.source.unwrap();
+            assert!(source.sender_is_bot);
+            assert_eq!(source.sender_bot_id.as_deref(), Some("ou_bot"));
+            let request = NewEvent::new(committee.clone(), Kind::Request, Address::Speaker, "run")
+                .on_behalf_of(chat.from)
+                .with_source(source);
+            assert!(matches!(
+                hub.append(request).await,
+                Err(HubError::Rejected(_))
+            ));
+        }
+        // The same account as a person can still reach thread participants.
+        inbound.message_ref.push('x');
+        inbound.sender_is_bot = false;
+        inbound.sender_bot_id = None;
+        let Delivered::Recorded(chat) = gateway.deliver(inbound).await? else {
+            panic!("expected a person in the bound thread");
+        };
+        assert!(roster.is_person_address(&chat.from));
+        assert!(chat.to.contains(&worker));
+        daemon.shutdown().await?;
+        Ok(())
     }
 }

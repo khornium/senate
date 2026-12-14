@@ -201,6 +201,17 @@ token_sha256 = "5b88a3d16b92cd96dd5a2cf692e1c84fc3df64bbc2a56df44877f33b980b60ea
 # senated runs; `senated secretary show --config <this file>` prints what is
 # in force.
 #
+# External bots may only ask questions in bound groups. The adapter must
+# authenticate and allow the sender too. Global and committee grants add up.
+# Bot /tell questions must end in ?, ？ or 吗.
+# [speaker.external_bots]
+# enabled = false
+# allowed_bot_ids = []                 # all committees
+# max_bot_hops = 2                     # consecutive bot turns per thread
+# cooldown_secs = 15                   # per group and bot
+# [speaker.external_bots.committees]
+# refund-v2 = ["ou_example"]
+#
 # # What does the work. Needs [model]. The runner: Claude Code headless in
 # # a throwaway checkout inside a container, with no credentials but the
 # # repository's; work is pushed to the Speaker's own branch, never to a

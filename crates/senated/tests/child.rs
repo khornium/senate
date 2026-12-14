@@ -590,6 +590,8 @@ async fn a_machine_under_a_parent_hosts_its_senate_and_registers_it_there() {
             group_id: "team".into(),
             group_name: None,
             simulated: false,
+            sender_is_bot: false,
+            sender_bot_id: None,
             simulated_by: None,
         };
         let parent_root = above
@@ -1144,6 +1146,8 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
         group_id: "team".into(),
         group_name: None,
         simulated: false,
+        sender_is_bot: false,
+        sender_bot_id: None,
         simulated_by: None,
     };
     let noted = above

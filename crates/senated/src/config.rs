@@ -11,15 +11,10 @@
 //! - The built-in session's behaviour is in `secretary.toml` beside this
 //!   file, and `<committee>.secretary.toml` there for one committee
 //!   ([`senate_speaker::secretary`] has the layers and the reloading).
-//! - `[speaker]` (or `[secretary]`), read for compatibility, is read as if
-//!   it were `secretary.toml` ([`SpeakerConfig`]; a one-time note says so,
-//!   and that `secretary.toml` wins when both exist); model keys found in
-//!   it are still read, with a note pointing at `[model]`. Its `data_dir`
-//!   and `locale` default to the top-level ones, so a deployment names its
-//!   language once.
+//! - `[speaker.external_bots]` sets the default-off external bot policy.
+//!   Other legacy `[speaker]` and `[secretary]` settings are refused.
 //! - `[work]` gives the built-in session hands ([`WorkSection`]): a runner
-//!   and a forge. It needs a model (`[model]`, or `[speaker]`). The rules
-//!   for work (`[work]` in `secretary.toml`, `[speaker.work]`) default to
+//!   and a forge. It needs `[model]`. Work rules in `secretary.toml` default to
 //!   the runner's `allowed_repos`.
 //!
 //! ```toml
@@ -73,7 +68,8 @@ use serde::Deserialize;
 
 /// The sections this crate reads; anything else in [`ServerConfig::extra`]
 /// belongs to someone else.
-pub const KNOWN_SECTIONS: [&str; 5] = [
+pub const KNOWN_SECTIONS: [&str; 6] = [
+    "speaker",
     "model",
     "work",
     "chat_gateway",
@@ -235,7 +231,7 @@ impl SenatedConfig {
                     })
             })
             .transpose()?;
-        // Validate `[model]` and refuse removed `[speaker]` / `[secretary]` sections.
+        // Validate the main-file model and external bot policy.
         BaseLayer::of_main_table(&server.extra, &server.data_dir, server.locale)
             .map_err(SenatedConfigError::Secretary)?;
         if work.is_some() && !server.extra.contains_key("model") {
@@ -273,10 +269,14 @@ impl SenatedConfig {
     /// under its files ([`BaseLayer`]). `main_file` names this
     /// configuration in what is shown.
     pub fn secretary_base(&self, main_file: Option<&Path>) -> BaseLayer {
-        let mut base = BaseLayer::new(self.server.data_dir.clone(), self.server.locale);
-        if let Some(model) = self.model() {
-            base = base.with_model(model);
-        }
+        // Already validated in from_server. If an embedding later replaces
+        // the table with invalid values, fall back to disabled defaults.
+        let mut base = BaseLayer::of_main_table(
+            &self.server.extra,
+            &self.server.data_dir,
+            self.server.locale,
+        )
+        .unwrap_or_else(|_| BaseLayer::new(&self.server.data_dir, self.server.locale));
         if let Some(work) = &self.work {
             // The rules for work default to the runner's repositories.
             let rules = WorkConfig::new(work.runner.allowed_repos.clone());
@@ -429,6 +429,32 @@ token = "t"
         let s = config("").unwrap();
         assert!(s.model().is_none());
         assert!(s.work.is_none());
+    }
+
+    #[test]
+    fn external_bot_policy_reaches_the_committee_without_reviving_legacy_keys() {
+        let settings = config(
+            r#"
+[speaker.external_bots]
+enabled = true
+allowed_bot_ids = ["global"]
+[speaker.external_bots.committees]
+refund = ["local"]
+"#,
+        )
+        .unwrap();
+        assert!(settings.other_sections().is_empty());
+        let secretary = SecretaryConfigs::new(None, settings.secretary_base(None));
+        let refund = "refund".parse().unwrap();
+        let other = "other".parse().unwrap();
+        let effective = secretary.effective(Some(&refund));
+        let bots = &effective.speaker.external_bots;
+        assert!(bots.allows(&refund, "local"));
+        assert!(!bots.allows(&other, "local"));
+        assert!(bots.allows(&other, "global"));
+        assert_eq!((bots.max_bot_hops, bots.cooldown_secs), (2, 15));
+        assert!(config("[speaker.external_bots]\nenable = true").is_err());
+        assert!(config("[speaker]\nmode = 'agent'\n[speaker.external_bots]").is_err());
     }
 
     #[test]

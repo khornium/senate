@@ -202,6 +202,8 @@ async fn binding(hub: &MemoryHub, to: &str, group: &str, action: BindingAction) 
                 group_id: group.into(),
                 group_name: None,
                 simulated: false,
+                sender_is_bot: false,
+                sender_bot_id: None,
                 simulated_by: None,
             })
             .with_binding(&BindingPayload {
@@ -235,6 +237,8 @@ async fn chat_marked(hub: &MemoryHub, to: &str, group: &str, message_ref: &str, 
             group_id: group.into(),
             group_name: None,
             simulated,
+            sender_is_bot: false,
+            sender_bot_id: None,
             simulated_by: None,
         })
         .with_mirror(Mirror {

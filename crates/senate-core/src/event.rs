@@ -112,6 +112,12 @@ pub struct Source {
     pub group_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
+    /// The gateway identified the sender as an external bot. Never a person,
+    /// even if its platform id also appears on a roster account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sender_is_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_bot_id: Option<String>,
     /// Nobody said it on the platform: `senate chat send` injected it
     /// through the gateway, as a test of the Speaker
     /// ([`crate::chat_sim`]). The Speaker carries a chat's source onto what
@@ -194,6 +200,11 @@ pub struct Event {
 }
 
 impl Event {
+    /// An external bot's raw platform message, excluding derived relays.
+    pub fn is_bot_chat(&self) -> bool {
+        self.kind == Kind::Chat && self.source.as_ref().is_some_and(|s| s.sender_is_bot)
+    }
+
     /// It began as a simulated platform message, or was derived from one
     /// ([`Source::simulated`]).
     pub fn is_simulated(&self) -> bool {
@@ -205,7 +216,10 @@ impl Event {
     /// desk forward from the Speaker can preserve that source.
     pub fn uplink_chat_sender(&self) -> Option<&Address> {
         (matches!(self.from, Address::Committee | Address::Speaker)
-            && self.source.as_ref().is_some_and(|s| !s.simulated)
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.simulated && !s.sender_is_bot)
             && matches!(
                 self.kind,
                 Kind::Request | Kind::Question | Kind::Note | Kind::Answer
@@ -1097,6 +1111,21 @@ mod tests {
 
     fn committee() -> CommitteeId {
         CommitteeId::new("refund-v2").unwrap()
+    }
+
+    #[test]
+    fn external_bot_source_preserves_the_legacy_wire_form() {
+        let legacy = json!({"platform":"feishu","group_id":"g"});
+        let mut source: Source = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!source.sender_is_bot);
+        assert_eq!(source.sender_bot_id, None);
+        assert_eq!(serde_json::to_value(&source).unwrap(), legacy);
+        source.sender_is_bot = true;
+        source.sender_bot_id = Some("ou_bot".into());
+        let wire = serde_json::to_value(&source).unwrap();
+        assert_eq!(wire["sender_is_bot"], true);
+        assert_eq!(wire["sender_bot_id"], "ou_bot");
+        assert_eq!(serde_json::from_value::<Source>(wire).unwrap(), source);
     }
 
     #[test]

@@ -114,7 +114,8 @@ pub use brain::{
     rule_offline, rule_pick, triage_verdict,
 };
 pub use config::{
-    DEFAULT_BOT_NAME, MemorySettings, OrchestrationSettings, SpeakerConfig, SpeakerMode, WorkConfig,
+    DEFAULT_BOT_NAME, ExternalBotPolicy, MemorySettings, OrchestrationSettings, SpeakerConfig,
+    SpeakerMode, WorkConfig,
 };
 pub use engine::{CURSOR, TAKEOVER_META};
 pub use external::{

@@ -265,7 +265,7 @@ impl Above {
     /// over HTTP). Never a simulated message, nor what a senator presiding
     /// as Speaker says on somebody's behalf.
     fn word_of(&self, event: &Event) -> Option<Address> {
-        if event.is_simulated() {
+        if event.is_simulated() || event.source.as_ref().is_some_and(|s| s.sender_is_bot) {
             return None;
         }
         if self.people.is_person_address(&event.from) {
@@ -935,7 +935,10 @@ impl Worker {
                 here.on_behalf_of = event
                     .on_behalf_of
                     .as_ref()
-                    .filter(|a| above.people.is_person_address(a) || a.as_guest().is_some())
+                    .filter(|a| {
+                        a.as_guest().is_some()
+                            || (!source.sender_is_bot && above.people.is_person_address(a))
+                    })
                     .cloned();
             }
         }
@@ -1866,6 +1869,8 @@ mod attribution_tests {
             group_id: "team".into(),
             group_name: None,
             simulated,
+            sender_is_bot: false,
+            sender_bot_id: None,
             simulated_by: None,
         };
         let event = |from: &str| {
@@ -1889,6 +1894,19 @@ mod attribution_tests {
                     .with_source(source(false))
             ),
             Some(alice.clone())
+        );
+        // Even a contradictory human attribution gives a bot no authority.
+        assert_eq!(
+            word(
+                event("speaker")
+                    .on_behalf_of(alice.clone())
+                    .with_source(senate_core::Source {
+                        sender_is_bot: true,
+                        sender_bot_id: Some("ou_bot".into()),
+                        ..source(false)
+                    })
+            ),
+            None
         );
         // Written for them by the built-in session (a direct approval).
         assert_eq!(

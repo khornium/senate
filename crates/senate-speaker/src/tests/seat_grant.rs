@@ -87,6 +87,8 @@ fn real_source() -> Source {
         group_id: GROUP.into(),
         group_name: Some("dev".into()),
         simulated: false,
+        sender_is_bot: false,
+        sender_bot_id: None,
         simulated_by: None,
     }
 }

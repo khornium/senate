@@ -253,6 +253,8 @@ async fn every_envelope_field_round_trips(store: Arc<dyn LogStore>) {
         group_id: "backend".into(),
         group_name: Some("退款 v2 · 后端群".into()),
         simulated: false,
+        sender_is_bot: false,
+        sender_bot_id: None,
         simulated_by: None,
     })
     .with_refs(Refs {

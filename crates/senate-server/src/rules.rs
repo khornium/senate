@@ -5,7 +5,7 @@
 //! keys), and what a sender that may not change state (a guest) may not write
 //! at all.
 
-use senate_core::{Kind, NewEvent, meta};
+use senate_core::{Address, Kind, NewEvent, meta};
 
 pub(crate) const BRIDGE_KEYS: [&str; 1] = ["verified_origin"];
 
@@ -86,8 +86,37 @@ const STATE_KEYS: [&str; 18] = [
 
 /// A sender that [may not change state](senate_core::Address::may_change_state)
 /// (a guest) may ask and say things, and be answered; it may not write a
-/// kind or a meta key that changes state. `Ok` for every other sender.
+/// kind or a meta key that changes state. Bot provenance also constrains
+/// what a privileged sender may relay.
 pub(crate) fn check_may_change_state(event: &NewEvent) -> Result<(), String> {
+    // Carry the restriction across Speaker relays and parent uplinks even
+    // when the envelope itself is from a privileged address.
+    if let Some(source) = event.source.as_ref().filter(|s| s.sender_is_bot) {
+        let bot = |address: &Address| {
+            address.as_guest().is_some_and(|guest| {
+                guest.platform() == source.platform
+                    && source.sender_bot_id.as_deref() == Some(guest.id())
+            })
+        };
+        let permitted = match event.kind {
+            Kind::Chat => {
+                bot(&event.from)
+                    && event.on_behalf_of.is_none()
+                    && event.to.iter().all(|to| *to == Address::Speaker)
+            }
+            Kind::Question => {
+                matches!(event.from, Address::Speaker | Address::Committee)
+                    && event.on_behalf_of.as_ref().is_none_or(bot)
+                    && !STATE_KEYS
+                        .iter()
+                        .any(|key| *key != meta::TRIAGE && event.meta.contains_key(*key))
+            }
+            _ => false,
+        };
+        if !permitted {
+            return Err("external bots may only ask questions through the Speaker".into());
+        }
+    }
     if event.from.may_change_state() {
         return Ok(());
     }

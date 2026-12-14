@@ -220,7 +220,7 @@ impl Engine {
         (settings.enabled
             && matches!(kind, Kind::Question | Kind::Request)
             && *committee == chat.committee
-            && chat.source.is_some()
+            && chat.source.as_ref().is_some_and(|s| !s.sender_is_bot)
             && self.brain.orchestrates(committee))
         .then(|| OrchestrationMeta {
             chat_seq: chat.seq,
@@ -640,6 +640,9 @@ impl Engine {
         let Some(chat) = self.hub.get(committee, chat_seq).await? else {
             return Ok(false);
         };
+        if chat.source.as_ref().is_some_and(|s| s.sender_is_bot) {
+            return Ok(false);
+        }
         let reach = self.reach_seats(committee, targets).await;
         if reach.is_empty() || body.is_empty() {
             return Ok(false);

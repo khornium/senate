@@ -95,6 +95,10 @@ impl ServerHub {
     }
 
     pub(super) async fn add_secretary_summon(&self, event: &mut NewEvent) {
+        // Never turn text from an external bot into an implicit office summons.
+        if event.source.as_ref().is_some_and(|s| s.sender_is_bot) {
+            return;
+        }
         if !message(&event.kind) || event.from == Address::Committee {
             return;
         }
