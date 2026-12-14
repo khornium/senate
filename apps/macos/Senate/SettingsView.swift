@@ -74,7 +74,7 @@ struct SettingsView: View {
         case .notifications: NotificationsSettings(app: app, editor: editor)
         case .sessions: SessionsSettings(app: app, editor: editor)
         case .profiles: ProfilesSettings(app: app, editor: editor)
-        case .machines: MachinesSettings(app: app)
+        case .machines: MachinesSettings(app: app, editor: editor)
         case .governance: GovernanceSettings(app: app, editor: editor)
         case .advanced: AdvancedSettings(app: app, editor: editor)
         }

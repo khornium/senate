@@ -32,8 +32,24 @@ struct SessionRow: View {
     }
 }
 
+extension MachineSummary {
+    /// The SF Symbol of the Mac as it is (`hardware`: `macstudio`, `macmini`,
+    /// `macpro`, `imac`, `macbook`); when it does not say (an older Senate),
+    /// the control plane is a desktop and a compute node a laptop.
+    var symbol: String {
+        switch hardware {
+        case "macstudio": "macstudio"
+        case "macmini": "macmini"
+        case "macpro": "macpro.gen3"
+        case "imac": "desktopcomputer"
+        case "macbook": "laptopcomputer"
+        default: isLocal ? "desktopcomputer" : "laptopcomputer"
+        }
+    }
+}
+
 /// The machine a session runs on, as a small quiet pill: its symbol (the
-/// control plane a desktop, a compute node a laptop) and name.
+/// Mac as it is) and name.
 struct MachineBadge: View {
     let machine: MachineSummary
 
@@ -41,7 +57,7 @@ struct MachineBadge: View {
         Label {
             Text(machine.name).lineLimit(1)
         } icon: {
-            Image(systemName: machine.isLocal ? "desktopcomputer" : "laptopcomputer")
+            Image(systemName: machine.symbol)
         }
         .labelStyle(.titleAndIcon)
         .font(.caption2.weight(.medium))
@@ -464,7 +480,7 @@ struct SpawnView: View {
                             Label {
                                 Text(m.online ? m.name : String(localized: "\(m.name) (offline)"))
                             } icon: {
-                                Image(systemName: m.isLocal ? "desktopcomputer" : "laptopcomputer")
+                                Image(systemName: m.symbol)
                             }
                             .tag(m.name)
                             .disabled(!m.online)

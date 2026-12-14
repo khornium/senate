@@ -18236,6 +18236,193 @@
           }
         }
       }
+    },
+    "machines.rename": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名"
+          }
+        }
+      }
+    },
+    "machines.rename_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename Machine"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名机器"
+          }
+        }
+      }
+    },
+    "machines.rename_field": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称"
+          }
+        }
+      }
+    },
+    "machines.rename_save": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名"
+          }
+        }
+      }
+    },
+    "machines.rename_host_name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主机名"
+          }
+        }
+      }
+    },
+    "machines.rename_here_footer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How the control plane’s machines name this Mac: lowercase letters, digits and hyphens. Leave it empty to use the host name. It takes effect when the background service restarts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制平面的各台机器用这个名称称呼这台 Mac：使用小写字母、数字和连字符。留空即使用主机名。后台服务重启后生效。"
+          }
+        }
+      }
+    },
+    "machines.rename_paired_footer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What this Mac calls it. Its name on its own Senate stays as it is."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 Mac 对它的称呼。它在自己 Senate 中的名称保持不变。"
+          }
+        }
+      }
+    },
+    "config.node_hub": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Control Plane"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制平面"
+          }
+        }
+      }
+    },
+    "config.node_connection_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Mac is a compute node of %@: it reaches the Senate through that control plane, so there is no server address or token to set here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 Mac 是 %@ 的计算节点：它通过该控制平面连接 Senate，因此这里无需设置服务器地址或令牌。"
+          }
+        }
+      }
+    },
+    "config.local_node_footer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Mac is a compute node of %@, which hosts the Senate. To host one here instead, leave the control plane first (remove [node] in Advanced)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 Mac 是 %@ 的计算节点，由它托管 Senate。若要改为在本机托管，请先离开该控制平面（在“高级”中移除 [node]）。"
+          }
+        }
+      }
+    },
+    "machines.rename_node_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A compute node keeps the name it joined its control plane with. To change it, join again with another name."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计算节点沿用加入控制平面时的名称。如需更改，请用新名称重新加入。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

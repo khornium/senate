@@ -208,6 +208,7 @@ impl NodeHandler for TestNode {
                 note: String::new(),
             }],
             trusted_repos: vec!["/repo".into()],
+            hardware: Some("macbook".into()),
         }
     }
 
@@ -327,6 +328,7 @@ async fn piped_node(
         trusted_repos: Vec::new(),
         sessions: vec![row("piped-1", "claude-piped", "writer")],
         local_sessions: Vec::new(),
+        hardware: None,
     };
     write
         .write_all(&node::frame(&hello).unwrap())
@@ -515,6 +517,7 @@ async fn machines_a_node_registers_lists_its_sessions_and_leaves_cleanly() {
     );
     assert_eq!(macbook.profiles[0].name, "fast");
     assert_eq!(macbook.trusted_repos, ["/repo"]);
+    assert_eq!(macbook.hardware.as_deref(), Some("macbook"));
     assert_eq!(macbook.session_count, 1);
     assert!(macbook.connected_at.is_some());
 

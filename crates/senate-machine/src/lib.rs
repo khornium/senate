@@ -87,6 +87,7 @@ pub mod format;
 pub mod fsmode;
 #[doc(hidden)]
 pub mod git_read;
+pub mod hardware;
 pub mod hook;
 pub mod host;
 #[doc(hidden)]

@@ -424,6 +424,10 @@ pub struct MachineSummary {
     pub session_count: u32,
     /// The launch profiles it offers (a node reports no model).
     pub profiles: Vec<LaunchProfileView>,
+    /// Its kind of Mac: `macstudio`, `macmini`, `macpro`, `imac` or
+    /// `macbook`; `None` when unknown (an older node, not a Mac).
+    #[uniffi(default = None)]
+    pub hardware: Option<String>,
 }
 
 impl MachineSummary {
@@ -438,6 +442,7 @@ impl MachineSummary {
             version: m.version,
             session_count: u32::try_from(m.session_count).unwrap_or(u32::MAX),
             profiles: m.profiles.into_iter().map(Into::into).collect(),
+            hardware: m.hardware,
         }
     }
 }
@@ -628,6 +633,7 @@ mod tests {
             }],
             trusted_repos: Vec::new(),
             session_count: 2,
+            hardware: (name == "studio").then(|| "macstudio".into()),
         }
     }
 
@@ -646,6 +652,8 @@ mod tests {
         );
         assert_eq!(machines[1].profiles[0].model, None);
         assert_eq!(machines[1].session_count, 2);
+        assert_eq!(machines[0].hardware.as_deref(), Some("macstudio"));
+        assert_eq!(machines[1].hardware, None);
     }
 
     #[test]

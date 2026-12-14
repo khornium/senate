@@ -699,6 +699,10 @@ pub struct MachineInfo {
     pub trusted_repos: Vec<String>,
     #[serde(default)]
     pub session_count: usize,
+    /// Its kind of Mac ([`crate::hardware`]): `macstudio`, `macbook`, …;
+    /// `None` when unknown (an older node, not a Mac).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
 }
 
 /// `Request::Machines`: this machine (`local`) first, then its nodes.

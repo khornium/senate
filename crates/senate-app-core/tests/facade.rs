@@ -1575,6 +1575,7 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
             }],
             trusted_repos: vec!["/srv/repo".into()],
             session_count: 1,
+            hardware: Some("macstudio".into()),
         });
     }
     let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
@@ -1611,6 +1612,7 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
                 version: "0.0.0".into(),
                 session_count: 0,
                 profiles: vec![],
+                hardware: None,
             },
             senate_app_core::MachineSummary {
                 name: "studio".into(),
@@ -1627,6 +1629,7 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
                     model: None,
                     note: "long reviews".into(),
                 }],
+                hardware: Some("macstudio".into()),
             },
         ]
     );

@@ -73,4 +73,50 @@ struct ConfigEditorTests {
         #expect(editor.draft?.overlayPosition == "right")
         #expect(!editor.restartNeeded, "[ui] is read when used")
     }
+
+    /// A compute node's file: no `[local]`, no Senate above.
+    private static let node = """
+    person = "alice"
+
+    [node]
+    hub = "studio" # the Mac Studio
+
+    [profiles.fast]
+    runtime = "claude"
+    note = "Quick fixes."
+    """
+
+    @Test func aComputeNodeIsEditedAndRenamed() async throws {
+        let home = try home()
+        try Data(Self.node.utf8).write(to: home.appendingPathComponent("senate.toml"))
+        let editor = ConfigEditor()
+        await editor.load(home: home.path)
+        #expect(editor.document?.error == nil)
+        #expect(editor.draft?.isNode == true)
+        #expect(editor.draft?.nodeHub == "studio")
+        #expect(editor.draft?.machineName == nil)
+
+        editor.draft?.resumeOnStart = false
+        await editor.save()
+        #expect(editor.error == nil)
+
+        #expect(await editor.renameMachine(" laptop ") == nil)
+        #expect(editor.draft?.machineName == "laptop")
+        #expect(editor.restartNeeded)
+        var saved = try onDisk(home)
+        #expect(saved.contains("hub = \"studio\" # the Mac Studio"))
+        #expect(saved.contains("machine_name = \"laptop\""))
+        #expect(saved.contains("resume_on_start = false"))
+
+        let why = await editor.renameMachine("Not A Name!")
+        #expect(why?.contains("machine_name") == true)
+        #expect(editor.draft?.machineName == "laptop")
+        #expect(!editor.isDirty)
+        #expect(try onDisk(home) == saved)
+
+        #expect(await editor.renameMachine("") == nil)
+        saved = try onDisk(home)
+        #expect(!saved.contains("machine_name"))
+        #expect(editor.draft?.machineName == nil)
+    }
 }

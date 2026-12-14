@@ -11,31 +11,19 @@ struct ConnectionSection: View {
     let editor: ConfigEditor
     @State private var showToken = false
 
+    /// The control plane this Mac is a compute node of: it reaches the
+    /// Senate through it, so there is no server address or token to set.
+    private var hub: String? { editor.draft?.isNode == true ? editor.draft?.nodeHub ?? "" : nil }
+
     var body: some View {
         Section {
-            TextField(L("config.server_url"), text: editor.binding(\.serverUrl, default: ""),
-                      prompt: Text(verbatim: "https://senate.example.com"))
-            LabeledContent(L("config.token")) {
-                HStack {
-                    Group {
-                        if showToken {
-                            TextField(L("config.token"), text: editor.binding(\.token, default: ""))
-                        } else {
-                            SecureField(L("config.token"), text: editor.binding(\.token, default: ""))
-                        }
-                    }
-                    .labelsHidden()
-                    Button {
-                        showToken.toggle()
-                    } label: {
-                        Image(systemName: showToken ? "eye.slash" : "eye")
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .help(L(showToken ? "config.token_hide" : "config.token_show"))
-                    .accessibilityLabel(L(showToken ? "config.token_hide" : "config.token_show"))
+            if let hub {
+                LabeledContent(L("config.node_hub")) {
+                    Text(verbatim: hub).textSelection(.enabled)
                 }
+                .accessibilityIdentifier("settings-node-hub")
+            } else {
+                serverFields
             }
             TextField(L("config.person"), text: editor.binding(\.person, default: ""))
             Picker(L("config.locale"), selection: editor.binding(\.locale, default: "en")) {
@@ -45,7 +33,11 @@ struct ConnectionSection: View {
         } header: {
             Text(verbatim: L("config.connection"))
         } footer: {
-            Text(verbatim: L("config.connection_help"))
+            if let hub {
+                Text(verbatim: L("config.node_connection_help", hub))
+            } else {
+                Text(verbatim: L("config.connection_help"))
+            }
         }
         Section {
             TextListEditor(items: editor.binding(\.committees, default: []), prompt: L("config.committee_prompt"))
@@ -53,6 +45,33 @@ struct ConnectionSection: View {
             Text(verbatim: L("config.committees"))
         } footer: {
             Text(verbatim: L("config.committees_help"))
+        }
+    }
+
+    @ViewBuilder private var serverFields: some View {
+        TextField(L("config.server_url"), text: editor.binding(\.serverUrl, default: ""),
+                  prompt: Text(verbatim: "https://senate.example.com"))
+        LabeledContent(L("config.token")) {
+            HStack {
+                Group {
+                    if showToken {
+                        TextField(L("config.token"), text: editor.binding(\.token, default: ""))
+                    } else {
+                        SecureField(L("config.token"), text: editor.binding(\.token, default: ""))
+                    }
+                }
+                .labelsHidden()
+                Button {
+                    showToken.toggle()
+                } label: {
+                    Image(systemName: showToken ? "eye.slash" : "eye")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help(L(showToken ? "config.token_hide" : "config.token_show"))
+                .accessibilityLabel(L(showToken ? "config.token_hide" : "config.token_show"))
+            }
         }
     }
 }
@@ -601,6 +620,10 @@ struct GovernanceSettings: View {
                         Text(verbatim: L("config.local"))
                         Text(verbatim: L("config.local_help"))
                     }
+                    // A compute node serves its control plane's Senate: one of
+                    // its own would make two places decide for one person.
+                    .disabled(editor.draft?.isNode == true && editor.draft?.localEnabled != true)
+                    .accessibilityIdentifier("settings-local-toggle")
                     if editor.draft?.localEnabled == true {
                         TextField(L("config.local_name"), text: editor.text(\.localName),
                                   prompt: Text(verbatim: L("config.local_name_prompt", editor.draft?.person ?? "")))
@@ -612,7 +635,11 @@ struct GovernanceSettings: View {
                 } header: {
                     Text(verbatim: L("config.local_section"))
                 } footer: {
-                    Text(verbatim: L("config.local_footer"))
+                    if editor.draft?.isNode == true {
+                        Text(verbatim: L("config.local_node_footer", editor.draft?.nodeHub ?? ""))
+                    } else {
+                        Text(verbatim: L("config.local_footer"))
+                    }
                 }
                 if editor.draft?.localEnabled == true {
                     Section {

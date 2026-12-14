@@ -99,6 +99,21 @@ import SenateCore
         #expect(RemoteMachineStore(keychain: keychain, defaults: defaults).selectedId == nil)
     }
 
+    @Test func renamingAPairedMacKeepsItAndRefusesAnEmptyName() throws {
+        let studio = machine("Mac Studio")
+        let air = machine("Air", pin: "b")
+        let keychain = MemoryRemoteMachineKeychain([studio, air])
+        let store = RemoteMachineStore(keychain: keychain, defaults: defaults)
+        #expect(store.machines.map(\.name) == ["Air", "Mac Studio"])
+        try store.rename(studio.id, to: "  Atelier ")
+        #expect(store.machines.map(\.name) == ["Air", "Atelier"])
+        try store.rename(studio.id, to: "   ")
+        #expect(store.machine(studio.id)?.name == "Atelier")
+        let again = RemoteMachineStore(keychain: keychain, defaults: defaults)
+        #expect(again.machine(studio.id)?.name == "Atelier")
+        #expect(again.machine(studio.id)?.hostPin == studio.hostPin)
+    }
+
     @Test func switchingMakesTheRemoteCoreAndBackToThisMac() async throws {
         let studio = machine("Mac Studio")
         var made: [String] = []

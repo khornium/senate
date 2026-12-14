@@ -150,6 +150,7 @@ impl NodeHandler for FrontNode {
                 version: me.version,
                 profiles: me.profiles,
                 trusted_repos: me.trusted_repos,
+                hardware: me.hardware,
             })
             .unwrap_or_else(|| NodeHello::this_machine(Vec::new(), Vec::new()))
     }
@@ -497,6 +498,7 @@ impl Front {
             profiles: Vec::new(),
             trusted_repos: Vec::new(),
             session_count: 0,
+            hardware: None,
         }];
         machines.extend(mine.machines);
         Reply::ok(&MachinesReply {

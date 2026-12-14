@@ -72,6 +72,8 @@ pub enum NodeUp {
         sessions: Vec<SessionRow>,
         #[serde(default)]
         local_sessions: Vec<LocalSessionRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hardware: Option<String>,
     },
     /// Its sessions now.
     SessionsUpdated {
@@ -169,6 +171,7 @@ pub struct NodeHello {
     pub version: String,
     pub profiles: Vec<NodeProfile>,
     pub trusted_repos: Vec<String>,
+    pub hardware: Option<String>,
 }
 
 impl NodeHello {
@@ -181,6 +184,7 @@ impl NodeHello {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             profiles,
             trusted_repos,
+            hardware: crate::hardware::this_machine(),
         }
     }
 }
@@ -409,6 +413,7 @@ async fn serve_tunnel<H: NodeHandler>(
         trusted_repos: hello.trusted_repos,
         sessions: last.sessions.clone(),
         local_sessions: last.local_sessions.clone(),
+        hardware: hello.hardware,
     })?)
     .await
     .context("the compute node tunnel closed")?;
@@ -562,7 +567,10 @@ mod tests {
         let hello: NodeUp = serde_json::from_value(serde_json::json!({
             "type": "hello", "os": "macos", "arch": "aarch64", "version": "1"
         }))?;
-        assert!(matches!(hello, NodeUp::Hello { sessions, .. } if sessions.is_empty()));
+        // A v0.35.0 node says nothing of its hardware.
+        assert!(
+            matches!(hello, NodeUp::Hello { sessions, hardware: None, .. } if sessions.is_empty())
+        );
         assert_eq!(
             NodeStreamTarget::Attach {
                 session: "a".into(),

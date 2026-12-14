@@ -18,7 +18,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use senate_machine::Paths;
-use senate_machine::config::{AgyConfig, BridgeConfig, Hosted, LaunchProfile, UiConfig};
+use senate_machine::config::{
+    AgyConfig, BridgeConfig, Hosted, LaunchProfile, NodeConfig, UiConfig,
+};
 use senate_machine::notify::NotifyConfig;
 use serde::Deserialize;
 
@@ -109,6 +111,17 @@ pub struct ConfigSettings {
     pub local_secretaries: Vec<String>,
     pub local_listen: Option<String>,
     pub local_secretary_profile: Option<String>,
+    // `[node]`, read only: this machine is a compute node of the control
+    // plane `node_hub`, which serves its Senate (no `[local]`, no
+    // `server_url`/`token` here).
+    #[uniffi(default = false)]
+    pub is_node: bool,
+    #[uniffi(default = None)]
+    pub node_hub: Option<String>,
+    /// `[remote] machine_name`: this machine's name among its control
+    /// plane's machines. `None`: its host name.
+    #[uniffi(default = None)]
+    pub machine_name: Option<String>,
 }
 
 /// `[profiles.<name>]`.
@@ -251,6 +264,17 @@ struct Extras {
     notify: NotifyConfig,
     #[serde(default)]
     agy: AgyConfig,
+    #[serde(default)]
+    node: Option<NodeConfig>,
+    #[serde(default)]
+    remote: RemoteName,
+}
+
+/// `[remote]`'s one key Settings edits; the rest stay as written.
+#[derive(Deserialize, Default)]
+struct RemoteName {
+    #[serde(default)]
+    machine_name: Option<String>,
 }
 
 /// `raw` checked the way the daemon reads it at start (`senated
@@ -258,8 +282,16 @@ struct Extras {
 fn read(path: &Path, raw: &str) -> Result<ConfigSettings, String> {
     let config = BridgeConfig::parse_unchecked(path, raw).map_err(|e| e.to_string())?;
     let hosted: Hosted = toml::from_str(raw).map_err(|e| e.to_string())?;
-    hosted.validate(&config)?;
     let extras: Extras = toml::from_str(raw).map_err(|e| e.to_string())?;
+    // A compute node (`senated` in node mode) has neither `[local]` nor a
+    // Senate above: its control plane serves both.
+    match &extras.node {
+        Some(node) => node.validate(&hosted, &config)?,
+        None => hosted.validate(&config)?,
+    }
+    if let Some(name) = &extras.remote.machine_name {
+        senate_core::Name::new(name.as_str()).map_err(|e| format!("[remote] machine_name: {e}"))?;
+    }
     Ok(settings(&config, &hosted, &extras))
 }
 
@@ -347,6 +379,9 @@ fn settings(config: &BridgeConfig, hosted: &Hosted, extras: &Extras) -> ConfigSe
             .unwrap_or_default(),
         local_listen: local.as_ref().and_then(|l| l.listen.clone()),
         local_secretary_profile: local.and_then(|l| l.secretary_profile),
+        is_node: extras.node.is_some(),
+        node_hub: extras.node.as_ref().map(|n| n.hub.to_string()),
+        machine_name: extras.remote.machine_name.clone(),
     }
 }
 
@@ -471,6 +506,7 @@ fn entries(s: &ConfigSettings) -> Vec<Entry> {
             &["security", "trusted_terminals"],
             Some(toml::Value::Array(terminals)),
         ),
+        key(&["remote", "machine_name"], opt_text(&s.machine_name)),
     ]
 }
 
@@ -659,6 +695,9 @@ fn empty() -> ConfigSettings {
         local_secretaries: Vec::new(),
         local_listen: None,
         local_secretary_profile: None,
+        is_node: false,
+        node_hub: None,
+        machine_name: None,
     }
 }
 
@@ -1216,6 +1255,137 @@ note = "OpenCode."
         let saved = save_raw_bridge_config(home.clone(), doc.revision, raw.into()).unwrap();
         assert!(saved.document.exists && saved.restart_required);
         assert_eq!(on_disk(&home), raw);
+    }
+
+    /// A compute node's file: `[node]`, no `[local]`, no Senate above.
+    const NODE: &str = r#"person = "alice"
+
+# Joined with `senate setup node join`.
+[node]
+hub = "studio" # the Mac Studio
+addresses = ["studio.mesh:7443"]
+
+[remote]
+machine_name = "air"
+
+[profiles.fast]
+runtime = "claude"
+model = "sonnet"
+note = "Quick fixes."
+"#;
+
+    #[test]
+    fn a_compute_node_loads_field_by_field() {
+        let (_dir, home) = home(Some(NODE));
+        let doc = load_bridge_config(home).unwrap();
+        assert_eq!(doc.error, None);
+        let s = doc.settings.unwrap();
+        assert!(s.is_node);
+        assert_eq!(s.node_hub.as_deref(), Some("studio"));
+        assert_eq!(s.machine_name.as_deref(), Some("air"));
+        assert!(!s.local_enabled);
+        assert_eq!((s.server_url.as_str(), s.token.as_str()), ("", ""));
+        assert_eq!(s.profiles[0].name, "fast");
+    }
+
+    #[test]
+    fn a_compute_node_saves_sessions_profiles_and_its_name_keeping_node() {
+        let (_dir, home) = home(Some(NODE));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.unwrap();
+        s.resume_on_start = false;
+        s.hosted_session_limit = Some(3);
+        s.profiles[0].effort = Some("high".into());
+        s.profiles.push(ProfileSettings {
+            name: "review".into(),
+            runtime: "codex".into(),
+            model: None,
+            effort: Some("high".into()),
+            speed: None,
+            review_mode: Some("plan".into()),
+            note: "Reviews.".into(),
+            command: Vec::new(),
+            agent: None,
+            permission_mode: None,
+            trust_senate_tools: false,
+        });
+        s.machine_name = Some("laptop".into());
+        let saved = save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        assert!(saved.restart_required);
+        let text = on_disk(&home);
+        assert!(
+            text.contains(
+                "# Joined with `senate setup node join`.\n[node]\nhub = \"studio\" # the Mac Studio\naddresses = [\"studio.mesh:7443\"]\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("[remote]\nmachine_name = \"laptop\"\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("[local]") && !text.contains("server_url") && !text.contains("token")
+        );
+        assert!(text.contains("[profiles.review]"), "{text}");
+        let s = saved.document.settings.unwrap();
+        assert!(s.is_node && !s.resume_on_start);
+        assert_eq!(s.hosted_session_limit, Some(3));
+        assert_eq!(s.machine_name.as_deref(), Some("laptop"));
+        assert_eq!(s.profiles.len(), 2);
+
+        // Cleared: back to the host name, `[node]` as it was.
+        let mut cleared = s;
+        cleared.machine_name = Some(String::new());
+        let saved = save_bridge_config(home.clone(), saved.document.revision, cleared).unwrap();
+        let text = on_disk(&home);
+        assert!(!text.contains("machine_name"), "{text}");
+        assert!(text.contains("hub = \"studio\" # the Mac Studio"), "{text}");
+        assert_eq!(saved.document.settings.unwrap().machine_name, None);
+    }
+
+    #[test]
+    fn a_compute_node_refuses_a_senate_of_its_own_or_above() {
+        let (_dir, home) = home(Some(NODE));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        s.local_enabled = true;
+        let error = save_bridge_config(home.clone(), doc.revision.clone(), s).unwrap_err();
+        assert!(error.to_string().contains("[local]"), "{error}");
+
+        let mut s = doc.settings.clone().unwrap();
+        s.server_url = "https://senate.example.com".into();
+        s.token = "secret".into();
+        let error = save_bridge_config(home.clone(), doc.revision, s).unwrap_err();
+        assert!(error.to_string().contains("server_url"), "{error}");
+        assert_eq!(on_disk(&home), NODE);
+    }
+
+    #[test]
+    fn a_machine_name_is_set_on_a_control_plane_and_checked() {
+        let (_dir, home) = home(Some(FILE));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let s = doc.settings.clone().unwrap();
+        assert!(!s.is_node && s.node_hub.is_none() && s.machine_name.is_none());
+
+        let mut bad = s.clone();
+        bad.machine_name = Some("Mac Studio!".into());
+        let error = save_bridge_config(home.clone(), doc.revision.clone(), bad).unwrap_err();
+        assert!(matches!(error, CoreError::Invalid { .. }), "{error:?}");
+        assert!(error.to_string().contains("machine_name"), "{error}");
+        assert_eq!(on_disk(&home), FILE);
+
+        let mut s = s;
+        s.machine_name = Some(" studio ".into());
+        let saved = save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        assert!(on_disk(&home).ends_with("[remote]\nmachine_name = \"studio\"\n"));
+        assert_eq!(
+            senate_machine::remote::local_machine_name(&Paths::new(home)),
+            "studio"
+        );
+        assert_eq!(
+            saved.document.settings.unwrap().machine_name.as_deref(),
+            Some("studio")
+        );
     }
 
     #[cfg(unix)]

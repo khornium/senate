@@ -4,9 +4,12 @@ import SwiftUI
 /// Settings → Machines: the machines of the control plane the app reaches
 /// (the control plane and its compute nodes, `core.machines()`), and the
 /// Mac the app shows: this one or a paired one (`RemoteMachineStore`, the
-/// same choice as the menu bar's Machine menu and Remote Machines).
+/// same choice as the menu bar's Machine menu and Remote Machines). This
+/// Mac is renamed in `senate.toml` (saved through `editor`), a paired Mac
+/// in this Mac's keychain.
 struct MachinesSettings: View {
     let app: AppModel
+    let editor: ConfigEditor
     @State private var refreshing = false
     @State private var removing: RemoteMachine?
 
@@ -18,7 +21,8 @@ struct MachinesSettings: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(app.clusterMachines, id: \.name) { machine in
-                        ClusterMachineRow(machine: machine, remote: app.isRemote)
+                        ClusterMachineRow(machine: machine, remote: app.isRemote,
+                                          editor: renamesHere(machine) ? editor : nil)
                     }
                 }
             } header: {
@@ -48,7 +52,7 @@ struct MachinesSettings: View {
             Section {
                 ShownMacRow(app: app, machine: nil)
                 ForEach(app.machines.machines) { machine in
-                    ShownMacRow(app: app, machine: machine) { removing = machine }
+                    ShownMacRow(app: app, machine: machine, renamable: true) { removing = machine }
                 }
                 HStack {
                     Spacer()
@@ -77,6 +81,100 @@ struct MachinesSettings: View {
             Text(verbatim: L("remote.remove_message"))
         }
     }
+
+    /// The row of this very Mac, while the app shows it and its
+    /// `senate.toml` reads field by field: renamed there.
+    private func renamesHere(_ machine: MachineSummary) -> Bool {
+        machine.isHere && !app.isRemote && editor.draft != nil
+    }
+}
+
+/// A pencil that opens a small popover to rename a machine.
+struct MachineRenameButton: View {
+    /// The name the field starts with.
+    let current: String
+    let placeholder: String
+    let footnote: String
+    /// An empty name is a choice (back to the default), not a mistake.
+    var allowsEmpty = false
+    /// Why it cannot be renamed here, when it cannot: the button is off and
+    /// says so.
+    var disabledReason: String?
+    var identifier = "machine-rename"
+    /// Save `name`: nil when done, else why not.
+    let rename: @MainActor (String) async -> String?
+
+    @State private var showing = false
+    @State private var name = ""
+    @State private var problem: String?
+    @State private var saving = false
+
+    var body: some View {
+        Button {
+            name = current
+            problem = nil
+            showing = true
+        } label: {
+            Image(systemName: "pencil")
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(disabledReason != nil)
+        .help(disabledReason ?? L("machines.rename"))
+        .accessibilityLabel(L("machines.rename"))
+        .accessibilityHint(disabledReason ?? "")
+        .accessibilityIdentifier(identifier)
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                Text(verbatim: L("machines.rename_title"))
+                    .font(.headline)
+                TextField(L("machines.rename_field"), text: $name, prompt: Text(verbatim: placeholder))
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commit)
+                    .accessibilityIdentifier("\(identifier)-field")
+                Text(verbatim: footnote)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let problem {
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(Theme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                HStack {
+                    Spacer()
+                    if saving { ProgressView().controlSize(.small) }
+                    Button(L("config.cancel"), role: .cancel) { showing = false }
+                        .keyboardShortcut(.cancelAction)
+                    Button(L("machines.rename_save"), action: commit)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(saving || !canSave)
+                }
+            }
+            .padding()
+            .frame(width: 320)
+        }
+    }
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var canSave: Bool { trimmed != current && (allowsEmpty || !trimmed.isEmpty) }
+
+    private func commit() {
+        guard canSave, !saving else { return }
+        Task {
+            saving = true
+            defer { saving = false }
+            if let why = await rename(trimmed) {
+                problem = why
+            } else {
+                showing = false
+            }
+        }
+    }
 }
 
 /// One machine of the control plane: its name and roles, its platform and
@@ -85,10 +183,12 @@ private struct ClusterMachineRow: View {
     let machine: MachineSummary
     /// The app shows a paired Mac: the machine it talks to is not this one.
     let remote: Bool
+    /// This Mac's `senate.toml`, to rename it there; nil for any other row.
+    var editor: ConfigEditor?
 
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Space.s) {
-            Image(systemName: MachineSymbol.of(controlPlane: machine.isLocal))
+            Image(systemName: MachineSymbol.of(hardware: machine.hardware, controlPlane: machine.isLocal))
                 .font(.title3)
                 .foregroundStyle(Theme.onSurfaceVariant)
                 .frame(width: 28)
@@ -120,9 +220,23 @@ private struct ClusterMachineRow: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
+            if let editor {
+                MachineRenameButton(
+                    current: editor.draft?.machineName ?? "",
+                    placeholder: L("machines.rename_host_name"),
+                    footnote: L("machines.rename_here_footer"),
+                    allowsEmpty: true,
+                    // The control plane lists a node by the name it joined
+                    // with: a new one here alone would not match it.
+                    disabledReason: editor.draft?.isNode == true ? L("machines.rename_node_help") : nil,
+                    identifier: "settings-machines-rename-here"
+                ) { name in
+                    await editor.renameMachine(name)
+                }
+            }
         }
         .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: editor == nil ? .combine : .contain)
     }
 
     private var platform: String {

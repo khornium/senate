@@ -90,6 +90,26 @@ import SenateCore
         #expect(node?.symbol == "laptopcomputer")
     }
 
+    @Test func aMachineIsDrawnAsTheMacItIs() {
+        #expect(MachineSymbol.of(hardware: "macstudio", controlPlane: true) == "macstudio")
+        #expect(MachineSymbol.of(hardware: "macstudio", controlPlane: false) == "macstudio")
+        #expect(MachineSymbol.of(hardware: "macmini", controlPlane: false) == "macmini")
+        #expect(MachineSymbol.of(hardware: "macpro", controlPlane: true) == "macpro.gen3")
+        #expect(MachineSymbol.of(hardware: "imac", controlPlane: false) == "desktopcomputer")
+        #expect(MachineSymbol.of(hardware: "macbook", controlPlane: true) == "laptopcomputer")
+        // An older Senate, or a kind this app does not know: by its role.
+        #expect(MachineSymbol.of(hardware: nil, controlPlane: true) == "desktopcomputer")
+        #expect(MachineSymbol.of(hardware: "vision", controlPlane: false) == "laptopcomputer")
+
+        let app = app()
+        app.clusterMachines = [
+            machineSummary("studio", controlPlane: true, here: true, hardware: "macstudio"),
+            machineSummary("air", hardware: "macbook"),
+        ]
+        #expect(app.machineBadge(for: line("a", on: nil))?.symbol == "macstudio")
+        #expect(app.machineBadge(for: line("b", on: "air"))?.symbol == "laptopcomputer")
+    }
+
     @Test func theMachinesAreReadOnceOnlineAndForgottenOnRestart() async throws {
         core.machineList = [machineSummary("studio", controlPlane: true, here: true), machineSummary("air")]
         let app = app()

@@ -45,6 +45,7 @@ extension AppModel {
         return MachineBadgeInfo(
             name: name,
             controlPlane: summary?.isLocal ?? false,
+            hardware: summary?.hardware,
             online: summary?.online ?? true,
             here: isSessionOnThisMac(session)
         )
@@ -65,18 +66,29 @@ struct MachineBadgeInfo: Equatable {
     let name: String
     /// The control plane (drawn as a desktop); a compute node is a laptop.
     let controlPlane: Bool
+    /// Its kind of Mac (`MachineSummary.hardware`), when it says.
+    var hardware: String? = nil
     let online: Bool
     /// It runs on this physical Mac.
     let here: Bool
 
-    var symbol: String { MachineSymbol.of(controlPlane: controlPlane) }
+    var symbol: String { MachineSymbol.of(hardware: hardware, controlPlane: controlPlane) }
 }
 
 enum MachineSymbol {
-    /// The control plane is drawn as a desktop (a Mac Studio, as a rule),
-    /// a compute node as a laptop.
-    static func of(controlPlane: Bool) -> String {
-        controlPlane ? "desktopcomputer" : "laptopcomputer"
+    /// The Mac as it is (`MachineSummary.hardware`: `macstudio`, `macmini`,
+    /// `macpro`, `imac`, `macbook`); when it does not say (an older Senate,
+    /// not a Mac), the control plane is drawn as a desktop and a compute
+    /// node as a laptop.
+    static func of(hardware: String? = nil, controlPlane: Bool) -> String {
+        switch hardware {
+        case "macstudio": "macstudio"
+        case "macmini": "macmini"
+        case "macpro": "macpro.gen3"
+        case "imac": "desktopcomputer"
+        case "macbook": "laptopcomputer"
+        default: controlPlane ? "desktopcomputer" : "laptopcomputer"
+        }
     }
 }
 

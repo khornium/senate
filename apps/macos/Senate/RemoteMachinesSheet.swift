@@ -317,11 +317,20 @@ struct RemoteMachineBanner: View {
 
 /// One choice of the Mac the app shows (Remote Machines, and Settings →
 /// Machines): this Mac or a paired one, chosen with a click; a paired one
-/// may offer Remove.
+/// may offer Rename and Remove.
 struct ShownMacRow: View {
     let app: AppModel
     let machine: RemoteMachine?
+    /// A paired Mac offers Rename (what this Mac calls it).
+    var renamable = false
     var onRemove: (() -> Void)?
+
+    /// The kind of Mac, known for the one the app shows now (the machine
+    /// of the daemon it talks to).
+    private var hardware: String? {
+        guard app.machines.selectedId == machine?.id else { return nil }
+        return app.clusterMachines.first(where: \.isHere)?.hardware
+    }
 
     var body: some View {
         let id = machine?.id
@@ -334,7 +343,7 @@ struct ShownMacRow: View {
                     Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(chosen ? Theme.primary : Theme.onSurfaceVariant)
                         .accessibilityHidden(true)
-                    Image(systemName: machine == nil ? "laptopcomputer" : "desktopcomputer")
+                    Image(systemName: MachineSymbol.of(hardware: hardware, controlPlane: machine != nil))
                         .foregroundStyle(Theme.onSurfaceVariant)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
@@ -355,6 +364,21 @@ struct ShownMacRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(chosen ? .isSelected : [])
+            if let machine, renamable {
+                MachineRenameButton(
+                    current: machine.name,
+                    placeholder: machine.at,
+                    footnote: L("machines.rename_paired_footer"),
+                    identifier: "settings-machines-rename-\(machine.pinPrefix)"
+                ) { name in
+                    do {
+                        try app.machines.rename(machine.id, to: name)
+                        return nil
+                    } catch {
+                        return describe(error)
+                    }
+                }
+            }
             if machine != nil, let onRemove {
                 Button(role: .destructive, action: onRemove) {
                     Image(systemName: "minus.circle")

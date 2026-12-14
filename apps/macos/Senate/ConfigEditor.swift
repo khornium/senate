@@ -66,6 +66,24 @@ final class ConfigEditor {
         await run { try saveRawBridgeConfig(home: home, revision: document.revision, raw: raw) }
     }
 
+    /// Name this machine among its control plane's machines (`[remote]
+    /// machine_name`; empty: its host name) and save at once, with Save's
+    /// checks and restart notice. Nil when saved; else why not, the draft's
+    /// name put back (the caller shows why).
+    func renameMachine(_ name: String) async -> String? {
+        guard draft != nil else { return error ?? L("config.unavailable") }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wanted: String? = trimmed.isEmpty ? nil : trimmed
+        let previous = draft?.machineName
+        draft?.machineName = wanted
+        await save()
+        if error == nil, document?.settings?.machineName == wanted { return nil }
+        let why = error ?? L("config.unavailable")
+        draft?.machineName = previous
+        error = nil
+        return why
+    }
+
     private func run(_ body: @escaping @Sendable () throws -> ConfigSaved) async {
         busy = true
         defer { busy = false }

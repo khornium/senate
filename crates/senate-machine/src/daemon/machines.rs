@@ -241,6 +241,7 @@ impl MachineRegistry {
             trusted_repos,
             sessions,
             local_sessions,
+            hardware,
         } = hello
         else {
             return None;
@@ -273,6 +274,7 @@ impl MachineRegistry {
                     version,
                     profiles,
                     trusted_repos,
+                    hardware,
                 },
                 sessions: tagged_rows(name, sessions),
                 local_sessions: tagged_local(name, local_sessions),
@@ -429,6 +431,7 @@ impl MachineRegistry {
                 profiles: node.hello.profiles.clone(),
                 trusted_repos: node.hello.trusted_repos.clone(),
                 session_count: node.sessions.len() + node.local_sessions.len(),
+                hardware: node.hello.hardware.clone(),
             })
             .collect()
     }
@@ -915,6 +918,7 @@ impl Front {
             profiles: hello.profiles,
             trusted_repos: hello.trusted_repos,
             session_count,
+            hardware: hello.hardware,
         }];
         let online = self.machines.machines();
         let mut offline: Vec<MachineInfo> = self
@@ -936,6 +940,7 @@ impl Front {
                 profiles: Vec::new(),
                 trusted_repos: Vec::new(),
                 session_count: 0,
+                hardware: None,
             })
             .collect();
         offline.sort_by(|a, b| a.name.cmp(&b.name));

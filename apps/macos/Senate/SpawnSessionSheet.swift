@@ -225,7 +225,7 @@ private struct MachineChoiceLabel: View {
         Label {
             Text(verbatim: title)
         } icon: {
-            Image(systemName: MachineSymbol.of(controlPlane: machine.isLocal))
+            Image(systemName: MachineSymbol.of(hardware: machine.hardware, controlPlane: machine.isLocal))
         }
     }
 

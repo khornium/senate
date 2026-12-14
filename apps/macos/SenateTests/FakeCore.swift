@@ -617,9 +617,9 @@ func entry(_ seq: UInt64, _ text: String, user: Bool = false) -> TimelineEntry {
 /// A machine of the control plane, as `machines()` answers.
 func machineSummary(
     _ name: String, controlPlane: Bool = false, here: Bool = false, online: Bool = true,
-    profiles: [LaunchProfileView] = []
+    profiles: [LaunchProfileView] = [], hardware: String? = nil
 ) -> MachineSummary {
     MachineSummary(
         name: name, isLocal: controlPlane, isHere: here, online: online, os: "macos", arch: "aarch64",
-        version: "0.34.1", sessionCount: 1, profiles: profiles)
+        version: "0.34.1", sessionCount: 1, profiles: profiles, hardware: hardware)
 }

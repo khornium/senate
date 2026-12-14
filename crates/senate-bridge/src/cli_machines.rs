@@ -171,6 +171,7 @@ mod tests {
             profiles: Vec::new(),
             trusted_repos: Vec::new(),
             session_count: 0,
+            hardware: None,
         }
     }
 
