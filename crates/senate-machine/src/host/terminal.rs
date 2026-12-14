@@ -604,7 +604,7 @@ pub async fn attach_remote(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
     Pastes::default().feed(bytes).0
 }

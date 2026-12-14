@@ -2364,6 +2364,7 @@ async fn machines_node_roster_and_aliases_go_in_one_hop_with_its_own_sessions_me
 // ---- a session's drops and file reads, wherever it runs ----------------
 
 /// A session of `front`'s own, working in `cwd`.
+#[cfg(unix)]
 fn session_in(front: &Front, id: &str, cwd: &std::path::Path) {
     front
         .primary()
@@ -2387,6 +2388,7 @@ fn session_in(front: &Front, id: &str, cwd: &std::path::Path) {
 }
 
 /// Drop `bytes` as `name` through `front` itself (its person's socket).
+#[cfg(unix)]
 async fn drop_through(
     front: &Front,
     session: &str,
@@ -2644,6 +2646,7 @@ async fn machines_drops_and_reads_reach_a_session_wherever_it_runs() {
 
 /// The grants: a drop needs `app_control`, or `attach` for a terminal's
 /// paste; a read needs `app_read`; a compute node's agent gets neither.
+#[cfg(unix)]
 #[tokio::test]
 async fn machines_drops_and_reads_need_their_grants() {
     let hub = Hub::start().await;
@@ -2719,6 +2722,7 @@ async fn machines_drops_and_reads_need_their_grants() {
 
 /// A session's drops stay while it is stopped (no host, nothing running),
 /// and go when it is forgotten.
+#[cfg(unix)]
 #[tokio::test]
 async fn machines_a_stopped_sessions_drops_stay_until_it_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
@@ -2747,6 +2751,7 @@ async fn machines_a_stopped_sessions_drops_stay_until_it_is_forgotten() {
 /// onto the terminal (OSC 72) are uploaded to the session there and typed
 /// as their paths there. A paste (⌘V) is never read for paths: even an
 /// existing path passes as it was, nothing uploaded.
+#[cfg(unix)]
 #[tokio::test]
 async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
     use crate::host::dnd::{Dnd, RemoteDrop};

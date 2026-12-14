@@ -1997,7 +1997,7 @@ impl Client {
 
     /// [`Self::node_session_drop_open`] as one of the node's agents, which
     /// the control plane refuses.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn node_session_drop_as_agent_for_test(
         &self,
         head: crate::transfer::DropHead,

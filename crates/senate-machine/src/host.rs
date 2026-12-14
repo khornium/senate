@@ -61,7 +61,7 @@ mod terminal;
 
 /// What a terminal sends on for `bytes` typed or pasted into it, for a
 /// test elsewhere.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
     terminal::paste_for_test(bytes)
 }
