@@ -50,6 +50,26 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         gate = nil
     }
 
+    // MARK: Governance
+
+    /// Proposals by `committee:root`, as `proposalDetail` reads them.
+    var proposalDetails: [String: ProposalDetailView] = [:]
+    /// What `committeeGovernance` answers.
+    var governance: CommitteeGovernanceView?
+    /// Pending matters by order name.
+    var pendingMatters: [String: [PendingMatterItemView]] = [:]
+
+    /// Give a proposal a newer revision, as an agent revising it does.
+    func revise(_ committee: String, _ root: UInt64) {
+        lock.withLock {
+            guard var d = proposalDetails["\(committee):\(root)"] else { return }
+            d.revisionCount += 1
+            d.revision = "01JF3ZKQ7Y8N2B5C9XK3R\(d.revisionCount)"
+            d.revisionShort = String(d.revision.suffix(6)).lowercased()
+            proposalDetails["\(committee):\(root)"] = d
+        }
+    }
+
     // MARK: AppCoreProtocol
 
     func deskItem(committee: String, seq: UInt64) async throws -> DeskItemView {
@@ -520,6 +540,146 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         conferences[id] = detail
         return detail.summary
     }
+}
+
+extension FakeCore {
+    func proposals(committee: String, filter: ProposalFilterView) async throws -> [ProposalSummaryView] {
+        try record("proposals \(committee)")
+        return proposalDetails.values.filter { $0.committee == committee }.map(\.summary)
+    }
+
+    func proposalDetail(committee: String, rootSeq: UInt64) async throws -> ProposalDetailView {
+        try record("proposal-detail \(committee) \(rootSeq)")
+        guard let d = lock.withLock({ proposalDetails["\(committee):\(rootSeq)"] }) else {
+            throw CoreError.Failed(message: "no proposal #\(rootSeq)")
+        }
+        return d
+    }
+
+    func resolveProposal(committee: String, rootSeq: UInt64, expectedRevision: String, approve: Bool,
+                         reason: String?, userVerified: Bool) async throws -> ProposalDetailView {
+        try record("resolve \(committee) \(rootSeq) \(expectedRevision) \(approve ? "approve" : "reject")"
+            + (reason.map { " \($0)" } ?? ""))
+        await hold()
+        let key = "\(committee):\(rootSeq)"
+        guard var d = lock.withLock({ proposalDetails[key] }) else {
+            throw CoreError.Failed(message: "no proposal #\(rootSeq)")
+        }
+        guard d.state == .open, d.revision == expectedRevision else {
+            throw CoreError.Stale(message: "Proposal #\(rootSeq) has a newer revision (Rev \(d.revisionCount)).")
+        }
+        d.state = approve ? .approved : .rejected
+        d.vote = ProposalVoteView(by: "alice", approved: approve, reason: reason, revision: expectedRevision, at: .now)
+        let resolved = d
+        lock.withLock { proposalDetails[key] = resolved }
+        return resolved
+    }
+
+    func committeeGovernance(committee: String) async throws -> CommitteeGovernanceView {
+        try record("governance \(committee)")
+        guard let governance else { throw CoreError.Failed(message: "no governance") }
+        return governance
+    }
+
+    func saveAgenda(committee: String, name: String, title: String, active: Bool, body: String,
+                    userVerified: Bool) async throws {
+        try record("save-agenda \(committee) \(name) \(title) \(active)")
+        let agenda = AgendaView(committee: committee, name: name, title: title, active: active, body: body,
+                                updatedBy: "alice", proposal: nil, seq: 900, updatedAt: .now, readOnly: false)
+        governance?.agendas.removeAll { $0.name == name }
+        governance?.agendas.insert(agenda, at: 0)
+    }
+
+    func runOrderNow(committee: String, name: String, matters: [String]) async throws -> UInt64 {
+        try record("run-order \(committee) \(name) \(matters.joined(separator: ","))")
+        return 900
+    }
+
+    func setOrderState(committee: String, name: String, action: OrderLifecycleAction, userVerified: Bool) async throws {
+        try record("order-state \(committee) \(name) \(action)")
+        guard let i = governance?.orders.firstIndex(where: { $0.spec.name == name }) else { return }
+        governance?.orders[i].spec.state = switch action {
+        case .pause: .paused
+        case .resume: .active
+        case .revoke: .revoked
+        }
+    }
+
+    func orderPendingMatters(committee: String, name: String) async throws -> [PendingMatterItemView] {
+        try record("matters \(committee) \(name)")
+        return pendingMatters[name] ?? []
+    }
+
+    func dismissOrderMatter(committee: String, name: String, matter: String) async throws {
+        try record("dismiss-matter \(committee) \(name) \(matter)")
+        pendingMatters[name]?.removeAll { $0.matter == matter }
+    }
+
+    func issueOrderIntakeToken(committee: String, name: String, label: String?, userVerified: Bool) async throws -> String {
+        try record("issue-token \(committee) \(name)")
+        return "so1.01JF3ZKQ7Y8N2B5C9XK3QA.abababab"
+    }
+}
+
+extension ProposalDetailView {
+    nonisolated var summary: ProposalSummaryView {
+        ProposalSummaryView(
+            committee: committee, rootSeq: rootSeq, title: title, effectKind: effectKind, author: author,
+            authorDisplay: authorDisplay, state: state, legacy: legacy, revision: revision,
+            revisionShort: revisionShort, revisionCount: revisionCount, originOrder: originOrder, vote: vote,
+            openedAt: createdAt, updatedAt: updatedAt)
+    }
+}
+
+/// A standing order's contract, as a proposal or an order carries it.
+func orderSpec(_ name: String = "nightly-audit", state: OrderStateView = .active) -> OrderSpecView {
+    OrderSpecView(
+        name: name, title: "Nightly refund audit",
+        prompt: "Audit yesterday's refunds.\n\n1. Flag any above 1,000 EUR.\n2. Open a proposal for each pattern.",
+        advisory: false, scopeLabel: "Worktree: alice-mac · refund-service", machine: "alice-mac",
+        repo: "refund-service", cron: "0 3 * * *", tz: "Europe/Berlin", silentWhenGreen: true, hasIntake: true,
+        intakeDispatch: .onSchedule, batchLimit: 5, maxPending: 50, state: state)
+}
+
+/// An open proposal, read whole.
+func proposalDetail(
+    _ root: UInt64, _ title: String, committee: String = "refund-v2",
+    effect: ProposalEffectKind = .standingOrder, legacy: Bool = false
+) -> ProposalDetailView {
+    ProposalDetailView(
+        committee: committee, rootSeq: root, revision: "01JF3ZKQ7Y8N2B5C9XK3QA", revisionShort: "9xk3qa",
+        revisionCount: 1, title: title, author: "[senator::claude]", authorDisplay: "claude",
+        createdAt: Date(timeIntervalSince1970: 1000), updatedAt: Date(timeIntervalSince1970: 1000), state: .open,
+        legacy: legacy, resolution: "Resolve: \(title)", effectKind: effect, agendaSpec: nil,
+        orderSpec: effect == .standingOrder ? orderSpec() : nil, bodyMarkdown: "## Why\n\nIt needs **you**.",
+        bodyTruncated: false, bodyHtml: "<h2>Why</h2>", originOrder: "triage", originOrderRev: 3,
+        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil)
+}
+
+/// The Governance sheet's read of refund-v2.
+func governanceView(committee: String = "refund-v2") -> CommitteeGovernanceView {
+    let agenda = { (c: String, name: String, title: String, active: Bool, readOnly: Bool) in
+        AgendaView(committee: c, name: name, title: title, active: active, body: "\(title), in detail.",
+                   updatedBy: "alice", proposal: nil, seq: 40, updatedAt: .now, readOnly: readOnly)
+    }
+    let order = StandingOrderView(
+        committee: committee, spec: orderSpec(), revision: 2, approvedBy: "alice", proposal: 250,
+        stateChangedBy: nil, updatedAt: .now, activeRun: nil, lastRunAt: .now, lastOutcome: .finding,
+        nextTick: .now.addingTimeInterval(3600), pending: 3, pendingMatters: ["REF-1", "REF-2", "REF-3"],
+        rejections: [OrderRejectionView(proposalSeq: 260, title: "Refund everything", rejectedBy: "alice",
+                                        reason: "too broad", at: .now)])
+    return CommitteeGovernanceView(
+        committee: committee,
+        officeAgendas: [agenda("office", "security", "Security first", true, true)],
+        agendas: [agenda(committee, "q4-refunds", "Q4 refunds", true, false),
+                  agenda(committee, "ledger", "Ledger", false, false)],
+        orders: [order], proposals: [])
+}
+
+/// A pending intake matter.
+func pendingMatter(_ key: String) -> PendingMatterItemView {
+    PendingMatterItemView(matter: key, id: "\(key)-d1", body: "Refund \(key) looks off.", generation: 1,
+                          receivedAt: .now, updatedAt: .now, inRun: false)
 }
 
 /// A thread waiting on alice (`forPerson`), or only on her agents.

@@ -236,6 +236,11 @@ struct MainWindow: View {
             return store.history.row(id)?.name ?? L("tab.history")
         case let .desk(item):
             return DeskEntryDetail.title(item)
+        case let .proposal(committee, root):
+            if let p = store.openProposals.first(where: { $0.committee == committee && $0.rootSeq == root }) {
+                return p.title
+            }
+            return L("proposal.page_title", committee, Int64(root))
         case .unavailable:
             return L("link.unavailable")
         case let .confirmSenate(other, _):
@@ -288,6 +293,8 @@ struct MainWindow: View {
             case let .conference(id): ConferenceRoomView(store: store, id: id).id(id)
             case .section(.approvals): InboxView(store: store, initialFilter: .needsMe)
             case let .desk(item): DeskEntryDetail(store: store, item: item).id(item.id)
+            case let .proposal(committee, root):
+                ProposalPage(store: store, committee: committee, root: root).id("\(committee):\(root)")
             case .section(.senates): SenatesView(store: store)
             case .unavailable: EmptyState(text: L("link.unavailable"), detail: L("link.unavailable_detail"))
             case let .confirmSenate(other, link): SenateSwitchPage(store: store, other: other, link: link)

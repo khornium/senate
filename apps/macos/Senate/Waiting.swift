@@ -408,6 +408,8 @@ struct NeedsYouScope: Equatable {
             return committee.isEmpty ? nil : NeedsYouScope(committee: committee)
         case let .desk(entry):
             return NeedsYouScope(committee: entry.committee)
+        case let .proposal(committee, _):
+            return NeedsYouScope(committee: committee)
         default:
             return nil
         }

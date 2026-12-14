@@ -313,6 +313,8 @@ enum InspectorSubject {
             }
         case let .desk(entry):
             return .thread(committee: entry.committee, root: entry.rootSeq ?? entry.seq)
+        case let .proposal(committee, root):
+            return .thread(committee: committee, root: root)
         case let .conference(id):
             return .conference(id)
         default:

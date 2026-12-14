@@ -54,6 +54,8 @@ final class CoreStore {
         /// An item on the Speaker's desk, inspected (forward, refuse) or
         /// read where it cannot be acted on.
         case desk(DocketEntry)
+        /// A proposal, read whole before a vote (`ProposalPage`).
+        case proposal(committee: String, root: UInt64)
         /// A waiting item that is not a thread (a prompt, an approval, an
         /// item for the Speaker), by its `Waiting.id`: choosing it opens
         /// where it is answered.
@@ -1706,7 +1708,7 @@ func describe(_ error: Error) -> String {
         switch e {
         case .NotStarted: L("error.not_started")
         case .AlreadyStarted: L("error.already_started")
-        case let .Invalid(message), let .Failed(message), let .Setup(message): message
+        case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message): message
         }
     default:
         error.localizedDescription
@@ -1732,7 +1734,7 @@ extension AppState {
         ),
         inbox: [],
         commissions: [],
-        inboxFeed: InboxFeed(items: [], counts: InboxCounts(all: 0, needsMe: 0, sent: 0, gates: 0)),
+        inboxFeed: InboxFeed(items: [], counts: InboxCounts(all: 0, needsMe: 0, sent: 0, gates: 0, proposals: 0)),
         approvals: [],
         codex: [],
         docket: [],
