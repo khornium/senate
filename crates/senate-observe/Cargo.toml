@@ -17,6 +17,7 @@ futures = { workspace = true }
 hmac = "0.13"
 axum = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 getrandom = "0.4"
 hex = { workspace = true }
 senate-core = { workspace = true }

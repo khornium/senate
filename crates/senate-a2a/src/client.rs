@@ -17,8 +17,10 @@ use async_trait::async_trait;
 use eventsource_stream::Eventsource as _;
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
-use reqwest::Url;
-use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue,
+};
+use reqwest::{ResponseBuilderExt as _, Url};
 use senate_core::{Address, CommitteeId, Kind, SenatorName, Seq};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -285,6 +287,7 @@ impl A2aClient {
             headers: base_headers("application/json"),
         };
         self.customizer.customize(&mut request, None).await?;
+        offer_gzip(&mut request);
         let response = self
             .http
             .get(request.url.clone())
@@ -296,7 +299,9 @@ impl A2aClient {
         if !status.is_success() {
             bail!("the agent card at {url} answered {status}");
         }
-        response
+        gunzip_response(response, MAX_GZIP_BODY_BYTES)
+            .await
+            .with_context(|| format!("reading the agent card at {url}"))?
             .json()
             .await
             .with_context(|| format!("reading the agent card at {url}"))
@@ -337,9 +342,10 @@ impl A2aClient {
         params: P,
         attribution: Option<&Attribution>,
     ) -> anyhow::Result<R> {
-        let request = self
+        let mut request = self
             .prepare(method, "application/json", attribution)
             .await?;
+        offer_gzip(&mut request);
         let id = senate_core::EventId::new().to_string();
         let body = RpcRequest {
             jsonrpc: "2.0",
@@ -359,7 +365,9 @@ impl A2aClient {
         if !status.is_success() {
             bail!("A2A {method} answered {status}");
         }
-        let reply: RpcResponse = response
+        let reply: RpcResponse = gunzip_response(response, MAX_GZIP_BODY_BYTES)
+            .await
+            .with_context(|| format!("reading the A2A {method} reply"))?
             .json()
             .await
             .with_context(|| format!("reading the A2A {method} reply"))?;
@@ -426,7 +434,10 @@ impl A2aClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
         if is_json {
-            let reply: RpcResponse = response
+            // Never asked for, but decoded if a server sends it anyway.
+            let reply: RpcResponse = gunzip_response(response, MAX_GZIP_BODY_BYTES)
+                .await
+                .with_context(|| format!("reading the A2A {method} reply"))?
                 .json()
                 .await
                 .with_context(|| format!("reading the A2A {method} reply"))?;
@@ -480,6 +491,157 @@ impl A2aClient {
     }
 }
 
+/// The most a gzip response body may expand to: past it the body is
+/// refused as a decompression bomb, having inflated one byte more at most.
+pub const MAX_GZIP_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Whether `url` names this machine: `localhost` (or a name under it) or a
+/// loopback address. Compressing loopback traffic only spends CPU.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .get(host.len().saturating_sub(10)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".localhost"))
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(ip) => ip.is_loopback(),
+            std::net::IpAddr::V6(ip) => {
+                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+            }
+        })
+}
+
+/// Ask for a gzip response, unless the request already names its codings.
+pub fn accept_gzip(headers: &mut HeaderMap) {
+    headers
+        .entry(ACCEPT_ENCODING)
+        .or_insert(HeaderValue::from_static("gzip"));
+}
+
+/// Why a response body could not be decoded.
+#[derive(Debug)]
+pub enum GzipError {
+    /// Reading the body failed.
+    Transport(reqwest::Error),
+    /// Not gzip, a coding this client does not take, or a bomb.
+    Encoding(std::io::Error),
+}
+
+impl std::fmt::Display for GzipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) => write!(f, "reading the response body: {error}"),
+            Self::Encoding(error) => write!(f, "decoding the response body: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for GzipError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error),
+            Self::Encoding(error) => Some(error),
+        }
+    }
+}
+
+fn encoding_error(message: String) -> GzipError {
+    GzipError::Encoding(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message,
+    ))
+}
+
+/// `packed` gunzipped (every member, nothing after them), refused past
+/// `limit` bytes.
+pub fn gunzip_capped(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut plain = Vec::with_capacity(packed.len().saturating_mul(4).min(limit));
+    flate2::read::MultiGzDecoder::new(packed)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut plain)?;
+    if plain.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the gzip body expands past {limit} bytes: refused as a decompression bomb"),
+        ));
+    }
+    Ok(plain)
+}
+
+/// `response` with a `Content-Encoding: gzip` body decoded, under `limit`
+/// bytes compressed and expanded; any other response as it is. The status,
+/// version, URL and other headers are kept; `Content-Length` is the decoded
+/// length. A coding other than gzip is refused: its body could not be read.
+pub async fn gunzip_response(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<reqwest::Response, GzipError> {
+    let mut codings = Vec::new();
+    for value in response.headers().get_all(CONTENT_ENCODING) {
+        let value = value
+            .to_str()
+            .map_err(|_| encoding_error("Content-Encoding is not readable text".into()))?;
+        codings.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+                .map(str::to_owned),
+        );
+    }
+    match codings.as_slice() {
+        [] => return Ok(response),
+        [coding]
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") => {}
+        _ => {
+            return Err(encoding_error(format!(
+                "unsupported Content-Encoding {:?}",
+                codings.join(", ")
+            )));
+        }
+    }
+    let mut packed = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(GzipError::Transport)? {
+        if packed.len().saturating_add(chunk.len()) > limit {
+            return Err(encoding_error(format!(
+                "the gzip body is over {limit} bytes on the wire"
+            )));
+        }
+        packed.extend_from_slice(&chunk);
+    }
+    let plain = gunzip_capped(&packed, limit).map_err(GzipError::Encoding)?;
+    let mut headers = response.headers().clone();
+    headers.remove(CONTENT_ENCODING);
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(plain.len()));
+    let mut builder = http::Response::builder()
+        .status(response.status())
+        .version(response.version())
+        .url(response.url().clone());
+    if let Some(slot) = builder.headers_mut() {
+        *slot = headers;
+    }
+    builder
+        .body(plain)
+        .map(reqwest::Response::from)
+        .map_err(|error| encoding_error(format!("rebuilding the decoded response: {error}")))
+}
+
+/// Ask for gzip on a short request off this machine, unless the customizer
+/// already named the codings it takes. Never on a stream.
+fn offer_gzip(request: &mut OutboundRequest) {
+    if !is_loopback_url(request.url.as_str()) {
+        accept_gzip(&mut request.headers);
+    }
+}
+
 fn base_headers(accept: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -501,6 +663,61 @@ fn rpc_result<R: DeserializeOwned>(method: &str, reply: RpcResponse) -> anyhow::
         .result
         .ok_or_else(|| anyhow!("A2A {method} answered with no result"))?;
     serde_json::from_value(result).with_context(|| format!("reading the A2A {method} result"))
+}
+
+/// A server that answers every request with one body, and notes what each
+/// request asked for.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{HeaderMap, Uri, header};
+    use axum::response::IntoResponse as _;
+
+    /// What the server saw: each request's path and `Accept-Encoding`.
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    pub(crate) fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Serve `body` with `content_type`, and `Content-Encoding: encoding`
+    /// when given. Returns the base URL (loopback) and what was seen.
+    pub(crate) async fn serve(
+        content_type: &'static str,
+        body: Vec<u8>,
+        encoding: Option<&'static str>,
+    ) -> (String, Seen) {
+        let seen = Seen::default();
+        let noted = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let body = body.clone();
+            let noted = noted.clone();
+            async move {
+                noted.lock().unwrap().push((
+                    uri.path().to_owned(),
+                    headers
+                        .get(header::ACCEPT_ENCODING)
+                        .map(|v| v.to_str().unwrap().to_owned()),
+                ));
+                let mut response = ([(header::CONTENT_TYPE, content_type)], body).into_response();
+                if let Some(encoding) = encoding {
+                    response.headers_mut().insert(
+                        header::CONTENT_ENCODING,
+                        header::HeaderValue::from_static(encoding),
+                    );
+                }
+                response
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, seen)
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +747,120 @@ mod tests {
             at("https://a.example/cards/geo.json"),
             "https://a.example/cards/geo.json"
         );
+    }
+
+    #[test]
+    fn loopback_urls_are_told_apart() {
+        for (url, loopback) in [
+            ("http://127.0.0.1:8080", true),
+            ("http://127.9.9.9", true),
+            ("http://[::1]:8080/v1", true),
+            ("http://[::ffff:127.0.0.1]/", true),
+            ("http://localhost:3000", true),
+            ("http://LOCALHOST.:3000", true),
+            ("http://senate.localhost", true),
+            ("https://senate.example", false),
+            ("http://10.0.0.2:8080", false),
+            ("http://[2001:db8::1]", false),
+            ("http://localhost.example", false),
+            ("http://notlocalhost", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(is_loopback_url(url), loopback, "{url}");
+        }
+    }
+
+    #[test]
+    fn gzip_is_offered_off_this_machine_unless_codings_are_named() {
+        let offered = |url: &str, mut headers: HeaderMap| {
+            let mut request = OutboundRequest {
+                purpose: Purpose::AgentCard,
+                url: Url::parse(url).unwrap(),
+                headers: std::mem::take(&mut headers),
+            };
+            offer_gzip(&mut request);
+            request
+                .headers
+                .get(ACCEPT_ENCODING)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        assert_eq!(
+            offered("https://agent.example/rpc", HeaderMap::new()).as_deref(),
+            Some("gzip")
+        );
+        assert_eq!(offered("http://127.0.0.1:9/rpc", HeaderMap::new()), None);
+        let mut named = HeaderMap::new();
+        named.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        assert_eq!(
+            offered("https://agent.example/rpc", named).as_deref(),
+            Some("identity")
+        );
+    }
+
+    #[test]
+    fn gunzip_refuses_bombs_and_junk() {
+        let plain = vec![b'{'; 4096];
+        let packed = fixture::gzip(&plain);
+        assert_eq!(gunzip_capped(&packed, 4096).unwrap(), plain);
+        let bomb = gunzip_capped(&packed, 4095).unwrap_err();
+        assert!(bomb.to_string().contains("decompression bomb"), "{bomb}");
+        assert!(gunzip_capped(b"plain text", 4096).is_err());
+        let mut trailing = packed;
+        trailing.extend_from_slice(b"\0\0junk");
+        assert!(gunzip_capped(&trailing, 8192).is_err());
+    }
+
+    async fn rpc_client(url: &str) -> A2aClient {
+        A2aClient::connect(
+            Target::Endpoint {
+                url: Url::parse(url).unwrap(),
+                streaming: false,
+            },
+            Arc::new(StaticHeaders::new()),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_gzip_reply_is_decoded_even_unasked_on_loopback() {
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "x",
+            "error": {"code": -32001, "message": format!("no such task {}", "x".repeat(2000))}
+        });
+        let packed = fixture::gzip(&serde_json::to_vec(&reply).unwrap());
+        let (url, seen) = fixture::serve("application/json", packed, Some("GZip")).await;
+        let client = rpc_client(&url).await;
+        let error = client.get_task("t1", None).await.unwrap_err();
+        let rpc = error
+            .downcast_ref::<crate::protocol::RpcError>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(rpc.code, -32001);
+        // Loopback: nothing asked for.
+        assert_eq!(seen.lock().unwrap()[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn a_gzip_bomb_reply_is_refused() {
+        let bomb = fixture::gzip(&vec![b' '; MAX_GZIP_BODY_BYTES + 1]);
+        let (url, _) = fixture::serve("application/json", bomb, Some("gzip")).await;
+        let error = rpc_client(&url)
+            .await
+            .get_task("t1", None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("decompression bomb"),
+            "{error:#}"
+        );
+        let (url, _) = fixture::serve("application/json", b"{}".to_vec(), Some("br")).await;
+        let error = rpc_client(&url)
+            .await
+            .get_task("t1", None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported"), "{error:#}");
     }
 
     #[tokio::test]

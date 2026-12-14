@@ -36,6 +36,10 @@ pub enum ApiClientError {
     Http(#[from] reqwest::Error),
     #[error("the in-process Senate bridge could not serve the request: {0}")]
     Local(#[from] std::io::Error),
+    /// A gzip body that is not gzip, uses another coding, or expands past
+    /// [`MAX_GZIP_BODY_BYTES`].
+    #[error("the Senate server's response could not be decoded: {0}")]
+    Encoding(std::io::Error),
     #[error("the Senate server answered {status} {code}: {message}")]
     Api {
         status: u16,
@@ -69,7 +73,7 @@ impl ApiClientError {
         match self {
             Self::Api { status, .. } => Some(*status),
             Self::Http(e) => e.status().map(|s| s.as_u16()),
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Encoding(_) => None,
         }
     }
 
@@ -81,7 +85,7 @@ impl ApiClientError {
     pub fn epoch(&self) -> Option<&str> {
         match self {
             Self::Api { epoch, .. } => epoch.as_deref(),
-            Self::Http(_) | Self::Local(_) => None,
+            Self::Http(_) | Self::Local(_) | Self::Encoding(_) => None,
         }
     }
 
@@ -89,7 +93,7 @@ impl ApiClientError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Api { code, .. } => Some(code),
-            Self::Http(_) | Self::Local(_) => None,
+            Self::Http(_) | Self::Local(_) | Self::Encoding(_) => None,
         }
     }
 
@@ -162,9 +166,16 @@ pub fn decode_event(value: Value) -> Decoded {
     }
 }
 
+/// The most a gzip response may expand to before it is refused as a
+/// decompression bomb.
+pub use senate_a2a::client::MAX_GZIP_BODY_BYTES;
+
 #[derive(Clone)]
 pub struct ApiClient {
     base: String,
+    /// Short requests ask for gzip: false in-process, over the local
+    /// transport and on loopback, where compressing only spends CPU.
+    accept_gzip: bool,
     token: String,
     http: Client,
     short: std::sync::Arc<tokio::sync::Semaphore>,
@@ -190,6 +201,18 @@ pub type LocalTransport = std::sync::Arc<
 struct Prepared<'a> {
     request: RequestBuilder,
     local: Option<&'a LocalTransport>,
+    gzip: Gzip,
+}
+
+/// What a request does about gzip.
+#[derive(Clone, Copy, PartialEq)]
+enum Gzip {
+    /// Streams and forwarded requests: neither asked for nor decoded.
+    Raw,
+    /// Decode a gzip response, without asking for one.
+    Decode,
+    /// Ask for gzip (unless the request names its codings) and decode it.
+    Ask,
 }
 
 impl Prepared<'_> {
@@ -202,24 +225,40 @@ impl Prepared<'_> {
         self
     }
     async fn send(self) -> Result<Response, ApiClientError> {
-        match self.local {
+        let gzip = self.gzip;
+        let response = match self.local {
             Some(local) => {
                 let request = self.request.build()?;
                 if let Some(timeout) = request.timeout().copied() {
-                    Ok(tokio::time::timeout(timeout, local(request))
+                    tokio::time::timeout(timeout, local(request))
                         .await
                         .map_err(|_| {
                             std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "local Senate request timed out",
                             )
-                        })??)
+                        })??
                 } else {
-                    Ok(local(request).await?)
+                    local(request).await?
                 }
             }
-            None => Ok(self.request.send().await?),
+            None if gzip == Gzip::Ask => {
+                let (client, request) = self.request.build_split();
+                let mut request = request?;
+                senate_a2a::client::accept_gzip(request.headers_mut());
+                client.execute(request).await?
+            }
+            None => self.request.send().await?,
+        };
+        if gzip == Gzip::Raw {
+            return Ok(response);
         }
+        senate_a2a::client::gunzip_response(response, MAX_GZIP_BODY_BYTES)
+            .await
+            .map_err(|error| match error {
+                senate_a2a::client::GzipError::Transport(error) => ApiClientError::Http(error),
+                senate_a2a::client::GzipError::Encoding(error) => ApiClientError::Encoding(error),
+            })
     }
 }
 
@@ -276,6 +315,7 @@ impl ApiClient {
         };
         Ok(Self {
             base: server_url.trim_end_matches('/').to_string(),
+            accept_gzip: !in_process && !senate_a2a::client::is_loopback_url(server_url),
             token: token.to_string(),
             http,
             short: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
@@ -323,8 +363,16 @@ impl ApiClient {
         format!("{}{}", self.base, path)
     }
 
+    /// A short request: bounded in time, its body read whole, so gzip is
+    /// asked for off this machine and decoded whenever it comes.
     fn authed(&self, req: RequestBuilder) -> Prepared<'_> {
-        self.prepare(req.timeout(Duration::from_secs(30)))
+        let mut prepared = self.prepare(req.timeout(Duration::from_secs(30)));
+        prepared.gzip = if self.accept_gzip && self.local.is_none() {
+            Gzip::Ask
+        } else {
+            Gzip::Decode
+        };
+        prepared
     }
 
     fn prepare(&self, req: RequestBuilder) -> Prepared<'_> {
@@ -339,6 +387,7 @@ impl ApiClient {
         Prepared {
             request,
             local: self.local.as_ref(),
+            gzip: Gzip::Raw,
         }
     }
 
@@ -1494,5 +1543,207 @@ mod tests {
         };
         assert_eq!(e.ambiguous_candidates(), Some(&candidates[..]));
         assert!(!e.is_cursor_ahead());
+    }
+
+    mod gzip {
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::*;
+
+        fn gzip(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        /// Each request's head, lowercased.
+        type Heads = Arc<Mutex<Vec<String>>>;
+
+        /// An HTTP/1.1 server on loopback answering every request with
+        /// `status`, `body` and, when given, `Content-Encoding: encoding`.
+        async fn serve(
+            status: u16,
+            body: Vec<u8>,
+            encoding: Option<&'static str>,
+        ) -> (String, Heads) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let heads = Heads::default();
+            let seen = heads.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let body = body.clone();
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                        let mut request_body = vec![0u8; length];
+                        socket.read_exact(&mut request_body).await.unwrap();
+                        seen.lock().unwrap().push(head);
+                        let encoding = encoding
+                            .map(|e| format!("content-encoding: {e}\r\n"))
+                            .unwrap_or_default();
+                        let reply = format!(
+                            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\n{encoding}x-senate-epoch: e1\r\n\
+                             connection: close\r\n\r\n",
+                            body.len()
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                        socket.write_all(&body).await.unwrap();
+                        socket.shutdown().await.unwrap();
+                    });
+                }
+            });
+            (url, heads)
+        }
+
+        fn asked_gzip(head: &str) -> bool {
+            head.lines()
+                .any(|line| line.starts_with("accept-encoding:") && line.contains("gzip"))
+        }
+
+        fn committee() -> CommitteeId {
+            CommitteeId::new("refund-v2").unwrap()
+        }
+
+        fn page() -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "events": (1..=20).map(|seq| serde_json::json!({"seq": seq, "body": "x".repeat(100)})).collect::<Vec<_>>(),
+                "has_more": true,
+            }))
+            .unwrap()
+        }
+
+        #[test]
+        fn gzip_is_asked_for_only_off_this_machine() {
+            let asks = |api: ApiClient| api.accept_gzip;
+            assert!(asks(ApiClient::new("https://senate.example", "t").unwrap()));
+            assert!(asks(ApiClient::new("http://10.0.0.2:8765/", "t").unwrap()));
+            assert!(!asks(ApiClient::new("http://127.0.0.1:8765", "t").unwrap()));
+            assert!(!asks(ApiClient::new("http://localhost:8765", "t").unwrap()));
+            assert!(!asks(ApiClient::new("http://[::1]:8765", "t").unwrap()));
+            assert!(!asks(
+                ApiClient::in_process("https://senate.example", "t").unwrap()
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_remote_server_is_asked_for_gzip_and_its_page_decoded() {
+            let (url, heads) = serve(200, gzip(&page()), Some("gzip")).await;
+            let mut api = ApiClient::new(&url, "t").unwrap();
+            // As a server elsewhere would be.
+            api.accept_gzip = true;
+            let page = api.events(&committee(), Seq(0), None).await.unwrap();
+            assert_eq!(page.events.len(), 20);
+            assert!(page.has_more);
+            assert_eq!(page.epoch.as_deref(), Some("e1"));
+            assert!(asked_gzip(&heads.lock().unwrap()[0]));
+        }
+
+        #[tokio::test]
+        async fn loopback_does_not_ask_but_still_decodes() {
+            let (url, heads) = serve(200, gzip(&page()), Some("GZIP")).await;
+            let api = ApiClient::new(&url, "t").unwrap();
+            let page = api.events(&committee(), Seq(0), None).await.unwrap();
+            assert_eq!(page.events.len(), 20);
+            assert!(!asked_gzip(&heads.lock().unwrap()[0]));
+        }
+
+        #[tokio::test]
+        async fn a_gzip_error_body_is_read_as_the_api_error() {
+            let error = serde_json::to_vec(&api::ApiError {
+                code: CURSOR_AHEAD.into(),
+                message: "from another epoch".into(),
+                candidates: Vec::new(),
+                locators: Vec::new(),
+            })
+            .unwrap();
+            let (url, _) = serve(409, gzip(&error), Some("gzip")).await;
+            let error = ApiClient::new(&url, "t")
+                .unwrap()
+                .events(&committee(), Seq(9), None)
+                .await
+                .unwrap_err();
+            assert!(error.is_cursor_ahead(), "{error}");
+            assert_eq!(error.epoch(), Some("e1"));
+        }
+
+        #[tokio::test]
+        async fn a_gzip_bomb_is_refused() {
+            let bomb = gzip(&vec![b' '; MAX_GZIP_BODY_BYTES + 1]);
+            let (url, _) = serve(200, bomb, Some("gzip")).await;
+            let error = ApiClient::new(&url, "t")
+                .unwrap()
+                .events(&committee(), Seq(0), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ApiClientError::Encoding(_)), "{error}");
+            assert!(error.to_string().contains("decompression bomb"), "{error}");
+            assert_eq!(error.status(), None);
+
+            let (url, _) = serve(200, b"{}".to_vec(), Some("br")).await;
+            let error = ApiClient::new(&url, "t").unwrap().me().await.unwrap_err();
+            assert!(error.to_string().contains("unsupported"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn the_event_stream_never_asks_for_gzip() {
+            let (url, heads) = serve(200, Vec::new(), None).await;
+            let mut api = ApiClient::new(&url, "t").unwrap();
+            api.accept_gzip = true;
+            api.event_stream(&committee(), Seq(0), None, false)
+                .await
+                .unwrap();
+            let heads = heads.lock().unwrap();
+            assert!(heads[0].contains("accept: text/event-stream"));
+            assert!(!asked_gzip(&heads[0]));
+        }
+
+        #[tokio::test]
+        async fn forward_passes_requests_and_bodies_through_untouched() {
+            let packed = gzip(&page());
+            let (url, heads) = serve(200, packed.clone(), Some("gzip")).await;
+            let mut api = ApiClient::new(&url, "t").unwrap();
+            api.accept_gzip = true;
+            // The caller's own codings go as given; none are added.
+            let mut asked = HeaderMap::new();
+            asked.insert(reqwest::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+            let response = api
+                .forward(reqwest::Method::GET, "/v1/x", asked, Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()[reqwest::header::CONTENT_ENCODING],
+                "gzip"
+            );
+            assert_eq!(response.bytes().await.unwrap(), packed);
+            let response = api
+                .forward(reqwest::Method::GET, "/v1/x", HeaderMap::new(), Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(response.bytes().await.unwrap(), packed);
+            let heads = heads.lock().unwrap();
+            assert!(asked_gzip(&heads[0]));
+            assert!(!asked_gzip(&heads[1]));
+        }
     }
 }

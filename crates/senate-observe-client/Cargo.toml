@@ -9,6 +9,7 @@ description = "Rust client for the Senate Observe v1 HTTP and SSE API"
 
 [dependencies]
 bytes.workspace = true
+flate2.workspace = true
 futures.workspace = true
 getrandom = "0.4"
 httpdate = "1"
@@ -17,6 +18,9 @@ senate-observe-protocol.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "io-util", "rt"] }
 
 [lints]
 workspace = true

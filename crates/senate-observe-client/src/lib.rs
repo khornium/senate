@@ -27,6 +27,10 @@ pub enum Error {
     Protocol,
     #[error("Observe requires a new snapshot")]
     Reset,
+    /// A body in a coding this client does not take, invalid gzip, or gzip
+    /// that expands past the snapshot limit.
+    #[error("Observe sent a body that could not be decoded: {0}")]
+    Encoding(String),
 }
 
 pub struct Client {
@@ -119,8 +123,12 @@ impl Client {
         }
     }
 
+    /// The bootstrap snapshot, at most [`MAX_STATE_BYTES`] as it arrives
+    /// and, if gzipped, once expanded. Observe is only ever on loopback, so
+    /// gzip is not asked for; a gzip body is still decoded.
     pub async fn snapshot(&self) -> Result<Snapshot, Error> {
         let mut response = self.get(STATE_PATH, None).await?;
+        let gzip = gzip_coded(response.headers())?;
         let mut bytes = Vec::new();
         while let Some(chunk) = tokio::time::timeout(Duration::from_secs(15), response.chunk())
             .await
@@ -130,6 +138,9 @@ impl Client {
                 return Err(Error::Protocol);
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if gzip {
+            bytes = gunzip_capped(&bytes, MAX_STATE_BYTES)?;
         }
         serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)
     }
@@ -154,6 +165,52 @@ impl Client {
 }
 
 const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// Whether the body is gzip; a coding other than gzip or identity is refused.
+fn gzip_coded(headers: &header::HeaderMap) -> Result<bool, Error> {
+    let mut codings = Vec::new();
+    for value in headers.get_all(header::CONTENT_ENCODING) {
+        let value = value
+            .to_str()
+            .map_err(|_| Error::Encoding("Content-Encoding is not readable text".into()))?;
+        codings.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+                .map(str::to_owned),
+        );
+    }
+    match codings.as_slice() {
+        [] => Ok(false),
+        [coding]
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") =>
+        {
+            Ok(true)
+        }
+        _ => Err(Error::Encoding(format!(
+            "unsupported Content-Encoding {:?}",
+            codings.join(", ")
+        ))),
+    }
+}
+
+/// `packed` gunzipped, refused past `limit` bytes having inflated at most
+/// one byte more.
+fn gunzip_capped(packed: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    use std::io::Read as _;
+    let mut plain = Vec::with_capacity(packed.len().saturating_mul(4).min(limit));
+    flate2::read::MultiGzDecoder::new(packed)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut plain)
+        .map_err(|error| Error::Encoding(format!("invalid gzip: {error}")))?;
+    if plain.len() > limit {
+        return Err(Error::Encoding(format!(
+            "the gzip snapshot expands past {limit} bytes: refused as a decompression bomb"
+        )));
+    }
+    Ok(plain)
+}
 
 fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
@@ -399,6 +456,125 @@ mod tests {
             ));
         }
     }
+    mod gzip {
+        use std::io::Write as _;
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::*;
+
+        fn gzip(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        /// Serve one `/v1/observe/state` answer; return the URL and the
+        /// request head it got.
+        async fn serve(
+            body: Vec<u8>,
+            encoding: Option<&'static str>,
+        ) -> (String, tokio::task::JoinHandle<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let head = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).await.unwrap();
+                    head.push(byte[0]);
+                }
+                let encoding = encoding
+                    .map(|e| format!("content-encoding: {e}\r\n"))
+                    .unwrap_or_default();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n{encoding}connection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+                let _ = socket.shutdown().await;
+                String::from_utf8_lossy(&head).to_ascii_lowercase()
+            });
+            (url, head)
+        }
+
+        fn snapshot_json() -> serde_json::Value {
+            serde_json::json!({
+                "schema_version": 1,
+                "capabilities": [],
+                "as_of": "2026-12-14T00:00:00Z",
+                "cursor": "AAAAAAAAAAAAAAAAAAAAAA",
+                "senate": {"id": "fixture", "name": "fixture", "desk_workers": []},
+                "links": [],
+                "committees": [],
+                "projects": [],
+                "senators": [],
+                "retired": [],
+                "threads": [],
+                "desk_items": [],
+                "approvals": [],
+                "windows": {
+                    "open_threads_per_committee": 40,
+                    "settled_threads_per_committee": 10,
+                    "desk_items_per_committee": 50,
+                    "truncated": []
+                }
+            })
+        }
+
+        #[tokio::test]
+        async fn a_gzip_snapshot_round_trips_without_asking_on_loopback() {
+            let expected: Snapshot = serde_json::from_value(snapshot_json()).unwrap();
+            let packed = gzip(&serde_json::to_vec(&snapshot_json()).unwrap());
+            let (url, head) = serve(packed, Some("gzip")).await;
+            let snapshot = Client::new(&url, "t").unwrap().snapshot().await.unwrap();
+            assert_eq!(snapshot, expected);
+            assert!(!head.await.unwrap().contains("accept-encoding"));
+        }
+
+        #[tokio::test]
+        async fn the_limit_holds_for_the_expanded_snapshot() {
+            // Valid JSON, small on the wire, just past the limit expanded.
+            let mut json = serde_json::to_vec(&snapshot_json()).unwrap();
+            json.pop();
+            json.extend_from_slice(br#","padding":""#);
+            json.resize(MAX_STATE_BYTES - 1, b' ');
+            json.extend_from_slice(br#""}"#);
+            assert_eq!(json.len(), MAX_STATE_BYTES + 1);
+            let packed = gzip(&json);
+            assert!(packed.len() < MAX_STATE_BYTES / 100);
+            let (url, _) = serve(packed, Some("gzip")).await;
+            let error = Client::new(&url, "t")
+                .unwrap()
+                .snapshot()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::Encoding(message) if message.contains("decompression bomb")),
+                "{error}"
+            );
+
+            let (url, _) = serve(b"{}".to_vec(), Some("br")).await;
+            let error = Client::new(&url, "t")
+                .unwrap()
+                .snapshot()
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Encoding(_)), "{error}");
+            let (url, _) = serve(b"not gzip".to_vec(), Some("gzip")).await;
+            let error = Client::new(&url, "t")
+                .unwrap()
+                .snapshot()
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Encoding(_)), "{error}");
+        }
+    }
+
     #[test]
     fn retry_after_honors_delta_and_http_date_with_bounded_jitter() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784111777);
