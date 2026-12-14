@@ -921,9 +921,15 @@ import SenateCore
         let item = try #require(payments.items.first { $0.id == "docket:payments:40" })
         #expect(item.title == "who signs off?")
         #expect(item.asker == "[senator::auditor]")
-        // An item for the Speaker opens the approvals; from the menu too.
+        // An item for the Speaker opens on the desk, where it is forwarded
+        // or refused; from the menu too. The `.item` itself is not kept.
+        guard case let .docket(entry) = item.kind else {
+            Issue.record("docket:payments:40 is not a docket item: \(item.kind)")
+            return
+        }
         store.place = .item(item.id)
-        #expect(store.place == .section(.approvals))
+        #expect(store.place == .desk(entry))
+        #expect(!store.path.contains(.item(item.id)))
         // Escalated to alice: the Speaker's desk, not the inbox.
         #expect(store.deskThreads.map(\.root) == [3])
         #expect(store.inboxThreads.map(\.root) == [2])

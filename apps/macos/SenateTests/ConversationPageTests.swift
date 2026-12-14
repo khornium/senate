@@ -24,6 +24,25 @@ struct ConversationPageTests {
         return page
     }
 
+    /// Put `page` in an on-screen window and keep it rendering. WebKit
+    /// stops animation frames and observers for a detached document, and
+    /// also for an occluded window: a locked screen, a screen saver or a
+    /// display that is off (CI, a remote run) occludes every window. Turn
+    /// off occlusion detection for this web view, as WebKit's own tests do,
+    /// so the page counts as visible whatever covers it. Test-only SPI.
+    private func onScreen(_ page: ConversationPage) throws -> NSWindow {
+        let setter = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+        try #require(page.web.responds(to: setter), "WKWebView lost _setWindowOcclusionDetectionEnabled:")
+        typealias SetBool = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(page.web.method(for: setter), to: SetBool.self)(page.web, setter, false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = page.web
+        window.orderFrontRegardless()
+        return window
+    }
+
     static let hostile = [
         "<script>window.hacked = 1</script>",
         "<img src=x onerror=\"window.hacked = 1\">",
@@ -31,6 +50,7 @@ struct ConversationPageTests {
         "<iframe src=\"https://example.com\"></iframe>",
         "<a href=\"javascript:window.hacked = 1\">x</a> [y](javascript:window.hacked=1) [z](JaVaScRiPt:1)",
         "[d](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==) [f](file:///etc/passwd)",
+        "[h](file://example.com/etc/passwd) [n](file:///etc/pass%0Awd) [b](file:///C:%5Cwindows)",
         "![image](https://example.com/a.png)",
         "<div style=\"background:url(https://example.com)\">x</div><style>body{display:none}</style>",
         "<form action=https://example.com><input name=a></form><object data=x></object>",
@@ -70,11 +90,8 @@ struct ConversationPageTests {
                                            items: [entry(first, text, user: true)], hasOlder: false,
                                            firstSeq: first, lastSeq: first, working: false))
         let page = ConversationPage(store: store)
-        // WebKit suspends animation frames for a detached document.
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = page.web
-        window.orderFrontRegardless()
+        // The active turn is reported from an animation frame.
+        let window = try onScreen(page)
         defer { window.orderOut(nil) }
         let source = ConversationSource.session(timeline.sessionId)
         page.show(source)
@@ -138,7 +155,9 @@ struct ConversationPageTests {
               }
               if (e.tagName === "A") {
                 const h = (e.getAttribute("href") || "").toLowerCase();
-                if (!/^(https?:|mailto:)/.test(h)) bad.push("href " + h);
+                // A local `file:///` link is kept for the host to check and
+                // open; one naming a host is not.
+                if (!/^(https?:|mailto:|file:[/][/][/])/.test(h)) bad.push("href " + h);
               }
             }
             return bad.join("; ")
@@ -227,9 +246,7 @@ struct ConversationPageTests {
 extension ConversationPageTests {
     @Test func framesAndObserversRunInTheBridgeWorld() async throws {
         let page = try await page(["Hello"])
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = page.web
-        window.orderFrontRegardless()
+        let window = try onScreen(page)
         defer { window.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(300))
         let raf = await page.evaluate("return await Promise.race([new Promise(r => requestAnimationFrame(() => r('frame'))), new Promise(r => setTimeout(() => r('none'), 2000))])")
