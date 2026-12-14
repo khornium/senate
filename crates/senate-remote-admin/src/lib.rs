@@ -67,6 +67,12 @@ pub struct Scopes {
     /// approvals). Each call also needs the device's own user verification.
     #[serde(default, skip_serializing_if = "is_false")]
     pub app_speaker: bool,
+    /// A compute node (protocol v7): the device may hold the persistent
+    /// node tunnel to this machine and open the reverse streams it asks
+    /// for. Left out when false, so every grant without it reads, writes
+    /// and hashes exactly as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub node: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -81,6 +87,7 @@ impl Scopes {
             | (u8::from(self.app_read) << 2)
             | (u8::from(self.app_control) << 3)
             | (u8::from(self.app_speaker) << 4)
+            | (u8::from(self.node) << 5)
     }
 
     /// `list, watch=.., attach=..`, and the app scopes when any is granted.
@@ -91,6 +98,9 @@ impl Scopes {
                 ", app_read={}, app_control={}, app_speaker={}",
                 self.app_read, self.app_control, self.app_speaker
             ));
+        }
+        if self.node {
+            text.push_str(", node=true");
         }
         text
     }
@@ -1661,6 +1671,64 @@ mod tests {
     }
 
     #[test]
+    fn the_node_scope_leaves_older_grants_unchanged_and_is_bound_by_the_digest()
+    -> anyhow::Result<()> {
+        // Without the node scope a grant reads, writes and hashes as it
+        // did before the scope existed.
+        let old: Scopes = serde_json::from_str(r#"{"watch":true,"attach":true,"app_read":true}"#)?;
+        assert!(!old.node);
+        assert_eq!(old.bits(), 0b00111);
+        assert_eq!(
+            serde_json::to_string(&old)?,
+            r#"{"watch":true,"attach":true,"app_read":true}"#
+        );
+        assert!(!old.describe().contains("node"));
+        let node = Scopes { node: true, ..old };
+        assert_eq!(node.bits(), 0b100111);
+        assert!(serde_json::to_string(&node)?.contains(r#""node":true"#));
+        assert!(node.describe().ends_with(", node=true"));
+        let parsed: Scopes = serde_json::from_str(&serde_json::to_string(&node)?)?;
+        assert_eq!(parsed, node);
+        // The pinned vector of an expiring watch grant is unchanged.
+        let host = "a".repeat(64);
+        let device = |scopes| Device {
+            id: "b".repeat(64),
+            name: "test-client".into(),
+            scopes,
+            expires: Some(1_750_000_000),
+            deadline: 1_749_999_990,
+        };
+        let watch = Scopes {
+            watch: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            hex::encode(digest(&host, &device(watch))?),
+            "f8fff8a1ce406e4ddd87074cba7f8abfd221bd040baeea25441ed2df1c1c923d"
+        );
+        let watch_node = Scopes {
+            node: true,
+            ..watch
+        };
+        assert_ne!(
+            digest(&host, &device(watch))?,
+            digest(&host, &device(watch_node))?
+        );
+        assert_ne!(
+            comparison(&host, &device(watch))?,
+            comparison(&host, &device(watch_node))?
+        );
+        // A permanent node grant differs from an expiring one too.
+        let mut permanent = device(watch_node);
+        permanent.expires = None;
+        assert_ne!(
+            digest(&host, &permanent)?,
+            digest(&host, &device(watch_node))?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn approval_digest_vector_and_normalization() -> anyhow::Result<()> {
         let host = "a".repeat(64);
         let mut device = Device {
@@ -2038,6 +2106,7 @@ mod tests {
                 app_read: true,
                 app_control: true,
                 app_speaker: true,
+                node: false,
             },
             expires,
             deadline,

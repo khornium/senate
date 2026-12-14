@@ -302,6 +302,7 @@ mod tests {
                     secretary,
                     prompt: None,
                     model: HostedModel::default(),
+                    machine: None,
                 })
                 .await;
             assert!(!reply.ok, "nothing launches in this fixture: {reply:?}");

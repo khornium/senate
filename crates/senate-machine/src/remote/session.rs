@@ -80,7 +80,7 @@ pub(super) enum Down {
 }
 
 /// `frame` as one NDJSON line no longer than `limit`.
-fn line<T: Serialize>(frame: &T, limit: usize) -> anyhow::Result<Vec<u8>> {
+pub(super) fn line<T: Serialize>(frame: &T, limit: usize) -> anyhow::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(frame)?;
     anyhow::ensure!(bytes.len() < limit, "remote message too large");
     bytes.push(b'\n');
@@ -89,7 +89,7 @@ fn line<T: Serialize>(frame: &T, limit: usize) -> anyhow::Result<Vec<u8>> {
 
 /// Write each line from `lines` whole, and `keepalive` after `every`
 /// without another. Ends when the senders are gone or a write fails.
-async fn write_lines<W: AsyncWrite + Unpin>(
+pub(super) async fn write_lines<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut lines: mpsc::Receiver<Vec<u8>>,
     every: Duration,

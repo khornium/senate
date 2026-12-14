@@ -460,6 +460,7 @@ done
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let request = spawn(Some(path("fixture")));
     let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
@@ -1375,6 +1376,7 @@ done
                 secretary: false,
                 prompt: None,
                 model,
+                machine: None,
             },
         )
         .await;
@@ -1515,6 +1517,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
             secretary: false,
             prompt: None,
             model: choice(None, Some("extreme")),
+            machine: None,
         },
         TIMEOUT,
         TIMEOUT,
@@ -1652,6 +1655,7 @@ async fn stop_cli_protects_an_attending_viewer_and_releases_the_slot() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     fixture.reject(&spare, "hosted session limit (1)").await;
     let mut viewer = senate_bridge::host::open_fixture_viewer(&fixture.terminal, true)
@@ -2782,6 +2786,7 @@ async fn one_hosted_session() -> (Harness, PathBuf) {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -2996,6 +3001,7 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
                 secretary: false,
                 prompt: None,
                 model: Default::default(),
+                machine: None,
             },
         )
         .await;
@@ -4106,6 +4112,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
             secretary: false,
             prompt: Some("Review the open PR on the gateway".into()),
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -4171,6 +4178,7 @@ fn tracked_spawn(project: PathBuf, prompt: Option<&str>) -> Request {
         secretary: false,
         prompt: prompt.map(str::to_owned),
         model: Default::default(),
+        machine: None,
     }
 }
 
@@ -4679,6 +4687,7 @@ async fn joining_a_new_committee_opens_it_so_a_spawn_works() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let refused = ipc::request::<SpawnReply>(
         &h.paths.socket(),
@@ -5132,6 +5141,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             secretary: false,
             prompt: None,
             model: HostedModel::new(None, Some("extreme".into()), None),
+            machine: None,
         },
         TIMEOUT,
         TIMEOUT,
@@ -5160,6 +5170,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             secretary: false,
             prompt: None,
             model: HostedModel::new(Some("flash".into()), Some("high".into()), None),
+            machine: None,
         },
     )
     .await;
@@ -5275,6 +5286,7 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
         TIMEOUT,
         Duration::from_secs(30),
@@ -5404,6 +5416,7 @@ async fn hosted_agy_for_switch() -> (Harness, SpawnReply, PathBuf) {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -5695,6 +5708,7 @@ async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -6273,6 +6287,7 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let fail = h.dir.path().join("fail-start");
     std::fs::write(&fail, "").unwrap();
@@ -6337,6 +6352,7 @@ async fn a_hosted_codex_threads_hooks_are_served_without_the_unmanaged_opt_in() 
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -6405,6 +6421,7 @@ async fn a_codex_spawn_without_an_app_server_says_the_daemon_is_not_running() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
         .await
@@ -6445,6 +6462,7 @@ async fn replace_hands_the_seat_to_a_fresh_session_and_resumes_after_a_failure()
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -6603,6 +6621,7 @@ async fn replace_stops_the_unconnected_session_and_preserves_the_old_seat() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -6727,6 +6746,7 @@ async fn replace_refuses_an_unknown_seat_and_hands_nothing_over_when_the_spawn_f
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -7083,6 +7103,7 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
                 secretary: false,
                 prompt: None,
                 model: Default::default(),
+                machine: None,
             },
         )
         .await;
@@ -7317,6 +7338,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
                 secretary: false,
                 prompt: None,
                 model: Default::default(),
+                machine: None,
             },
         )
         .await;
@@ -7428,6 +7450,7 @@ async fn a_taken_alias_is_refused_before_anything_starts() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     // Untracked and tracked (as the CLI sends it) alike: a plain refusal,
     // never an unknown outcome to retry.
@@ -7624,6 +7647,7 @@ async fn the_attached_terminal_keeps_the_sessions_title_and_rings_when_sought() 
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -7713,6 +7737,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;

@@ -484,6 +484,7 @@ async fn stop_tool_enforces_authority_and_records_the_actor() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let socket = h.socket();
     let launched = |request: Request| {
@@ -2465,6 +2466,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
         WAIT,
         WAIT,
@@ -3005,6 +3007,7 @@ async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
         WAIT,
         WAIT,

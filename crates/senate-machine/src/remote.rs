@@ -4,8 +4,10 @@
 //! Version 4 is pairing, the session list and the terminal streams; version
 //! 5 adds the Senate app's own requests and streams ([`app`]), for a paired
 //! phone or tablet; version 6 adds the app's multiplexed request session
-//! and the keepalive of its long streams ([`session`]). A call is sent at
-//! its own version, so an older machine still serves the calls it has.
+//! and the keepalive of its long streams ([`session`]); version 7 adds the
+//! compute nodes' persistent tunnel and their reverse streams ([`node`]).
+//! A call is sent at its own version, so an older machine still serves the
+//! calls it has.
 mod app;
 mod audit;
 pub mod authority;
@@ -14,6 +16,7 @@ mod bonjour;
 #[doc(hidden)]
 pub mod fake;
 mod limits;
+pub mod node;
 mod session;
 mod terminal;
 mod tls;
@@ -38,7 +41,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = SESSION;
+const VERSION: u8 = NODE;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -46,6 +49,9 @@ const PAIRING: u8 = 4;
 const APP: u8 = 5;
 /// The app's multiplexed session, and keepalive lines on its streams.
 const SESSION: u8 = 6;
+/// A compute node's tunnel and reverse streams, and the machine of each
+/// listed session.
+const NODE: u8 = 7;
 use authority::MAX_VALID_SECS;
 pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
 const HANDSHAKE: Duration = Duration::from_secs(6);
@@ -158,6 +164,13 @@ enum Call {
     /// One long connection for many of the app's requests, each with its
     /// own id ([`session`]).
     AppSession {},
+    /// A compute node's persistent tunnel to this machine ([`node`]).
+    NodeSession {},
+    /// A compute node's reverse stream, opened because this machine asked
+    /// for it on the node's tunnel.
+    NodeStream {
+        stream_id: String,
+    },
 }
 
 impl Envelope {
@@ -179,6 +192,7 @@ impl Call {
             | Self::TimelineWatch { .. }
             | Self::ActivityWatch { .. } => APP,
             Self::AppSession {} => SESSION,
+            Self::NodeSession {} | Self::NodeStream { .. } => NODE,
         }
     }
 }
@@ -249,6 +263,10 @@ pub struct Row {
     pub running: bool,
     pub paused: bool,
     pub attached: bool,
+    /// The compute node it runs on; `None`: the machine that answered.
+    /// Only in a listing asked at version 7: an older reader refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 impl Row {
@@ -272,6 +290,7 @@ impl Row {
             runtime: row.runtime.as_str().to_owned(),
             paused: row.paused,
             attached: row.attached,
+            machine: row.machine,
         })
     }
 }
@@ -564,6 +583,14 @@ struct Config {
     /// when no `--machine` (or `--local`) is given: a laptop that drives a
     /// Mac Studio.
     default_machine: Option<Name>,
+    /// This machine's name among its compute nodes (`Request::Machines`);
+    /// unset: its host name.
+    machine_name: Option<Name>,
+    /// The compute nodes an agent on this control plane may start a
+    /// session on (`spawn` with `machine`). Empty, the default: none; a
+    /// person starts them.
+    #[serde(default)]
+    allow_agent_spawn_from: Vec<Name>,
 }
 
 #[derive(Deserialize, Default)]
@@ -580,6 +607,60 @@ fn read_config(paths: &Paths) -> anyhow::Result<Config> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// This machine's name among its compute nodes: `[remote] machine_name`,
+/// else its host name as a [`Name`] (lowercase, `.local` and anything not
+/// a name's left out), else `local`.
+pub fn local_machine_name(paths: &Paths) -> String {
+    if let Ok(Config {
+        machine_name: Some(name),
+        ..
+    }) = read_config(paths)
+    {
+        return name.to_string();
+    }
+    host_name()
+        .and_then(|host| {
+            let host = host.trim().trim_end_matches(".local").to_ascii_lowercase();
+            let name: String = host
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+                .collect();
+            Name::new(name.trim_matches('-')).ok()
+        })
+        .map_or_else(|| "local".to_owned(), |name| name.to_string())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn host_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname writes a
+    // NUL-terminated name into it (truncated if longer).
+    let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if result != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0)?;
+    String::from_utf8(buffer[..end].to_vec()).ok()
+}
+
+#[cfg(not(unix))]
+fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+/// Whether an agent here may start a session on compute node `machine`:
+/// `[remote] allow_agent_spawn_from` names it. A configuration that does
+/// not read allows none.
+pub fn agent_spawn_allowed(paths: &Paths, machine: &str) -> bool {
+    read_config(paths).is_ok_and(|config| {
+        config
+            .allow_agent_spawn_from
+            .iter()
+            .any(|name| name.as_str() == machine)
+    })
 }
 
 /// `[remote] default_machine` in senate.toml, if set.
@@ -747,6 +828,9 @@ pub(crate) struct Service {
     state: Mutex<State>,
     changes: watch::Sender<()>,
     audit: audit::Audit,
+    /// The administrator profile is not read again (an in-process test's
+    /// listener, whose devices it sets itself).
+    fixed_authority: bool,
 }
 
 async fn accept_remote(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -807,8 +891,104 @@ impl Service {
             }),
             changes: watch::channel(()).0,
             audit,
+            fixed_authority: false,
         });
         Ok(Some((service, listener)))
+    }
+
+    /// A listener on loopback with a fresh host key in `dir` and no
+    /// administrator profile: the devices are the test's own
+    /// ([`Self::grant_for_test`]).
+    #[cfg(test)]
+    pub(crate) async fn for_test(dir: &Path) -> anyhow::Result<(Arc<Self>, TcpListener)> {
+        create_private_dir(dir)?;
+        let identity = Identity::create(dir, true)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let at = listener.local_addr()?;
+        let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
+        let service = Arc::new(Self {
+            dir: dir.to_path_buf(),
+            at,
+            identity,
+            authority: authority::Store::isolated(dir),
+            policy: authority::Policy {
+                revision: 1,
+                listener: authority::Listener { at, host_pin },
+            },
+            state: Mutex::new(State {
+                enabled: true,
+                ..State::default()
+            }),
+            changes: watch::channel(()).0,
+            audit: audit::Audit::open(dir)?,
+            fixed_authority: true,
+        });
+        Ok((service, listener))
+    }
+
+    /// Grant a new device key `scopes` on this test listener; the keys to
+    /// reach it with.
+    #[cfg(test)]
+    pub(crate) fn grant_for_test(
+        &self,
+        name: &str,
+        scopes: Scopes,
+    ) -> anyhow::Result<(Device, Credentials)> {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
+        let credentials = Credentials {
+            at: self.at,
+            host: self.identity.cert.clone(),
+            cert: URL_SAFE_NO_PAD.encode(cert.der()),
+            key: URL_SAFE_NO_PAD.encode(signing_key.serialize_der()),
+        };
+        let device = Device {
+            id: credentials.device_id()?,
+            name: name.to_owned(),
+            scopes,
+            expires: None,
+            deadline: now() + 60,
+        };
+        let mut state = locked(&self.state);
+        state.devices.insert(device.id.clone(), device.clone());
+        self.changes.send_replace(());
+        Ok((device, credentials))
+    }
+
+    /// Take a device's grant away, as a revocation does.
+    #[cfg(test)]
+    pub(crate) fn revoke_for_test(&self, id: &str) {
+        locked(&self.state).devices.remove(id);
+        self.changes.send_replace(());
+    }
+
+    /// The devices granted the `node` scope: the compute nodes this
+    /// machine may have, connected or not.
+    pub(crate) fn node_devices(&self) -> Vec<Device> {
+        let state = locked(&self.state);
+        if !state.enabled {
+            return Vec::new();
+        }
+        state
+            .devices
+            .values()
+            .filter(|device| device.scopes.node && !device.expired(now()))
+            .cloned()
+            .collect()
+    }
+
+    /// Record an act this machine sent to compute node `node`: by whom
+    /// (`person` or `agent`), what (`kind`), and what became of it.
+    pub(crate) fn audit_node_act(
+        &self,
+        node: &str,
+        kind: &str,
+        caller: &'static str,
+        user_verified: bool,
+        outcome: &'static str,
+    ) {
+        self.audit
+            .node_act(node, kind, caller, user_verified, outcome);
     }
 
     fn device(&self, id: &str) -> Option<Device> {
@@ -1148,6 +1328,9 @@ pub struct Client {
     /// Until when this machine is taken for one from before protocol v6
     /// (it closed a v6 call unanswered): shared by the client's clones.
     legacy: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// Until when this machine is taken for one from before protocol v7
+    /// (it closed a v7 call unanswered).
+    before_node: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 /// An app stream's connection, after the machine accepted it.
@@ -1164,6 +1347,7 @@ impl Client {
             host: machine.host,
             config,
             legacy: Arc::default(),
+            before_node: Arc::default(),
         })
     }
 
@@ -1179,6 +1363,7 @@ impl Client {
             host: credentials.host.clone(),
             config,
             legacy: Arc::default(),
+            before_node: Arc::default(),
         })
     }
 
@@ -1193,6 +1378,7 @@ impl Client {
         Self {
             at,
             legacy: Arc::default(),
+            before_node: Arc::default(),
             ..self.clone()
         }
     }
@@ -1271,25 +1457,43 @@ impl Client {
     }
 
     pub async fn list(&self) -> anyhow::Result<Vec<Row>> {
+        self.rows(false).await
+    }
+
+    pub async fn watch_list(&self) -> anyhow::Result<Vec<Row>> {
+        match self.rows(true).await {
+            Ok(rows) => Ok(rows),
+            // Older hosts reject any unknown request field.
+            Err(_) => self.list().await,
+        }
+    }
+
+    /// The listing, asked at version 7 when the machine speaks it, so its
+    /// compute nodes' sessions are in it, each with its machine.
+    async fn rows(&self, attention: bool) -> anyhow::Result<Vec<Row>> {
+        let before_node =
+            locked(&self.before_node).is_some_and(|until| tokio::time::Instant::now() < until);
+        if !before_node {
+            match self
+                .call_at(Call::List { attention }, NODE, false, HANDSHAKE)
+                .await
+            {
+                Ok((_, Reply::Rows { rows })) => return Ok(rows),
+                Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() => {
+                    *locked(&self.before_node) =
+                        Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         match self
-            .call(Call::List { attention: false }, false, HANDSHAKE)
+            .call(Call::List { attention }, false, HANDSHAKE)
             .await?
             .1
         {
             Reply::Rows { rows } => Ok(rows),
             _ => bail!("unexpected remote reply"),
-        }
-    }
-
-    pub async fn watch_list(&self) -> anyhow::Result<Vec<Row>> {
-        match self
-            .call(Call::List { attention: true }, false, HANDSHAKE)
-            .await
-        {
-            Ok((_, Reply::Rows { rows })) => Ok(rows),
-            Ok(_) => bail!("unexpected remote reply"),
-            // Older hosts reject any unknown request field.
-            Err(_) => self.list().await,
         }
     }
 
@@ -1517,6 +1721,7 @@ impl Client {
                 host: machine.host.clone(),
                 config: tls::client(&dir, &machine)?,
                 legacy: Arc::default(),
+                before_node: Arc::default(),
             };
             let own = machine.identity.cert.clone();
             let device = client
@@ -1564,7 +1769,7 @@ impl Service {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                _ = authority_refresh.tick() => match self.refresh_authority() {
+                _ = authority_refresh.tick(), if !self.fixed_authority => match self.refresh_authority() {
                     Ok(()) if listener.is_none() => {
                         match TcpListener::bind(self.at).await {
                             Ok(bound) => {
@@ -1698,9 +1903,12 @@ impl Service {
         }
         let changes = self.changes.subscribe();
         let device = self.device(&id).context("device expired or revoked")?;
-        let _slot = limits
-            .device(id.clone())
-            .context("remote request budget exhausted")?;
+        let _slot = if matches!(request, Call::NodeSession {} | Call::NodeStream { .. }) {
+            limits.node(id.clone())
+        } else {
+            limits.device(id.clone())
+        }
+        .context("remote request budget exhausted")?;
         drop(admission);
         self.audit.record(&device, "connect", Some(peer), None);
         tokio::select! {
@@ -1732,8 +1940,9 @@ impl Service {
         let stream = match request {
             Call::List { attention: watch } => {
                 self.audit.record(device, "list", Some(peer), None);
+                // A reader from before version 7 refuses a row's machine.
                 let rows = front
-                    .remote_sessions(watch, watch && device.scopes.watch)
+                    .remote_sessions(watch, watch && device.scopes.watch, version >= NODE)
                     .await?;
                 return reply(&mut wire, Reply::Rows { rows }).await;
             }
@@ -1759,7 +1968,7 @@ impl Service {
                 let kind = app::kind(&request);
                 let answer = match app::admit(&request, &device.scopes, user_verified) {
                     Ok(scope) => {
-                        let answer = front.remote_app_call(*request).await;
+                        let answer = front.remote_app_call(*request, user_verified).await;
                         let outcome = if answer.ok { "ok" } else { "failed" };
                         self.audit.app_call(
                             device,
@@ -1805,6 +2014,12 @@ impl Service {
                     .await;
             }
             Call::AppSession {} => return self.app_session(wire, front, device, peer).await,
+            Call::NodeSession {} => return self.node_session(wire, front, device, peer).await,
+            Call::NodeStream { stream_id } => {
+                return self
+                    .node_stream(wire, front, device, peer, &stream_id)
+                    .await;
+            }
         };
         let (allowed, attach, session, report_views, device_verified) = stream;
         let action = if attach { "attach" } else { "watch" };
@@ -1826,6 +2041,48 @@ impl Service {
                 },
             )
             .await;
+        }
+        if let Some(node) = front.node_of_session(&session) {
+            let target = if attach {
+                node::NodeStreamTarget::Attach {
+                    session: session.clone(),
+                    user_verified: device_verified,
+                }
+            } else {
+                node::NodeStreamTarget::Watch {
+                    session: session.clone(),
+                    report_views,
+                }
+            };
+            let mut stream = match front.machines().open_node_stream(&node, target).await {
+                Ok(stream) => stream,
+                Err(message) => {
+                    self.audit.record(
+                        device,
+                        if attach {
+                            "attach_unavailable"
+                        } else {
+                            "watch_unavailable"
+                        },
+                        Some(peer),
+                        None,
+                    );
+                    return reply(&mut wire, Reply::Refused { message }).await;
+                }
+            };
+            let granted = if device_verified {
+                "attach_device_verified"
+            } else {
+                action
+            };
+            self.audit
+                .record(device, granted, Some(peer), Some(&session));
+            self.audit_node_act(&node, action, "person", device_verified, "ok");
+            reply(&mut wire, Reply::Stream).await?;
+            // The node filters what reaches its terminal, as for a device
+            // of its own; here the bytes only pass.
+            let _ = tokio::io::copy_bidirectional(&mut wire, &mut stream).await;
+            return Ok(());
         }
         let timeout = if attach { ATTACH_HANDSHAKE } else { HANDSHAKE };
         let host = match tokio::time::timeout(
@@ -1913,6 +2170,73 @@ impl Service {
         Ok(())
     }
 
+    /// A compute node's tunnel ([`node`]): only for a device with the
+    /// `node` grant. Lasts until the node goes or this machine ends it.
+    async fn node_session(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+    ) -> anyhow::Result<()> {
+        if !device.scopes.node {
+            self.audit.record(device, "node_denied", Some(peer), None);
+            let message = "device has no node grant".to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        self.audit.record(device, "node_connect", Some(peer), None);
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        let (reader, writer) = tokio::io::split(wire);
+        front
+            .machines()
+            .serve_tunnel(
+                &device.id,
+                &device.name,
+                reader,
+                writer,
+                (KEEPALIVE, SILENCE_LIMIT),
+            )
+            .await;
+        self.audit
+            .record(device, "node_disconnect", Some(peer), None);
+        Ok(())
+    }
+
+    /// A compute node's reverse stream: only the stream this machine
+    /// asked of that very device, once and in time; spliced to the client
+    /// waiting for it.
+    async fn node_stream(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+        stream_id: &str,
+    ) -> anyhow::Result<()> {
+        let claimed = device
+            .scopes
+            .node
+            .then(|| front.machines().claim_stream(stream_id, &device.id))
+            .flatten();
+        let Some((mut end, ready)) = claimed else {
+            self.audit
+                .record(device, "node_stream_denied", Some(peer), None);
+            let message = if device.scopes.node {
+                "no such node stream (unknown, already opened or expired)"
+            } else {
+                "device has no node grant"
+            }
+            .to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        };
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        let _ = ready.send(());
+        let _ = tokio::io::copy_bidirectional(&mut wire, &mut end).await;
+        Ok(())
+    }
+
     /// The app's multiplexed session: many requests on one connection,
     /// each admitted and audited as a single `app_call` is.
     async fn app_session(
@@ -1941,7 +2265,7 @@ impl Service {
                 let kind = app::kind(&request);
                 match app::admit(&request, scopes, user_verified) {
                     Ok(scope) => {
-                        let answer = front.remote_app_call(*request).await;
+                        let answer = front.remote_app_call(*request, user_verified).await;
                         let outcome = if answer.ok { "ok" } else { "failed" };
                         self.audit.app_call(
                             device,
@@ -1970,6 +2294,30 @@ impl Service {
         .await;
         Ok(())
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+/// A paired device's terminal stream, relayed to `host` (the input frames
+/// remote attach supports, and nothing else, reach it).
+pub(crate) async fn terminal_relay(
+    wire: impl AsyncRead + AsyncWrite + Unpin,
+    host: crate::local::Stream,
+    attach: bool,
+    report_views: bool,
+) -> anyhow::Result<()> {
+    terminal::relay(wire, host, attach, report_views).await
+}
+
+/// A request's `op`, for an audit.
+pub(crate) fn app_kind(request: &crate::ipc::Request) -> String {
+    app::kind(request)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+/// Whether `request` is a Speaker-level act, which needs the person's own
+/// verification (Face ID or Touch ID) when it comes from afar.
+pub(crate) fn app_requires_verification(request: &crate::ipc::Request) -> bool {
+    app::required_scope(request) == Some(app::AppScope::Speaker)
 }
 
 /// Whether an attach is confirmed on the device itself: it verified its
@@ -2081,7 +2429,8 @@ mod tests {
         assert!(parse(r#"{"version":5,"call":{"op":"list"}}"#)?.supported());
         assert!(!parse(r#"{"version":3,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":7,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":7,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":8,"call":{"op":"list"}}"#)?.supported());
         let app = parse(r#"{"version":5,"call":{"op":"app_call","request":{"op":"status"}}}"#)?;
         assert!(app.supported());
         assert!(matches!(
@@ -2106,6 +2455,22 @@ mod tests {
         assert!(!parse(r#"{"version":5,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_watch"}}"#)?.supported());
+        // A compute node's calls are version 7's; the older ones keep
+        // their versions, so an older machine or client is unaffected.
+        assert_eq!(Call::NodeSession {}.version(), 7);
+        assert_eq!(
+            Call::NodeStream {
+                stream_id: "s".into()
+            }
+            .version(),
+            7
+        );
+        assert!(!parse(r#"{"version":6,"call":{"op":"node_session"}}"#)?.supported());
+        assert!(parse(r#"{"version":7,"call":{"op":"node_session"}}"#)?.supported());
+        assert!(parse(r#"{"version":7,"call":{"op":"node_stream","stream_id":"x"}}"#)?.supported());
+        assert!(parse(r#"{"version":7,"call":{"op":"node_session","extra":1}}"#).is_err());
+        assert_eq!(Call::AppSession {}.version(), 6);
+        assert_eq!(Call::List { attention: true }.version(), 4);
         Ok(())
     }
 

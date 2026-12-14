@@ -478,6 +478,7 @@ fn launch_request(
         secretary,
         prompt,
         model: crate::ipc::HostedModel::new(model, effort, speed),
+        machine: None,
     };
     Ok(request)
 }
@@ -4647,6 +4648,7 @@ mod tests {
             secretary: false,
             prompt: None,
             model: crate::ipc::HostedModel::default(),
+            machine: None,
         };
         assert!(crate::daemon::approval_guard::request_effect(&person_spawn).requires_operator());
         let Request::Spawn { .. } = &person_spawn else {

@@ -109,7 +109,10 @@ impl Audit {
         peer: Option<SocketAddr>,
         session: Option<&str>,
     ) {
-        let sink = if matches!(action, "pair" | "revoke") {
+        let sink = if matches!(
+            action,
+            "pair" | "revoke" | "node_connect" | "node_disconnect"
+        ) {
             &self.critical
         } else if action == "attach_device_verified" {
             // Writable access the device confirmed itself: every one kept.
@@ -155,6 +158,25 @@ impl Audit {
             "at": chrono::Utc::now(), "device": device.id, "name": device.name,
             "action": "app_call", "kind": kind, "scope": scope,
             "user_verified": user_verified, "outcome": outcome, "peer": peer,
+        }));
+    }
+
+    /// An act this machine sent to compute node `node` for its person or
+    /// one of its agents (`caller`): every one kept, with the important.
+    pub(super) fn node_act(
+        &self,
+        node: &str,
+        kind: &str,
+        caller: &'static str,
+        user_verified: bool,
+        outcome: &'static str,
+    ) {
+        let kind: String = kind.chars().take(64).collect();
+        let node: String = node.chars().take(64).collect();
+        self.critical.enqueue(json!({
+            "at": chrono::Utc::now(), "action": "node_act", "node": node,
+            "kind": kind, "caller": caller, "user_verified": user_verified,
+            "outcome": outcome,
         }));
     }
 

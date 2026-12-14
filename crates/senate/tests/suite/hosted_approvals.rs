@@ -100,6 +100,7 @@ impl Terminal {
                 secretary: false,
                 prompt: None,
                 model: Default::default(),
+                machine: None,
             },
             WAIT,
             WAIT,
@@ -550,6 +551,7 @@ async fn a_hosted_codex_thread_is_named_after_the_senators_alias() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let reviewer: SpawnReply = ipc::request(&h.socket(), &spawn(Some("reviewer")), WAIT, WAIT)
         .await

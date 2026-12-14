@@ -190,8 +190,10 @@ mod hosted_approvals;
 mod hosts;
 mod intake;
 mod ledger;
+pub(crate) mod machines;
 pub(crate) mod managed_acp;
 mod model_catalog;
+pub(crate) mod node_mode;
 mod nudge;
 mod observe;
 mod observe_tools;
@@ -2441,12 +2443,16 @@ impl Front {
         &self,
         watch: bool,
         attention: bool,
+        with_nodes: bool,
     ) -> anyhow::Result<Vec<crate::remote::Row>> {
-        let sessions = self
+        let mut sessions = self
             .primary()
             .on_sessions(false)
             .await
             .map_err(|error| anyhow::anyhow!("{}", error.message))?;
+        if with_nodes {
+            self.merge_node_sessions(&mut sessions, false);
+        }
         Ok(sessions
             .rows
             .into_iter()

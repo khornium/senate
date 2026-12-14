@@ -429,6 +429,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Ping
         | Request::Status
         | Request::Profiles
+        | Request::Machines
         | Request::HookDropped(..)
         | Request::Hook(..)
         | Request::SessionHook(..)
@@ -2020,6 +2021,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp").into(),
                 prompt: None,
                 model: ipc::HostedModel::default(),
+                machine: None,
             };
             [
                 spawn(false),
@@ -2504,6 +2506,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp").into(),
                 prompt: None,
                 model: ipc::HostedModel::default(),
+                machine: None,
             },
             Request::Spawn {
                 attempt_id: None,
@@ -2518,6 +2521,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp").into(),
                 prompt: None,
                 model: ipc::HostedModel::default(),
+                machine: None,
             },
             Request::DeskOpenCommittee {
                 session: person.clone(),

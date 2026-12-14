@@ -43,6 +43,8 @@ pub(crate) struct Front {
     watch: broadcast::Sender<WatchEvent>,
     /// Watch clients that show notifications themselves, connected now.
     app_clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// The compute nodes connected to this machine ([`machines`]).
+    pub(super) machines: Arc<machines::MachineRegistry>,
 }
 
 impl Front {
@@ -53,7 +55,12 @@ impl Front {
         app_clients: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
         let user_presence_auth = senate.config.user_presence_auth();
+        let machines = Arc::new(machines::MachineRegistry::new(
+            crate::remote::local_machine_name(&Paths::new(&senate.home)),
+            watch.clone(),
+        ));
         Self {
+            machines,
             observe: None,
             #[cfg(target_os = "macos")]
             observe_consent: None,
@@ -580,7 +587,30 @@ impl Front {
         Box::pin(self.dispatch_authorized(request)).await
     }
 
-    pub(super) async fn dispatch_authorized(self: &Arc<Self>, request: Request) -> Reply {
+    /// [`Self::dispatch_here`], or on the compute node the request is for
+    /// ([`machines`]): a `spawn` naming another machine, a session this
+    /// machine does not have; and every node's sessions in `sessions`.
+    pub(super) async fn dispatch_authorized(self: &Arc<Self>, mut request: Request) -> Reply {
+        if let Some(reply) = Box::pin(self.route_to_node(&mut request)).await {
+            return reply;
+        }
+        if matches!(request, Request::Sessions) {
+            let reply = Box::pin(self.dispatch_here(request)).await;
+            return self.with_node_sessions(reply, false);
+        }
+        if let Some(node) = self.senator_fallback(&request) {
+            let again = request.clone();
+            let reply = Box::pin(self.dispatch_here(request)).await;
+            if reply.ok {
+                return reply;
+            }
+            return self.node_fallback(&node, again).await;
+        }
+        Box::pin(self.dispatch_here(request)).await
+    }
+
+    /// Serve an authorized request on this machine.
+    async fn dispatch_here(self: &Arc<Self>, request: Request) -> Reply {
         if let Some(selector) = selector_of(&request)
             && *selector != SessionSelector::default()
             && self
@@ -1274,6 +1304,7 @@ macro_rules! request_selector {
             | Request::Ping
             | Request::Status
             | Request::Profiles
+            | Request::Machines
             | Request::HookDropped(..)
             | Request::Hook(..)
             | Request::SessionHook(..)

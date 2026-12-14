@@ -101,6 +101,7 @@ impl Bench {
                 secretary: false,
                 prompt: None,
                 model,
+                machine: None,
             })
             .await;
         self.world

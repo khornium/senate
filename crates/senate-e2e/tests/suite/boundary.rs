@@ -1099,6 +1099,7 @@ async fn spawning_checks_scope_and_capacity_on_the_daemon() {
         secretary,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     for (session, committee, chair, secretary, code, message) in [
         (

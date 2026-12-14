@@ -821,6 +821,7 @@ async fn only_the_chair_reads_a_senators_screen_and_no_agent_types_into_one() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
         WAIT,
         Duration::from_secs(30),

@@ -60,6 +60,12 @@ pub(super) enum Command {
         /// --app-control. Add --app-speaker for Speaker-level decisions.
         #[arg(long)]
         ios: bool,
+        /// A compute node (`senated --node`): the device may hold the
+        /// persistent node tunnel to this machine, report its sessions, and
+        /// open the reverse streams this machine asks of it. Combine with
+        /// `--expires never` for a long-lived machine grant.
+        #[arg(long)]
+        node: bool,
         /// Also show the pairing code as a QR code for the device's camera.
         #[arg(long)]
         qr: bool,
@@ -370,6 +376,7 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             app_control,
             app_speaker,
             ios,
+            node,
             qr,
             valid_secs,
             expires,
@@ -386,6 +393,7 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                         app_read: app_read || app_control,
                         app_control,
                         app_speaker,
+                        node,
                     },
                     valid_secs,
                 },
@@ -499,6 +507,9 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 }
                 if device.scopes.app_speaker {
                     scopes.push("app_speaker");
+                }
+                if device.scopes.node {
+                    scopes.push("node");
                 }
                 let expiry = expiry_column(&device, locale)?;
                 println!(
@@ -1033,6 +1044,31 @@ mod tests {
                 valid_secs: 2_592_000,
                 ..
             }
+        ));
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "pair", "--node", "--expires", "never"])
+                .unwrap()
+                .cmd,
+            Command::Pair {
+                node: true,
+                expires: Some(Never),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "pair", "--node", "--list-only", "--app-read"])
+                .unwrap()
+                .cmd,
+            Command::Pair {
+                node: true,
+                list_only: true,
+                app_read: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "pair"]).unwrap().cmd,
+            Command::Pair { node: false, .. }
         ));
         assert!(Wrapper::try_parse_from(["remote", "pair", "--expires", "30d"]).is_err());
         assert!(

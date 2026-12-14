@@ -186,7 +186,15 @@ impl Shared {
                 secretary,
                 prompt,
                 model,
+                machine,
             } => {
+                // The front sends another machine's spawn over its node
+                // tunnel, and this machine's own name as none.
+                if let Some(machine) = machine {
+                    return Reply::err(IpcError::bad_request(format!(
+                        "no compute node {machine} is connected to this machine"
+                    )));
+                }
                 if secretary && session != SessionSelector::default() {
                     return Reply::err(IpcError::new(codes::NOT_A_PERSON, self.locale.pick(
                         "只有人员可以任命办公桌秘书。", "Only a person may appoint a desk secretary.")));
@@ -308,6 +316,9 @@ impl Shared {
             }
             // The front serves these: they span Senates.
             Request::VerifyHostOperator => Reply::ok(&()),
+            Request::Machines => Reply::err(IpcError::bad_request(
+                "the machine list is served by the daemon's front",
+            )),
             Request::CallerSession | Request::Whoami { .. }
             | Request::DeskSessionItem { .. } | Request::DeskRespond { .. } | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
@@ -1255,7 +1266,10 @@ async fn serve_connection(
                         .refuse_agent_caller(person_peer, "timeline_watch", "Stream session transcripts from your own terminal or the Senate app")
                         .await
                     {
-                        Ok(()) => {
+                        Ok(()) if shared.node_of_session(&session_id).is_some() => {
+                            Box::pin(shared.node_timeline_watch(&session_id, after, reader, write, shutdown)).await;
+                        }
+                    Ok(()) => {
                             session_timeline::serve(
                                 shared.primary(),
                                 session_id,
@@ -1329,7 +1343,8 @@ async fn serve_connection(
                                 .refuse_agent_caller(person_peer, "sessions", "Read session transcript titles from your own terminal or the Senate app")
                                 .await
                                 .is_ok();
-                        (wrap(shared.primary().on_sessions(person).await), false)
+                        let reply = wrap(shared.primary().on_sessions(person).await);
+                        (shared.with_node_sessions(reply, person), false)
                     }
                     Ok(Request::DeskDecide {
                         committee,

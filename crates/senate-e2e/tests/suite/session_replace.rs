@@ -78,6 +78,7 @@ async fn replacing_a_hosted_chair_transfers_its_alias_and_prompt_on_the_server()
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         })
         .await;
     world.wait_connected(old.senator.as_str(), true).await;

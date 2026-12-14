@@ -1556,6 +1556,7 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
             session: caller.map(|c| c.selector()).unwrap_or_default(),
             prompt,
             model: crate::ipc::HostedModel::from(model).with_acp(acp.into()),
+            machine: None,
         },
         output,
         attach,

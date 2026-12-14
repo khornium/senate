@@ -12,6 +12,11 @@ pub(super) struct Limits {
     incoming: Budget<Peer>,
     reserve: Arc<Semaphore>,
     requests: Budget<String>,
+    /// Compute nodes' tunnels and reverse streams: a budget of their own,
+    /// so a node's streams neither starve nor are starved by the app's
+    /// requests. One node holds its tunnel and up to
+    /// [`super::node::MAX_NODE_STREAMS`] streams.
+    nodes: Budget<String>,
 }
 
 impl Default for Limits {
@@ -20,6 +25,7 @@ impl Default for Limits {
             incoming: Budget::new(16, 12),
             reserve: Arc::new(Semaphore::new(1)),
             requests: Budget::new(64, 16),
+            nodes: Budget::new(128, super::node::MAX_NODE_STREAMS + 4),
         }
     }
 }
@@ -67,6 +73,11 @@ impl Limits {
 
     pub(super) fn device(&self, id: String) -> Option<Admission<String>> {
         self.requests.enter(id)
+    }
+
+    /// A compute node's tunnel or reverse stream.
+    pub(super) fn node(&self, id: String) -> Option<Admission<String>> {
+        self.nodes.enter(id)
     }
 }
 
@@ -176,6 +187,22 @@ mod tests {
         assert!(limits.device("tablet".into()).is_some());
         drop(held);
         assert!(limits.device("phone".into()).is_some());
+    }
+
+    /// A compute node's tunnel and all its reverse streams fit its own
+    /// budget, which leaves the same device's app budget untouched.
+    #[test]
+    fn a_node_holds_its_tunnel_and_streams_beside_the_app_budget() {
+        let limits = Limits::default();
+        let held: Vec<_> = (0..64)
+            .filter_map(|_| limits.node("laptop".into()))
+            .collect();
+        assert_eq!(held.len(), super::super::node::MAX_NODE_STREAMS + 4);
+        let app: Vec<_> = (0..16)
+            .filter_map(|_| limits.device("laptop".into()))
+            .collect();
+        assert_eq!(app.len(), 16);
+        assert!(limits.node("other-node".into()).is_some());
     }
 }
 

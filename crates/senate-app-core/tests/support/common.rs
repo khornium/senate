@@ -1545,6 +1545,7 @@ pub fn hosted_sessions() -> SessionsReply {
         delivery: Default::default(),
         title: None,
         branch: None,
+        machine: None,
     };
     let mut lead = row("claude", Some("lead"), Runtime::Claude, HostState::Running);
     lead.prompt = Some(HostedPrompt {
@@ -2202,6 +2203,7 @@ pub fn session_tree(w: &mut World) {
                 delivery: Default::default(),
                 title: None,
                 branch: Some("main".into()),
+                machine: None,
             }
         };
     // payments: its chair `ledger` at work.
@@ -2258,6 +2260,7 @@ pub fn session_tree(w: &mut World) {
         last_activity: ago(minutes),
         delivery: Default::default(),
         title: None,
+        machine: None,
     };
     let mut codex = local(
         "019a-thread",
@@ -2733,6 +2736,7 @@ pub fn marathon(w: &mut World, n: usize) {
         last_activity: Utc::now(),
         delivery: Default::default(),
         title: Some("A long chair session".into()),
+        machine: None,
     });
     let big: String = (0..900)
         .map(|i| format!("   Compiling crate-{i:04} v0.1.0 (/Users/alice/dev/senate/vendor/crate-{i:04}) [{}]\n", "=".repeat(i % 7)))
@@ -2952,6 +2956,7 @@ pub fn working_sessions(w: &mut World, n: usize) {
             last_activity: Utc::now(),
             delivery: Default::default(),
             title: None,
+            machine: None,
         });
     }
 }
@@ -2981,6 +2986,7 @@ pub fn streaming(w: &mut World) {
         last_activity: Utc::now(),
         delivery: Default::default(),
         title: Some("A streamed reply".into()),
+        machine: None,
     });
     let user = |text: &str| TimelineKind::UserMessage { text: text.into() };
     let said = |text: &str| TimelineKind::AssistantMessage { text: text.into() };
@@ -3081,6 +3087,7 @@ pub fn seat_secretary(w: &mut World, state: senate_machine::ipc::DefaultSecretar
         delivery: Default::default(),
         title: Some("Your secretary".into()),
         branch: None,
+        machine: None,
     });
     w.sessions.local_rows.push(LocalSessionRow {
         attention_tier: Default::default(),
@@ -3099,6 +3106,7 @@ pub fn seat_secretary(w: &mut World, state: senate_machine::ipc::DefaultSecretar
         last_activity: Utc::now(),
         delivery: Default::default(),
         title: Some("Your secretary".into()),
+        machine: None,
     });
     w.timelines.entry(id.into()).or_insert_with(|| {
         vec![item(
@@ -3150,6 +3158,7 @@ fn revive(w: &mut World, r: &senate_machine::ipc::SessionHistoryRow) {
         delivery: Default::default(),
         title: r.title.clone(),
         branch: r.branch.clone(),
+        machine: None,
     });
     w.sessions.local_rows.push(LocalSessionRow {
         attention_tier: Default::default(),
@@ -3168,6 +3177,7 @@ fn revive(w: &mut World, r: &senate_machine::ipc::SessionHistoryRow) {
         last_activity: Utc::now(),
         delivery: Default::default(),
         title: r.title.clone(),
+        machine: None,
     });
 }
 

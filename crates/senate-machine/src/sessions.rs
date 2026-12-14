@@ -515,6 +515,7 @@ pub(crate) mod tests {
             viewer_tty: None,
             tty: "/home/hosts/x/tty".into(),
             prompt: None,
+            machine: None,
         }
     }
 

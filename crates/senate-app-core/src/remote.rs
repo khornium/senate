@@ -478,6 +478,7 @@ impl AppCore {
             cwd: cwd.into(),
             prompt: prompt.filter(|p| !p.trim().is_empty()),
             model: Default::default(),
+            machine: None,
         };
         let reply: SpawnReply = self
             .on_runtime(move |driver| async move {

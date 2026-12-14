@@ -577,6 +577,7 @@ async fn remote_test_child() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -1033,6 +1034,7 @@ async fn ios_fixture_child() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -1045,6 +1047,7 @@ async fn ios_fixture_child() {
                 app_read: true,
                 app_control: true,
                 app_speaker: true,
+                node: false,
             },
             valid_secs: Some(3600),
         },

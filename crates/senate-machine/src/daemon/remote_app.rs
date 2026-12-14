@@ -17,16 +17,24 @@ impl Front {
     /// One admitted request. The local confirmation an app request needs
     /// on this Mac is the device's own user verification instead, checked
     /// before this is called.
-    pub(crate) async fn remote_app_call(self: &Arc<Self>, request: Request) -> Reply {
-        approval_guard::VERIFIED_ORIGIN
-            .scope(REMOTE_APP, async {
-                match request {
-                    // The person's own listing, transcript titles included.
-                    Request::Sessions => wrap(self.primary().on_sessions(true).await),
-                    request => Box::pin(self.dispatch_authorized(request)).await,
+    /// `user_verified`: the device verified its user for it, which a
+    /// compute node the request goes on to is told.
+    pub(crate) async fn remote_app_call(
+        self: &Arc<Self>,
+        request: Request,
+        user_verified: bool,
+    ) -> Reply {
+        let call = approval_guard::VERIFIED_ORIGIN.scope(REMOTE_APP, async {
+            match request {
+                // The person's own listing, transcript titles included,
+                // and each compute node's.
+                Request::Sessions => {
+                    self.with_node_sessions(wrap(self.primary().on_sessions(true).await), true)
                 }
-            })
-            .await
+                request => Box::pin(self.dispatch_authorized(request)).await,
+            }
+        });
+        machines::USER_VERIFIED.scope(user_verified, call).await
     }
 
     /// Serve one of the app's streams on a paired device's connection,
@@ -42,6 +50,12 @@ impl Front {
         let (_running, shutdown) = watch::channel(false);
         match stream {
             AppStream::Watch => Box::pin(serve_watch(self, reader, write, shutdown)).await,
+            AppStream::Timeline { session_id, after }
+                if self.node_of_session(&session_id).is_some() =>
+            {
+                Box::pin(self.node_timeline_watch(&session_id, after, reader, write, shutdown))
+                    .await;
+            }
             AppStream::Timeline { session_id, after } => {
                 Box::pin(session_timeline::serve(
                     self.primary(),

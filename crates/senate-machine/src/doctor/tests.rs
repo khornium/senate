@@ -629,6 +629,7 @@ fn session(label: &str, running: bool, prompt: bool) -> SessionRow {
             since: chrono::Utc::now(),
             screen: false,
         }),
+        machine: None,
     }
 }
 

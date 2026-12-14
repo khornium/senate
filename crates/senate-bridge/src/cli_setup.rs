@@ -1048,6 +1048,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             cwd: PathBuf::from("/tmp").into(),
             prompt: None,
             model: ipc::HostedModel::default(),
+            machine: None,
         },
         Request::ArchiveCommittee {
             committee,

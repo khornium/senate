@@ -94,6 +94,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         Request::Ping
         | Request::Status
         | Request::Profiles
+        | Request::Machines
         | Request::Sessions
         | Request::Stats { .. }
         | Request::SessionHistory { .. }

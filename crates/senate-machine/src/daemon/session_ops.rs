@@ -187,6 +187,7 @@ impl Shared {
                 delivery: self.session_delivery(evidence, standings.get(&session.session_id)),
                 prompt,
                 paused: !facts.running && paused.contains(&session.agent),
+                machine: None,
             });
         }
         rows.sort_by(|a, b| {
@@ -244,6 +245,7 @@ impl Shared {
                 started_at: Some(session.started_at),
                 last_activity,
                 title,
+                machine: None,
             });
         }
         local_rows.sort_by(|a, b| {

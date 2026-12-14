@@ -471,6 +471,7 @@ async fn another_seat_aliased_secretary_is_never_taken_over() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -536,6 +537,7 @@ async fn only_the_desk_opens_a_committee_and_a_retry_finishes_it() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let chair: SpawnReply = call(&h, &spawn(true, "lead")).await;
     let member: SpawnReply = call(&h, &spawn(false, "helper")).await;
@@ -690,6 +692,7 @@ async fn an_agent_cannot_start_the_default_secretary() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -869,6 +872,7 @@ async fn the_person_names_a_chair_and_an_agent_cannot_in_their_name() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -912,6 +916,7 @@ async fn the_person_names_a_chair_and_an_agent_cannot_in_their_name() {
             secretary: false,
             prompt: None,
             model: Default::default(),
+            machine: None,
         },
     )
     .await;
@@ -950,6 +955,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let old_chair: SpawnReply = call(&h, &spawn("old", h.dir.path().to_path_buf())).await;
     let next: SpawnReply = call(&h, &spawn("agy", h.dir.path().to_path_buf())).await;
@@ -1064,6 +1070,7 @@ async fn a_committee_is_archived_by_the_speaker_once_its_sessions_stop() {
         secretary: false,
         prompt: None,
         model: Default::default(),
+        machine: None,
     };
     let worker: SpawnReply = call(&h, &spawn("worker", project.clone())).await;
     let archive = |archived| Request::ArchiveCommittee {

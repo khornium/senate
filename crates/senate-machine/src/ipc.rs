@@ -276,6 +276,8 @@ pub mod codes {
     /// [`IpcError::candidates`](super::IpcError::candidates) lists them.
     pub const AMBIGUOUS_RECIPIENT: &str = senate_core::api::code::AMBIGUOUS_RECIPIENT;
     pub const INTERNAL: &str = "internal";
+    /// The compute node a request is for is not connected.
+    pub const MACHINE_OFFLINE: &str = "machine_offline";
     /// A hosted spawn may have created a session, but has no confirmed receipt.
     pub const SPAWN_OUTCOME_UNKNOWN: &str = "spawn_outcome_unknown";
     /// The person declined a one-shot confirmation, or their authentication failed.
@@ -661,6 +663,51 @@ pub struct ReplaceReply {
     pub alias: Option<SenatorName>,
 }
 
+/// A launch profile as a compute node reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeProfile {
+    pub name: String,
+    pub runtime: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// One machine of a control plane ([`MachinesReply`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    pub name: String,
+    /// The control plane itself.
+    #[serde(default)]
+    pub is_local: bool,
+    /// Its node tunnel is up (the control plane always is).
+    pub online: bool,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub version: String,
+    /// When its current tunnel was made, Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<i64>,
+    /// When it was last heard from, Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub profiles: Vec<NodeProfile>,
+    #[serde(default)]
+    pub trusted_repos: Vec<String>,
+    #[serde(default)]
+    pub session_count: usize,
+}
+
+/// `Request::Machines`: this machine (`local`) first, then its nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MachinesReply {
+    pub local: String,
+    pub machines: Vec<MachineInfo>,
+}
+
 /// `Request::Sessions`: the hosted sessions on this machine, the running
 /// first, then by name.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -864,6 +911,10 @@ pub struct SessionRow {
     /// What it is doing and what waits for it unseen.
     #[serde(default, skip_serializing_if = "SessionDelivery::is_default")]
     pub delivery: SessionDelivery,
+    /// The compute node it runs on, as the control plane names it; `None`:
+    /// the machine that answered (`Request::Machines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// What a session is doing, as far as Senate can tell from its hooks and,
@@ -983,6 +1034,9 @@ pub struct LocalSessionRow {
     /// What it is doing and what waits for it unseen.
     #[serde(default, skip_serializing_if = "SessionDelivery::is_default")]
     pub delivery: SessionDelivery,
+    /// The compute node it runs on; `None`: the machine that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 impl SessionRow {
@@ -1572,6 +1626,9 @@ pub enum Request {
     Ping,
     Status,
     Profiles,
+    /// The machines this control plane knows ([`MachinesReply`]): itself,
+    /// and each compute node paired with the `node` grant.
+    Machines,
     /// A diagnostic for a stalled read, with no native hook payload.
     HookDropped(HookDropReport),
     /// Fixed-seat registrations from previous bridge clients.
@@ -1607,6 +1664,11 @@ pub enum Request {
         /// The runtime's model and effort; unset, its own default.
         #[serde(flatten)]
         model: HostedModel,
+        /// The machine to start it on (`Request::Machines`); unset, or this
+        /// machine's own name: here. A compute node's is forwarded over its
+        /// tunnel, where the node's own policy still decides.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<Name>,
     },
     NativeAuthorityCandidate {
         session_id: String,

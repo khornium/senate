@@ -410,6 +410,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Ping
         | Request::Status
         | Request::Profiles
+        | Request::Machines
         | Request::HookDropped(..)
         | Request::Hook(..)
         | Request::SessionHook(..)
@@ -1030,6 +1031,7 @@ mod tests {
                     .unwrap(),
                     prompt: None,
                     model: HostedModel::default(),
+                    machine: None,
                 },
             ),
             (

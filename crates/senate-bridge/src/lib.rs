@@ -64,6 +64,7 @@ pub(crate) mod test_support {
             viewer_tty: None,
             tty: "/home/hosts/x/tty".into(),
             prompt: None,
+            machine: None,
         }
     }
 }

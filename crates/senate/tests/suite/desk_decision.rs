@@ -336,6 +336,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             cwd: h.dir.path().into(),
             prompt: None,
             model: ipc::HostedModel::default(),
+            machine: None,
         },
         Request::Spawn {
             attempt_id: None,
@@ -350,6 +351,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             cwd: h.dir.path().into(),
             prompt: None,
             model: ipc::HostedModel::default(),
+            machine: None,
         },
         Request::DeskOpenCommittee {
             session: person.clone(),
