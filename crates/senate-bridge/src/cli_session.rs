@@ -298,9 +298,14 @@ pub(super) enum SessionCmd {
     /// committee, runtime, model, state, uptime, who is at its terminal,
     /// and directory.
     List {
-        /// List hosted sessions on this paired machine.
+        /// List hosted sessions on this paired machine. Without it (and
+        /// without --local, --all-machines or --json), `[remote]
+        /// default_machine` in senate.toml when set.
         #[arg(long, conflicts_with = "all_machines", add = ArgValueCandidates::new(remote_cli::complete_machines))]
         machine: Option<Name>,
+        /// List this machine's sessions, ignoring `[remote] default_machine`.
+        #[arg(long, conflicts_with_all = ["machine", "all_machines"])]
+        local: bool,
         /// List this machine and every paired machine.
         #[arg(long)]
         all_machines: bool,
@@ -1737,10 +1742,13 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
         SessionCmd::List {
             all,
             machine,
+            local,
             all_machines,
             json,
         } => {
             let paths = Paths::from_env()?;
+            let machine =
+                crate::remote::target_machine(&paths, machine, local, !all_machines && !json)?;
             if let Some(machine) = machine {
                 return runtime(false)?.block_on(remote_cli::print_machine(&paths, &machine, all));
             }

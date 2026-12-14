@@ -1742,21 +1742,23 @@ impl AppCore {
     }
 
     /// What to run to open a hosted session's terminal: `senate attach
-    /// <label>` (Ctrl-] detaches). A prompt Senate cannot answer is decided
-    /// there.
+    /// --local <label>` (Ctrl-] detaches). A prompt Senate cannot answer is
+    /// decided there. `--local`: the app shows this Mac's sessions, whatever
+    /// `[remote] default_machine` points the CLI at.
     pub fn attach_terminal(&self, label: String) -> Result<TerminalCommand, CoreError> {
         let senator = self.session_label(&label)?;
-        Ok(self.senate_command(&["attach", &senator.to_string()]))
+        Ok(self.senate_command(&["attach", "--local", &senator.to_string()]))
     }
 
     /// Open exactly this hosted session, even when its alias has changed.
     pub fn attach_terminal_for_session(&self, session_id: String) -> TerminalCommand {
-        self.senate_command(&["attach", &format!("--session={session_id}")])
+        self.senate_command(&["attach", "--local", &format!("--session={session_id}")])
     }
 
-    /// What to run to watch every hosted terminal side by side (`senate watch`).
+    /// What to run to watch every hosted terminal side by side (`senate
+    /// watch --local`).
     pub fn watch_terminal(&self) -> TerminalCommand {
-        self.senate_command(&["watch"])
+        self.senate_command(&["watch", "--local"])
     }
 }
 

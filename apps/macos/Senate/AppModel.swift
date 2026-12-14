@@ -16,6 +16,7 @@ import SenateCore
 @Observable
 final class AppModel {
     @ObservationIgnored private let makeCore: CoreStore.MakeCore
+    @ObservationIgnored private let makeRemoteCore: CoreStore.MakeRemoteCore
     @ObservationIgnored private(set) var core: (any AppCoreProtocol)?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored let defaults: UserDefaults
@@ -139,6 +140,17 @@ final class AppModel {
     var secretaryError: String?
     @ObservationIgnored private var secretarySeat = ""
 
+    /// The paired Macs (RemoteMachineStore.swift), and which Mac the app
+    /// shows.
+    let machines: RemoteMachineStore
+    /// The paired Mac the core reaches now; nil: this Mac.
+    private(set) var remote: RemoteMachine?
+    /// The app shows a paired Mac (a Mac Studio), not this one.
+    var isRemote: Bool { remote != nil }
+    /// Touch ID before a Speaker-level act or an attach on a paired Mac.
+    @ObservationIgnored var verifyUserAction: (String) async throws -> Void = { try await RemoteUserVerification.verify(reason: $0) }
+    @ObservationIgnored private var reach: RemoteReach?
+
     /// The name and picture set in this app.
     let profile = LocalProfile()
     /// The installed scenes.
@@ -151,12 +163,20 @@ final class AppModel {
 
     init(
         makeCore: @escaping CoreStore.MakeCore = CoreStore.realCore,
+        makeRemoteCore: @escaping CoreStore.MakeRemoteCore = CoreStore.remoteCore,
         defaults: UserDefaults = .standard,
         notifications: Bool = true,
-        scenes: SceneLibrary? = nil
+        scenes: SceneLibrary? = nil,
+        machines: RemoteMachineStore? = nil
     ) {
         self.makeCore = makeCore
+        self.makeRemoteCore = makeRemoteCore
         self.defaults = defaults
+        // The tests' models keep their paired Macs in memory.
+        self.machines = machines ?? RemoteMachineStore(
+            keychain: notifications ? SystemRemoteMachineKeychain() : MemoryRemoteMachineKeychain(),
+            defaults: defaults
+        )
         self.scenes = scenes ?? CoreStore.defaultScenes()
         threads = ThreadsModel(defaults: defaults)
         showInactive = defaults.bool(forKey: Self.showInactiveKey)
@@ -199,13 +219,23 @@ final class AppModel {
         guard core == nil else { return }
         let (stream, continuation) = AsyncStream.makeStream(of: CoreEvent.self)
         do {
-            let core = try makeCore()
+            // This Mac's daemon, or the paired Mac chosen instead.
+            let machine = machines.selected
+            let core = try machine.map(makeRemoteCore) ?? makeCore()
             core.setHidePrivate(hide: hidePrivate)
             state = core.snapshot()
             try core.start(listener: CoreEvents(continuation))
             self.core = core
+            remote = machine
             setupError = nil
-            if applyDock {
+            if let machine {
+                let reach = RemoteReach(machine: machine, core: core, store: machines) { [weak self] in
+                    self?.state.online ?? false
+                }
+                reach.start()
+                self.reach = reach
+            }
+            if applyDock, machine == nil {
                 let home = core.senateHome()
                 Task { [weak self] in
                     let hide = await Task.detached { () -> Bool? in
@@ -221,6 +251,7 @@ final class AppModel {
             }
         } catch {
             continuation.finish()
+            remote = machines.selected
             setupError = describe(error)
             Log.app.error("the core could not start: \(self.setupError ?? "", privacy: .public)")
             return
@@ -239,11 +270,32 @@ final class AppModel {
     func restart() {
         events?.cancel()
         events = nil
+        reach?.stop()
+        reach = nil
         timelines.reset()
         core = nil
+        remote = nil
         state = .placeholder
         for window in windows { window.restarted() }
         connect()
+    }
+
+    /// Show a paired Mac (its id), or this Mac (nil): a core of its own,
+    /// every window back to its Inbox.
+    func switchMachine(to id: String?) {
+        guard id != machines.selectedId || core == nil else { return }
+        machines.select(id)
+        restart()
+    }
+
+    /// Before a Speaker-level act: on a paired Mac that granted this Mac
+    /// the Speaker's acts, Touch ID here, which that Mac takes for its own
+    /// person's confirmation (true). On this Mac, or without that grant,
+    /// false: the daemon asks the person as before.
+    func verifyUser(_ reason: String) async throws -> Bool {
+        guard let remote, remote.verifiesOnThisMac else { return false }
+        try await verifyUserAction(reason)
+        return true
     }
 
     /// Try to reach the daemon now rather than after the current wait.
@@ -346,7 +398,9 @@ final class AppModel {
     /// Toggle local receiver-side opt-in bypass for unverified cross-committee execution requests.
     func setUnsafeIgnoreExecutionAuth(_ enabled: Bool, report: CoreStore? = nil) async -> Bool {
         await run("unsafe-mode", report: report) { core in
-            _ = try await core.setUnsafeIgnoreExecutionAuth(enabled: enabled, userVerified: false)
+            _ = try await core.setUnsafeIgnoreExecutionAuth(
+                enabled: enabled, userVerified: self.verifyUser(L("remote.verify.unsafe_mode"))
+            )
         }
     }
 
@@ -421,7 +475,10 @@ final class AppModel {
             }
         case let .approve(id, allow):
             await run("approval:\(id)", report: report) { core in
-                try await core.approve(id: id, decision: allow ? .allow : .deny, userVerified: false)
+                try await core.approve(
+                    id: id, decision: allow ? .allow : .deny,
+                    userVerified: self.verifyUser(L("remote.verify.approval"))
+                )
             }
         case .openThread, .openApprovals, .openSession, .attach:
             break

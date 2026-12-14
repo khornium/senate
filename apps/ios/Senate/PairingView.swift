@@ -24,7 +24,8 @@ struct PairingView: View {
     struct Comparison: Equatable {
         let code: String
         let scopes: RemoteScopes
-        let expires: Date
+        /// nil: a permanent grant.
+        let expires: Date?
     }
 
     var body: some View {
@@ -119,7 +120,8 @@ struct PairingView: View {
                 .padding(.vertical, 8)
                 .accessibilityLabel(c.code.map(String.init).joined(separator: " "))
             LabeledContent(String(localized: "Grant"), value: Machine.Scopes(c.scopes).summary)
-            LabeledContent(String(localized: "Until"), value: c.expires.formatted(date: .abbreviated, time: .shortened))
+            LabeledContent(String(localized: "Until"),
+                           value: c.expires?.formatted(date: .abbreviated, time: .shortened) ?? String(localized: "Permanent"))
             HStack {
                 ProgressView()
                 Text("Waiting for the Mac…").foregroundStyle(.secondary)
@@ -152,7 +154,7 @@ struct PairingView: View {
             let listener = EnrollEvents()
             let comparisons = Task { @MainActor in
                 for await c in listener.stream {
-                    comparison = Comparison(code: c.0, scopes: c.1, expires: Date(timeIntervalSince1970: TimeInterval(c.2)))
+                    comparison = Comparison(code: c.0, scopes: c.1, expires: c.2.map { Date(timeIntervalSince1970: TimeInterval($0)) })
                 }
             }
             defer { comparisons.cancel() }
@@ -182,14 +184,14 @@ struct PairingView: View {
 
 /// The comparison code, from the core's thread to the view.
 nonisolated final class EnrollEvents: EnrollListener {
-    let stream: AsyncStream<(String, RemoteScopes, Int64)>
-    private let continuation: AsyncStream<(String, RemoteScopes, Int64)>.Continuation
+    let stream: AsyncStream<(String, RemoteScopes, Int64?)>
+    private let continuation: AsyncStream<(String, RemoteScopes, Int64?)>.Continuation
 
     init() {
         (stream, continuation) = AsyncStream.makeStream()
     }
 
-    func onComparison(code: String, scopes: RemoteScopes, expires: Int64) {
+    func onComparison(code: String, scopes: RemoteScopes, expires: Int64?) {
         continuation.yield((code, scopes, expires))
     }
 }

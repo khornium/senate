@@ -20,6 +20,8 @@ final class CoreStore {
 
     /// Makes the core: the real one reads `$SENATE_HOME`, else `~/.senate`.
     typealias MakeCore = () throws -> any AppCoreProtocol
+    /// Makes the core for a paired Mac (RemoteMachineStore.swift).
+    typealias MakeRemoteCore = (RemoteMachine) throws -> any AppCoreProtocol
 
     /// The window's fixed pages. Inbox and Approvals head the sidebar;
     /// Senates opens from the account menu at its foot.
@@ -437,6 +439,12 @@ final class CoreStore {
         let env = ProcessInfo.processInfo.environment["SENATE_HOME"].flatMap { $0.isEmpty ? nil : $0 }
         let chosen = UserDefaults.standard.string(forKey: homeKey).flatMap { $0.isEmpty ? nil : $0 }
         return try AppCore(senateHome: env == nil ? chosen : nil, language: appLanguage())
+    }
+
+    /// The core for a paired Mac, reached over its remote listener with
+    /// this Mac's key for it.
+    nonisolated static func remoteCore(_ machine: RemoteMachine) throws -> any AppCoreProtocol {
+        try AppCore.newRemote(config: machine.config(), language: appLanguage())
     }
 
     /// The Senate home the core uses.
@@ -945,7 +953,9 @@ final class CoreStore {
                 app.syncTimelines()
             }
             do {
-                app.secretary = try await core.ensureSecretary(userVerified: false)
+                app.secretary = try await core.ensureSecretary(
+                    userVerified: app.verifyUser(L("remote.verify.secretary"))
+                )
             } catch {
                 app.secretaryError = describe(error)
                 await refreshSecretary()
@@ -1114,7 +1124,8 @@ final class CoreStore {
     /// Speaker, or close. A retry sends the same `id`.
     func decideDeskItem(_ entry: DocketEntry, itemId: String, id: String, choice: DeskChoice) async throws -> DeskOutcomeView {
         guard let core else { throw CoreError.NotStarted }
-        return try await core.deskDecide(committee: entry.committee, seq: entry.seq, itemId: itemId, id: id, decision: choice, userVerified: false)
+        let verified = try await app.verifyUser(L("remote.verify.desk"))
+        return try await core.deskDecide(committee: entry.committee, seq: entry.seq, itemId: itemId, id: id, decision: choice, userVerified: verified)
     }
 
     /// One-step confirm/refuse for a desk item from the Inspector context menu.
@@ -1138,7 +1149,7 @@ final class CoreStore {
                 itemId: detail.eventId,
                 id: actionId,
                 decision: choice,
-                userVerified: false
+                userVerified: app.verifyUser(L("remote.verify.desk"))
             )
         }
     }
@@ -1373,7 +1384,10 @@ final class CoreStore {
     @discardableResult
     func decide(_ approval: ApprovalRequest, _ decision: ApprovalDecision) async -> Bool {
         await run("approval:\(approval.id)") { core in
-            try await core.approve(id: approval.id, decision: decision, userVerified: false)
+            try await core.approve(
+                id: approval.id, decision: decision,
+                userVerified: app.verifyUser(L("remote.verify.approval"))
+            )
         }
     }
 
@@ -1400,7 +1414,10 @@ final class CoreStore {
     @discardableResult
     func decide(_ session: HostedSession, _ decision: ApprovalDecision) async -> Bool {
         await run("session:\(session.label)") { core in
-            try await core.approveSession(label: session.label, decision: decision, userVerified: false)
+            try await core.approveSession(
+                label: session.label, decision: decision,
+                userVerified: app.verifyUser(L("remote.verify.approval"))
+            )
         }
     }
 
@@ -1582,14 +1599,19 @@ final class CoreStore {
     @discardableResult
     func makeCommitteePublic(_ committee: String) async -> Bool {
         await run("privacy:\(committee)") { core in
-            _ = try await core.makeCommitteePublic(committee: committee, userVerified: false)
+            _ = try await core.makeCommitteePublic(
+                committee: committee, userVerified: app.verifyUser(L("remote.verify.privacy"))
+            )
         }
     }
 
     @discardableResult
     func addPrivateMember(_ committee: String, member: String) async -> Bool {
         await run("privacy-member:\(committee):\(member)") { core in
-            _ = try await core.addPrivateMember(committee: committee, member: member, userVerified: false)
+            _ = try await core.addPrivateMember(
+                committee: committee, member: member,
+                userVerified: app.verifyUser(L("remote.verify.privacy"))
+            )
         }
     }
 
@@ -1605,7 +1627,10 @@ final class CoreStore {
         guard let committee = session.committee else { return false }
         let senator = Mentions.id(session.mention)
         return await run("unseat:\(committee):\(senator)") { core in
-            try await core.unseatSenator(committee: committee, senator: senator, userVerified: false)
+            try await core.unseatSenator(
+                committee: committee, senator: senator,
+                userVerified: app.verifyUser(L("remote.verify.unseat"))
+            )
         }
     }
 

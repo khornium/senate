@@ -2521,6 +2521,26 @@
           }
         }
       }
+    },
+    "Permanent grant" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "永久授权"
+          }
+        }
+      }
+    },
+    "Permanent" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "永久"
+          }
+        }
+      }
     }
   },
   "version" : "1.1"

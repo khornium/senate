@@ -552,7 +552,7 @@ async fn remote_test_child() {
                     attach: false,
                     ..Default::default()
                 },
-                valid_secs: 60,
+                valid_secs: Some(60),
             },
         },
         WAIT,
@@ -922,7 +922,7 @@ async fn remote_agent_child() {
                 attach: true,
                 ..Default::default()
             },
-            valid_secs: 60,
+            valid_secs: Some(60),
         },
         Control::PrepareEnroll,
     ] {
@@ -1046,7 +1046,7 @@ async fn ios_fixture_child() {
                 app_control: true,
                 app_speaker: true,
             },
-            valid_secs: 3600,
+            valid_secs: Some(3600),
         },
     )
     .await;

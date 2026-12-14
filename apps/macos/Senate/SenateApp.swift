@@ -60,6 +60,14 @@ struct SenateApp: App {
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.suppressed)
 
+        // Remote Machines: the paired Macs, and which one the app shows.
+        Window(L("remote.title"), id: RemoteMachinesView.windowID) {
+            RemoteMachinesView(app: app)
+        }
+        .defaultSize(width: 560, height: 640)
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+
         Settings {
             SettingsView(app: app)
                 .onAppear { delegate.app = app }
@@ -236,6 +244,7 @@ struct MenuContent: View {
                 Label(L("scenes.title"), systemImage: "square.grid.2x2")
             }
         }
+        RemoteMachineMenu(app: app)
         Divider()
         Button {
             if app.state.online { app.refresh() } else { app.reconnect() }

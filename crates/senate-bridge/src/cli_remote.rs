@@ -63,9 +63,14 @@ pub(super) enum Command {
         /// Also show the pairing code as a QR code for the device's camera.
         #[arg(long)]
         qr: bool,
-        /// Maximum grant lifetime in seconds from the start of enrollment.
+        /// Maximum grant lifetime in seconds from the start of enrollment
+        /// (at most 30 days, the default).
         #[arg(long, default_value_t = 30 * 86400)]
         valid_secs: u64,
+        /// `never` (or `permanent`): a long-lived machine grant that does
+        /// not expire and lasts until `senate setup remote revoke`.
+        #[arg(long, value_name = "never", value_parser = parse_never, conflicts_with = "valid_secs")]
+        expires: Option<Never>,
     },
     /// Connect this machine to an offer. Read the pairing code from stdin.
     Connect {
@@ -83,6 +88,39 @@ pub(super) enum Command {
         /// Device ID from the local device list.
         device: String,
     },
+}
+
+/// `--expires never`: the grant has no end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Never;
+
+fn parse_never(value: &str) -> Result<Never, String> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("never") || value.eq_ignore_ascii_case("permanent") {
+        Ok(Never)
+    } else {
+        Err("expected `never` (or `permanent`); use --valid-secs for an expiring grant".into())
+    }
+}
+
+/// A device grant's end for `devices`: `permanent`, or its UTC time.
+fn expiry_column(device: &Device, locale: Locale) -> anyhow::Result<String> {
+    match device.expires {
+        None => Ok(locale.pick("permanent（永久）", "permanent").into()),
+        Some(expires) => Ok(chrono::DateTime::from_timestamp(expires, 0)
+            .context("invalid expiry")?
+            .to_string()),
+    }
+}
+
+/// How long a candidate's grant lasts, for the pairing prompt.
+fn validity_text(valid_secs: Option<u64>, locale: Locale) -> String {
+    match valid_secs {
+        None => locale
+            .pick("永久（直到撤销）", "permanent (until revoked)")
+            .into(),
+        Some(secs) => locale.pick(format!("{secs} 秒"), format!("{secs}s")),
+    }
 }
 
 pub(super) fn complete_machines() -> Vec<CompletionCandidate> {
@@ -334,7 +372,9 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             ios,
             qr,
             valid_secs,
+            expires,
         } => {
+            let valid_secs = expires.is_none().then_some(valid_secs);
             let app_control = app_control || app_speaker || ios;
             let code: String = local(
                 &rt,
@@ -392,18 +432,18 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 "{}",
                 locale.pick(
                     format!(
-                        "候选设备 {} · 密钥 {} · {} · 有效期 {} 秒",
+                        "候选设备 {} · 密钥 {} · {} · 有效期 {}",
                         candidate.name,
                         candidate.key_prefix,
                         candidate.scopes.describe(),
-                        candidate.valid_secs
+                        validity_text(candidate.valid_secs, locale)
                     ),
                     format!(
-                        "Candidate {} · key {} · {} · valid {}s",
+                        "Candidate {} · key {} · {} · valid {}",
                         candidate.name,
                         candidate.key_prefix,
                         candidate.scopes.describe(),
-                        candidate.valid_secs
+                        validity_text(candidate.valid_secs, locale)
                     ),
                 )
             );
@@ -460,8 +500,7 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 if device.scopes.app_speaker {
                     scopes.push("app_speaker");
                 }
-                let expiry = chrono::DateTime::from_timestamp(device.expires, 0)
-                    .context("invalid expiry")?;
+                let expiry = expiry_column(&device, locale)?;
                 println!(
                     "{}  {}  {}  {}",
                     device.name,
@@ -927,6 +966,27 @@ mod tests {
     }
 
     #[test]
+    fn devices_and_candidates_show_permanent_grants() -> anyhow::Result<()> {
+        let mut device = Device {
+            id: "a".repeat(64),
+            name: "mac-studio".into(),
+            scopes: Scopes::default(),
+            expires: None,
+            deadline: 0,
+        };
+        assert_eq!(expiry_column(&device, Locale::En)?, "permanent");
+        assert!(expiry_column(&device, Locale::Zh)?.contains("永久"));
+        device.expires = Some(1_750_000_000);
+        assert_eq!(
+            expiry_column(&device, Locale::En)?,
+            "2025-06-15 15:06:40 UTC"
+        );
+        assert_eq!(validity_text(Some(60), Locale::En), "60s");
+        assert!(validity_text(None, Locale::En).starts_with("permanent"));
+        Ok(())
+    }
+
+    #[test]
     fn remote_status_reports_explicit_advisory_warning_on_windows() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
@@ -955,6 +1015,30 @@ mod tests {
             Wrapper::try_parse_from(["remote", "list"]).unwrap().cmd,
             Command::Devices
         ));
+        for never in ["never", "NEVER", "Permanent"] {
+            assert!(matches!(
+                Wrapper::try_parse_from(["remote", "pair", "--expires", never])
+                    .unwrap()
+                    .cmd,
+                Command::Pair {
+                    expires: Some(Never),
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "pair"]).unwrap().cmd,
+            Command::Pair {
+                expires: None,
+                valid_secs: 2_592_000,
+                ..
+            }
+        ));
+        assert!(Wrapper::try_parse_from(["remote", "pair", "--expires", "30d"]).is_err());
+        assert!(
+            Wrapper::try_parse_from(["remote", "pair", "--expires", "never", "--valid-secs", "60"])
+                .is_err()
+        );
         assert!(matches!(
             Wrapper::try_parse_from(["remote", "enroll", "REQ"])
                 .unwrap()

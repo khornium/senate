@@ -102,8 +102,41 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub scopes: Scopes,
-    pub expires: i64,
+    /// When the grant ends, Unix seconds. `None` (left out on the wire and
+    /// in the store) is a permanent grant: it lasts until it is revoked.
+    /// The approval digest binds which of the two it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
     pub deadline: i64,
+}
+
+impl Device {
+    /// Past its end at `wall`. A permanent grant never is.
+    pub fn expired(&self, wall: i64) -> bool {
+        self.expires.is_some_and(|expires| expires <= wall)
+    }
+
+    /// In force at `wall`: a permanent grant, or an expiring one before
+    /// its end and no further out than the longest validity.
+    pub fn live(&self, wall: i64) -> bool {
+        self.expires
+            .is_none_or(|expires| expires > wall && expires <= wall + MAX_VALID_SECS as i64)
+    }
+
+    /// Seconds left at `wall`; `None` for a permanent grant.
+    pub fn remaining(&self, wall: i64) -> Option<u64> {
+        self.expires
+            .map(|expires| u64::try_from(expires.saturating_sub(wall)).unwrap_or_default())
+    }
+
+    /// The end of the grant for people: a UTC time, or `never`.
+    pub fn expiry_text(&self) -> String {
+        match self.expires {
+            None => "never (permanent until revoked)".into(),
+            Some(expires) => chrono::DateTime::from_timestamp(expires, 0)
+                .map_or_else(|| expires.to_string(), |at| at.to_string()),
+        }
+    }
 }
 
 const STORE_LIMIT: u64 = 128 * 1024;
@@ -526,7 +559,7 @@ impl Profile {
             Command::Enroll(enrollment) => {
                 self.check_enrollment(enrollment, wall)?;
                 let device = &enrollment.device;
-                self.devices.retain(|_, device| device.expires > wall);
+                self.devices.retain(|_, device| !device.expired(wall));
                 ensure!(
                     !self.devices.contains_key(&device.id),
                     "device is already enrolled"
@@ -536,13 +569,18 @@ impl Profile {
                     !self.approved.contains_key(&approval),
                     "approval was already used"
                 );
-                self.approved.insert(approval, device.expires);
+                // An approval is replayable only until its offer's deadline;
+                // an expiring grant keeps it until the grant ends, as before.
+                self.approved
+                    .insert(approval, device.expires.unwrap_or(device.deadline));
                 self.devices.insert(device.id.clone(), device.clone());
                 ("enroll", device.id.clone())
             }
             Command::Revoke(id) => {
                 let device = self.devices.remove(id).context("unknown device")?;
-                self.revoked.insert(id.clone(), device.expires);
+                // A revoked permanent key stays refused for good.
+                self.revoked
+                    .insert(id.clone(), device.expires.unwrap_or(i64::MAX));
                 ("revoke", id.clone())
             }
         };
@@ -573,9 +611,7 @@ impl Profile {
             "authorization request expired or out of bounds"
         );
         ensure!(
-            pin(&device.id)
-                && device.expires > wall
-                && device.expires <= wall + MAX_VALID_SECS as i64,
+            pin(&device.id) && device.live(wall),
             "invalid device authorization"
         );
         ensure!(
@@ -627,7 +663,7 @@ impl Profile {
     pub fn live_devices(self, wall: i64) -> BTreeMap<String, Device> {
         self.devices
             .into_iter()
-            .filter(|(_, d)| d.expires > wall && d.expires <= wall + MAX_VALID_SECS as i64)
+            .filter(|(_, d)| d.live(wall))
             .collect()
     }
 }
@@ -665,7 +701,10 @@ fn reach(ip: IpAddr) -> &'static str {
 }
 
 /// Full digest of the exact authorization fields. Neither TLS exporter
-/// material nor any unprivileged request nonce is an input.
+/// material nor any unprivileged request nonce is an input. An expiring
+/// grant hashes as it always has (older devices compute the same code); a
+/// permanent one under its own domain tag and with no expiry, so no expiry
+/// time can stand for "never" or the other way round.
 pub fn digest(host_pin: &str, device: &Device) -> anyhow::Result<[u8; 32]> {
     let name = canonical_name(&device.name)?;
     ensure!(
@@ -673,13 +712,18 @@ pub fn digest(host_pin: &str, device: &Device) -> anyhow::Result<[u8; 32]> {
         "invalid enrollment public-key pin"
     );
     let mut digest = Sha256::new();
-    digest.update(b"senate-remote-approval-v2\0");
+    digest.update(match device.expires {
+        Some(_) => &b"senate-remote-approval-v2\0"[..],
+        None => &b"senate-remote-approval-v3-permanent\0"[..],
+    });
     digest.update(hex::decode(host_pin)?);
     digest.update(hex::decode(&device.id)?);
     digest.update((name.len() as u16).to_be_bytes());
     digest.update(name.as_bytes());
     digest.update([device.scopes.bits()]);
-    digest.update(device.expires.to_be_bytes());
+    if let Some(expires) = device.expires {
+        digest.update(expires.to_be_bytes());
+    }
     digest.update(device.deadline.to_be_bytes());
     Ok(digest.finalize().into())
 }
@@ -775,8 +819,10 @@ fn authorize(
         }
         Command::Enroll(request) => {
             let device = &request.device;
-            let expiry = chrono::DateTime::from_timestamp(device.expires, 0)
-                .context("invalid grant expiry")?;
+            if let Some(expires) = device.expires {
+                chrono::DateTime::from_timestamp(expires, 0).context("invalid grant expiry")?;
+            }
+            let expiry = device.expiry_text();
             let code = comparison(&request.policy.listener.host_pin, device)?;
             writeln!(
                 tty,
@@ -791,6 +837,13 @@ fn authorize(
                 "Scopes: {}. Expires {expiry}.",
                 device.scopes.describe()
             )?;
+            if device.expires.is_none() {
+                writeln!(
+                    tty,
+                    "This is a permanent machine grant: it never expires. Revoke it with `senate setup remote revoke {}`.",
+                    device.id
+                )?;
+            }
             writeln!(
                 tty,
                 "Type the comparison code read from your own client device:"
@@ -1599,7 +1652,7 @@ mod tests {
             id: "a".repeat(64),
             name: "phone".into(),
             scopes,
-            expires: 10,
+            expires: Some(10),
             deadline: 5,
         };
         let host = "b".repeat(64);
@@ -1619,7 +1672,7 @@ mod tests {
                 attach: false,
                 ..Default::default()
             },
-            expires: 1_750_000_000,
+            expires: Some(1_750_000_000),
             deadline: 1_749_999_990,
         };
         assert_eq!(
@@ -1643,9 +1696,9 @@ mod tests {
         device.scopes.attach = true;
         assert_ne!(comparison(&host, &device)?, code);
         device.scopes.attach = false;
-        device.expires += 1;
+        device.expires = Some(1_750_000_001);
         assert_ne!(comparison(&host, &device)?, code);
-        device.expires -= 1;
+        device.expires = Some(1_750_000_000);
         device.deadline += 1;
         assert_ne!(comparison(&host, &device)?, code);
         device.deadline -= 1;
@@ -1746,7 +1799,7 @@ mod tests {
                 attach: false,
                 ..Default::default()
             },
-            expires: now() + 60,
+            expires: Some(now() + 60),
             deadline: now() + 30,
         };
         let enroll = Enrollment {
@@ -1824,7 +1877,7 @@ mod tests {
                     attach: false,
                     ..Default::default()
                 },
-                expires: now() + 60,
+                expires: Some(now() + 60),
                 deadline: now() + 30,
             },
         };
@@ -1878,7 +1931,7 @@ mod tests {
                 attach: true,
                 ..Default::default()
             },
-            expires: now() + 120,
+            expires: Some(now() + 120),
             deadline: now() + 60,
         };
         let enroll = Enrollment {
@@ -1964,7 +2017,7 @@ mod tests {
                 attach: true,
                 ..Default::default()
             },
-            expires: wall + MAX_VALID_SECS as i64 + 1,
+            expires: Some(wall + MAX_VALID_SECS as i64 + 1),
             deadline: wall + 60,
         };
         let enroll = Enrollment {
@@ -1972,6 +2025,147 @@ mod tests {
             device,
         };
         assert!(profile.apply(&Command::Enroll(enroll), true, wall).is_err());
+        Ok(())
+    }
+
+    fn grant(expires: Option<i64>, deadline: i64) -> Device {
+        Device {
+            id: "b".repeat(64),
+            name: "mac-studio".into(),
+            scopes: Scopes {
+                watch: true,
+                attach: true,
+                app_read: true,
+                app_control: true,
+                app_speaker: true,
+            },
+            expires,
+            deadline,
+        }
+    }
+
+    #[test]
+    fn permanent_grants_are_left_out_on_the_wire_and_expiring_ones_unchanged() -> anyhow::Result<()>
+    {
+        let expiring = grant(Some(1_750_000_000), 1_749_999_990);
+        let json = serde_json::to_string(&expiring)?;
+        assert!(json.contains(r#""expires":1750000000"#));
+        assert_eq!(serde_json::from_str::<Device>(&json)?, expiring);
+        let permanent = grant(None, 1_749_999_990);
+        let json = serde_json::to_string(&permanent)?;
+        assert!(!json.contains("expires"));
+        assert_eq!(serde_json::from_str::<Device>(&json)?, permanent);
+        assert!(permanent.live(i64::MAX - 1));
+        assert!(!permanent.expired(i64::MAX));
+        assert_eq!(permanent.remaining(0), None);
+        assert!(permanent.expiry_text().starts_with("never"));
+        assert!(!expiring.live(1_750_000_000));
+        assert!(expiring.expired(1_750_000_000));
+        assert!(expiring.live(1_749_999_999));
+        // An expiring grant further out than the longest validity is refused.
+        assert!(!expiring.live(1_750_000_000 - MAX_VALID_SECS as i64 - 1));
+        Ok(())
+    }
+
+    #[test]
+    fn the_digest_binds_a_permanent_grant_apart_from_every_expiry() -> anyhow::Result<()> {
+        let host = "a".repeat(64);
+        let permanent = grant(None, 1_749_999_990);
+        let code = comparison(&host, &permanent)?;
+        for expires in [0, -1, 1_750_000_000, i64::MAX, i64::MIN] {
+            assert_ne!(
+                comparison(&host, &grant(Some(expires), 1_749_999_990))?,
+                code
+            );
+        }
+        // Every other field still counts.
+        let mut changed = permanent.clone();
+        changed.deadline += 1;
+        assert_ne!(comparison(&host, &changed)?, code);
+        changed = permanent.clone();
+        changed.scopes.app_speaker = false;
+        assert_ne!(comparison(&host, &changed)?, code);
+        assert_eq!(comparison(&host, &permanent.clone())?, code);
+        Ok(())
+    }
+
+    #[test]
+    fn a_permanent_grant_enrolls_outlives_any_expiry_and_ends_on_revoke() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::isolated(root.path());
+        test_authorize(
+            store.clone(),
+            &["enable".into(), encode(listener()?)?],
+            "enable",
+        )?;
+        let policy = store.read()?.policy.context("enabled policy")?;
+        let device = grant(None, now() + 30);
+        let enroll = Enrollment {
+            policy: policy.clone(),
+            device: device.clone(),
+        };
+        let command = ["enroll".into(), encode(&enroll)?];
+        // The code of an expiring grant for the same key does not approve it.
+        let expiring_code = comparison(
+            &policy.listener.host_pin,
+            &grant(Some(now() + 60), device.deadline),
+        )?;
+        assert!(test_authorize(store.clone(), &command, &expiring_code).is_err());
+        assert!(store.read()?.devices.is_empty());
+        let code = comparison(&policy.listener.host_pin, &device)?;
+        test_authorize(store.clone(), &command, &code)?;
+        let profile = store.read()?;
+        assert_eq!(profile.devices.get(&device.id), Some(&device));
+        // Approvals of a permanent grant are kept only until its offer's
+        // deadline; still live a century on.
+        assert_eq!(profile.approved.values().max(), Some(&device.deadline));
+        let century = now() + 100 * 365 * 86400;
+        assert!(
+            profile
+                .clone()
+                .live_devices(century)
+                .contains_key(&device.id)
+        );
+        assert!(
+            profile
+                .history
+                .last()
+                .is_some_and(|entry| entry.action == "enroll")
+        );
+        test_authorize(
+            store.clone(),
+            &["revoke".into(), device.id.clone()],
+            "revoke",
+        )?;
+        let profile = store.read()?;
+        assert!(profile.devices.is_empty());
+        assert_eq!(profile.revoked.get(&device.id), Some(&i64::MAX));
+        assert!(
+            test_authorize(store.clone(), &command, &code)
+                .is_err_and(|error| error.to_string().contains("revoked"))
+        );
+        // Pruning a century on keeps the revocation.
+        let later = store.read()?.apply(&Command::Disable, true, century)?;
+        assert!(later.revoked.contains_key(&device.id));
+        Ok(())
+    }
+
+    #[test]
+    fn an_expiring_grant_still_lapses_and_is_bounded() -> anyhow::Result<()> {
+        let wall = now();
+        let profile = Profile::default().apply(&Command::Enable(listener()?), true, wall)?;
+        let policy = profile.policy.clone().context("enabled policy")?;
+        let device = grant(Some(wall + 60), wall + 30);
+        let enrolled = profile.apply(
+            &Command::Enroll(Enrollment {
+                policy,
+                device: device.clone(),
+            }),
+            true,
+            wall,
+        )?;
+        assert!(enrolled.clone().live_devices(wall).contains_key(&device.id));
+        assert!(enrolled.live_devices(wall + 60).is_empty());
         Ok(())
     }
 

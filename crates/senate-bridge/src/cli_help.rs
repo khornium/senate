@@ -333,6 +333,51 @@ mod tests {
     }
 
     #[test]
+    fn local_overrides_the_default_machine_and_conflicts_with_machine() {
+        use super::super::Cmd;
+        use clap::Parser as _;
+        for args in [
+            &["senate", "watch", "--local"][..],
+            &["senate", "attach", "--local", "refund-v2::lead"],
+            &["senate", "session", "list", "--local"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["senate", "attach", "--local", "lead"])
+                .unwrap()
+                .command,
+            Some(Cmd::Attach { local: true, .. })
+        ));
+        for args in [
+            &["senate", "watch", "--local", "--machine", "mac-studio"][..],
+            &[
+                "senate",
+                "attach",
+                "--local",
+                "--machine",
+                "mac-studio",
+                "lead",
+            ],
+            &[
+                "senate",
+                "session",
+                "list",
+                "--local",
+                "--machine",
+                "mac-studio",
+            ],
+            &["senate", "session", "list", "--local", "--all-machines"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).err().map(|e| e.kind()),
+                Some(ErrorKind::ArgumentConflict),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn plumbing_takes_one_runtime_flag_and_the_old_ones_for_now() {
         use super::super::{Cmd, RuntimeFlag};
         use crate::session::Runtime;

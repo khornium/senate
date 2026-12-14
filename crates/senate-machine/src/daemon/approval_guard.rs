@@ -2581,7 +2581,7 @@ mod tests {
                         attach: false,
                         ..Default::default()
                     },
-                    valid_secs: 60,
+                    valid_secs: Some(60),
                 },
             },
             Request::RemoteControl {

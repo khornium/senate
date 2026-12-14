@@ -110,8 +110,9 @@ pub struct EnrolledDevice {
     pub device_id: String,
     pub name: String,
     pub host_pin: String,
-    /// When the grant ends, Unix seconds.
-    pub expires: i64,
+    /// When the grant ends, Unix seconds; `None` for a permanent machine
+    /// grant (`senate setup remote pair --expires never`), until revoked.
+    pub expires: Option<i64>,
     pub scopes: RemoteScopes,
 }
 
@@ -119,8 +120,9 @@ pub struct EnrolledDevice {
 #[uniffi::export(foreign)]
 pub trait EnrollListener: Send + Sync {
     /// Show `code` (`XXXX-XXXX-…`); the Mac's administrator types it there.
-    /// `scopes` is what the Mac proposes to grant.
-    fn on_comparison(&self, code: String, scopes: RemoteScopes, expires: i64);
+    /// `scopes` is what the Mac proposes to grant, until `expires` (Unix
+    /// seconds; `None`: permanent, until revoked).
+    fn on_comparison(&self, code: String, scopes: RemoteScopes, expires: Option<i64>);
 }
 
 /// A runtime for what runs before there is a core: pairing.

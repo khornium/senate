@@ -270,7 +270,7 @@ mod tests {
                 attach: true,
                 ..Default::default()
             },
-            expires: 0,
+            expires: Some(0),
             deadline: 0,
         };
         for _ in 0..128 {

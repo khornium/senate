@@ -538,29 +538,40 @@ async fn hosted_sessions_show_their_waiting_prompt_and_stop_and_restore() {
     {
         // Attaching is a terminal command; the decision is the person's, there.
         let attach = core.attach_terminal(lead.label.clone()).unwrap();
-        assert_eq!(attach.argv, ["senate", "attach", "refund-v2::lead"]);
+        assert_eq!(
+            attach.argv,
+            ["senate", "attach", "--local", "refund-v2::lead"]
+        );
         assert!(attach.shell_line.starts_with("SENATE_HOME="));
-        assert!(attach.shell_line.ends_with("senate attach refund-v2::lead"));
+        assert!(
+            attach
+                .shell_line
+                .ends_with("senate attach --local refund-v2::lead")
+        );
         let exact = core.attach_terminal_for_session(lead.session_id.clone());
         assert_eq!(
             exact.argv,
             [
                 "senate",
                 "attach",
+                "--local",
                 &format!("--session={}", lead.session_id)
             ]
         );
-        assert_eq!(core.watch_terminal().argv, ["senate", "watch"]);
+        assert_eq!(core.watch_terminal().argv, ["senate", "watch", "--local"]);
         // Once the service install has put its `senate` beside the daemon, that
         // signed copy runs, not whatever `senate` the PATH finds first.
         let installed = dir.path().join("bin").join("senate");
         std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
         std::fs::write(&installed, b"").unwrap();
         let installed = installed.display().to_string();
-        assert_eq!(core.watch_terminal().argv, [installed.as_str(), "watch"]);
+        assert_eq!(
+            core.watch_terminal().argv,
+            [installed.as_str(), "watch", "--local"]
+        );
         assert_eq!(
             core.attach_terminal(lead.label.clone()).unwrap().argv,
-            [installed.as_str(), "attach", "refund-v2::lead"]
+            [installed.as_str(), "attach", "--local", "refund-v2::lead"]
         );
     }
 
