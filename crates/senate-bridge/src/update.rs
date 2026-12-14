@@ -15,6 +15,11 @@
 //! a running `senate` or `senated` keeps the file it started from. On
 //! Windows, where a running `.exe` cannot be replaced, the old one is first
 //! renamed aside to `<name>.old` and removed on a later run.
+//!
+//! The installed service runs its own copies in `<home>/bin`
+//! (`senate setup service install` puts them there). When those exist
+//! apart from where this `senate` lives, they are replaced the same way
+//! after the install, so a service restart runs the new `senated`.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -260,6 +265,10 @@ pub struct Plan {
     pub archive_url: String,
     pub checksums_url: String,
     pub install_dir: PathBuf,
+    /// The service's own copies (`<home>/bin`), updated after
+    /// `install_dir`: see [`service_copies_dir`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_dir: Option<PathBuf>,
     /// The running `senate` is Homebrew's: `brew upgrade senate` updates it.
     pub homebrew: bool,
     pub release_page: String,
@@ -403,6 +412,7 @@ pub async fn plan(
         archive_url: String::new(),
         checksums_url: format!("{base}/{SUMS}"),
         install_dir,
+        service_dir: None,
         homebrew: homebrew_managed(&exe, cellar),
         release_page: source.release_page(&tag),
         tag,
@@ -724,6 +734,106 @@ pub async fn install_with_progress(
         .collect())
 }
 
+/// Where the installed service's own copies of the programs are, when an
+/// update must replace them too: `<home>/bin` already holds a `senated` or
+/// `senate` (or the service is installed and runs from there), it is not
+/// `install_dir` itself, and Senate.app does not manage it. Only looks:
+/// creates and changes nothing.
+pub fn service_copies_dir(
+    install_dir: &Path,
+    home: &Path,
+    service_installed: bool,
+    target: Target,
+) -> Option<PathBuf> {
+    let dir = home.join("bin").canonicalize().ok()?;
+    if !dir.is_dir() {
+        return None;
+    }
+    let same = install_dir
+        .canonicalize()
+        .is_ok_and(|install_dir| install_dir == dir);
+    let managed = [home, dir.as_path()]
+        .iter()
+        .any(|d| d.join(APP_MANAGED_MARKER).exists());
+    if same || managed {
+        return None;
+    }
+    let holds_ours = BINARIES
+        .iter()
+        .any(|bin| dir.join(target.exe(bin)).is_file());
+    (holds_ours || service_installed).then_some(dir)
+}
+
+/// What became of the service's own copies after an install.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ServiceSync {
+    /// There were none to keep in step (see [`service_copies_dir`]).
+    #[default]
+    Untouched,
+    /// The new programs replaced them: `paths`, in `dir`.
+    Synced { dir: PathBuf, paths: Vec<PathBuf> },
+    /// They could not be replaced and still are the old version.
+    Failed { dir: PathBuf, error: String },
+}
+
+impl ServiceSync {
+    /// The paths this wrote.
+    pub fn paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Synced { paths, .. } => paths,
+            Self::Untouched | Self::Failed { .. } => &[],
+        }
+    }
+
+    /// What to tell someone whose service copies are still old.
+    pub fn warning(&self, locale: Locale) -> Option<String> {
+        let Self::Failed { dir, error } = self else {
+            return None;
+        };
+        Some(locale.pick(
+            format!(
+                "警告：无法更新服务在 {} 中的 senate 和 senated（{error}），服务仍在运行旧版本。准备好后请在你自己的终端运行：senate setup service install --yes",
+                dir.display()
+            ),
+            format!(
+                "warning: could not update the service's senate and senated in {} ({error}); the service still runs the old version. When ready, run from your own terminal: senate setup service install --yes",
+                dir.display()
+            ),
+        ))
+    }
+}
+
+/// Replace the service's own copies in `plan.service_dir` with the
+/// programs just `installed` (paths [`install_with_progress`] returned),
+/// each staged beside its destination and renamed over it, so a running
+/// `senated` keeps the file it started from.
+pub fn sync_service_copies(plan: &Plan, target: Target, installed: &[PathBuf]) -> ServiceSync {
+    let Some(dir) = plan.service_dir.clone() else {
+        return ServiceSync::Untouched;
+    };
+    let files: Vec<(PathBuf, String)> = installed
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some((path.clone(), name))
+        })
+        .collect();
+    let aside = target.exe_suffix == ".exe";
+    if aside {
+        remove_aside(&dir, target);
+    }
+    match replace_binaries(&dir, &files, aside) {
+        Ok(()) => ServiceSync::Synced {
+            paths: files.into_iter().map(|(_, name)| dir.join(name)).collect(),
+            dir,
+        },
+        Err(error) => ServiceSync::Failed {
+            dir,
+            error: format!("{error:#}"),
+        },
+    }
+}
+
 async fn download_with_progress(
     client: &reqwest::Client,
     url: &str,
@@ -759,17 +869,47 @@ async fn download_with_progress(
     Ok(bytes)
 }
 
-/// What to run after an install: the service picks up the new `senated`
-/// only when reinstalled, and the Senate app is updated on its own.
+/// What to run after an install: the service runs the new `senated` once
+/// restarted when its copies were updated, else once reinstalled; the
+/// Senate app is updated on its own.
 pub fn next_steps(
     plan: &Plan,
     service_installed: bool,
+    service: &ServiceSync,
     app_installed: bool,
     locale: Locale,
 ) -> String {
     let mut out = String::new();
+    if let ServiceSync::Synced { dir, .. } = service {
+        out.push_str(&locale.pick(
+            format!(
+                "服务在 {} 中的 senate 和 senated 也已更新。\n",
+                dir.display()
+            ),
+            format!(
+                "The service's senate and senated in {} were updated too.\n",
+                dir.display()
+            ),
+        ));
+    }
     out.push_str(locale.pick("\n下一步：\n", "\nNext steps:\n"));
-    if service_installed {
+    if let ServiceSync::Failed { dir, .. } = service {
+        out.push_str(&locale.pick(
+            format!(
+                "  senate setup service install --yes   {} 中的服务程序仍是旧版本：重新安装服务以运行新的 senated\n",
+                dir.display()
+            ),
+            format!(
+                "  senate setup service install --yes   The service's programs in {} are still the old version: reinstall the service to run the new senated\n",
+                dir.display()
+            ),
+        ));
+    } else if service_installed && matches!(service, ServiceSync::Synced { .. }) {
+        out.push_str(locale.pick(
+            "  senate setup service restart         准备好后在你自己的终端运行，让后台守护进程切换到新的 senated（正在运行的守护进程未被重启）\n",
+            "  senate setup service restart         Run from your own terminal when ready, so the background daemon switches to the new senated (the running daemon was not restarted)\n",
+        ));
+    } else if service_installed {
         out.push_str(locale.pick(
             "  senate setup service install --yes   让服务运行新的 senated（正在运行的守护进程未被重启）\n",
             "  senate setup service install --yes   Run the new senated as the service (the running daemon was not restarted)\n",
@@ -1545,19 +1685,313 @@ mod tests {
             archive_url: String::new(),
             checksums_url: String::new(),
             install_dir: PathBuf::from("/x"),
+            service_dir: None,
             homebrew: false,
             release_page: "https://github.com/oops-rs/senate/releases/tag/v0.18.0".into(),
         };
-        let both = next_steps(&plan, true, true, EN);
+        let none = ServiceSync::Untouched;
+        let both = next_steps(&plan, true, &none, true, EN);
         assert!(
             both.contains("senate setup service install --yes"),
             "{both}"
         );
         assert!(both.contains("senate setup doctor"), "{both}");
         assert!(both.contains("Senate-0.18.0.dmg"), "{both}");
-        let bare = next_steps(&plan, false, false, EN);
+        let bare = next_steps(&plan, false, &none, false, EN);
         assert!(!bare.contains("service install"), "{bare}");
         assert!(!bare.contains(".dmg"), "{bare}");
-        assert!(next_steps(&plan, true, false, Locale::Zh).contains("下一步"));
+        assert!(next_steps(&plan, true, &none, false, Locale::Zh).contains("下一步"));
+    }
+
+    #[test]
+    fn next_steps_restart_a_synced_service_and_reinstall_a_stale_one() {
+        let plan = Plan {
+            repo: DEFAULT_REPO.into(),
+            target: Target::MACOS_ARM.triple,
+            archive_kind: ArchiveKind::TarGz,
+            current_version: "0.17.2".into(),
+            tag: "v0.18.0".into(),
+            target_version: "0.18.0".into(),
+            update_available: true,
+            will_install: true,
+            archive_url: String::new(),
+            checksums_url: String::new(),
+            install_dir: PathBuf::from("/home/me/.local/bin"),
+            service_dir: Some(PathBuf::from("/home/me/.senate/bin")),
+            homebrew: false,
+            release_page: String::new(),
+        };
+        let synced = ServiceSync::Synced {
+            dir: PathBuf::from("/home/me/.senate/bin"),
+            paths: vec![PathBuf::from("/home/me/.senate/bin/senated")],
+        };
+        let out = next_steps(&plan, true, &synced, false, EN);
+        assert!(
+            out.contains("/home/me/.senate/bin were updated too"),
+            "{out}"
+        );
+        assert!(out.contains("senate setup service restart"), "{out}");
+        assert!(out.contains("from your own terminal"), "{out}");
+        assert!(!out.contains("service install"), "{out}");
+        assert_eq!(synced.warning(EN), None);
+        let zh = next_steps(&plan, true, &synced, false, Locale::Zh);
+        assert!(
+            zh.contains("也已更新") && zh.contains("senate setup service restart"),
+            "{zh}"
+        );
+
+        let failed = ServiceSync::Failed {
+            dir: PathBuf::from("/home/me/.senate/bin"),
+            error: "permission denied".into(),
+        };
+        let out = next_steps(&plan, true, &failed, false, EN);
+        assert!(out.contains("senate setup service install --yes"), "{out}");
+        assert!(out.contains("still the old version"), "{out}");
+        assert!(!out.contains("service restart"), "{out}");
+        let warning = failed.warning(EN).unwrap();
+        assert!(warning.contains("permission denied"), "{warning}");
+        assert!(
+            warning.contains("senate setup service install"),
+            "{warning}"
+        );
+        assert!(failed.warning(Locale::Zh).unwrap().contains("警告"));
+        assert!(failed.paths().is_empty());
+    }
+
+    /// A Senate home whose `bin` holds the service's old copies, and a
+    /// separate install dir with the running `senate`.
+    fn home_with_service_copies(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let home = root.join("home");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("senate"), b"old service senate").unwrap();
+        std::fs::write(bin.join("senated"), b"old service senated").unwrap();
+        let local = root.join("local-bin");
+        std::fs::create_dir_all(&local).unwrap();
+        let exe = installed(&local);
+        (home, local, exe)
+    }
+
+    async fn release_v018(target: Target) -> Server {
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = tar_gz(
+            &stem,
+            &[("senate", b"new senate"), ("senated", b"new senated")],
+        );
+        let sums = sums_for(&format!("{stem}.tar.gz"), &archive);
+        release_with("v0.18.0", archive, sums, target).await
+    }
+
+    #[tokio::test]
+    async fn an_update_also_replaces_the_services_own_copies() {
+        let target = Target::MACOS_ARM;
+        let server = release_v018(target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, local, exe) = home_with_service_copies(dir.path());
+        let mut plan = plan_latest(&server, &exe, target).await;
+        plan.service_dir = service_copies_dir(&plan.install_dir, &home, false, target);
+        let bin = home.join("bin").canonicalize().unwrap();
+        assert_eq!(plan.service_dir.as_deref(), Some(bin.as_path()));
+
+        let mut written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        let service = sync_service_copies(&plan, target, &written);
+        written.extend_from_slice(service.paths());
+
+        let local = local.canonicalize().unwrap();
+        assert_eq!(
+            written,
+            vec![
+                local.join("senate"),
+                local.join("senated"),
+                bin.join("senate"),
+                bin.join("senated"),
+            ]
+        );
+        assert_eq!(
+            service,
+            ServiceSync::Synced {
+                dir: bin.clone(),
+                paths: vec![bin.join("senate"), bin.join("senated")],
+            }
+        );
+        for dir in [&local, &bin] {
+            assert_eq!(std::fs::read(dir.join("senate")).unwrap(), b"new senate");
+            assert_eq!(std::fs::read(dir.join("senated")).unwrap(), b"new senated");
+            // Renamed into place: no staged temporaries are left behind.
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2, "{dir:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for bin in ["senate", "senated"] {
+                let mode = std::fs::metadata(home.join("bin").join(bin))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o755, "{bin}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_service_senated_keeps_its_file_when_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let target = Target::MACOS_ARM;
+        let server = release_v018(target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, _, exe) = home_with_service_copies(dir.path());
+        let service_senated = home.join("bin").join("senated");
+        // What a running daemon holds: the old file, open.
+        let running = std::fs::File::open(&service_senated).unwrap();
+        let old_inode = running.metadata().unwrap().ino();
+        let mut plan = plan_latest(&server, &exe, target).await;
+        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
+        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        assert!(matches!(
+            sync_service_copies(&plan, target, &written),
+            ServiceSync::Synced { .. }
+        ));
+        assert_ne!(
+            std::fs::metadata(&service_senated).unwrap().ino(),
+            old_inode
+        );
+        let mut kept = Vec::new();
+        std::io::Read::read_to_end(&mut &running, &mut kept).unwrap();
+        assert_eq!(kept, b"old service senated");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unwritable_service_dir_is_reported_and_left_old() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let target = Target::MACOS_ARM;
+        let server = release_v018(target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, local, exe) = home_with_service_copies(dir.path());
+        let bin = home.join("bin");
+        let mut plan = plan_latest(&server, &exe, target).await;
+        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        let service = sync_service_copies(&plan, target, &written);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Running as root writes anyway; then there is nothing to report.
+        if matches!(service, ServiceSync::Synced { .. }) {
+            return;
+        }
+        assert!(matches!(service, ServiceSync::Failed { .. }), "{service:?}");
+        assert!(service.paths().is_empty());
+        assert!(
+            service
+                .warning(EN)
+                .unwrap()
+                .contains("setup service install")
+        );
+        assert_eq!(
+            std::fs::read(local.join("senated")).unwrap(),
+            b"new senated"
+        );
+        assert_eq!(
+            std::fs::read(bin.join("senated")).unwrap(),
+            b"old service senated"
+        );
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_install_into_the_service_dir_itself_writes_once() {
+        let target = Target::MACOS_ARM;
+        let server = release_v018(target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = installed(&bin);
+        let mut plan = plan_latest(&server, &exe, target).await;
+        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
+        assert_eq!(plan.service_dir, None);
+        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        let service = sync_service_copies(&plan, target, &written);
+        assert_eq!(service, ServiceSync::Untouched);
+        assert_eq!(written.len(), 2);
+        assert_eq!(std::fs::read(bin.join("senated")).unwrap(), b"new senated");
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_service_copies_no_home_bin_is_made() {
+        let target = Target::MACOS_ARM;
+        let server = release_v018(target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let local = dir.path().join("local-bin");
+        std::fs::create_dir_all(&local).unwrap();
+        let exe = installed(&local);
+        let mut plan = plan_latest(&server, &exe, target).await;
+        // Even with the service installed: no `<home>/bin` is created.
+        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
+        assert_eq!(plan.service_dir, None);
+        let written = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        assert_eq!(
+            sync_service_copies(&plan, target, &written),
+            ServiceSync::Untouched
+        );
+        assert!(!home.join("bin").exists());
+
+        // An empty `<home>/bin` with no service: left alone.
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        assert_eq!(
+            service_copies_dir(&plan.install_dir, &home, false, target),
+            None
+        );
+        // The service installed and running from `<home>/bin`: kept in step.
+        assert!(service_copies_dir(&plan.install_dir, &home, true, target).is_some());
+    }
+
+    #[test]
+    fn app_managed_service_copies_are_left_to_the_app() {
+        let target = Target::MACOS_ARM;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, local, _) = home_with_service_copies(dir.path());
+        assert!(service_copies_dir(&local, &home, true, target).is_some());
+        std::fs::write(home.join("bin").join(APP_MANAGED_MARKER), "Senate.app\n").unwrap();
+        assert_eq!(service_copies_dir(&local, &home, true, target), None);
+        std::fs::remove_file(home.join("bin").join(APP_MANAGED_MARKER)).unwrap();
+        std::fs::write(home.join(APP_MANAGED_MARKER), "Senate.app\n").unwrap();
+        assert_eq!(service_copies_dir(&local, &home, true, target), None);
+    }
+
+    #[tokio::test]
+    async fn planning_for_check_or_dry_run_never_touches_the_service_copies() {
+        let target = Target::MACOS_ARM;
+        let server = release_v018(target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, local, exe) = home_with_service_copies(dir.path());
+        // What `--check` and `--dry-run` run: the plan and where the
+        // service copies are, and nothing after.
+        let mut plan = plan_latest(&server, &exe, target).await;
+        plan.service_dir = service_copies_dir(&plan.install_dir, &home, true, target);
+        assert!(plan.service_dir.is_some());
+        let bin = home.join("bin");
+        assert_eq!(
+            std::fs::read(bin.join("senate")).unwrap(),
+            b"old service senate"
+        );
+        assert_eq!(
+            std::fs::read(bin.join("senated")).unwrap(),
+            b"old service senated"
+        );
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read(local.join("senated")).unwrap(),
+            b"old senated"
+        );
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(
+            json["service_dir"],
+            bin.canonicalize().unwrap().display().to_string()
+        );
     }
 }

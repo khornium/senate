@@ -1,6 +1,8 @@
 //! `senate update`: check for a newer Senate release and install it where
 //! this `senate` is. The work is [`crate::update`]'s; this is the command:
-//! its flags, what it prints, and the one question it asks.
+//! its flags, what it prints, and the one question it asks. When the
+//! installed service runs its own copies in `<home>/bin`, those are updated
+//! too, so restarting the service runs the new `senated`.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
@@ -46,6 +48,9 @@ struct Report<'a> {
     plan: &'a Plan,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     installed: Vec<PathBuf>,
+    /// Why the service's own copies (`service_dir`) are still old.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_warning: Option<String>,
 }
 
 pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
@@ -69,7 +74,7 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         .map(PathBuf::from);
     let source = Source::from_env();
     let rt = super::runtime(false)?;
-    let plan = rt.block_on(update::plan(
+    let mut plan = rt.block_on(update::plan(
         &source,
         target,
         &want,
@@ -78,12 +83,21 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         cellar.as_deref(),
         locale,
     ))?;
+    let service_installed = super::service_spec()
+        .map(|(spec, _)| spec.file().exists())
+        .unwrap_or(false);
+    // Only looked at here; written only after the install below.
+    plan.service_dir = home.as_deref().and_then(|home| {
+        update::service_copies_dir(&plan.install_dir, home, service_installed, target)
+    });
+    let plan = plan;
 
-    let report = |status, installed| {
+    let report = |status, installed, service_warning| {
         super::print_json(&Report {
             status,
             plan: &plan,
             installed,
+            service_warning,
         })
     };
 
@@ -94,21 +108,21 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
             "up_to_date"
         };
         if args.json {
-            return report(status, Vec::new());
+            return report(status, Vec::new(), None);
         }
         print!("{}", render_check(&plan, args.version.is_some(), locale));
         return Ok(());
     }
     if args.dry_run {
         if args.json {
-            return report("dry_run", Vec::new());
+            return report("dry_run", Vec::new(), None);
         }
         print!("{}", render_dry_run(&plan, locale));
         return Ok(());
     }
     if !plan.will_install {
         if args.json {
-            return report("up_to_date", Vec::new());
+            return report("up_to_date", Vec::new(), None);
         }
         println!("{}", up_to_date(&plan, args.version.is_some(), locale));
         return Ok(());
@@ -125,23 +139,7 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
                 "There is no terminal to confirm on; add --yes to install."
             )
         );
-        print!(
-            "{}",
-            locale.pick(
-                format!(
-                    "把 senate 和 senated 从 v{} 更新到 {}，安装到 {}？[y/N] ",
-                    plan.current_version,
-                    plan.tag,
-                    plan.install_dir.display()
-                ),
-                format!(
-                    "Update senate and senated from v{} to {} in {}? [y/N] ",
-                    plan.current_version,
-                    plan.tag,
-                    plan.install_dir.display()
-                ),
-            )
-        );
+        print!("{}", confirm_question(&plan, locale));
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
@@ -163,9 +161,15 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         &mut |event| reporter.handle(event),
     ));
     reporter.finish_line();
-    let installed = result?;
+    let mut installed = result?;
+    let service = update::sync_service_copies(&plan, target, &installed);
+    installed.extend_from_slice(service.paths());
+    let warning = service.warning(locale);
     if args.json {
-        return report("installed", installed);
+        return report("installed", installed, warning);
+    }
+    if let Some(warning) = &warning {
+        eprintln!("senate update: {warning}");
     }
     println!(
         "{}",
@@ -184,16 +188,38 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
             ),
         )
     );
-    let service_installed = super::service_spec()
-        .map(|(spec, _)| spec.file().exists())
-        .unwrap_or(false);
     let app_installed =
         cfg!(target_os = "macos") && std::path::Path::new("/Applications/Senate.app").is_dir();
     print!(
         "{}",
-        update::next_steps(&plan, service_installed, app_installed, locale)
+        update::next_steps(&plan, service_installed, &service, app_installed, locale)
     );
     Ok(())
+}
+
+/// The question asked before installing, naming every directory written.
+fn confirm_question(plan: &Plan, locale: Locale) -> String {
+    let also = plan.service_dir.as_ref().map(|dir| {
+        locale.pick(
+            format!("（并更新服务在 {} 中的副本）", dir.display()),
+            format!(" (and the service's copies in {})", dir.display()),
+        )
+    });
+    let also = also.unwrap_or_default();
+    locale.pick(
+        format!(
+            "把 senate 和 senated 从 v{} 更新到 {}，安装到 {}{also}？[y/N] ",
+            plan.current_version,
+            plan.tag,
+            plan.install_dir.display()
+        ),
+        format!(
+            "Update senate and senated from v{} to {} in {}{also}? [y/N] ",
+            plan.current_version,
+            plan.tag,
+            plan.install_dir.display()
+        ),
+    )
 }
 
 fn brew(plan: &Plan, locale: Locale) -> String {
@@ -293,8 +319,17 @@ fn render_dry_run(plan: &Plan, locale: Locale) -> String {
             locale.pick("安装目录", "install dir"),
             plan.install_dir.display().to_string(),
         ),
-        (locale.pick("将安装", "would install"), would.to_owned()),
     ];
+    let service = plan.service_dir.as_ref().map(|dir| {
+        (
+            locale.pick("服务副本", "service copies"),
+            dir.display().to_string(),
+        )
+    });
+    let rows = rows
+        .into_iter()
+        .chain(service)
+        .chain([(locale.pick("将安装", "would install"), would.to_owned())]);
     let mut out = locale
         .pick("senate update（演习）：\n", "senate update (dry run):\n")
         .to_owned();
@@ -460,6 +495,7 @@ mod tests {
             archive_url: "https://x/a.tar.gz".into(),
             checksums_url: "https://x/SHA256SUMS.txt".into(),
             install_dir: PathBuf::from("/home/me/.local/bin"),
+            service_dir: None,
             homebrew,
             release_page: "https://x".into(),
         }
@@ -494,12 +530,58 @@ mod tests {
             status: "dry_run",
             plan: &plan("0.17.2", "0.18.0", false),
             installed: Vec::new(),
+            service_warning: None,
         })
         .unwrap();
         assert_eq!(json["status"], "dry_run");
         assert_eq!(json["tag"], "v0.18.0");
         assert_eq!(json["update_available"], true);
         assert!(json.get("installed").is_none());
+    }
+
+    #[test]
+    fn dry_run_json_and_the_question_name_the_service_copies() {
+        let en = Locale::En;
+        let bare = plan("0.17.2", "0.18.0", false);
+        assert!(!render_dry_run(&bare, en).contains("service copies"));
+        assert!(!confirm_question(&bare, en).contains("service"));
+
+        let mut synced = bare.clone();
+        synced.service_dir = Some(PathBuf::from("/home/me/.senate/bin"));
+        let dry = render_dry_run(&synced, en);
+        assert!(dry.contains("service copies:"), "{dry}");
+        assert!(dry.contains("/home/me/.senate/bin"), "{dry}");
+        assert!(render_dry_run(&synced, Locale::Zh).contains("服务副本"));
+        let question = confirm_question(&synced, en);
+        assert!(
+            question.contains(
+                "in /home/me/.local/bin (and the service's copies in /home/me/.senate/bin)? [y/N]"
+            ),
+            "{question}"
+        );
+        assert!(confirm_question(&synced, Locale::Zh).contains("/home/me/.senate/bin"));
+
+        let json = serde_json::to_value(Report {
+            status: "installed",
+            plan: &synced,
+            installed: vec![
+                PathBuf::from("/home/me/.local/bin/senated"),
+                PathBuf::from("/home/me/.senate/bin/senated"),
+            ],
+            service_warning: None,
+        })
+        .unwrap();
+        assert_eq!(json["service_dir"], "/home/me/.senate/bin");
+        assert_eq!(json["installed"][1], "/home/me/.senate/bin/senated");
+        assert!(json.get("service_warning").is_none());
+        let warned = serde_json::to_value(Report {
+            status: "installed",
+            plan: &synced,
+            installed: Vec::new(),
+            service_warning: Some("warning".into()),
+        })
+        .unwrap();
+        assert_eq!(warned["service_warning"], "warning");
     }
 
     #[test]
