@@ -1139,7 +1139,22 @@ async fn a_plan_made_for_something_else_is_refused_whole() {
         .to(senator("codex-dead")),
     )
     .await;
-    let plan: Plan = desk.ipc(Request::CleanupPlan { scope: at_once() }).await;
+    // The plan judges `codex-dead` by more than its presence: its session
+    // row, its process, and what its session end still does on its own
+    // (a checkpoint). A loaded runner can ask before all of that settles
+    // and get a plan that still counts it alive; the plan this test
+    // forges from must hold its seat and the thread asked of it.
+    let plan = eventually_async("a plan with codex-dead and its thread", || async {
+        let plan: Plan = desk.ipc(Request::CleanupPlan { scope: at_once() }).await;
+        let ours = plan
+            .committees
+            .first()
+            .filter(|c| c.committee == committee())?;
+        (names(&ours.seats) == ["codex-dead"]
+            && ours.threads.first().is_some_and(|t| t.root == asked.seq))
+        .then_some(plan)
+    })
+    .await;
     assert_eq!(of(&plan, &committee()).threads[0].root, asked.seq);
     let events = written(&desk).await;
 

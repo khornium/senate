@@ -107,7 +107,9 @@ use crate::paths::{HOME_ENV, Paths};
 use emulation::{Colors, Emulation, Scheme};
 pub use picker::{Choice, pick, pick_in, pick_session};
 pub use terminal::{Busy, attach};
-pub use terminal::{attach_local, attach_remote};
+pub use terminal::{
+    TakenOver, TakeoverUnsupported, attach_local, attach_local_with, attach_remote,
+};
 
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -123,6 +125,18 @@ pub(crate) const ATTACHED_SHARED: u8 = 4;
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) const ATTACHED_PLAIN: u8 = 1;
 pub(crate) const BUSY: u8 = 0;
+/// A viewer answered [`BUSY`] with this to take the session from the
+/// terminal that holds it (`senate attach --takeover`). The host then
+/// greets it as it greets any viewer. A host from before takeover closes
+/// the connection after `BUSY`, and the viewer reads that end.
+pub(crate) const TAKEOVER: u8 = 5;
+/// How long a refused viewer has to ask for [`TAKEOVER`].
+const TAKEOVER_WAIT: Duration = Duration::from_secs(2);
+/// The last thing a host sends a terminal another one took the session
+/// from, before closing it: an OSC that no terminal shows, so a viewer
+/// from before takeover draws nothing for it. A viewer that knows it says
+/// what happened and does not reconnect.
+pub(crate) const TAKEN_OVER: &[u8] = b"\x1b]6973;senate;taken-over\x07";
 pub(crate) const RESIZE: u8 = 1;
 pub(crate) const KEYS: u8 = 2;
 /// What the viewer's terminal says about its colours, as JSON.
@@ -2508,6 +2522,9 @@ struct WriterLockState {
     active: Option<u64>,
     active_focused: bool,
     clients: usize,
+    /// Attachments another terminal took the session from
+    /// ([`WriterLock::take_over`]), until their relays end.
+    evicted: BTreeSet<u64>,
 }
 
 /// Coordinates the single writer lock across attached terminals.
@@ -2516,11 +2533,58 @@ struct WriterLockState {
 /// reports focus-out (`FOCUS 0`), another terminal may attach or take over on
 /// focus-in / keystroke while the unfocused viewer stays connected read-only.
 #[derive(Default)]
-struct WriterLock(Mutex<WriterLockState>);
+struct WriterLock {
+    state: Mutex<WriterLockState>,
+    /// Woken when an attachment is evicted ([`Self::take_over`]).
+    evictions: tokio::sync::Notify,
+}
 
 impl WriterLock {
     fn lock(&self) -> std::sync::MutexGuard<'_, WriterLockState> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Admits a new client as the focused writer whoever holds the lock
+    /// (`senate attach --takeover`), and evicts the attachment that held
+    /// it: its relay says so to its terminal and ends ([`Self::evicted`]).
+    /// Returns the new client's id and the evicted one's, if any.
+    fn take_over(&self) -> (u64, Option<u64>) {
+        let (id, evicted) = {
+            let mut state = self.lock();
+            let evicted = state.active.take();
+            if let Some(evicted) = evicted {
+                state.evicted.insert(evicted);
+            }
+            state.next_id += 1;
+            let id = state.next_id;
+            state.active = Some(id);
+            state.active_focused = true;
+            state.clients += 1;
+            (id, evicted)
+        };
+        if evicted.is_some() {
+            self.evictions.notify_waiters();
+        }
+        (id, evicted)
+    }
+
+    fn is_evicted(&self, id: u64) -> bool {
+        self.lock().evicted.contains(&id)
+    }
+
+    /// Resolves once `id` has been evicted by [`Self::take_over`].
+    async fn evicted(&self, id: u64) {
+        loop {
+            let notified = self.evictions.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Registered before the check, so an eviction between the two
+            // still wakes it.
+            notified.as_mut().enable();
+            if self.is_evicted(id) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn try_admit(&self) -> Option<u64> {
@@ -2544,6 +2608,9 @@ impl WriterLock {
     /// writer (so the caller should re-apply its terminal size).
     fn on_focus(&self, id: u64, focused: bool) -> bool {
         let mut state = self.lock();
+        if state.evicted.contains(&id) {
+            return false;
+        }
         if focused {
             let was_writer = state.active == Some(id);
             state.active = Some(id);
@@ -2561,6 +2628,9 @@ impl WriterLock {
     /// previous writer is unfocused or gone. Returns `(allowed, became_writer)`.
     fn ensure_writer(&self, id: u64) -> (bool, bool) {
         let mut state = self.lock();
+        if state.evicted.contains(&id) {
+            return (false, false);
+        }
         if state.active == Some(id) {
             state.active_focused = true;
             return (true, false);
@@ -2577,6 +2647,7 @@ impl WriterLock {
     fn release(&self, id: u64) -> bool {
         let mut state = self.lock();
         state.clients = state.clients.saturating_sub(1);
+        state.evicted.remove(&id);
         if state.active == Some(id) {
             state.active = None;
             state.active_focused = false;
@@ -2596,6 +2667,32 @@ async fn serve(
 
     let writer_lock = WriterLock::default();
     let mut relays = FuturesUnordered::new();
+    // Viewers told BUSY, given a moment to answer TAKEOVER.
+    let mut refused = FuturesUnordered::new();
+    let lock_ref = &writer_lock;
+    let relay = |id: u64, stream: UnixStream, trace| async move {
+        let result = relay_shared(id, stream, tty, viewer, lock_ref, trace).await;
+        let reason = if lock_ref.is_evicted(id) {
+            "taken_over"
+        } else {
+            match &result {
+                Ok(()) => "viewer_closed",
+                Err(error) => diagnostics::category(error),
+            }
+        };
+        if let Some(trace) = trace {
+            trace.event("detach", serde_json::json!({"reason": reason}));
+        }
+        id
+    };
+    let mark_attached = || {
+        {
+            let mut viewer = Viewer::lock(viewer);
+            viewer.activity.attached = true;
+            viewer.record();
+        }
+        tty.attached.store(true, Ordering::Release);
+    };
 
     loop {
         tokio::select! {
@@ -2623,6 +2720,23 @@ async fn serve(
                     viewer.record();
                 }
             }
+            Some(asked) = refused.next(), if !refused.is_empty() => {
+                let Some((stream, ticket)) = asked else {
+                    continue;
+                };
+                let ticket: ViewTicket = ticket;
+                let (id, evicted) = writer_lock.take_over();
+                let trace = ticket
+                    .attempt_id
+                    .map(|attempt_id| diagnostics::Trace::new(&admission.paths, attempt_id, "host"));
+                if let Some(trace) = trace {
+                    trace.event("viewer_admitted", serde_json::json!({
+                        "takeover": true, "evicted": evicted.is_some(),
+                    }));
+                }
+                mark_attached();
+                relays.push(relay(id, stream, trace));
+            }
             mut stream = accept(listener) => {
                 let Some(ticket) = admission.viewer(&mut stream, true).await else {
                     continue;
@@ -2641,6 +2755,14 @@ async fn serve(
                     }
                     // The one who asked can now see which terminal has it.
                     tty.find.notify_one();
+                    if replied {
+                        // A viewer from before takeover closes now; one
+                        // that asked for it answers TAKEOVER.
+                        refused.push(async move {
+                            let answer = tokio::time::timeout(TAKEOVER_WAIT, stream.read_u8()).await;
+                            matches!(answer, Ok(Ok(TAKEOVER))).then_some((stream, ticket))
+                        });
+                    }
                     continue;
                 };
                 let trace: Option<diagnostics::Trace<'_>> = ticket
@@ -2649,24 +2771,8 @@ async fn serve(
                 if let Some(trace) = trace {
                     trace.event("viewer_admitted", serde_json::Value::Null);
                 }
-                {
-                    let mut viewer = Viewer::lock(viewer);
-                    viewer.activity.attached = true;
-                    viewer.record();
-                }
-                tty.attached.store(true, Ordering::Release);
-                let lock_ref = &writer_lock;
-                relays.push(async move {
-                    let result = relay_shared(id, stream, tty, viewer, lock_ref, trace).await;
-                    let reason = match &result {
-                        Ok(()) => "viewer_closed",
-                        Err(error) => diagnostics::category(error),
-                    };
-                    if let Some(trace) = trace {
-                        trace.event("detach", serde_json::json!({"reason": reason}));
-                    }
-                    id
-                });
+                mark_attached();
+                relays.push(relay(id, stream, trace));
             }
         }
     }
@@ -2841,6 +2947,12 @@ async fn relay_shared(
         loop {
             let change = tokio::select! {
                 biased;
+                () = writer_lock.evicted(id) => {
+                    // Another terminal took the session: say so, last.
+                    // Its own terminal restores itself when it reads this.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), screen.write_all(TAKEN_OVER)).await;
+                    return Ok(());
+                }
                 () = tty.find.notified() => {
                     if flash_until.is_none() {
                         tokio::time::timeout(Duration::from_secs(3), screen.write_all(title::FLASH_ON))
@@ -3732,6 +3844,75 @@ mod tests {
         owner.unlock().unwrap();
         assert!(running_ids(&paths).unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn attach_takeover_displaces_the_attached_terminal_cleanly() -> anyhow::Result<()> {
+        let bind = |pid| {
+            crate::kernel_process::inspect(pid)
+                .and_then(|process| crate::kernel_process::BoundProcess::capture(process.identity))
+        };
+        let dir = tempfile::tempdir()?;
+        let daemon = DaemonIdentity::capture(std::os::unix::process::parent_id())?;
+        let admission = Admission {
+            paths: Paths::new(dir.path()),
+            admitted: Mutex::new(daemon.process.clone()),
+            daemon,
+            tickets: Mutex::default(),
+        };
+        let ticket = |n: u8| {
+            assert!(admission.grant(ViewTicket {
+                peer: bind(std::process::id()).unwrap(),
+                writable: true,
+                nonce: hex::encode([n; 32]),
+                attempt_id: None,
+            }));
+            [n; 32]
+        };
+        let (sink, _written) = PtyWriter::test_sink();
+        let tty = Tty::new(sink, Scheme::Light, 24, 80);
+        tty.screen.output(b"banner");
+        let viewer = Mutex::new(Viewer {
+            path: dir.path().join("viewer.json"),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+        });
+        let socket = dir.path().join("tty.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let (one, two, three) = (ticket(1), ticket(2), ticket(3));
+        let clients = async {
+            // The first terminal attaches and holds the session, focused.
+            let mut first = UnixStream::connect(&socket).await?;
+            first.write_all(&one).await?;
+            begin_viewer(&mut first, 24, 80).await;
+            viewer_output(&mut first, b"banner").await;
+            // A plain attach is refused, and closes as an older viewer does.
+            let mut plain = UnixStream::connect(&socket).await?;
+            plain.write_all(&two).await?;
+            assert_eq!(plain.read_u8().await?, BUSY);
+            drop(plain);
+            // --takeover answers BUSY and is greeted as any viewer.
+            let mut second = UnixStream::connect(&socket).await?;
+            second.write_all(&three).await?;
+            assert_eq!(second.read_u8().await?, BUSY);
+            second.write_u8(TAKEOVER).await?;
+            begin_viewer(&mut second, 30, 100).await;
+            viewer_output(&mut second, b"banner").await;
+            // The first is told, last, and closed.
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), first.read_to_end(&mut rest)).await??;
+            assert!(rest.ends_with(TAKEN_OVER), "{rest:?}");
+            // The new terminal types into the session.
+            second.write_all(&[KEYS, 0, 2, b'h', b'i']).await?;
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            served = serve(&listener, &tty, &viewer, &admission) => panic!("serve ended: {served:?}"),
+            result = clients => result?,
+        }
+        assert!(Viewer::lock(&viewer).activity.attached);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -4167,5 +4348,25 @@ mod relay_tests {
         assert_eq!(lock.ensure_writer(term), (true, true));
         // Terminal disconnects -> last client.
         assert!(lock.release(term));
+    }
+
+    #[test]
+    fn a_takeover_evicts_the_focused_writer_for_good() {
+        let lock = WriterLock::default();
+        let first = lock.try_admit().expect("first client admitted");
+        assert!(lock.try_admit().is_none());
+        let (second, evicted) = lock.take_over();
+        assert_eq!(evicted, Some(first));
+        assert!(lock.is_writer(second) && lock.is_evicted(first));
+        // The displaced terminal can neither type nor focus its way back.
+        assert_eq!(lock.ensure_writer(first), (false, false));
+        assert!(!lock.on_focus(first, true));
+        assert!(lock.is_writer(second));
+        // Its relay ends; the new writer is still attached.
+        assert!(!lock.release(first));
+        assert!(!lock.is_evicted(first));
+        assert!(lock.release(second));
+        // With nobody attached, a takeover is a plain attach.
+        assert_eq!(lock.take_over().1, None);
     }
 }

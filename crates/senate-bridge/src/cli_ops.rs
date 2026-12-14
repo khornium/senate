@@ -381,6 +381,15 @@ pub(super) fn run_status(
         ),
     };
     print!("{text}");
+    if view
+        .roles
+        .as_ref()
+        .is_some_and(|roles| roles.uplink.is_some())
+        && let Some(line) = UplinkHealth::read(&paths.hosted(crate::paths::HOSTED_KEY))
+            .and_then(|health| health.line(now, view.locale))
+    {
+        println!("{line}");
+    }
     if !view.hosted.is_empty() {
         println!(
             "{}",
@@ -400,6 +409,84 @@ pub(super) fn run_status(
         println!("{line}");
     }
     Ok(())
+}
+
+/// How the uplink to the Senate above fares, as `senated --machine` writes
+/// it into `uplink.json` beside the registration (its `UplinkHealth`):
+/// every field is absent while the link is healthy.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct UplinkHealth {
+    #[serde(default)]
+    disconnected_since: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    consecutive_failures: u32,
+    #[serde(default)]
+    pending_events: usize,
+    #[serde(default)]
+    oldest_pending_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Events waiting this long on a connected uplink are worth a line: the
+/// uplink reads every couple of seconds, so younger ones are in passing.
+const UPLINK_BEHIND_SECS: i64 = 60;
+
+impl UplinkHealth {
+    fn read(dir: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join(crate::ipc::UplinkStatus::FILE)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// `senate status`'s line on the uplink: how long it has been down,
+    /// and what here waits for it. Nothing while it is up and keeping up.
+    fn line(&self, now: chrono::DateTime<chrono::Utc>, l: Locale) -> Option<String> {
+        let age = |at: chrono::DateTime<chrono::Utc>| {
+            crate::sessions::short(u64::try_from((now - at).num_seconds()).unwrap_or(0))
+        };
+        let waiting = self
+            .oldest_pending_at
+            .filter(|_| self.pending_events > 0)
+            .map(|oldest| {
+                let n = self.pending_events;
+                let oldest = age(oldest);
+                match l {
+                    Locale::Zh => format!("本机有 {n} 个事件等待上行，最早的在 {oldest} 前"),
+                    Locale::En if n == 1 => {
+                        format!("1 event here waits for the uplink, from {oldest} ago")
+                    }
+                    Locale::En => {
+                        format!("{n} events here wait for the uplink, the oldest from {oldest} ago")
+                    }
+                }
+            });
+        match (self.disconnected_since, waiting) {
+            (Some(since), waiting) => {
+                let down = age(since);
+                let tries = self.consecutive_failures;
+                let mut line = match l {
+                    Locale::Zh => {
+                        format!("上行：与上一级 Senate 的连接已断开 {down}（连续失败 {tries} 次）")
+                    }
+                    Locale::En => format!(
+                        "uplink: down for {down} ({tries} failed {} in a row)",
+                        if tries == 1 { "try" } else { "tries" }
+                    ),
+                };
+                if let Some(waiting) = waiting {
+                    line.push_str(l.pick("；", "; "));
+                    line.push_str(&waiting);
+                }
+                Some(line)
+            }
+            (None, Some(waiting))
+                if self
+                    .oldest_pending_at
+                    .is_some_and(|at| (now - at).num_seconds() >= UPLINK_BEHIND_SECS) =>
+            {
+                Some(format!("{}{waiting}", l.pick("上行：", "uplink: ")))
+            }
+            (None, _) => None,
+        }
+    }
 }
 
 pub(super) fn run_debug(command: DebugCmd, output: Output) -> anyhow::Result<()> {
@@ -518,4 +605,59 @@ fn one_verb_one_home_rejects_duplicates_and_accepts_canonical_paths() {
             "`{canonical:?}` should parse"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn status_says_how_long_the_uplink_is_down_and_what_waits() {
+    use chrono::TimeZone as _;
+    let now = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 15, 10, 0, 0)
+        .unwrap();
+    let ago = |secs| now - chrono::Duration::seconds(secs);
+    // A file from before these fields, or a healthy link: nothing to say.
+    let plain: UplinkHealth = serde_json::from_str(
+        r#"{"url":"https://above","name":"studio","speaker":"senator::alice",
+            "registration":{"state":"registered"},"at":"2026-12-15T09:00:00Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(plain, UplinkHealth::default());
+    assert_eq!(plain.line(now, Locale::En), None);
+
+    let mut down = UplinkHealth {
+        disconnected_since: Some(ago(720)),
+        consecutive_failures: 3,
+        ..UplinkHealth::default()
+    };
+    assert_eq!(
+        down.line(now, Locale::En).unwrap(),
+        "uplink: down for 12m (3 failed tries in a row)"
+    );
+    down.pending_events = 7;
+    down.oldest_pending_at = Some(ago(600));
+    assert_eq!(
+        down.line(now, Locale::En).unwrap(),
+        "uplink: down for 12m (3 failed tries in a row); \
+         7 events here wait for the uplink, the oldest from 10m ago"
+    );
+    assert_eq!(
+        down.line(now, Locale::Zh).unwrap(),
+        "上行：与上一级 Senate 的连接已断开 12m（连续失败 3 次）；本机有 7 个事件等待上行，最早的在 10m 前"
+    );
+
+    // Connected: only a backlog older than a pass or two is shown.
+    let behind = UplinkHealth {
+        pending_events: 1,
+        oldest_pending_at: Some(ago(5)),
+        ..UplinkHealth::default()
+    };
+    assert_eq!(behind.line(now, Locale::En), None);
+    let behind = UplinkHealth {
+        oldest_pending_at: Some(ago(120)),
+        ..behind
+    };
+    assert_eq!(
+        behind.line(now, Locale::En).unwrap(),
+        "uplink: 1 event here waits for the uplink, from 2m ago"
+    );
 }

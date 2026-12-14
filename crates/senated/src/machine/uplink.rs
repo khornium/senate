@@ -11,7 +11,9 @@
 //!   the person's token there; on every (re)connect: at start, and after
 //!   the Senate above stopped answering. A refusal is logged once and kept
 //!   for `senate status` ([`UplinkStatus`], in the hosted Senate's
-//!   directory).
+//!   directory), beside how the link is faring ([`UplinkHealth`]): since
+//!   when it has been down, how many tries in a row failed, and how many
+//!   events here the uplink has not read yet.
 //! - **Down: the parent's items for the desk.** An event above addressed
 //!   to `<name>::<committee>::speaker` becomes, on that committee here, a
 //!   message from `committee` to `speaker` (the desk) of the same kind and
@@ -124,6 +126,8 @@ pub use senate_core::api::{MAX_BACKOFF, UPLINK_POLL as POLL};
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Events read per page.
 const PAGE: usize = 200;
+/// The most events here [`UplinkHealth::pending_events`] counts.
+const PENDING_CAP: usize = 10_000;
 
 /// Registry key prefixes.
 const CURSOR: &str = "uplink:cursor:";
@@ -180,6 +184,9 @@ impl Uplink {
             last: None,
             backoff: Duration::ZERO,
             known: None,
+            status: None,
+            health: UplinkHealth::default(),
+            written: None,
         };
         let token = stop.clone();
         let task = tokio::spawn(async move { worker.run(token).await });
@@ -190,6 +197,81 @@ impl Uplink {
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.task.await;
+    }
+}
+
+/// How the link to the Senate above is faring, written into
+/// [`UplinkStatus::FILE`] beside the [`UplinkStatus`] fields (a reader
+/// from before these ignores them; `senate status` shows them). Every
+/// field is left out while it says nothing, so a healthy link's file is
+/// what it always was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UplinkHealth {
+    /// Since when the Senate above has not been reachable (or would not
+    /// have this Senate): the first failure after the link was up, or the
+    /// first try at start. Cleared once it registers and a pass succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Tries in a row that failed since then.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
+    /// Events here past the uplink's cursors (`uplink:child-cursor:*`)
+    /// that it has not read yet: those that go up (answers, escalations,
+    /// forwards) are among them. At most [`PENDING_CAP`].
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pending_events: usize,
+    /// When the oldest of them was written, when there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_pending_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+impl UplinkHealth {
+    /// One more try that did not get through, at `now`.
+    fn failed(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        self.disconnected_since.get_or_insert(now);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+
+    /// The Senate above took this Senate and a pass went through.
+    fn connected(&mut self) {
+        self.disconnected_since = None;
+        self.consecutive_failures = 0;
+    }
+}
+
+/// [`UplinkStatus::FILE`] as the uplink writes it: the registration, and
+/// how the link fares.
+#[derive(Serialize)]
+struct UplinkRecord<'a> {
+    #[serde(flatten)]
+    status: &'a UplinkStatus,
+    #[serde(flatten)]
+    health: &'a UplinkHealth,
+}
+
+impl UplinkRecord<'_> {
+    /// Write it to `dir` (best effort: status is informational), replacing
+    /// the file whole so a reader never sees half of it.
+    fn write(&self, dir: &std::path::Path) {
+        let path = dir.join(UplinkStatus::FILE);
+        let written = serde_json::to_string_pretty(self)
+            .map_err(std::io::Error::other)
+            .and_then(|text| {
+                let staged = path.with_extension("json.tmp");
+                std::fs::write(&staged, text)?;
+                std::fs::rename(&staged, &path)
+            });
+        if let Err(e) = written {
+            tracing::debug!("{}: {e}", path.display());
+        }
     }
 }
 
@@ -301,6 +383,50 @@ struct Worker {
     backoff: Duration,
     /// The Senate above as its last `/v1/me` described it.
     known: Option<Above>,
+    /// The registration last noted, and how the link fares: written
+    /// together to [`UplinkStatus::FILE`].
+    status: Option<UplinkStatus>,
+    health: UplinkHealth,
+    /// What was last written of `health`, to write only a change.
+    written: Option<UplinkHealth>,
+}
+
+/// How many events here lie past the uplink's cursors
+/// (`uplink:child-cursor:<committee>`), up to `cap`, and when the oldest
+/// of them was written.
+async fn pending_here(
+    hub: &ServerHub,
+    store: &dyn LogStore,
+    cap: usize,
+) -> Result<(usize, Option<chrono::DateTime<chrono::Utc>>), String> {
+    let mut count = 0;
+    let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
+    for committee in hub.committees().await.map_err(|e| e.to_string())? {
+        let key = format!("{CHILD_CURSOR}{committee}");
+        let mut cursor: Seq = store
+            .registry_value(&key)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(Seq::ZERO);
+        while count < cap {
+            let events = hub
+                .read(&committee, cursor, PAGE.min(cap - count))
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(last) = events.last() else {
+                break;
+            };
+            cursor = last.seq;
+            if let Some(first) = events.first() {
+                oldest = Some(oldest.map_or(first.ts, |o| o.min(first.ts)));
+            }
+            count += events.len();
+        }
+    }
+    Ok((count, oldest))
 }
 
 /// Why a pass stopped.
@@ -328,15 +454,20 @@ impl Worker {
             }
             if self.registered {
                 match self.pass().await {
-                    Ok(()) => {}
+                    Ok(()) => self.health.connected(),
                     Err(Pass::Lost(e)) => {
                         tracing::info!("the Senate above stopped answering: {e}");
                         self.registered = false;
+                        self.health.failed(chrono::Utc::now());
                         self.note(Registration::Unreachable { error: e });
                     }
                     Err(Pass::Failed(e)) => tracing::warn!("uplink: {e}"),
                 }
+            } else {
+                self.health.failed(chrono::Utc::now());
             }
+            self.count_pending().await;
+            self.write_status();
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
@@ -368,7 +499,9 @@ impl Worker {
             self.speaker(),
             registration.clone(),
         );
-        status.write(&self.config.dir);
+        self.status = Some(status);
+        self.written = None;
+        self.write_status();
         if self.last.as_ref() != Some(&registration) {
             match &registration {
                 Registration::Refused { reason } => tracing::warn!(
@@ -383,6 +516,36 @@ impl Worker {
                 _ => {}
             }
             self.last = Some(registration);
+        }
+    }
+
+    /// Write the registration last noted with how the link fares, when
+    /// either changed since the last write.
+    fn write_status(&mut self) {
+        let Some(status) = &self.status else {
+            return;
+        };
+        if self.written.as_ref() == Some(&self.health) {
+            return;
+        }
+        UplinkRecord {
+            status,
+            health: &self.health,
+        }
+        .write(&self.config.dir);
+        self.written = Some(self.health.clone());
+    }
+
+    /// Count the events here the uplink has not read yet
+    /// ([`UplinkHealth::pending_events`]) and when the oldest was written.
+    /// A store that cannot be read leaves the last count.
+    async fn count_pending(&mut self) {
+        match pending_here(self.hub.as_ref(), self.store(), PENDING_CAP).await {
+            Ok((count, oldest)) => {
+                self.health.pending_events = count;
+                self.health.oldest_pending_at = oldest;
+            }
+            Err(e) => tracing::debug!("uplink: counting what waits here: {e}"),
         }
     }
 
@@ -1995,5 +2158,138 @@ mod attribution_tests {
             assert_eq!(*id, derived(&parked, purposes[i]));
             assert!(ids[i + 1..].iter().all(|other| other != id));
         }
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use chrono::{TimeZone as _, Utc};
+
+    fn status() -> UplinkStatus {
+        UplinkStatus::now(
+            "https://above.example",
+            None,
+            "studio".parse().unwrap(),
+            SenatorId::here("alice".parse().unwrap()),
+            Registration::Unreachable {
+                error: "connection refused".into(),
+            },
+        )
+    }
+
+    /// Down from the first failure on, through every failure after it,
+    /// until a pass goes through.
+    #[test]
+    fn the_link_is_down_from_its_first_failure_until_a_pass_goes_through() {
+        let first = Utc.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap();
+        let later = Utc.with_ymd_and_hms(2026, 12, 15, 9, 5, 0).unwrap();
+        let mut health = UplinkHealth::default();
+        health.failed(first);
+        health.failed(later);
+        assert_eq!(health.disconnected_since, Some(first));
+        assert_eq!(health.consecutive_failures, 2);
+        health.connected();
+        assert_eq!(health, UplinkHealth::default());
+        health.failed(later);
+        assert_eq!(
+            (health.disconnected_since, health.consecutive_failures),
+            (Some(later), 1)
+        );
+    }
+
+    /// The file a healthy link writes is the one it always wrote, and one
+    /// with the new fields still reads as an [`UplinkStatus`].
+    #[test]
+    fn uplink_json_stays_readable_by_readers_from_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = status();
+        let healthy = UplinkHealth::default();
+        UplinkRecord {
+            status: &status,
+            health: &healthy,
+        }
+        .write(dir.path());
+        let plain = std::fs::read_to_string(dir.path().join(UplinkStatus::FILE)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&plain).unwrap(),
+            serde_json::to_value(&status).unwrap()
+        );
+
+        let at = Utc.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap();
+        let down = UplinkHealth {
+            disconnected_since: Some(at),
+            consecutive_failures: 3,
+            pending_events: 7,
+            oldest_pending_at: Some(at),
+        };
+        UplinkRecord {
+            status: &status,
+            health: &down,
+        }
+        .write(dir.path());
+        assert_eq!(UplinkStatus::read(dir.path()), Some(status));
+        let text = std::fs::read_to_string(dir.path().join(UplinkStatus::FILE)).unwrap();
+        assert_eq!(serde_json::from_str::<UplinkHealth>(&text).unwrap(), down);
+        // A file from before the new fields reads as a healthy link.
+        assert_eq!(
+            serde_json::from_str::<UplinkHealth>(&plain).unwrap(),
+            UplinkHealth::default()
+        );
+    }
+
+    /// What lies past `uplink:child-cursor:<committee>` is counted, up to
+    /// the cap, with when the oldest of it was written.
+    #[tokio::test]
+    async fn events_past_the_child_cursor_are_counted_as_pending() {
+        use senate_core::{Principal, RosterConfig};
+        use senate_log::MemoryStore;
+        use senate_server::{Server, ServerConfig, TokenConfig};
+        let alice: Name = "alice".parse().unwrap();
+        let roster = RosterConfig {
+            speaker: None,
+            secretaries: Default::default(),
+            execution_proxies: Default::default(),
+            principals: vec![Principal::new(alice.clone())],
+            agents: Vec::new(),
+        };
+        let store: Arc<dyn LogStore> = Arc::new(MemoryStore::new());
+        let config = ServerConfig::new(roster, vec![TokenConfig::with_token(alice, "t")]);
+        let running = Server::start(config, store.clone()).await.unwrap();
+        let hub = running.hub.clone();
+        let committee = CommitteeId::new("work").unwrap();
+        let from: Address = "senator::alice".parse().unwrap();
+        let mut seqs = Vec::new();
+        for n in 0..5 {
+            let event = NewEvent::new(committee.clone(), Kind::Note, from.clone(), format!("n{n}"));
+            seqs.push(hub.append(event).await.unwrap().event.seq);
+        }
+        assert_eq!(pending_here(&hub, store.as_ref(), 100).await.unwrap().0, 5);
+        // The uplink read the first two.
+        store
+            .put_registry(
+                &format!("{CHILD_CURSOR}{committee}"),
+                Some(serde_json::to_value(seqs[1]).unwrap()),
+            )
+            .await
+            .unwrap();
+        let (count, oldest) = pending_here(&hub, store.as_ref(), 100).await.unwrap();
+        let third = hub.get(&committee, seqs[2]).await.unwrap().unwrap();
+        assert_eq!((count, oldest), (3, Some(third.ts)));
+        assert_eq!(pending_here(&hub, store.as_ref(), 2).await.unwrap().0, 2);
+        // All read: nothing waits.
+        store
+            .put_registry(
+                &format!("{CHILD_CURSOR}{committee}"),
+                Some(serde_json::to_value(seqs[4]).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pending_here(&hub, store.as_ref(), 100).await.unwrap(),
+            (0, None)
+        );
+        running.shutdown().await.unwrap();
     }
 }

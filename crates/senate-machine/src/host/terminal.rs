@@ -29,7 +29,7 @@ use super::emulation::{Colors, Scheme};
 use super::keyboard;
 use super::{
     ATTACHED, ATTACHED_NATIVE, ATTACHED_PLAIN, ATTACHED_SHARED, BUSY, COLORS, FOCUS, IO_CHUNK,
-    KEYS, RESIZE,
+    KEYS, RESIZE, TAKEN_OVER, TAKEOVER,
 };
 use crate::paths::Paths;
 use serde_json::{Value, json};
@@ -478,6 +478,35 @@ impl std::fmt::Display for Busy {
 
 impl std::error::Error for Busy {}
 
+/// The attachment ended because another terminal took the session with
+/// `senate attach --takeover`. This terminal's modes are already restored.
+#[derive(Debug)]
+pub struct TakenOver;
+
+impl std::fmt::Display for TakenOver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another terminal took over the session")
+    }
+}
+
+impl std::error::Error for TakenOver {}
+
+/// `senate attach --takeover` reached a host from before takeover: it
+/// refused the attachment and closed instead of handing it over.
+#[derive(Debug)]
+pub struct TakeoverUnsupported;
+
+impl std::fmt::Display for TakeoverUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this terminal host is older than --takeover; detach the other terminal with Ctrl-] \
+             or restart the session to take it over",
+        )
+    }
+}
+
+impl std::error::Error for TakeoverUnsupported {}
+
 /// The path of the terminal on stdin (`/dev/ttys012`), when it is one.
 #[cfg(unix)]
 fn own_tty() -> Option<String> {
@@ -498,8 +527,24 @@ pub async fn attach(path: &Path, paths: &Paths, label: &str) -> anyhow::Result<(
 }
 
 pub async fn attach_local(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Result<()> {
-    trace.event("dispatch", json!({"transport": "local"}));
-    let result = attach_socket(path, label, trace).await;
+    attach_local_with(path, label, trace, false).await
+}
+
+/// [`attach_local`]; with `takeover`, a session another terminal holds is
+/// taken from it (`senate attach --takeover`): the host restores and
+/// releases that terminal, then attaches this one. It fails with
+/// [`TakeoverUnsupported`] on a host from before takeover.
+pub async fn attach_local_with(
+    path: &Path,
+    label: &str,
+    trace: Trace<'_>,
+    takeover: bool,
+) -> anyhow::Result<()> {
+    trace.event(
+        "dispatch",
+        json!({"transport": "local", "takeover": takeover}),
+    );
+    let result = attach_socket(path, label, trace, takeover).await;
     report_result(trace, &result);
     result
 }
@@ -529,7 +574,12 @@ fn host_close_action(elapsed: Duration, retried: bool, host_alive: bool) -> Host
     }
 }
 
-async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Result<()> {
+async fn attach_socket(
+    path: &Path,
+    label: &str,
+    trace: Trace<'_>,
+    takeover: bool,
+) -> anyhow::Result<()> {
     ensure!(
         crate::testenv::confined(path),
         "terminal socket is outside the test directory"
@@ -545,10 +595,16 @@ async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Re
             // terminal types a dropped item's own path.
             None,
             attempt == 0,
+            // Only the first connection takes over: one that reconnects
+            // after a drop never displaces whoever attached meanwhile.
+            takeover && attempt == 0,
             LocalStream::into_split,
             trace,
         )
         .await?;
+        if detach.reason == "taken_over" {
+            return Err(TakenOver.into());
+        }
         if detach.reason != "host_closed" {
             return Ok(());
         }
@@ -594,9 +650,17 @@ pub async fn attach_remote(
                 client: client.clone(),
                 session_id: session.clone(),
             };
-            drive(stream, label, Some(drops), true, tokio::io::split, trace)
-                .await
-                .map(|_| ())
+            drive(
+                stream,
+                label,
+                Some(drops),
+                true,
+                false,
+                tokio::io::split,
+                trace,
+            )
+            .await
+            .map(|_| ())
         }
         Err(error) => Err(error).context(Failure("remote_stream_failed")),
     };
@@ -620,21 +684,8 @@ const ATTACH_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// attached TUIs repaint once instead of flashing blank mid-drag.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 
-async fn drive<S, R, W>(
-    mut stream: S,
-    label: &str,
-    drops: Option<super::dnd::RemoteDrop>,
-    show_separator: bool,
-    split: impl FnOnce(S) -> (R, W),
-    trace: Trace<'_>,
-) -> anyhow::Result<Detach>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let started = std::time::Instant::now();
-    let reply = tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, stream.read_u8())
+async fn startup_reply<S: AsyncRead + Unpin>(stream: &mut S, label: &str) -> anyhow::Result<u8> {
+    tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, stream.read_u8())
         .await
         .with_context(|| format!("{label}'s terminal host did not answer in time"))
         .context(Failure("startup_reply_timeout"))?
@@ -645,7 +696,73 @@ where
                 "startup_reply_read_failed"
             };
             anyhow::Error::new(error).context(Failure(reason))
-        })?;
+        })
+}
+
+/// Finds [`TAKEN_OVER`] in the host's output, which a host sends last
+/// before closing an attachment another terminal took. A tail that could
+/// begin it is held back until the next read says whether it does.
+#[derive(Default)]
+struct TakenOverScan {
+    held: Vec<u8>,
+}
+
+impl TakenOverScan {
+    /// What to draw of `chunk`, and whether the marker came: nothing after
+    /// it is drawn.
+    fn feed(&mut self, chunk: &[u8]) -> (Vec<u8>, bool) {
+        let mut data = std::mem::take(&mut self.held);
+        data.extend_from_slice(chunk);
+        if let Some(at) = data
+            .windows(TAKEN_OVER.len())
+            .position(|window| window == TAKEN_OVER)
+        {
+            data.truncate(at);
+            return (data, true);
+        }
+        let keep = (1..TAKEN_OVER.len())
+            .rev()
+            .find(|&n| data.len() >= n && data.ends_with(&TAKEN_OVER[..n]))
+            .unwrap_or(0);
+        self.held = data.split_off(data.len() - keep);
+        (data, false)
+    }
+
+    /// What was held back, once the host closed without the marker.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+}
+
+async fn drive<S, R, W>(
+    mut stream: S,
+    label: &str,
+    drops: Option<super::dnd::RemoteDrop>,
+    show_separator: bool,
+    takeover: bool,
+    split: impl FnOnce(S) -> (R, W),
+    trace: Trace<'_>,
+) -> anyhow::Result<Detach>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let started = std::time::Instant::now();
+    let mut reply = startup_reply(&mut stream, label).await?;
+    if reply == BUSY && takeover {
+        trace.event("takeover", Value::Null);
+        // A host from before takeover has closed the connection: the
+        // write or the read fails.
+        let asked = stream.write_u8(TAKEOVER).await.is_ok();
+        reply = match startup_reply(&mut stream, label).await {
+            Ok(reply) if asked && reply != BUSY => reply,
+            _ => {
+                return Err(anyhow::Error::new(TakeoverUnsupported))
+                    .context(Failure("takeover_unsupported"));
+            }
+        };
+    }
     let name = match reply {
         ATTACHED_SHARED => "ATTACHED_SHARED",
         ATTACHED_NATIVE => "ATTACHED_NATIVE",
@@ -865,10 +982,15 @@ where
             anyhow::Error::new(error).context(Failure(reason))
         })?;
         ensure!(n != 0, Failure("early_eof"));
+        let mut taken = TakenOverScan::default();
+        let (first, gone) = taken.feed(&bytes[..n]);
         terminal
-            .draw(&bytes[..n])
+            .draw(&first)
             .await
             .context(Failure("initial_screen_draw_failed"))?;
+        if gone {
+            return Ok("taken_over");
+        }
         trace.event(
             "initial_screen",
             json!({"elapsed_ms": waiting.elapsed().as_millis()}),
@@ -876,9 +998,19 @@ where
         loop {
             let n = screen.read(&mut bytes).await?;
             if n == 0 {
+                let rest = taken.finish();
+                if !rest.is_empty() {
+                    terminal.draw(&rest).await?;
+                }
                 return Ok("host_closed");
             }
-            terminal.draw(&bytes[..n]).await?;
+            let (draw, gone) = taken.feed(&bytes[..n]);
+            if !draw.is_empty() {
+                terminal.draw(&draw).await?;
+            }
+            if gone {
+                return Ok("taken_over");
+            }
         }
     };
     let result = tokio::select! {
@@ -1279,5 +1411,28 @@ mod tests {
         assert_eq!(f.feed(b"\x1b"), (vec![], vec![]));
         assert_eq!(f.flush(), b"\x1b".to_vec());
         assert!(!f.has_pending());
+    }
+
+    #[test]
+    fn the_taken_over_marker_ends_the_screen_even_split_across_reads() {
+        let mut scan = TakenOverScan::default();
+        assert_eq!(scan.feed(b"plain"), (b"plain".to_vec(), false));
+        // A tail that could begin the marker waits for the next read.
+        let (head, tail) = TAKEN_OVER.split_at(5);
+        let mut first = b"screen".to_vec();
+        first.extend_from_slice(head);
+        assert_eq!(scan.feed(&first), (b"screen".to_vec(), false));
+        let mut second = tail.to_vec();
+        second.extend_from_slice(b"never drawn");
+        assert_eq!(scan.feed(&second), (Vec::new(), true));
+        // An escape that turns out to be something else is drawn whole.
+        let mut scan = TakenOverScan::default();
+        assert_eq!(scan.feed(b"a\x1b]"), (b"a".to_vec(), false));
+        assert_eq!(
+            scan.feed(b"0;title\x07"),
+            (b"\x1b]0;title\x07".to_vec(), false)
+        );
+        assert_eq!(scan.feed(b"\x1b"), (Vec::new(), false));
+        assert_eq!(scan.finish(), b"\x1b".to_vec());
     }
 }

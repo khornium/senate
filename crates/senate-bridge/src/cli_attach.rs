@@ -518,14 +518,56 @@ fn attached_elsewhere(
     };
     match locale {
         Locale::Zh => format!(
-            "{name} 已经在另一个终端里打开{details}；那个终端现在会响铃，标题闪烁「Senate: this terminal」。在那里按 Ctrl-] 断开，或用 `senate attach {name} --read-only` 在这里旁观。"
+            "{name} 已经在另一个终端里打开{details}；那个终端现在会响铃，标题闪烁「Senate: this terminal」。在那里按 Ctrl-] 断开；或用 `senate attach {name} --read-only` 在这里旁观，不打扰它；或用 `senate attach {name} --takeover` 把它从那个终端接管过来。"
         ),
         Locale::En => format!(
             "{name} is already attached in another terminal{details}; that terminal now rings and shows \
-             \"Senate: this terminal\" in its title. Detach it there with Ctrl-], or watch it here with \
-             `senate attach {name} --read-only`."
+             \"Senate: this terminal\" in its title. Detach it there with Ctrl-], watch it here without \
+             disturbing it with `senate attach {name} --read-only`, or take it over from that terminal \
+             with `senate attach {name} --takeover`."
         ),
     }
+}
+
+/// `senate attach` ended because another terminal took the session with
+/// `--takeover`; `tty` is the one that has it now, when known.
+fn taken_over(name: &str, tty: Option<&str>, locale: Locale) -> String {
+    let device = tty.map(|t| t.trim_start_matches("/dev/"));
+    match (device, locale) {
+        (Some(d), Locale::Zh) => format!(
+            "另一个终端（{d}）接管了 {name}，这里已断开。要拿回来：`senate attach {name} --takeover`。"
+        ),
+        (None, Locale::Zh) => format!(
+            "另一个终端接管了 {name}，这里已断开。要拿回来：`senate attach {name} --takeover`。"
+        ),
+        (Some(d), Locale::En) => format!(
+            "Another terminal ({d}) took over {name}; this one is detached. \
+             Take it back with `senate attach {name} --takeover`."
+        ),
+        (None, Locale::En) => format!(
+            "Another terminal took over {name}; this one is detached. \
+             Take it back with `senate attach {name} --takeover`."
+        ),
+    }
+}
+
+/// `--takeover` is for this machine's sessions: a paired machine's relay
+/// cannot take an attachment from a terminal there.
+fn refuse_remote_takeover(takeover: bool, machine: &Name, locale: Locale) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !takeover,
+        "{}",
+        match locale {
+            Locale::Zh => format!(
+                "--takeover 只能用于本机的会话；这个会话在 {machine} 上。请在那里按 Ctrl-] 断开另一个终端，或用 --read-only 旁观。"
+            ),
+            Locale::En => format!(
+                "--takeover works on this machine's sessions; this one runs on {machine}. Detach the \
+                 other terminal there with Ctrl-], or watch with --read-only."
+            ),
+        }
+    );
+    Ok(())
 }
 
 /// The picker's lines for `rows`, each named as `senate session list` names
@@ -626,7 +668,7 @@ pub(super) async fn attach_target(
     label: Option<String>,
     read_only: bool,
 ) -> anyhow::Result<()> {
-    attach_where_hosted(paths, target, label, read_only, None).await
+    attach_where_hosted(paths, target, label, read_only, false, None).await
 }
 
 /// Attach on the machine `found` names, saying so first.
@@ -635,8 +677,14 @@ async fn attach_elsewhere(
     found: machine_route::Found,
     selector: remote_cli::AttachSelector,
     read_only: bool,
+    takeover: bool,
 ) -> anyhow::Result<()> {
     use remote_cli::AttachSelector;
+    refuse_remote_takeover(
+        takeover,
+        &found.route.via,
+        BridgeConfig::locale_at(&paths.config()),
+    )?;
     eprintln!(
         "{}",
         found.route.notice(BridgeConfig::locale_at(&paths.config()))
@@ -654,6 +702,7 @@ async fn attach_where_hosted(
     target: ipc::AttachTarget,
     label: Option<String>,
     read_only: bool,
+    takeover: bool,
     written: Option<&str>,
 ) -> anyhow::Result<()> {
     use crate::host::diagnostics::{AttemptId, Trace};
@@ -678,7 +727,7 @@ async fn attach_where_hosted(
                 let target = machine_route::Target::Named(&selector);
                 if let Some(found) = machine_route::find(paths, written, target).await? {
                     let selector = remote_cli::AttachSelector::Name(selector);
-                    return attach_elsewhere(paths, found, selector, read_only).await;
+                    return attach_elsewhere(paths, found, selector, read_only, takeover).await;
                 }
             }
             if !read_only {
@@ -743,7 +792,24 @@ async fn attach_where_hosted(
             let secretary = LocalSecretary::options(paths, None, false);
             return crate::host::view::watch_one_with_secretary(session, secretary).await;
         }
-        return match crate::host::attach_local(&tty, &label, trace).await {
+        return match crate::host::attach_local_with(&tty, &label, trace, takeover).await {
+            Err(error) if error.downcast_ref::<crate::host::TakenOver>().is_some() => {
+                let rows: Option<ipc::SessionsReply> =
+                    daemon_call(paths, &Request::Sessions).await.ok();
+                let row = rows
+                    .as_ref()
+                    .and_then(|rows| rows.rows.iter().find(|r| r.session_id == info.session_id));
+                let name = row.map_or_else(|| label.clone(), ipc::SessionRow::label);
+                eprintln!(
+                    "{}",
+                    taken_over(
+                        &name,
+                        row.and_then(|r| r.viewer_tty.as_deref()),
+                        BridgeConfig::locale_at(&paths.config()),
+                    )
+                );
+                Ok(())
+            }
             Err(error) if error.downcast_ref::<crate::host::Busy>().is_some() => {
                 let rows: ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
                 let row = rows.rows.iter().find(|r| r.session_id == info.session_id);
@@ -1197,6 +1263,7 @@ pub(super) fn run_attach(
     senator: Option<String>,
     session: Option<String>,
     read_only: bool,
+    takeover: bool,
 ) -> anyhow::Result<()> {
     use remote_cli::AttachSelector;
     let paths = Paths::from_env()?;
@@ -1210,6 +1277,7 @@ pub(super) fn run_attach(
         senator.is_some() && session.is_none(),
     )?;
     if let Some(machine) = machine {
+        refuse_remote_takeover(takeover, &machine, locale)?;
         let target = if let Some(written) = senator {
             session_role::resolve(&paths, &written)?
                 .map_or(AttachSelector::Name(written), |holder| {
@@ -1255,6 +1323,7 @@ pub(super) fn run_attach(
                             found,
                             AttachSelector::Role(holder.candidates),
                             read_only,
+                            takeover,
                         ));
                     }
                 },
@@ -1289,6 +1358,7 @@ pub(super) fn run_attach(
         target,
         label,
         read_only,
+        takeover,
         written.as_deref(),
     ))
 }
@@ -1352,15 +1422,55 @@ fn an_attach_held_elsewhere_says_where_and_what_to_do() {
         attached_elsewhere("alpha::main", Some("/dev/ttys012"), Some(18), Locale::En),
         "alpha::main is already attached in another terminal (ttys012, last typed 18s ago); \
          that terminal now rings and shows \"Senate: this terminal\" in its title. Detach it there \
-         with Ctrl-], or watch it here with `senate attach alpha::main --read-only`."
+         with Ctrl-], watch it here without disturbing it with `senate attach alpha::main --read-only`, \
+         or take it over from that terminal with `senate attach alpha::main --takeover`."
     );
     assert!(
         attached_elsewhere("alpha::main", None, None, Locale::En)
             .starts_with("alpha::main is already attached in another terminal; ")
     );
+    let zh = attached_elsewhere("alpha::main", Some("/dev/ttys3"), Some(5), Locale::Zh);
     assert!(
-        attached_elsewhere("alpha::main", Some("/dev/ttys3"), None, Locale::Zh)
-            .contains("alpha::main 已经在另一个终端里打开（ttys3）")
+        zh.contains("alpha::main 已经在另一个终端里打开（ttys3，5s前有人输入）")
+            && zh.contains("`senate attach alpha::main --read-only`")
+            && zh.contains("`senate attach alpha::main --takeover`"),
+        "{zh}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_terminal_taken_over_says_by_whom_and_how_to_take_it_back() {
+    assert_eq!(
+        taken_over("alpha::main", Some("/dev/ttys004"), Locale::En),
+        "Another terminal (ttys004) took over alpha::main; this one is detached. \
+         Take it back with `senate attach alpha::main --takeover`."
+    );
+    assert!(
+        taken_over("alpha::main", None, Locale::Zh).starts_with("另一个终端接管了 alpha::main")
+    );
+    let refused = refuse_remote_takeover(true, &"studio".parse().unwrap(), Locale::En)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("runs on studio"), "{refused}");
+    assert!(refuse_remote_takeover(false, &"studio".parse().unwrap(), Locale::En).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn attach_takes_takeover_and_both_spellings_of_read_only() {
+    use clap::Parser as _;
+    let parse = |args: &[&str]| {
+        super::Cli::try_parse_from(std::iter::once("senate").chain(args.iter().copied()))
+    };
+    for spelling in ["--read-only", "--readonly"] {
+        assert!(parse(&["attach", "alpha", spelling]).is_ok(), "{spelling}");
+    }
+    assert!(parse(&["attach", "alpha", "--takeover"]).is_ok());
+    let both = parse(&["attach", "alpha", "--takeover", "--readonly"]).err();
+    assert_eq!(
+        both.map(|error| error.kind()),
+        Some(clap::error::ErrorKind::ArgumentConflict)
     );
 }
 
@@ -1380,7 +1490,7 @@ async fn attach_looks_on_other_machines_only_without_local() {
     let (_home, paths) = node_home();
     let served = daemon(&paths, vec![("attach_info", not_here())]);
     let (local, ()) = tokio::join!(
-        attach_where_hosted(&paths, target(), None, true, None),
+        attach_where_hosted(&paths, target(), None, true, false, None),
         served
     );
     let local = format!("{:#}", local.unwrap_err());
@@ -1396,7 +1506,7 @@ async fn attach_looks_on_other_machines_only_without_local() {
         vec![("attach_info", not_here()), ("sessions", cluster_listing())],
     );
     let (routed, ()) = tokio::join!(
-        attach_where_hosted(&paths, target(), None, true, Some("s-agy-9")),
+        attach_where_hosted(&paths, target(), None, true, false, Some("s-agy-9")),
         served
     );
     let routed = format!("{:#}", routed.unwrap_err());

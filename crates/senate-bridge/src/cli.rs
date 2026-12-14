@@ -556,8 +556,12 @@ stdin.")]
         #[arg(long, hide = true, conflicts_with = "senator")]
         session: Option<String>,
         /// Look without typing: every key but Ctrl-] is dropped.
-        #[arg(long)]
+        #[arg(long, visible_alias = "readonly")]
         read_only: bool,
+        /// Take the session from the terminal that has it open: that
+        /// terminal is restored, told, and let go, and this one attaches.
+        #[arg(long, conflicts_with = "read_only")]
+        takeover: bool,
     },
     #[command(hide = true)]
     SessionHost {
@@ -935,7 +939,8 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             senator,
             session,
             read_only,
-        } => run_attach(machine, local, senator, session, read_only),
+            takeover,
+        } => run_attach(machine, local, senator, session, read_only, takeover),
         Cmd::SessionHost {
             id,
             runtime: harness,
