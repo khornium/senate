@@ -136,12 +136,12 @@ async fn a_paired_device_reads_writes_and_streams_within_its_grant() {
     }
     core.stop_timeline("s-claude".into());
 
-    // Terminals and attachments are the Mac's own business here.
-    assert!(
-        core.session_drop("fixture".into(), "a.png".into(), vec![1])
-            .await
-            .is_err()
-    );
+    // An attachment goes to the Mac that runs the session.
+    let saved = core
+        .session_drop("fixture".into(), "a.png".into(), vec![1])
+        .await
+        .unwrap();
+    assert_eq!(saved, "/tmp/senate-fake/drops/fixture/a.png");
 
     // Found again elsewhere: the same keys, a new address.
     let elsewhere = "127.0.0.1:9".to_string();
@@ -538,4 +538,190 @@ async fn a_mac_from_before_v9_gets_unpacked_sessions_and_kept_alive_streams() {
     assert_eq!(machine.connections(), before + 2);
     assert_eq!(machine.sessions(), 2);
     assert_eq!(machine.packed_sessions(), 0);
+}
+
+/// Hears a transfer's progress.
+#[derive(Default)]
+struct Progress(Mutex<Vec<(u64, u64)>>);
+
+struct Shared(Arc<Progress>);
+
+impl senate_app_core::TransferListener for Shared {
+    fn on_progress(&self, transferred: u64, total: u64) {
+        self.0.0.lock().unwrap().push((transferred, total));
+    }
+}
+
+#[allow(clippy::type_complexity)]
+async fn paired(
+    scopes: Scopes,
+) -> (
+    tempfile::TempDir,
+    Arc<AppCore>,
+    Arc<Mutex<common::World>>,
+    FakeDaemon,
+    tokio::task::JoinHandle<()>,
+) {
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, world.clone());
+    let (credentials, machine) = fake::listen(socket.clone(), scopes).await.unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    (dir, core, world, daemon, machine)
+}
+
+#[tokio::test]
+async fn a_paired_device_drops_files_and_folders_and_reads_them_back_within_its_grant() {
+    use senate_machine::transfer::DropKind;
+    let (_dir, core, world, _daemon, machine) = paired(grant(true, true, false)).await;
+    let files = tempfile::tempdir().unwrap();
+
+    // Bytes, a file and a folder, streamed over TLS with progress.
+    let text = "remote log line\n".repeat(3000);
+    let seen = Arc::new(Progress::default());
+    let saved = core
+        .session_drop_terminal_bytes(
+            "fixture".into(),
+            "paste.txt".into(),
+            text.clone().into_bytes(),
+            Some(Box::new(Shared(seen.clone()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved, "/tmp/senate-fake/drops/fixture/paste.txt");
+    assert_eq!(
+        world.lock().unwrap().dropped.last().unwrap().2,
+        text.as_bytes()
+    );
+    assert_eq!(
+        seen.0.lock().unwrap().last(),
+        Some(&(text.len() as u64, text.len() as u64))
+    );
+    let folder = files.path().join("Results.xcresult");
+    std::fs::create_dir_all(folder.join("a/b")).unwrap();
+    std::fs::write(folder.join("a/b/c.json"), b"{}").unwrap();
+    let seen = Arc::new(Progress::default());
+    let saved = core
+        .session_drop_path(
+            "fixture".into(),
+            folder.display().to_string(),
+            false,
+            Some(Box::new(Shared(seen.clone()))),
+        )
+        .await
+        .unwrap();
+    assert!(saved.ends_with("/Results.xcresult"));
+    assert_eq!(
+        world.lock().unwrap().dropped.last().unwrap().1,
+        DropKind::Directory
+    );
+    assert!(!seen.0.lock().unwrap().is_empty());
+
+    // Read back: whole into a folder, or bounded into memory.
+    let into = tempfile::tempdir().unwrap();
+    let fetched = core
+        .session_fetch_file(
+            "fixture".into(),
+            "/tmp/senate-fake/drops/fixture/paste.txt".into(),
+            into.path().display().to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&fetched.local_path).unwrap(), text);
+    let small = core
+        .session_read_file_bytes("fixture".into(), "/work/notes.md".into(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(small, b"contents of /work/notes.md");
+    assert!(
+        core.session_read_file_bytes(
+            "fixture".into(),
+            "/tmp/senate-fake/drops/fixture/paste.txt".into(),
+            10
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        core.session_drop("unknown".into(), "a.png".into(), vec![1])
+            .await
+            .is_err()
+    );
+    machine.abort();
+}
+
+#[tokio::test]
+async fn drops_need_app_control_or_attach_for_a_terminal_and_reads_need_app_read() {
+    // Attach only: a terminal's paste, nothing else.
+    let attach = Scopes {
+        attach: true,
+        ..Scopes::default()
+    };
+    let (_dir, core, world, _daemon, machine) = paired(attach).await;
+    let refused = core
+        .session_drop("fixture".into(), "a.png".into(), vec![1, 2])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, CoreError::Failed { message } if message.contains("app_control")),
+        "{refused:?}"
+    );
+    assert!(world.lock().unwrap().dropped.is_empty());
+    core.session_drop_terminal_bytes("fixture".into(), "a.png".into(), vec![1, 2], None)
+        .await
+        .unwrap();
+    assert_eq!(world.lock().unwrap().dropped.len(), 1);
+    let refused = core
+        .session_read_file_bytes("fixture".into(), "/work/a".into(), 100)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, CoreError::Failed { message } if message.contains("app_read")),
+        "{refused:?}"
+    );
+    machine.abort();
+
+    // Read only: reads, but no drop of any kind.
+    let (_dir, core, world, _daemon, machine) = paired(grant(true, false, false)).await;
+    for from_terminal in [false, true] {
+        let refused = if from_terminal {
+            core.session_drop_terminal_bytes("fixture".into(), "a".into(), vec![1], None)
+                .await
+        } else {
+            core.session_drop("fixture".into(), "a".into(), vec![1])
+                .await
+        };
+        assert!(refused.is_err());
+    }
+    assert!(world.lock().unwrap().dropped.is_empty());
+    core.session_read_file_bytes("fixture".into(), "/work/a".into(), 100)
+        .await
+        .unwrap();
+    machine.abort();
+}
+
+#[tokio::test]
+async fn a_mac_from_before_v10_says_it_is_too_old_to_transfer_files() {
+    let (_dir, socket, world) = setup();
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let options = fake::Options {
+        drops: false,
+        ..fake::Options::default()
+    };
+    let (credentials, stand) = fake::listen_with(socket.clone(), grant(true, true, false), options)
+        .await
+        .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    let refused = core
+        .session_drop("fixture".into(), "a.png".into(), vec![1])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, CoreError::Failed { message } if message.contains("too old")),
+        "{refused:?}"
+    );
+    assert!(world.lock().unwrap().dropped.is_empty());
+    drop(stand);
 }

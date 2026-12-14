@@ -60,6 +60,120 @@ pub enum CoreError {
     Setup { message: String },
 }
 
+/// Told how a file transfer goes, on the core's threads: the bytes moved
+/// so far of the total. Implementations should hand off to their UI thread
+/// and return.
+#[uniffi::export(callback_interface)]
+pub trait TransferListener: Send + Sync {
+    fn on_progress(&self, transferred_bytes: u64, total_bytes: u64);
+}
+
+/// A file fetched from a session's machine ([`AppCore::session_fetch_file`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FetchedSessionFile {
+    /// Where it is on this device.
+    pub local_path: String,
+    /// Its name on the session's machine.
+    pub name: String,
+    pub size: u64,
+}
+
+/// A transfer's progress, told to its listener at most once a percent and
+/// at its end.
+struct Progress {
+    listener: Option<Box<dyn TransferListener>>,
+    last: Option<u64>,
+}
+
+impl Progress {
+    fn new(listener: Option<Box<dyn TransferListener>>) -> Self {
+        Self {
+            listener,
+            last: None,
+        }
+    }
+
+    fn report(&mut self, transferred: u64, total: u64) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        let percent = transferred.saturating_mul(100) / total.max(1);
+        if self.last != Some(percent) || transferred == total {
+            self.last = Some(percent);
+            listener.on_progress(transferred, total);
+        }
+    }
+}
+
+/// A new file (0600) in `directory` for a fetched `name`: its own name when
+/// that is free, else with a number added.
+fn new_file(
+    directory: &std::path::Path,
+    name: &str,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let name = std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| senate_machine::transfer::valid_name(name))
+        .unwrap_or("file");
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    for attempt in 0..1000 {
+        let candidate = match (attempt, extension) {
+            (0, _) => name.to_owned(),
+            (n, Some(extension)) => format!("{stem} {n}.{extension}"),
+            (n, None) => format!("{stem} {n}"),
+        };
+        let path = directory.join(&candidate);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // `create_new` (O_EXCL) never follows a link in its place.
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free name for the fetched file",
+    ))
+}
+
+impl AppCore {
+    async fn drop_bytes(
+        &self,
+        session_id: String,
+        name: String,
+        bytes: Vec<u8>,
+        from_terminal: bool,
+        listener: Option<Box<dyn TransferListener>>,
+    ) -> Result<String, CoreError> {
+        let mut progress = Progress::new(listener);
+        self.on_runtime(move |driver| async move {
+            driver
+                .link()
+                .session_drop(
+                    session_id,
+                    name,
+                    &bytes,
+                    from_terminal,
+                    move |sent, total| progress.report(sent, total),
+                )
+                .await
+                .map_err(|error| Failure::Daemon(model::message(&error)))
+        })
+        .await
+    }
+}
+
 /// What the app implements to hear from the core. Called on the core's
 /// threads; implementations should hand off to their UI thread and return.
 #[uniffi::export(foreign)]
@@ -1221,20 +1335,136 @@ impl AppCore {
 
 #[uniffi::export]
 impl AppCore {
-    /// Stage one attachment for a running hosted session, returning the
-    /// path that can be included in a note. This does not post the note.
+    /// Stage one attachment for a session, on whichever machine runs it
+    /// (this Mac, a paired one, or one of its compute nodes), returning the
+    /// path there that can be included in a note. A paused or stopped
+    /// session takes it too. This does not post the note.
     pub async fn session_drop(
         &self,
         session_id: String,
         name: String,
         bytes: Vec<u8>,
     ) -> Result<String, CoreError> {
+        self.drop_bytes(session_id, name, bytes, false, None).await
+    }
+
+    /// [`Self::session_drop`] for a paste into a session's terminal (a
+    /// clipboard screenshot): a paired device's `attach` grant allows it
+    /// too. `listener` hears the bytes sent.
+    pub async fn session_drop_terminal_bytes(
+        &self,
+        session_id: String,
+        name: String,
+        bytes: Vec<u8>,
+        listener: Option<Box<dyn TransferListener>>,
+    ) -> Result<String, CoreError> {
+        self.drop_bytes(session_id, name, bytes, true, listener)
+            .await
+    }
+
+    /// Stage the file or folder at `local_path` on this device (a macOS
+    /// package such as `.xcresult` too) for a session, streamed from disk
+    /// and never whole in memory: a folder goes as a gzipped tar (its
+    /// links left out, at most 100 MiB and 4,096 entries) and is unpacked
+    /// there into a real folder. Returns its path on the machine that runs
+    /// the session. `listener` hears the bytes sent.
+    pub async fn session_drop_path(
+        &self,
+        session_id: String,
+        local_path: String,
+        from_terminal: bool,
+        listener: Option<Box<dyn TransferListener>>,
+    ) -> Result<String, CoreError> {
+        let path = std::path::PathBuf::from(local_path);
+        if !path.is_absolute() {
+            return Err(CoreError::Invalid {
+                message: "drop a file by its full path".into(),
+            });
+        }
+        let mut progress = Progress::new(listener);
         self.on_runtime(move |driver| async move {
             driver
                 .link()
-                .session_drop(session_id, name, &bytes)
+                .session_drop_path(session_id, path, from_terminal, move |sent, total| {
+                    progress.report(sent, total)
+                })
                 .await
                 .map_err(|error| Failure::Daemon(model::message(&error)))
+        })
+        .await
+    }
+
+    /// Fetch `remote_path` (one of the session's drops, or a file in its
+    /// workspace) from the machine that runs `session_id` into a new file
+    /// (0600) in `destination_dir`, at most 100 MiB. `listener` hears the
+    /// bytes received.
+    pub async fn session_fetch_file(
+        &self,
+        session_id: String,
+        remote_path: String,
+        destination_dir: String,
+        listener: Option<Box<dyn TransferListener>>,
+    ) -> Result<FetchedSessionFile, CoreError> {
+        let destination = std::path::PathBuf::from(destination_dir);
+        if !destination.is_dir() {
+            return Err(CoreError::Invalid {
+                message: "fetch into an existing folder".into(),
+            });
+        }
+        let mut progress = Progress::new(listener);
+        self.on_runtime(move |driver| async move {
+            let (head, mut body) = driver
+                .link()
+                .session_file_read(session_id, remote_path, None)
+                .await
+                .map_err(|error| Failure::Daemon(model::message(&error)))?;
+            let failed = |error: std::io::Error| Failure::Daemon(error.to_string());
+            let (file, local_path) = new_file(&destination, &head.name).map_err(failed)?;
+            let total = head.size;
+            let received = senate_machine::transfer::receive_file(&mut body, &head, file, |n| {
+                progress.report(n.min(total), total)
+            })
+            .await;
+            match received {
+                Ok(size) => Ok(FetchedSessionFile {
+                    local_path: local_path.display().to_string(),
+                    name: head.name,
+                    size,
+                }),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&local_path);
+                    Err(failed(error))
+                }
+            }
+        })
+        .await
+    }
+
+    /// Read a small file of a session (a dropped image's bytes for its
+    /// thumbnail) into memory: refused on the machine that has it, before
+    /// any byte, when it is larger than `max_bytes`.
+    pub async fn session_read_file_bytes(
+        &self,
+        session_id: String,
+        remote_path: String,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let max_bytes = max_bytes.min(senate_machine::transfer::MAX_SESSION_DROP_BYTES);
+        self.on_runtime(move |driver| async move {
+            let (head, mut body) = driver
+                .link()
+                .session_file_read(session_id, remote_path, Some(max_bytes))
+                .await
+                .map_err(|error| Failure::Daemon(model::message(&error)))?;
+            if head.size > max_bytes {
+                return Err(Failure::Daemon(format!(
+                    "the file is {} bytes, more than {max_bytes}",
+                    head.size
+                )));
+            }
+            senate_machine::transfer::receive_bytes(&mut body, &head)
+                .await
+                .map_err(|error| Failure::Daemon(error.to_string()))
         })
         .await
     }

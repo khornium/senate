@@ -1,6 +1,7 @@
 //! A stand-in paired machine for a client's tests (`fake-proofs` only):
-//! a protocol v9 listener on loopback (or a v6–v8 one, which has no packed
-//! app lines, or a v5 one, as older machines)
+//! a protocol v10 listener on loopback (or a v9 one, which has no drops and
+//! file reads, a v6–v8 one, which has no packed app lines, or a v5 one, as
+//! older machines)
 //! that admits the app's requests as the real one does
 //! ([`super::app::admit`]) and serves them from a local daemon socket, a
 //! fake daemon's. Its keys are made for the test; the returned
@@ -20,8 +21,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpListener;
 
 use super::{
-    APP, Call, Credentials, Envelope, MAX_APP_REQUEST, POOL, Pipe, Reply, SESSION, SILENCE_LIMIT,
-    Scopes, app, read_message, send, session, tls,
+    APP, Call, Credentials, Envelope, MAX_APP_REQUEST, PACK_APP, POOL, Pipe, Reply, SESSION,
+    SILENCE_LIMIT, Scopes, app, read_message, send, session, tls,
 };
 use crate::ipc::{self, Request};
 
@@ -35,6 +36,9 @@ pub struct Options {
     /// streams); else it is a v8 machine, which closes a v9 call
     /// unanswered.
     pub pack: bool,
+    /// With `pack`, it speaks protocol v10 too (a session's drops and file
+    /// reads); else it is a v9 machine, which closes a v10 call unanswered.
+    pub drops: bool,
     /// How long it stays quiet on a session or v6 stream before a
     /// keepalive.
     pub keepalive: Duration,
@@ -45,6 +49,7 @@ impl Default for Options {
         Self {
             v6: true,
             pack: true,
+            drops: true,
             keepalive: super::KEEPALIVE,
         }
     }
@@ -227,6 +232,10 @@ async fn serve(
         options.pack || envelope.version <= POOL,
         "unknown remote protocol version"
     );
+    anyhow::ensure!(
+        (options.pack && options.drops) || envelope.version <= PACK_APP,
+        "unknown remote protocol version"
+    );
     let keepalive = envelope.version >= SESSION;
     let (stream, packed) = match envelope.call {
         Call::App {
@@ -284,6 +293,69 @@ async fn serve(
             after,
             gzip,
         } => (Request::ActivityWatch { committees, after }, gzip),
+        Call::SessionDrop {
+            session_id,
+            name,
+            kind,
+            wire_size,
+            gzip,
+            from_terminal,
+        } => {
+            if !(scopes.app_control || (from_terminal && scopes.attach)) {
+                let message = "device has no app_control grant".into();
+                return send(&mut wire, &Reply::Refused { message }).await;
+            }
+            let request = Request::SessionDrop {
+                session_id,
+                name,
+                wire_size,
+                kind,
+                gzip,
+            };
+            let mut daemon = BufReader::new(crate::local::Stream::connect(&socket).await?);
+            daemon
+                .get_mut()
+                .write_all(&ipc::request_line(&socket, &request).await?)
+                .await?;
+            let ready = daemon_reply(&mut daemon).await?;
+            if !ready.ok {
+                return send(&mut wire, &Reply::App { reply: ready }).await;
+            }
+            send(&mut wire, &Reply::Stream).await?;
+            crate::transfer::copy_exact(&mut wire, daemon.get_mut(), wire_size, |_| {}).await?;
+            let reply = daemon_reply(&mut daemon).await?;
+            return send(&mut wire, &Reply::App { reply }).await;
+        }
+        Call::SessionFileRead {
+            session_id,
+            path,
+            max_bytes,
+            gzip,
+        } => {
+            if !scopes.app_read {
+                let message = app::Refusal::NoGrant(app::AppScope::Read).message();
+                return send(&mut wire, &Reply::Refused { message }).await;
+            }
+            let request = Request::SessionFileRead {
+                session_id,
+                path,
+                max_bytes,
+                gzip,
+            };
+            let mut daemon = BufReader::new(crate::local::Stream::connect(&socket).await?);
+            daemon
+                .get_mut()
+                .write_all(&ipc::request_line(&socket, &request).await?)
+                .await?;
+            let head = daemon_reply(&mut daemon).await?;
+            let ok = head.ok;
+            send(&mut wire, &Reply::App { reply: head }).await?;
+            if ok {
+                tokio::io::copy(&mut daemon, &mut wire).await?;
+                wire.get_mut().shutdown().await?;
+            }
+            return Ok(());
+        }
         _ => {
             let message = "not served by the stand-in machine".into();
             return send(&mut wire, &Reply::Refused { message }).await;
@@ -374,6 +446,13 @@ async fn forward(socket: &std::path::Path, request: &Request) -> anyhow::Result<
         .get_mut()
         .write_all(&ipc::request_line(socket, request).await?)
         .await?;
+    let mut line = String::new();
+    daemon.read_line(&mut line).await?;
+    serde_json::from_str(&line).context("the daemon's reply")
+}
+
+/// The daemon's next reply line.
+async fn daemon_reply(daemon: &mut BufReader<crate::local::Stream>) -> anyhow::Result<ipc::Reply> {
     let mut line = String::new();
     daemon.read_line(&mut line).await?;
     serde_json::from_str(&line).context("the daemon's reply")

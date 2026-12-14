@@ -48,11 +48,11 @@ impl HubLink {
         }
     }
 
-    fn online(&self) -> bool {
+    pub(super) fn online(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
     }
 
-    fn offline(&self) -> IpcError {
+    pub(super) fn offline(&self) -> IpcError {
         IpcError::new(
             codes::MACHINE_OFFLINE,
             format!(
@@ -310,6 +310,18 @@ impl NodeHandler for FrontNode {
                 self.terminal(conn, &session, false, false, report_views)
                     .await
             }
+            NodeStreamTarget::SessionDrop { head } => {
+                Box::pin(session_drop::serve_node_drop(&self.front, head, conn)).await
+            }
+            NodeStreamTarget::SessionFileRead {
+                session_id,
+                path,
+                max_bytes,
+                gzip,
+            } => {
+                let read = (session_id, path, max_bytes, gzip);
+                Box::pin(session_drop::serve_node_read(&self.front, read, conn)).await
+            }
         }
     }
 }
@@ -363,7 +375,7 @@ impl Front {
     /// The control plane to route through: on a compute node, for a
     /// request that did not come from that control plane (which is always
     /// served here).
-    fn hub_route(&self) -> Option<&Arc<HubLink>> {
+    pub(super) fn hub_route(&self) -> Option<&Arc<HubLink>> {
         let from_hub = approval_guard::VERIFIED_ORIGIN
             .try_with(|origin| *origin == NODE_ORIGIN)
             .unwrap_or(false);

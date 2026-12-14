@@ -436,6 +436,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::NativeAuthorityCandidate { .. }
         | Request::Sessions
         | Request::SessionDrop { .. }
+        | Request::SessionFileRead { .. }
         | Request::Stats { .. }
         | Request::SessionHistory { .. }
         | Request::SessionSearch { .. }

@@ -52,6 +52,8 @@ futures = { workspace = true }
 # not go through `ipc::request_line` (tests/support/common.rs).
 senate-machine = { workspace = true, features = ["fake-proofs"] }
 senate-observe = { workspace = true, features = ["replay"] }
+# Reads back the folder a test drops (a gzipped tar).
+tar = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

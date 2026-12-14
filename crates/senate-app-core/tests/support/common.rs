@@ -337,6 +337,9 @@ pub struct World {
     desk_receipts: std::collections::BTreeMap<EventId, DeskOutcome>,
     pub desk_sources: std::collections::BTreeMap<(CommitteeId, Seq), Event>,
     pub requests: Vec<Request>,
+    /// Each drop's name, kind and bytes as they arrived unpacked (a
+    /// folder's tar).
+    pub dropped: Vec<(String, senate_machine::transfer::DropKind, Vec<u8>)>,
     /// Requests refused for lacking the proof `ipc::request_line` gives
     /// them ([`FakeDaemon::start`]).
     pub unproven: Vec<Request>,
@@ -408,6 +411,7 @@ impl World {
             desk_receipts: Default::default(),
             desk_sources: Default::default(),
             requests: Vec::new(),
+            dropped: Vec::new(),
             unproven: Vec::new(),
             committee_of: Default::default(),
             aliases: None,
@@ -650,12 +654,14 @@ async fn serve(
         if let Request::SessionDrop {
             session_id,
             name,
-            size,
+            wire_size,
+            kind,
+            gzip,
         } = &request
         {
             world.lock().unwrap().requests.push(request.clone());
-            let refusal = if *size > senate_machine::ipc::MAX_SESSION_DROP_BYTES {
-                Some("attachments are limited to 20 MiB")
+            let refusal = if *wire_size > senate_machine::ipc::MAX_SESSION_DROP_BYTES {
+                Some("attachments are limited to 100 MiB")
             } else if session_id == "unknown" {
                 Some("no registered session with that ID")
             } else {
@@ -669,14 +675,74 @@ async fn serve(
                 return;
             }
             w.write_all(b"{\"ok\":true}\n").await.unwrap();
-            let mut bytes = vec![0; *size as usize];
+            let mut bytes = vec![0; *wire_size as usize];
             lines.get_mut().read_exact(&mut bytes).await.unwrap();
+            if *gzip {
+                bytes = senate_machine::transfer::gunzip(&bytes, 1 << 30).unwrap();
+            }
+            world
+                .lock()
+                .unwrap()
+                .dropped
+                .push((name.clone(), *kind, bytes));
             let path = format!("/tmp/senate-fake/drops/fixture/{name}");
             w.write_all(
                 format!("{}\n", serde_json::to_string(&Reply::ok(&path)).unwrap()).as_bytes(),
             )
             .await
             .unwrap();
+            return;
+        }
+        if let Request::SessionFileRead {
+            session_id,
+            path,
+            max_bytes,
+            ..
+        } = &request
+        {
+            world.lock().unwrap().requests.push(request.clone());
+            // A drop's bytes as it came, or a line naming the file.
+            let name = path.rsplit('/').next().unwrap_or("file").to_owned();
+            let body = world
+                .lock()
+                .unwrap()
+                .dropped
+                .iter()
+                .rev()
+                .find(|(dropped, ..)| *dropped == name)
+                .map(|(.., bytes)| bytes.clone())
+                .unwrap_or_else(|| format!("contents of {path}").into_bytes());
+            let refusal = if session_id == "unknown" {
+                Some("no registered session with that ID".to_owned())
+            } else if path.ends_with("/secret") {
+                Some("only the session's own drops and workspace files can be read".to_owned())
+            } else if max_bytes.is_some_and(|max| body.len() as u64 > max) {
+                Some(format!(
+                    "the file is {} bytes, more than asked for",
+                    body.len()
+                ))
+            } else {
+                None
+            };
+            if let Some(message) = refusal {
+                let reply = Reply::err(IpcError::bad_request(message));
+                w.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+                return;
+            }
+            let head = senate_machine::transfer::FileHead {
+                name,
+                size: body.len() as u64,
+                gzip: false,
+            };
+            w.write_all(
+                format!("{}\n", serde_json::to_string(&Reply::ok(&head)).unwrap()).as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.write_all(&body).await.unwrap();
+            let _ = w.shutdown().await;
             return;
         }
         if let Request::ActivityWatch { committees, after } = &request {

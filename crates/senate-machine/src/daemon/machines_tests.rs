@@ -176,6 +176,8 @@ struct TestNode {
     changes: Notify,
     calls: Mutex<Vec<(Request, bool, bool)>>,
     streams: Mutex<Vec<NodeStreamTarget>>,
+    /// The drops' bytes it received.
+    dropped: Mutex<Vec<Vec<u8>>>,
 }
 
 impl TestNode {
@@ -188,6 +190,7 @@ impl TestNode {
             changes: Notify::new(),
             calls: Mutex::default(),
             streams: Mutex::default(),
+            dropped: Mutex::default(),
         })
     }
 
@@ -277,6 +280,29 @@ impl NodeHandler for TestNode {
                 let _ = writer.write_all(b"screen:").await;
                 let _ = writer.flush().await;
                 let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            }
+            NodeStreamTarget::SessionDrop { head } => {
+                // The bytes as they came, and where a daemon node would
+                // have staged them.
+                let mut bytes = vec![0; head.wire_size as usize];
+                let _ = reader.read_exact(&mut bytes).await;
+                lock(&self.dropped).push(bytes);
+                let path = format!("/macbook/drops/{}/1/{}", head.session_id, head.name);
+                let line = format!("{}\n", serde_json::to_string(&Reply::ok(&path)).unwrap());
+                let _ = writer.write_all(line.as_bytes()).await;
+                let _ = writer.flush().await;
+            }
+            NodeStreamTarget::SessionFileRead { path, .. } => {
+                let body = format!("contents of {path}");
+                let head = crate::transfer::FileHead {
+                    name: "file.txt".into(),
+                    size: body.len() as u64,
+                    gzip: false,
+                };
+                let line = format!("{}\n", serde_json::to_string(&Reply::ok(&head)).unwrap());
+                let _ = writer.write_all(line.as_bytes()).await;
+                let _ = writer.write_all(body.as_bytes()).await;
+                let _ = writer.flush().await;
             }
         }
     }
@@ -371,6 +397,7 @@ async fn piped_node_with(
         // A node from before packed listings (protocol v7) unless told.
         packed,
         binary_pack,
+        drops: true,
     };
     write
         .write_all(&node::frame(&hello).unwrap())
@@ -2332,4 +2359,463 @@ async fn machines_node_roster_and_aliases_go_in_one_hop_with_its_own_sessions_me
     assert!(super::node_mode::not_served_for_a_node(&Reply::err(
         IpcError::bad_request(refused)
     )));
+}
+
+// ---- a session's drops and file reads, wherever it runs ----------------
+
+/// A session of `front`'s own, working in `cwd`.
+fn session_in(front: &Front, id: &str, cwd: &std::path::Path) {
+    front
+        .primary()
+        .store
+        .upsert_session(&crate::state::SessionUpsert {
+            session_id: id.into(),
+            cwd: cwd.to_path_buf(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: Vec::new(),
+            runtime: crate::session::Runtime::Claude,
+            agent: "claude".parse().unwrap(),
+            agent_source: crate::agent::AgentSource::Session,
+        })
+        .unwrap();
+}
+
+/// Drop `bytes` as `name` through `front` itself (its person's socket).
+async fn drop_through(
+    front: &Front,
+    session: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String, IpcError> {
+    let head = crate::transfer::DropHead {
+        session_id: session.into(),
+        name: name.into(),
+        kind: crate::transfer::DropKind::File,
+        wire_size: bytes.len() as u64,
+        gzip: false,
+    };
+    let upload = front
+        .admit_drop(head, super::super::session_drop::Routes::ANY)
+        .await?;
+    upload.receive(&mut &bytes[..]).await
+}
+
+/// Read `path` of `session` through `front` itself.
+async fn read_through(front: &Front, session: &str, path: &str) -> Result<Vec<u8>, IpcError> {
+    let download = front
+        .admit_read(
+            session.into(),
+            path.into(),
+            None,
+            true,
+            super::super::session_drop::Routes::ANY,
+        )
+        .await?;
+    let head = download.head().clone();
+    let (mut near, mut far) = tokio::io::duplex(4096);
+    let sending = async move {
+        download.send(&mut far).await.unwrap();
+        drop(far);
+    };
+    let (_, bytes) = tokio::join!(sending, crate::transfer::receive_bytes(&mut near, &head));
+    bytes.map_err(|error| IpcError::bad_request(error.to_string()))
+}
+
+/// A phone drops to the control plane's own session, to a daemon node's
+/// (two hops, spliced) and to a fixture node's, and reads them back; a
+/// compute node drops and reads through its control plane, to it and to a
+/// sibling node. Every hop keeps its own sandbox.
+#[tokio::test]
+async fn machines_drops_and_reads_reach_a_session_wherever_it_runs() {
+    let hub = Hub::start().await;
+    let desk = TestNode::new();
+    let (_desk, _desk_stop) = hub.connect("desk", desk.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, _stop) = node_daemon(&hub, &dir.path().join("laptop")).await;
+    hub.until("both nodes online", |hub| {
+        hub.front.machines().online("desk") && hub.front.machines().online("laptop")
+    })
+    .await;
+    until_linked(&link, true).await;
+    let studio_work = dir.path().join("studio-work");
+    let laptop_work = dir.path().join("laptop-work");
+    std::fs::create_dir_all(&studio_work).unwrap();
+    std::fs::create_dir_all(&laptop_work).unwrap();
+    std::fs::write(laptop_work.join("notes.md"), "# notes\n".repeat(400)).unwrap();
+    std::os::unix::fs::symlink(hub.dir.path(), laptop_work.join("escape")).unwrap();
+    session_in(&hub.front, "studio-1", &studio_work);
+    session_in(&laptop, "laptop-1", &laptop_work);
+    // The control plane lists the laptop's session.
+    laptop.machines().publish();
+    hub.until("the laptop's session listed", |hub| {
+        hub.front.machines().find_session_node("laptop-1").is_some()
+    })
+    .await;
+
+    let (_, phone) = hub.device(
+        "phone",
+        Scopes {
+            app_read: true,
+            app_control: true,
+            ..Scopes::default()
+        },
+    );
+    // One hop: the control plane's own session.
+    let saved = within(phone.session_drop_bytes(
+        "studio-1".into(),
+        "shot.png".into(),
+        &[9; 2048],
+        false,
+        |_, _| {},
+    ))
+    .await
+    .unwrap();
+    let studio_drops = hub.dir.path().join("home/drops/studio-1");
+    assert!(
+        std::path::Path::new(&saved).starts_with(studio_drops.canonicalize().unwrap())
+            || std::path::Path::new(&saved).starts_with(&studio_drops),
+        "{saved}"
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), vec![9; 2048]);
+    // A folder, unpacked there.
+    let folder = dir.path().join("Run.xcresult");
+    std::fs::create_dir_all(folder.join("Data")).unwrap();
+    std::fs::write(folder.join("Data/blob"), b"blob").unwrap();
+    let prepared = crate::transfer::Prepared::from_path(&folder, |_| {}).unwrap();
+    let mut seen = Vec::new();
+    let saved = within(phone.session_drop_stream(
+        "studio-1".into(),
+        prepared,
+        false,
+        |sent, total| seen.push((sent, total)),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&saved).join("Data/blob")).unwrap(),
+        b"blob"
+    );
+    assert!(!seen.is_empty());
+
+    // Two hops: phone -> studio -> laptop, staged on the laptop.
+    let saved = within(phone.session_drop_bytes(
+        "laptop-1".into(),
+        "log.txt".into(),
+        "laptop log\n".repeat(300).as_bytes(),
+        false,
+        |_, _| {},
+    ))
+    .await
+    .unwrap();
+    assert!(saved.contains("/drops/laptop-1/"), "{saved}");
+    assert!(
+        saved.starts_with(
+            dir.path()
+                .join("laptop")
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        ) || saved.starts_with(dir.path().join("laptop").to_str().unwrap()),
+        "{saved}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&saved).unwrap(),
+        "laptop log\n".repeat(300)
+    );
+    // And read back from there, gzipped on the way when it pays.
+    let (head, mut body) =
+        within(phone.session_file_read("laptop-1".into(), saved.clone(), None, true))
+            .await
+            .unwrap();
+    assert!(head.gzip);
+    let bytes = crate::transfer::receive_bytes(&mut body, &head)
+        .await
+        .unwrap();
+    assert_eq!(bytes, "laptop log\n".repeat(300).as_bytes());
+    let (head, mut body) = within(phone.session_file_read(
+        "laptop-1".into(),
+        laptop_work.join("notes.md").display().to_string(),
+        None,
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(!head.gzip);
+    let bytes = crate::transfer::receive_bytes(&mut body, &head)
+        .await
+        .unwrap();
+    assert_eq!(bytes, "# notes\n".repeat(400).as_bytes());
+    // The laptop's sandbox holds two hops away: no link out, no home.
+    for path in [
+        laptop_work.join("escape/home/senate.toml"),
+        dir.path().join("laptop/senate.toml"),
+        studio_drops.clone(),
+    ] {
+        let refused = within(phone.session_file_read(
+            "laptop-1".into(),
+            path.display().to_string(),
+            None,
+            false,
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert!(refused.is::<crate::remote::Refused>(), "{refused:#}");
+    }
+    let refused = within(phone.session_file_read(
+        "laptop-1".into(),
+        laptop_work.join("notes.md").display().to_string(),
+        Some(10),
+        false,
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert!(refused.to_string().contains("more than"), "{refused:#}");
+
+    // A fixture node: the bytes pass as they were.
+    let saved = within(phone.session_drop_bytes(
+        "node-session-1".into(),
+        "a.png".into(),
+        &[1, 2, 3],
+        false,
+        |_, _| {},
+    ))
+    .await
+    .unwrap();
+    assert_eq!(saved, "/macbook/drops/node-session-1/1/a.png");
+    assert_eq!(lock(&desk.dropped).last().unwrap(), &vec![1, 2, 3]);
+
+    // The compute node's own person: up to the control plane's session...
+    let saved = within(drop_through(
+        &laptop,
+        "studio-1",
+        "up.txt",
+        b"from the laptop",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), b"from the laptop");
+    assert!(saved.contains("/drops/studio-1/"), "{saved}");
+    let read = within(read_through(&laptop, "studio-1", &saved))
+        .await
+        .unwrap();
+    assert_eq!(read, b"from the laptop");
+    // ...and on through it to a sibling node's.
+    let saved = within(drop_through(
+        &laptop,
+        "node-session-1",
+        "side.txt",
+        b"sideways",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(saved, "/macbook/drops/node-session-1/1/side.txt");
+    assert_eq!(lock(&desk.dropped).last().unwrap(), b"sideways");
+    let read = within(read_through(&laptop, "node-session-1", "/w/f.txt"))
+        .await
+        .unwrap();
+    assert_eq!(read, b"contents of /w/f.txt");
+    // The laptop's own session stays with it, no hop.
+    let saved = within(drop_through(&laptop, "laptop-1", "mine.txt", b"mine"))
+        .await
+        .unwrap();
+    assert!(saved.contains("/drops/laptop-1/"), "{saved}");
+    let unknown = within(drop_through(&laptop, "nowhere", "x", b"x"))
+        .await
+        .unwrap_err();
+    assert!(!unknown.message.is_empty());
+
+    // Every one audited on the control plane.
+    let audit = std::fs::read_to_string(hub.dir.path().join("remote/audit-app.jsonl")).unwrap();
+    assert!(audit.contains("session_drop") && audit.contains("session_file_read"));
+}
+
+/// The grants: a drop needs `app_control`, or `attach` for a terminal's
+/// paste; a read needs `app_read`; a compute node's agent gets neither.
+#[tokio::test]
+async fn machines_drops_and_reads_need_their_grants() {
+    let hub = Hub::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    session_in(&hub.front, "studio-1", dir.path());
+    let head = |name: &str| crate::transfer::DropHead {
+        session_id: "studio-1".into(),
+        name: name.into(),
+        kind: crate::transfer::DropKind::File,
+        wire_size: 1,
+        gzip: false,
+    };
+    let (_, attach) = hub.device(
+        "terminal",
+        Scopes {
+            attach: true,
+            ..Scopes::default()
+        },
+    );
+    let refused = within(attach.session_drop_open(head("a"), false))
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("app_control"), "{refused:#}");
+    let saved =
+        within(attach.session_drop_bytes("studio-1".into(), "a".into(), b"x", true, |_, _| {}))
+            .await
+            .unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), b"x");
+    let refused = within(attach.session_file_read("studio-1".into(), "/x".into(), None, false))
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("app_read"), "{refused:#}");
+
+    let (_, reader) = hub.device(
+        "reader",
+        Scopes {
+            app_read: true,
+            ..Scopes::default()
+        },
+    );
+    for from_terminal in [false, true] {
+        assert!(
+            within(reader.session_drop_open(head("b"), from_terminal))
+                .await
+                .is_err()
+        );
+    }
+    // A compute node's agent may not, nor may a device without the grant.
+    let (_, node) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let refused = within(node.node_session_drop_as_agent_for_test(head("c")))
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("only a person"), "{refused:#}");
+    assert!(
+        within(reader.node_session_drop_open(head("d")))
+            .await
+            .is_err()
+    );
+    assert!(within(node.node_session_drop_open(head("e"))).await.is_ok());
+
+    let audit = std::fs::read_to_string(hub.dir.path().join("remote/audit-app.jsonl")).unwrap();
+    assert!(audit.contains("no_grant"), "{audit}");
+}
+
+/// A session's drops stay while it is stopped (no host, nothing running),
+/// and go when it is forgotten.
+#[tokio::test]
+async fn machines_a_stopped_sessions_drops_stay_until_it_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let front = Arc::new(test_front(&dir.path().join("home")).await);
+    session_in(&front, "s-1", dir.path());
+    let ended = Box::pin(front.dispatch_authorized(Request::SessionEnd {
+        session_id: "s-1".into(),
+        reason: None,
+    }))
+    .await;
+    assert!(ended.ok, "{ended:?}");
+    let saved = drop_through(&front, "s-1", "a.txt", b"kept").await.unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), b"kept");
+    let drops = dir.path().join("home/drops/s-1");
+    assert!(drops.is_dir());
+    let forgotten = Box::pin(front.dispatch_authorized(Request::SessionForget {
+        session_id: "s-1".into(),
+    }))
+    .await;
+    assert!(forgotten.ok, "{forgotten:?}");
+    assert!(!drops.exists());
+    assert!(drop_through(&front, "s-1", "b.txt", b"x").await.is_err());
+}
+
+/// `senate attach` to another machine: files and folders dragged into the
+/// terminal are uploaded to the session there and pasted as their paths
+/// there, quoting kept; anything else is pasted as it was.
+#[tokio::test]
+async fn machines_a_remote_terminals_dragged_paths_are_uploaded_and_rewritten() {
+    use crate::host::paste::{DropDestination, feed_for_test};
+    const START: &str = "\x1b[200~";
+    const END: &str = "\x1b[201~";
+    let hub = Hub::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    session_in(&hub.front, "studio-1", dir.path());
+    let (_, terminal) = hub.device(
+        "laptop",
+        Scopes {
+            attach: true,
+            ..Scopes::default()
+        },
+    );
+    let destination = DropDestination::Remote {
+        client: terminal,
+        session_id: "studio-1".into(),
+    };
+    let here = tempfile::tempdir().unwrap();
+    let shot = here.path().join("Screen Shot.png");
+    std::fs::write(&shot, [7u8; 4000]).unwrap();
+    let folder = here.path().join("Logs");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.log"), b"log").unwrap();
+    let paste = format!(
+        "{START}{} '{}'{END}",
+        shot.display().to_string().replace(' ', "\\ "),
+        folder.display()
+    );
+    let output = within(feed_for_test(paste.as_bytes(), &destination)).await;
+    let output = String::from_utf8(output).unwrap();
+    let body = output
+        .strip_prefix(START)
+        .and_then(|rest| rest.strip_suffix(END))
+        .unwrap();
+    let (first, second) = body.split_once(" '").unwrap();
+    assert!(first.ends_with("/Screen\\ Shot.png"), "{first}");
+    assert!(second.ends_with("/Logs'"), "{second}");
+    let staged = hub.dir.path().join("home/drops/studio-1");
+    let first = first.replace("\\ ", " ");
+    assert!(first.contains("/drops/studio-1/"), "{first}");
+    assert_eq!(std::fs::read(&first).unwrap(), [7u8; 4000]);
+    let second = second.trim_matches('\'');
+    assert_eq!(std::fs::read(format!("{second}/a.log")).unwrap(), b"log");
+    assert!(staged.is_dir());
+
+    // Prose, a command, or a path that is not there: as it was, nothing sent.
+    let before = std::fs::read_dir(&staged).unwrap().count();
+    for text in [
+        format!("cat {}", shot.display()),
+        "see the attached file".to_owned(),
+        "/no/such/file.png".to_owned(),
+    ] {
+        let paste = format!("{START}{text}{END}");
+        let output = within(feed_for_test(paste.as_bytes(), &destination)).await;
+        assert_eq!(output, paste.as_bytes());
+    }
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), before);
+
+    // A machine that refuses leaves the paste as it was.
+    let refusing = DropDestination::Remote {
+        client: hub
+            .device(
+                "reader",
+                Scopes {
+                    app_read: true,
+                    ..Scopes::default()
+                },
+            )
+            .1,
+        session_id: "studio-1".into(),
+    };
+    let paste = format!("{START}{}{END}", folder.display());
+    let output = within(feed_for_test(paste.as_bytes(), &refusing)).await;
+    assert_eq!(output, paste.as_bytes());
 }

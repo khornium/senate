@@ -1,11 +1,11 @@
 //! Keep files dropped into the viewer available to the hosted process.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{self as fd, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags};
@@ -46,7 +46,11 @@ impl Pastes {
     }
 
     /// Forward the input in order. Only a key outside a paste may detach.
-    pub(super) async fn feed(&mut self, bytes: &[u8], drops: Option<&Path>) -> (Vec<u8>, bool) {
+    pub(super) async fn feed(
+        &mut self,
+        bytes: &[u8],
+        drops: Option<&DropDestination>,
+    ) -> (Vec<u8>, bool) {
         self.pending.extend_from_slice(bytes);
         let mut output = Vec::new();
         loop {
@@ -74,11 +78,7 @@ impl Pastes {
                     && let Some(drops) = drops
                 {
                     part.truncate(at);
-                    let drops = drops.to_owned();
-                    let original = part.clone();
-                    part = tokio::task::spawn_blocking(move || rewrite(&part, &drops))
-                        .await
-                        .unwrap_or(original);
+                    part = drops.rewrite(part).await;
                     part.extend_from_slice(END);
                 }
                 if self.state == State::Plain {
@@ -116,6 +116,13 @@ impl Pastes {
         }
         (output, false)
     }
+}
+
+/// What a terminal sends for `bytes` typed or pasted into it with
+/// `destination`, for a test elsewhere.
+#[cfg(test)]
+pub(crate) async fn feed_for_test(bytes: &[u8], destination: &DropDestination) -> Vec<u8> {
+    Pastes::default().feed(bytes, Some(destination)).await.0
 }
 
 /// Preserve everything except the alternate xterm encoding of shifted
@@ -213,19 +220,21 @@ fn read_word(bytes: &[u8], at: &mut usize) -> Option<Word> {
     (quote == Quote::Bare).then_some(word)
 }
 
-fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
-    struct Candidate {
-        start: usize,
-        prefix: Quote,
-        end: usize,
-        suffix: Quote,
-        source: PathBuf,
-    }
+/// A path in a paste that names an existing file or folder on this machine.
+struct Candidate {
+    start: usize,
+    prefix: Quote,
+    end: usize,
+    suffix: Quote,
+    source: PathBuf,
+}
 
-    // All-or-nothing: only rewrite when the entire paste consists exclusively
-    // of existing regular file paths (e.g. files dragged from Finder). Any
-    // mixed prose, shell command, flag, log line or non-existent path passes
-    // through byte-for-byte without copying anything into `drops`.
+/// All-or-nothing: the paths in `bytes` when the entire paste consists
+/// exclusively of existing regular files and folders (e.g. items dragged
+/// from Finder). Any mixed prose, shell command, flag, log line or
+/// non-existent path gives `None`, and the paste passes through
+/// byte-for-byte without anything copied or uploaded.
+fn candidates(bytes: &[u8]) -> Option<Vec<Candidate>> {
     let mut at = 0;
     let mut candidates = Vec::new();
     while at < bytes.len() {
@@ -234,29 +243,28 @@ fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
             continue;
         }
         if !b"/.~'\"\\".contains(&bytes[at]) {
-            return bytes.to_vec();
+            return None;
         }
-        let Some(word) = read_word(bytes, &mut at) else {
-            return bytes.to_vec();
-        };
+        let word = read_word(bytes, &mut at)?;
         let (Some((start, prefix)), Some((end, suffix))) = (word.first, word.after_slash) else {
-            return bytes.to_vec();
+            return None;
         };
         let source = match word.decoded.as_slice() {
+            // A trailing slash leaves no name to keep.
+            path if path.ends_with(b"/") => return None,
             path if path.starts_with(b"/")
                 || path.starts_with(b"./")
                 || path.starts_with(b"../") =>
             {
                 PathBuf::from(OsStr::from_bytes(path))
             }
-            path if path.starts_with(b"~/") && prefix == Quote::Bare => match dirs::home_dir() {
-                Some(home) => home.join(OsStr::from_bytes(&path[2..])),
-                None => return bytes.to_vec(),
-            },
-            _ => return bytes.to_vec(),
+            path if path.starts_with(b"~/") && prefix == Quote::Bare => {
+                dirs::home_dir()?.join(OsStr::from_bytes(&path[2..]))
+            }
+            _ => return None,
         };
-        if !fs::metadata(&source).is_ok_and(|meta| meta.is_file()) {
-            return bytes.to_vec();
+        if !fs::metadata(&source).is_ok_and(|meta| meta.is_file() || meta.is_dir()) {
+            return None;
         }
         candidates.push(Candidate {
             start,
@@ -266,40 +274,115 @@ fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
             source,
         });
     }
-    if candidates.is_empty() {
-        return bytes.to_vec();
-    }
+    (!candidates.is_empty()).then_some(candidates)
+}
 
-    let copies: Vec<_> = candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            let directory = copy(&candidate.source, drops).ok()?;
-            Some((candidate, directory))
-        })
-        .collect();
+/// `bytes` with each staged candidate's directory replaced by the one it
+/// was staged in, leaving its name, quotes, escaping and whitespace as
+/// they were.
+fn apply(bytes: &[u8], staged: Vec<(Candidate, Vec<u8>)>) -> Vec<u8> {
     let mut copied = 0;
     let mut output = Vec::new();
-    for (candidate, directory) in copies {
-        if !fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir()) {
-            continue;
-        }
+    for (candidate, directory) in staged {
         output.extend_from_slice(&bytes[copied..candidate.start]);
-        candidate
-            .prefix
-            .encode(directory.as_os_str().as_bytes(), &mut output);
+        candidate.prefix.encode(&directory, &mut output);
         output.push(b'/');
         if candidate.prefix != candidate.suffix {
             output.extend_from_slice(candidate.prefix.delimiter());
             output.extend_from_slice(candidate.suffix.delimiter());
         }
-        // Leave the filename, quotes, escaping and whitespace byte-for-byte.
         copied = candidate.end;
     }
     output.extend_from_slice(&bytes[copied..]);
     output
 }
 
-/// The same host directory for terminal pastes and local composer uploads.
+fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
+    let Some(candidates) = candidates(bytes) else {
+        return bytes.to_vec();
+    };
+    let staged = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let directory = copy(&candidate.source, drops).ok()?;
+            fs::symlink_metadata(&directory)
+                .is_ok_and(|meta| meta.is_dir())
+                .then(|| (candidate, directory.into_os_string().into_vec()))
+        })
+        .collect();
+    apply(bytes, staged)
+}
+
+/// Upload each path of a paste to `session_id` on the machine `client`
+/// reaches, and rewrite it to the path it was staged at there. A paste
+/// that is not all paths, or whose uploads all fail, passes as it was.
+async fn rewrite_remote(
+    bytes: Vec<u8>,
+    client: &crate::remote::Client,
+    session_id: &str,
+) -> Vec<u8> {
+    let scanned = {
+        let bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || candidates(&bytes)).await
+    };
+    let Ok(Some(candidates)) = scanned else {
+        return bytes;
+    };
+    let mut staged = Vec::new();
+    for candidate in candidates {
+        let source = candidate.source.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::transfer::Prepared::from_path(&source, |_| {})
+        })
+        .await;
+        let Ok(Ok(prepared)) = prepared else {
+            continue;
+        };
+        let uploaded = client
+            .session_drop_stream(session_id.to_owned(), prepared, true, |_, _| {})
+            .await;
+        match uploaded {
+            Ok(path) => {
+                if let Some(directory) = Path::new(&path).parent() {
+                    staged.push((candidate, directory.as_os_str().as_bytes().to_vec()));
+                }
+            }
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "a pasted path did not upload");
+            }
+        }
+    }
+    apply(&bytes, staged)
+}
+
+/// Where a terminal's pasted files go.
+#[derive(Clone)]
+pub(crate) enum DropDestination {
+    /// A directory on this machine.
+    Local(PathBuf),
+    /// A session on a paired machine, uploaded to.
+    Remote {
+        client: crate::remote::Client,
+        session_id: String,
+    },
+}
+
+impl DropDestination {
+    async fn rewrite(&self, part: Vec<u8>) -> Vec<u8> {
+        match self {
+            Self::Local(drops) => {
+                let drops = drops.clone();
+                let original = part.clone();
+                tokio::task::spawn_blocking(move || rewrite(&part, &drops))
+                    .await
+                    .unwrap_or(original)
+            }
+            Self::Remote { client, session_id } => rewrite_remote(part, client, session_id).await,
+        }
+    }
+}
+
+/// The same host directory for terminal pastes of a raw terminal.
 pub(crate) fn drop_directory(paths: &crate::Paths, socket: &Path) -> io::Result<PathBuf> {
     let parent = socket.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let host_name = parent.file_name().ok_or(io::ErrorKind::InvalidInput)?;
@@ -314,8 +397,125 @@ pub(crate) fn drop_directory(paths: &crate::Paths, socket: &Path) -> io::Result<
     Ok(host.join("drops"))
 }
 
+/// `<home>/drops`, where each session's drops are kept.
+fn sessions_root(paths: &crate::Paths) -> PathBuf {
+    paths.home().join("drops")
+}
+
+/// `<home>/drops/<session_id>`: a session's own drops, made ready. They
+/// outlive its host: a paused, stopped or resumed session (and a restarted
+/// daemon) keeps them until the session is forgotten.
+pub(crate) fn session_directory(paths: &crate::Paths, session_id: &str) -> io::Result<PathBuf> {
+    if !crate::transfer::valid_session_id(session_id) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let home = fd::open(
+        paths.home(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    match fd::mkdirat(&home, "drops", PRIVATE_DIR) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Not a link: the drops are where they are said to be.
+    fd::openat(&home, "drops", DIRECTORY, Mode::empty())?;
+    Ok(sessions_root(paths).join(session_id))
+}
+
+/// Remove a forgotten session's drops: the directory itself, never what a
+/// link in its place points at.
+pub(crate) fn remove_session_drops(paths: &crate::Paths, session_id: &str) -> io::Result<()> {
+    if !crate::transfer::valid_session_id(session_id) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let root = sessions_root(paths);
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let drops = root.join(session_id);
+    match fs::symlink_metadata(&drops) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&drops),
+        Ok(_) => fs::remove_file(&drops),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A file `session_id` may have read back by its person: one of its own
+/// drops, one in a host's drops from before (`<home>/hosts/*/drops`), or
+/// one in its workspace `workspace` that is not in this machine's Senate
+/// home. A link may point only inside those; the file itself is opened
+/// without following one, and must be a regular file of at most
+/// [`crate::transfer::MAX_SESSION_DROP_BYTES`].
+pub(crate) fn open_session_file(
+    paths: &crate::Paths,
+    session_id: &str,
+    workspace: Option<&Path>,
+    requested: &Path,
+) -> io::Result<(File, String, u64)> {
+    use crate::transfer::within;
+    let refuse =
+        |message: &str| io::Error::new(io::ErrorKind::PermissionDenied, message.to_owned());
+    if !crate::transfer::valid_session_id(session_id) {
+        return Err(refuse("no registered session with that ID"));
+    }
+    if !requested.is_absolute() {
+        return Err(refuse("ask for a file by its full path"));
+    }
+    let canonical = requested.canonicalize()?;
+    let canonical_of = |path: &Path| path.canonicalize().ok();
+    let home = canonical_of(paths.home());
+    let own = canonical_of(&sessions_root(paths).join(session_id));
+    let in_own = own.as_deref().is_some_and(|own| within(&canonical, own));
+    let in_legacy = canonical_of(&super::hosts(paths)).is_some_and(|hosts| {
+        canonical.strip_prefix(&hosts).is_ok_and(|rest| {
+            let mut parts = rest.components();
+            parts.next().is_some()
+                && parts.next() == Some(std::path::Component::Normal(OsStr::new("drops")))
+                && parts.next().is_some()
+        })
+    });
+    let in_workspace = workspace
+        .and_then(canonical_of)
+        .is_some_and(|workspace| within(&canonical, &workspace))
+        && !home.as_deref().is_some_and(|home| within(&canonical, home));
+    if !(in_own || in_legacy || in_workspace) {
+        return Err(refuse(
+            "only the session's own drops and workspace files can be read",
+        ));
+    }
+    let file = File::from(fd::open(
+        &canonical,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(refuse("only a regular file can be read"));
+    }
+    if meta.len() > crate::transfer::MAX_SESSION_DROP_BYTES {
+        return Err(refuse("files larger than 100 MiB cannot be read"));
+    }
+    let name = canonical
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("file")
+        .to_owned();
+    Ok((file, name, meta.len()))
+}
+
 fn copy(source: &Path, drops: &Path) -> io::Result<PathBuf> {
     let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    if fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir())
+        || fs::metadata(source).is_ok_and(|meta| meta.is_dir())
+    {
+        let tree = crate::transfer::SourceTree::scan(source)?;
+        return store_drop(drops, name, Incoming::Tree(&tree));
+    }
     // Nonblocking open avoids waiting if a pasted path is a named pipe.
     let mut input = File::from(fd::open(
         source,
@@ -328,21 +528,35 @@ fn copy(source: &Path, drops: &Path) -> io::Result<PathBuf> {
     store(drops, name, &mut input)
 }
 
-// Both writers share the same budget and the same cross-process lock.
-// The count limit also bounds the directory walk for zero-byte drops.
-const DROP_BYTES: u64 = 100 * 1024 * 1024;
-const DROP_FILES: usize = 128;
+// Every writer shares the same budget and the same cross-process lock. The
+// count limit also bounds the directory walk for zero-byte drops.
+const DROP_BYTES: u64 = 500 * 1024 * 1024;
+const DROP_FILES: usize = 256;
+/// The most entries a walk of one stored drop looks at for its size.
+const SIZE_WALK: usize = 65_536;
+/// A drop being written: not yet one of the drops, and not counted.
+const STAGING: &str = ".incoming-";
+/// A staging directory left this long is from a writer that died.
+const STALE_STAGING: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a writer waits for another one's eviction.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 const PRIVATE_DIR: Mode = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
 const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
+const NEW_FILE: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 struct AttachmentLock(OwnedFd);
 
 impl AttachmentLock {
-    fn acquire(root: &impl AsFd) -> io::Result<Self> {
+    /// Lock `root`'s drops, waiting up to `wait` for another writer.
+    fn acquire(root: &impl AsFd, wait: Duration) -> io::Result<Self> {
         let lock = fd::openat(
             root,
             ".lock",
@@ -352,14 +566,21 @@ impl AttachmentLock {
         if !FileType::from_raw_mode(fd::fstat(&lock)?.st_mode).is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        fd::flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-            if e == rustix::io::Errno::WOULDBLOCK {
-                io::Error::other("another attachment is being saved; try again")
-            } else {
-                e.into()
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match fd::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Self(lock)),
+                Err(rustix::io::Errno::WOULDBLOCK) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(io::Error::other(
+                        "another attachment is being saved; try again",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
             }
-        })?;
-        Ok(Self(lock))
+        }
     }
 }
 
@@ -373,43 +594,84 @@ impl Drop for AttachmentLock {
 
 struct StoredDrop {
     name: CString,
-    file: Option<CString>,
     size: u64,
     modified: SystemTime,
 }
 
-fn stored_drops(directory: &impl AsFd) -> io::Result<Vec<StoredDrop>> {
-    let mut drops = Vec::new();
+/// The names in `directory` but `.` and `..`, read whole before any is
+/// changed.
+fn names(directory: &impl AsFd) -> io::Result<Vec<CString>> {
+    let mut names = Vec::new();
     for entry in Dir::read_from(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b".." | b".lock") {
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// The bytes of the regular files under `directory`, looking at no more
+/// than `budget` entries and never following a link.
+fn tree_size(directory: &impl AsFd, budget: &mut usize, depth: usize) -> io::Result<u64> {
+    let mut size = 0u64;
+    for name in names(directory)? {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let stat = fd::statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => size = size.saturating_add(stat.st_size as u64),
+            FileType::Directory if depth < 2 * crate::transfer::MAX_DROP_DEPTH => {
+                let child = fd::openat(directory, &name, DIRECTORY, Mode::empty())?;
+                size = size.saturating_add(tree_size(&child, budget, depth + 1)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(size)
+}
+
+/// Remove `name` in `parent` and everything under it, never following a
+/// link.
+fn remove_tree_at(parent: &impl AsFd, name: &CStr, depth: usize) -> io::Result<()> {
+    let stat = fd::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Ok(fd::unlinkat(parent, name, AtFlags::empty())?);
+    }
+    if depth > 4 * crate::transfer::MAX_DROP_DEPTH {
+        return Err(io::Error::other("a drop is nested too deeply to remove"));
+    }
+    let directory = fd::openat(parent, name, DIRECTORY, Mode::empty())?;
+    for child in names(&directory)? {
+        remove_tree_at(&directory, &child, depth + 1)?;
+    }
+    Ok(fd::unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+}
+
+fn stored_drops(directory: &impl AsFd) -> io::Result<Vec<StoredDrop>> {
+    let mut drops = Vec::new();
+    for name in names(directory)? {
+        // `.lock`, and drops still being written.
+        if name.to_bytes().starts_with(b".") {
             continue;
         }
-        let drop = File::from(fd::openat(directory, name, DIRECTORY, Mode::empty())?);
-        let mut stored = StoredDrop {
-            name: name.to_owned(),
-            file: None,
-            size: 0,
-            modified: drop.metadata()?.modified()?,
+        let stat = fd::statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let modified = SystemTime::UNIX_EPOCH
+            + Duration::new(stat.st_mtime.max(0) as u64, stat.st_mtime_nsec as u32);
+        let size = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            let drop = fd::openat(directory, &name, DIRECTORY, Mode::empty())?;
+            tree_size(&drop, &mut SIZE_WALK.clone(), 0)?
+        } else {
+            0
         };
-        for file in Dir::read_from(&drop)? {
-            let file = file?;
-            let name = file.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            if stored.file.is_some() {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let stat = fd::statat(&drop, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if !FileType::from_raw_mode(stat.st_mode).is_file() {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            stored.file = Some(name.to_owned());
-            stored.size = stat.st_size as u64;
-        }
-        drops.push(stored);
+        drops.push(StoredDrop {
+            name,
+            size,
+            modified,
+        });
     }
     Ok(drops)
 }
@@ -426,12 +688,8 @@ fn evict(root: &impl AsFd, mut drops: Vec<StoredDrop>, incoming: u64) -> io::Res
         (&left.modified, &left.name).cmp(&(&right.modified, &right.name))
     });
     for drop in drops {
-        if let Some(name) = drop.file {
-            let directory = fd::openat(root, &drop.name, DIRECTORY, Mode::empty())?;
-            fd::unlinkat(&directory, &name, AtFlags::empty())?;
-        }
-        fd::unlinkat(root, &drop.name, AtFlags::REMOVEDIR)?;
-        size -= drop.size;
+        remove_tree_at(root, &drop.name, 0)?;
+        size = size.saturating_sub(drop.size);
         count -= 1;
         if size <= DROP_BYTES && count <= DROP_FILES {
             break;
@@ -440,58 +698,238 @@ fn evict(root: &impl AsFd, mut drops: Vec<StoredDrop>, incoming: u64) -> io::Res
     Ok(())
 }
 
-/// Store one file in a fresh 0700 directory under a host's drops directory.
-/// Every destination component under the host is opened without following
-/// symlinks. The host's existing directory removal also removes its drops.
-pub(crate) fn store(drops: &Path, name: &OsStr, input: &mut impl Read) -> io::Result<PathBuf> {
-    if Path::new(name).file_name() != Some(name) {
-        return Err(io::ErrorKind::InvalidInput.into());
+/// Remove what a writer that died left being written.
+fn sweep_staging(root: &impl AsFd) {
+    let Ok(names) = names(root) else { return };
+    let now = SystemTime::now();
+    for name in names {
+        if !name.to_bytes().starts_with(STAGING.as_bytes()) {
+            continue;
+        }
+        let Ok(stat) = fd::statat(root, &name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(stat.st_mtime.max(0) as u64);
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > STALE_STAGING)
+        {
+            let _ = remove_tree_at(root, &name, 0);
+        }
     }
+}
+
+/// What a drop is made from.
+pub(crate) enum Incoming<'a> {
+    /// One file's bytes.
+    File(&'a mut dyn Read),
+    /// A tar of a folder, already unpacked from its gzip.
+    Archive(&'a mut dyn Read),
+    /// A folder on this machine.
+    Tree(&'a crate::transfer::SourceTree),
+}
+
+/// A folder being written from untrusted entries: every directory and file
+/// is made under it without following a link, within a drop's limits.
+struct TreeWriter {
+    root: OwnedFd,
+    entries: usize,
+    bytes: u64,
+}
+
+impl TreeWriter {
+    fn counted(&mut self) -> io::Result<()> {
+        self.entries += 1;
+        if self.entries > crate::transfer::MAX_DROP_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "folders are limited to 4,096 files",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The directory `components` name, made (0700) as needed.
+    fn directory_at(&self, components: &[&[u8]]) -> io::Result<OwnedFd> {
+        let mut directory = fd::openat(&self.root, ".", DIRECTORY, Mode::empty())?;
+        for component in components {
+            let component = OsStr::from_bytes(component);
+            match fd::mkdirat(&directory, component, PRIVATE_DIR) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            directory = fd::openat(&directory, component, DIRECTORY, Mode::empty())?;
+        }
+        Ok(directory)
+    }
+
+    fn directory(&mut self, components: &[&[u8]]) -> io::Result<()> {
+        self.counted()?;
+        self.directory_at(components).map(drop)
+    }
+
+    fn file(&mut self, components: &[&[u8]], input: &mut dyn Read) -> io::Result<()> {
+        self.counted()?;
+        let (name, parents) = components.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = self.directory_at(parents)?;
+        let mut output = File::from(fd::openat(
+            &parent,
+            OsStr::from_bytes(name),
+            NEW_FILE,
+            PRIVATE_FILE,
+        )?);
+        let left = crate::transfer::MAX_SESSION_DROP_BYTES - self.bytes;
+        self.bytes += io::copy(&mut input.take(left + 1), &mut output)?;
+        if self.bytes > crate::transfer::MAX_SESSION_DROP_BYTES {
+            return Err(too_large());
+        }
+        Ok(())
+    }
+
+    /// Unpack a tar's regular files and folders; anything else (a link, a
+    /// device, a pipe), and any path that is not a safe relative one, fails
+    /// the whole archive.
+    fn unpack(&mut self, input: &mut dyn Read) -> io::Result<()> {
+        let mut archive = tar::Archive::new(input);
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let path = entry.path_bytes().into_owned();
+            let components = crate::transfer::safe_relative(&path).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the folder has a path that leaves it",
+                )
+            })?;
+            match entry.header().entry_type() {
+                tar::EntryType::Regular => self.file(&components, &mut entry)?,
+                tar::EntryType::Directory => self.directory(&components)?,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a dropped folder may hold only files and folders",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy a folder on this machine, its links left out.
+    fn copy(&mut self, tree: &crate::transfer::SourceTree) -> io::Result<()> {
+        for (path, is_dir, size) in &tree.entries {
+            let bytes = path.as_os_str().as_bytes();
+            let components =
+                crate::transfer::safe_relative(bytes).ok_or(io::ErrorKind::InvalidInput)?;
+            if *is_dir {
+                self.directory(&components)?;
+                continue;
+            }
+            let input = File::from(fd::open(
+                tree.root.join(path),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            if !input.metadata()?.is_file() {
+                continue;
+            }
+            self.file(&components, &mut input.take(*size))?;
+        }
+        Ok(())
+    }
+}
+
+fn too_large() -> io::Error {
+    io::Error::other("attachments are limited to 100 MiB")
+}
+
+/// Open `drops`, made (0700) in its existing parent: neither it nor its
+/// parent may be a link.
+fn open_drops(drops: &Path) -> io::Result<OwnedFd> {
     let parent = drops.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let basename = drops.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let hosts = fd::open(
+    let grandparent = fd::open(
         parent.parent().ok_or(io::ErrorKind::InvalidInput)?,
-        DIRECTORY,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let host = fd::openat(
-        &hosts,
+    let parent = fd::openat(
+        &grandparent,
         parent.file_name().ok_or(io::ErrorKind::InvalidInput)?,
         DIRECTORY,
         Mode::empty(),
     )?;
-    match fd::mkdirat(&host, basename, PRIVATE_DIR) {
+    match fd::mkdirat(&parent, basename, PRIVATE_DIR) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
     }
-    let root = fd::openat(&host, basename, DIRECTORY, Mode::empty())?;
-    let _lock = AttachmentLock::acquire(&root)?;
-    let stored = stored_drops(&root)?;
+    Ok(fd::openat(&parent, basename, DIRECTORY, Mode::empty())?)
+}
+
+/// Store one file in a fresh 0700 directory under a drops directory.
+pub(crate) fn store(drops: &Path, name: &OsStr, input: &mut impl Read) -> io::Result<PathBuf> {
+    store_drop(drops, name, Incoming::File(input))
+}
+
+/// Store a drop in a fresh 0700 directory under `drops`: a file as
+/// `<id>/<name>` (0600), a folder as `<id>/<name>/`. Every component under
+/// `drops`' parent is opened without following a link. The drop is written
+/// aside (`.incoming-…`, not counted), then, under the drops' lock, the
+/// oldest drops are evicted to keep the budget and it takes its place:
+/// writers do not wait on each other's transfers.
+pub(crate) fn store_drop(
+    drops: &Path,
+    name: &OsStr,
+    incoming: Incoming<'_>,
+) -> io::Result<PathBuf> {
+    let valid = name.to_str().is_some_and(crate::transfer::valid_name);
+    if Path::new(name).file_name() != Some(name) || !valid {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let root = open_drops(drops)?;
     let id = EventId::new().to_string();
-    fd::mkdirat(&root, id.as_str(), PRIVATE_DIR)?;
+    let staging = format!("{STAGING}{id}");
+    fd::mkdirat(&root, staging.as_str(), PRIVATE_DIR)?;
     let result = (|| {
-        let directory = fd::openat(&root, id.as_str(), DIRECTORY, Mode::empty())?;
-        let file = fd::openat(
-            &directory,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            PRIVATE_FILE,
-        )?;
-        let mut output = File::from(file);
-        let written = io::copy(&mut input.take(DROP_BYTES + 1), &mut output).and_then(|size| {
-            if size > DROP_BYTES {
-                Err(io::Error::other("attachments are limited to 100 MiB"))
-            } else {
-                evict(&root, stored, size)
+        let directory = fd::openat(&root, staging.as_str(), DIRECTORY, Mode::empty())?;
+        let size = match incoming {
+            Incoming::File(input) => {
+                let mut output = File::from(fd::openat(&directory, name, NEW_FILE, PRIVATE_FILE)?);
+                let limit = crate::transfer::MAX_SESSION_DROP_BYTES;
+                let size = io::copy(&mut input.take(limit + 1), &mut output)?;
+                if size > limit {
+                    return Err(too_large());
+                }
+                size
             }
-        });
-        if written.is_err() {
-            let _ = fd::unlinkat(&directory, name, AtFlags::empty());
-        }
-        written
+            Incoming::Archive(input) => {
+                fd::mkdirat(&directory, name, PRIVATE_DIR)?;
+                let mut tree = TreeWriter {
+                    root: fd::openat(&directory, name, DIRECTORY, Mode::empty())?,
+                    entries: 0,
+                    bytes: 0,
+                };
+                tree.unpack(input)?;
+                tree.bytes
+            }
+            Incoming::Tree(source) => {
+                fd::mkdirat(&directory, name, PRIVATE_DIR)?;
+                let mut tree = TreeWriter {
+                    root: fd::openat(&directory, name, DIRECTORY, Mode::empty())?,
+                    entries: 0,
+                    bytes: 0,
+                };
+                tree.copy(source)?;
+                tree.bytes
+            }
+        };
+        let _lock = AttachmentLock::acquire(&root, LOCK_WAIT)?;
+        sweep_staging(&root);
+        evict(&root, stored_drops(&root)?, size)?;
+        fd::renameat(&root, staging.as_str(), &root, id.as_str())?;
+        Ok(())
     })();
     if let Err(error) = result {
-        let _ = fd::unlinkat(&root, id.as_str(), AtFlags::REMOVEDIR);
+        let _ = remove_tree_at(&root, &CString::new(staging).unwrap_or_default(), 0);
         return Err(error);
     }
     Ok(drops.join(id))
@@ -565,14 +1003,17 @@ mod tests {
     async fn paste_frames_can_split_without_changing_text_or_keys() {
         let root = tempfile::tempdir().unwrap();
         let drops = root.path().join("drops");
+        let destination = DropDestination::Local(drops.clone());
         let mut pastes = Pastes::default();
-        let (output, detach) = pastes.feed(b"hi\x1b[20", Some(&drops)).await;
+        let (output, detach) = pastes.feed(b"hi\x1b[20", Some(&destination)).await;
         assert_eq!(output, b"hi");
         assert!(!detach);
-        let (output, detach) = pastes.feed(b"0~plain\x1d text\x1b[201", Some(&drops)).await;
+        let (output, detach) = pastes
+            .feed(b"0~plain\x1d text\x1b[201", Some(&destination))
+            .await;
         assert_eq!(output, START);
         assert!(!detach);
-        let (output, detach) = pastes.feed(b"~bye\x1d", Some(&drops)).await;
+        let (output, detach) = pastes.feed(b"~bye\x1d", Some(&destination)).await;
         assert_eq!(output, b"plain\x1d text\x1b[201~bye");
         assert!(detach);
         assert!(!drops.exists());
@@ -611,19 +1052,18 @@ mod tests {
     fn the_attachment_lock_unlocks_even_if_a_spawn_inherited_its_description() {
         let directory = tempfile::tempdir().unwrap();
         let root = File::open(directory.path()).unwrap();
-        let lock = AttachmentLock::acquire(&root).unwrap();
+        let lock = AttachmentLock::acquire(&root, Duration::ZERO).unwrap();
         // A dup models the second reference a fork holds before exec.
         let inherited = rustix::io::dup(&lock.0).unwrap();
-        assert!(AttachmentLock::acquire(&root).is_err());
+        assert!(AttachmentLock::acquire(&root, Duration::ZERO).is_err());
         drop(lock);
-        assert!(AttachmentLock::acquire(&root).is_ok());
+        assert!(AttachmentLock::acquire(&root, Duration::ZERO).is_ok());
         drop(inherited);
     }
 
     #[test]
-    fn concurrent_writers_cannot_exceed_the_byte_or_file_budget() {
+    fn concurrent_writers_do_not_wait_on_each_other_or_exceed_the_budget() {
         use std::sync::mpsc::{Receiver, Sender, channel};
-        use std::time::Duration;
 
         struct Gate {
             signals: Option<(Sender<()>, Receiver<()>)>,
@@ -681,24 +1121,321 @@ mod tests {
                 });
 
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                let competing = store(&drops, filename, &mut &b"more"[..]).unwrap_err();
-                assert!(
-                    competing.to_string().contains("another attachment"),
-                    "{competing:?}"
-                );
+                // A second writer is not held up by the first one's bytes,
+                // and the one in progress is not counted yet.
+                let competing = store(&drops, filename, &mut &b"more"[..]).unwrap();
+                assert!(initial.exists());
                 resume.send(()).unwrap();
                 let saved = writer.join().unwrap().unwrap();
-                assert_eq!(fs::read(saved.join(filename)).unwrap(), b"data");
-                assert!(initial.exists());
-                let next = store(&drops, filename, &mut &b"more"[..]).unwrap();
                 assert!(!initial.exists());
                 assert_eq!(fs::read(saved.join(filename)).unwrap(), b"data");
-                assert_eq!(fs::read(next.join(filename)).unwrap(), b"more");
+                assert_eq!(fs::read(competing.join(filename)).unwrap(), b"more");
                 let stored = stored_drops(&File::open(&drops).unwrap()).unwrap();
                 assert_eq!(stored.len(), if byte_limit { 2 } else { DROP_FILES });
                 assert_eq!(stored.iter().map(|drop| drop.size).sum::<u64>(), 8);
+                assert!(
+                    fs::read_dir(&drops)
+                        .unwrap()
+                        .flatten()
+                        .all(|entry| !entry.file_name().to_string_lossy().starts_with(STAGING))
+                );
             });
         }
+    }
+
+    /// A tar.gz of `entries`: (path, kind, data). Kinds: `f` a file, `d` a
+    /// folder, `l` a symbolic link to `data`, `h` a hard link to `data`.
+    fn archive(entries: &[(&str, char, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            match kind {
+                'd' => {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_size(0);
+                }
+                'l' | 'h' => {
+                    header.set_entry_type(if *kind == 'l' {
+                        tar::EntryType::Symlink
+                    } else {
+                        tar::EntryType::Link
+                    });
+                    header.set_size(0);
+                    header
+                        .set_link_name(std::str::from_utf8(data).unwrap())
+                        .unwrap();
+                }
+                _ => {
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(data.len() as u64);
+                }
+            }
+            // Raw names: `set_path` itself refuses `..`, a hostile packer
+            // does not.
+            let name = &mut header.as_old_mut().name;
+            name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn unpack(drops: &Path, tar: &[u8]) -> io::Result<PathBuf> {
+        store_drop(
+            drops,
+            OsStr::new("Run.xcresult"),
+            Incoming::Archive(&mut &tar[..]),
+        )
+    }
+
+    fn leftovers(drops: &Path) -> Vec<String> {
+        fs::read_dir(drops)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name != ".lock")
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_dropped_folder_unpacks_into_a_real_private_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let drops = root.path().join("drops");
+        let tar = archive(&[
+            ("Data/", 'd', b""),
+            ("Data/blob", 'f', b"blob bytes"),
+            ("Info.plist", 'f', b"plist"),
+            // A file whose folder has no entry of its own.
+            ("deep/er/note.txt", 'f', b"note"),
+        ]);
+        let drop = unpack(&drops, &tar).unwrap();
+        let tree = drop.join("Run.xcresult");
+        assert_eq!(fs::read(tree.join("Data/blob")).unwrap(), b"blob bytes");
+        assert_eq!(fs::read(tree.join("Info.plist")).unwrap(), b"plist");
+        assert_eq!(fs::read(tree.join("deep/er/note.txt")).unwrap(), b"note");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&tree.join("Data")), 0o700);
+        assert_eq!(mode(&tree.join("Info.plist")), 0o600);
+        // Its size counts toward the budget.
+        let stored = stored_drops(&File::open(&drops).unwrap()).unwrap();
+        assert_eq!(stored.iter().map(|drop| drop.size).sum::<u64>(), 19);
+    }
+
+    #[test]
+    fn hostile_archives_fail_whole_and_leave_nothing_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let drops = root.path().join("drops");
+        let target = outside.path().join("target");
+        let target = target.to_str().unwrap();
+        let deep = format!("{}/x", vec!["d"; crate::transfer::MAX_DROP_DEPTH].join("/"));
+        for entries in [
+            vec![("ok", 'f', &b"fine"[..]), ("../escape", 'f', b"out")],
+            vec![("a/../../escape", 'f', &b"out"[..])],
+            vec![("/etc/evil", 'f', &b"out"[..])],
+            vec![("link", 'l', target.as_bytes())],
+            vec![("ok", 'f', &b"x"[..]), ("hard", 'h', b"ok")],
+            vec![("a\\b", 'f', &b"x"[..])],
+            vec![(deep.as_str(), 'f', &b"x"[..])],
+            // The same path twice cannot overwrite what came first.
+            vec![("twice", 'f', &b"one"[..]), ("twice", 'f', b"two")],
+        ] {
+            let error = unpack(&drops, &archive(&entries)).unwrap_err();
+            assert!(!error.to_string().is_empty());
+            assert!(
+                leftovers(&drops).is_empty(),
+                "{entries:?}: {:?}",
+                leftovers(&drops)
+            );
+        }
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        // A link planted in a folder being written is not followed.
+        let tree = fs::create_dir_all(root.path().join("x")).map(|()| root.path().join("x"));
+        let mut writer = TreeWriter {
+            root: fd::open(tree.unwrap(), DIRECTORY, Mode::empty()).unwrap(),
+            entries: 0,
+            bytes: 0,
+        };
+        std::os::unix::fs::symlink(outside.path(), root.path().join("x/sub")).unwrap();
+        assert!(writer.file(&[b"sub", b"f"], &mut &b"x"[..]).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn too_many_entries_or_bytes_fail_a_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let drops = root.path().join("drops");
+        let names: Vec<String> = (0..=crate::transfer::MAX_DROP_ENTRIES)
+            .map(|n| format!("f{n}"))
+            .collect();
+        let many: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), 'f', &b""[..]))
+            .collect();
+        let error = unpack(&drops, &archive(&many)).unwrap_err();
+        assert!(error.to_string().contains("4,096"), "{error}");
+
+        // A decompression bomb: a little gzip that unpacks past the limit.
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(crate::transfer::MAX_SESSION_DROP_BYTES + 1);
+        header.set_path("bomb").unwrap();
+        header.set_cksum();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        io::Write::write_all(&mut gzip, header.as_bytes()).unwrap();
+        io::copy(
+            &mut io::repeat(0).take(crate::transfer::MAX_SESSION_DROP_BYTES + 1024),
+            &mut gzip,
+        )
+        .unwrap();
+        let bomb = gzip.finish().unwrap();
+        assert!(bomb.len() < 1024 * 1024);
+        let mut plain =
+            flate2::read::GzDecoder::new(&bomb[..]).take(crate::transfer::MAX_TAR_STREAM);
+        let error =
+            store_drop(&drops, OsStr::new("bomb"), Incoming::Archive(&mut plain)).unwrap_err();
+        assert!(error.to_string().contains("100 MiB"), "{error}");
+        assert!(leftovers(&drops).is_empty());
+    }
+
+    #[test]
+    fn a_folder_drop_is_evicted_whole_by_its_total_size() {
+        let root = tempfile::tempdir().unwrap();
+        let drops = root.path().join("drops");
+        let old = unpack(&drops, &archive(&[("a/b", 'f', b"x")])).unwrap();
+        File::options()
+            .write(true)
+            .open(old.join("Run.xcresult/a/b"))
+            .unwrap()
+            .set_len(DROP_BYTES - 2)
+            .unwrap();
+        File::open(&old)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let new = store(&drops, OsStr::new("n.txt"), &mut &b"abc"[..]).unwrap();
+        assert!(!old.exists());
+        assert!(new.join("n.txt").exists());
+    }
+
+    #[test]
+    fn session_drops_outlive_hosts_and_go_with_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::new(root.path());
+        assert!(session_directory(&paths, "../escape").is_err());
+        assert!(session_directory(&paths, "a/b").is_err());
+        let drops = session_directory(&paths, "session-1").unwrap();
+        assert_eq!(drops, root.path().join("drops/session-1"));
+        let saved = store(&drops, OsStr::new("a.png"), &mut &b"png"[..]).unwrap();
+        assert!(saved.starts_with(root.path().join("drops/session-1")));
+        // Nothing of a host's: its removal leaves them.
+        assert!(!root.path().join("hosts").exists());
+        remove_session_drops(&paths, "session-1").unwrap();
+        assert!(!root.path().join("drops/session-1").exists());
+        remove_session_drops(&paths, "session-1").unwrap();
+
+        // A link in a session's place is removed, not what it points at.
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), b"keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("drops/session-2")).unwrap();
+        assert!(
+            store(
+                &root.path().join("drops/session-2"),
+                OsStr::new("a"),
+                &mut &b""[..]
+            )
+            .is_err()
+        );
+        remove_session_drops(&paths, "session-2").unwrap();
+        assert!(outside.path().join("keep").exists());
+        assert!(!root.path().join("drops/session-2").exists());
+    }
+
+    #[test]
+    fn a_session_reads_only_its_drops_and_its_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let paths = crate::Paths::new(&home);
+        fs::write(home.join("senate.toml"), b"token = \"secret\"").unwrap();
+        let workspace = root.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("main.rs"), b"fn main() {}").unwrap();
+        fs::create_dir(workspace.join("src")).unwrap();
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, b"not yours").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("escape")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("main.rs"), workspace.join("inside")).unwrap();
+        std::os::unix::fs::symlink(home.join("senate.toml"), workspace.join("config")).unwrap();
+
+        let mine = session_directory(&paths, "s1").unwrap();
+        let drop = store(&mine, OsStr::new("a.txt"), &mut &b"dropped"[..]).unwrap();
+        let theirs = session_directory(&paths, "s2").unwrap();
+        let other = store(&theirs, OsStr::new("b.txt"), &mut &b"theirs"[..]).unwrap();
+        let legacy = home.join("hosts/h1/drops/d1");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("old.png"), b"old").unwrap();
+
+        let read = |path: &Path| {
+            open_session_file(&paths, "s1", Some(&workspace), path).map(|(mut file, name, size)| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                (bytes, name, size)
+            })
+        };
+        assert_eq!(read(&drop.join("a.txt")).unwrap().0, b"dropped");
+        assert_eq!(read(&workspace.join("main.rs")).unwrap().1, "main.rs");
+        assert_eq!(read(&workspace.join("inside")).unwrap().0, b"fn main() {}");
+        assert_eq!(read(&legacy.join("old.png")).unwrap().0, b"old");
+        for refused in [
+            other.join("b.txt"),
+            outside.clone(),
+            workspace.join("escape"),
+            workspace.join("config"),
+            home.join("senate.toml"),
+            workspace.join("src"),
+            PathBuf::from("work/main.rs"),
+            PathBuf::from("/dev/null"),
+        ] {
+            assert!(read(&refused).is_err(), "{}", refused.display());
+        }
+        // A workspace that holds the Senate home does not open it.
+        assert!(
+            open_session_file(&paths, "s1", Some(root.path()), &home.join("senate.toml")).is_err()
+        );
+        assert!(
+            open_session_file(
+                &paths,
+                "../s1",
+                Some(&workspace),
+                &workspace.join("main.rs")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pasted_folder_is_staged_as_a_real_folder_without_its_links() {
+        let root = tempfile::tempdir().unwrap();
+        let drops = root.path().join("drops");
+        let folder = root.path().join("My Results.xcresult");
+        fs::create_dir_all(folder.join("Data")).unwrap();
+        fs::write(folder.join("Data/blob"), b"blob").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", folder.join("passwd")).unwrap();
+        let paste = format!("'{}' ", folder.display());
+        let output = rewrite(paste.as_bytes(), &drops);
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.ends_with("/My Results.xcresult' "), "{output}");
+        let staged = PathBuf::from(output.trim_end().trim_matches('\''));
+        assert!(staged.starts_with(&drops) && staged.is_dir());
+        assert_eq!(fs::read(staged.join("Data/blob")).unwrap(), b"blob");
+        assert!(fs::symlink_metadata(staged.join("passwd")).is_err());
     }
 
     #[test]
@@ -750,7 +1487,8 @@ mod tests {
             format!("sudo ln -sf {} {}", first.display(), second.display()),
             format!("don't edit '{}'", first.display()),
             format!("'{}' /no-such-senate-test/file", first.display()),
-            format!("{} {}", first.display(), root.path().display()),
+            format!("{} /dev/null", first.display()),
+            format!("{}/", root.path().display()),
         ] {
             let output = rewrite(paste.as_bytes(), &drops);
             assert_eq!(output, paste.as_bytes(), "must stay verbatim: {paste}");

@@ -67,9 +67,10 @@ pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
 #[cfg(feature = "desktop")]
 pub use ffi::TerminalCommand;
 pub use ffi::{
-    AppCore, ApprovalDecision, CoreError, CoreListener, MentionKind, TextPart, TimelineListener,
-    filter_inbox_items, is_secretary_committee, non_secretary_committees, project_inbox_feed,
-    short_session_name, split_mentions, visible_committee_groups,
+    AppCore, ApprovalDecision, CoreError, CoreListener, FetchedSessionFile, MentionKind, TextPart,
+    TimelineListener, TransferListener, filter_inbox_items, is_secretary_committee,
+    non_secretary_committees, project_inbox_feed, short_session_name, split_mentions,
+    visible_committee_groups,
 };
 pub use reads::{
     ConferenceDetailView, DeskAction, DeskChoice, DeskItemView, DeskOutcomeKind, DeskOutcomeView,

@@ -2800,7 +2800,7 @@ async fn one_hosted_session() -> (Harness, PathBuf) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_drop_uploads_binary_data_only_to_a_running_host() {
+async fn session_drop_uploads_binary_data_to_the_session_and_keeps_it_after_stop() {
     let (h, _) = one_hosted_session().await;
     let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
     let row = &rows.rows[0];
@@ -2814,14 +2814,13 @@ async fn session_drop_uploads_binary_data_only_to_a_running_host() {
         .await
         .unwrap();
     let saved = PathBuf::from(saved);
-    let drops = row
-        .tty
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap()
-        .join("drops");
-    assert!(saved.starts_with(&drops));
+    // The session's own drops, not its host's: they outlive the host.
+    let drops = h.socket().parent().unwrap().join("drops").join(session_id);
+    assert!(
+        saved.starts_with(&drops) || saved.starts_with(drops.canonicalize().unwrap()),
+        "{}",
+        saved.display()
+    );
     assert_eq!(saved.file_name().unwrap(), "a file.png");
     assert_eq!(std::fs::read(&saved).unwrap(), bytes);
     assert_eq!(
@@ -2829,7 +2828,7 @@ async fn session_drop_uploads_binary_data_only_to_a_running_host() {
         0o600
     );
 
-    async fn reject(h: &Harness, session_id: &str, name: &str, size: u32, message: &str) {
+    async fn reject(h: &Harness, session_id: &str, name: &str, wire_size: u64, message: &str) {
         // Sending only the header proves that the server refuses without
         // asking for file bytes.
         let result = ipc::request::<()>(
@@ -2837,14 +2836,17 @@ async fn session_drop_uploads_binary_data_only_to_a_running_host() {
             &Request::SessionDrop {
                 session_id: session_id.into(),
                 name: name.into(),
-                size,
+                wire_size,
+                kind: Default::default(),
+                gzip: false,
             },
             TIMEOUT,
             TIMEOUT,
         )
         .await;
         assert!(
-            matches!(result, Err(ipc::ClientError::Remote(error)) if error.message.contains(message))
+            matches!(&result, Err(ipc::ClientError::Remote(error)) if error.message.contains(message)),
+            "{result:?}"
         );
     }
     for name in [
@@ -2861,7 +2863,7 @@ async fn session_drop_uploads_binary_data_only_to_a_running_host() {
         session_id,
         "large.png",
         ipc::MAX_SESSION_DROP_BYTES + 1,
-        "20 MiB",
+        "100 MiB",
     )
     .await;
     reject(&h, "unknown", "image.png", 0, "no registered session").await;
@@ -2876,15 +2878,15 @@ async fn session_drop_uploads_binary_data_only_to_a_running_host() {
         },
     )
     .await;
-    reject(
-        &h,
-        session_id,
-        "image.png",
-        0,
-        "terminal host is not running",
-    )
-    .await;
-    assert!(!saved.exists(), "the host owns the attachment lifetime");
+    // A stopped session keeps its attachments and takes more.
+    assert!(saved.exists(), "the session owns the attachment lifetime");
+    let again = ipc::IpcClient::connect(&h.socket(), TIMEOUT)
+        .await
+        .unwrap()
+        .session_drop(session_id.clone(), "after.png".into(), b"after")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(again).unwrap(), b"after");
 }
 
 /// Waits until no process names `root`, failing after `within`.

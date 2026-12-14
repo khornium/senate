@@ -94,6 +94,12 @@ pub enum NodeUp {
         /// control plane leaves it unread and never says so.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_pack: bool,
+        /// The node serves a session's drops and file reads on reverse
+        /// streams ([`NodeStreamTarget::SessionDrop`],
+        /// [`NodeStreamTarget::SessionFileRead`], protocol v10). Sent only
+        /// when true; an older node is never asked for one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drops: bool,
     },
     /// Its sessions now.
     SessionsUpdated {
@@ -178,14 +184,33 @@ pub enum NodeStreamTarget {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         report_views: bool,
     },
+    /// A drop for one of the node's sessions, for the person: once the
+    /// node accepts, `head.wire_size` bytes go down, and the node answers
+    /// with a local IPC reply line, the staged path (protocol v10; asked
+    /// only of a node that said `drops`).
+    SessionDrop { head: crate::transfer::DropHead },
+    /// A file of one of the node's sessions, for the person: once the node
+    /// accepts, a local IPC reply line with its
+    /// [`crate::transfer::FileHead`], then its bytes (protocol v10).
+    SessionFileRead {
+        session_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
 }
 
 impl NodeStreamTarget {
     /// The session it is of.
     pub fn session(&self) -> &str {
         match self {
-            Self::TimelineWatch { session_id, .. } => session_id,
+            Self::TimelineWatch { session_id, .. } | Self::SessionFileRead { session_id, .. } => {
+                session_id
+            }
             Self::Attach { session, .. } | Self::Watch { session, .. } => session,
+            Self::SessionDrop { head } => &head.session_id,
         }
     }
 
@@ -650,6 +675,7 @@ async fn serve_tunnel<H: NodeHandler>(
         hardware: hello.hardware,
         packed: true,
         binary_pack: true,
+        drops: true,
     })?)
     .await
     .context("the compute node tunnel closed")?;
@@ -1183,6 +1209,7 @@ mod tests {
             hardware: None,
             packed: true,
             binary_pack,
+            drops: false,
         };
         assert!(
             serde_json::to_value(hello(false))?

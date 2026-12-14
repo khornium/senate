@@ -529,7 +529,9 @@ async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Re
         crate::testenv::confined(path),
         "terminal socket is outside the test directory"
     );
-    let drops = super::paste::drop_directory(trace.paths(), path).ok();
+    let drops = super::paste::drop_directory(trace.paths(), path)
+        .ok()
+        .map(super::paste::DropDestination::Local);
     for attempt in 0..=1u8 {
         let stream = super::open_viewer(path, true, Some(trace))
             .await
@@ -579,10 +581,16 @@ pub async fn attach_remote(
     trace: Trace<'_>,
 ) -> anyhow::Result<()> {
     trace.event("dispatch", json!({"transport": "remote"}));
-    let result = match client.stream(session, true).await {
+    let result = match client.stream(session.clone(), true).await {
         Ok(stream) => {
             trace.event("socket_connected", Value::Null);
-            drive(stream, label, None, true, tokio::io::split, trace)
+            // A path dragged into this terminal names a file on this
+            // machine: it is uploaded to the session's and pasted as that.
+            let drops = super::paste::DropDestination::Remote {
+                client: client.clone(),
+                session_id: session.clone(),
+            };
+            drive(stream, label, Some(drops), true, tokio::io::split, trace)
                 .await
                 .map(|_| ())
         }
@@ -606,7 +614,7 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 async fn drive<S, R, W>(
     mut stream: S,
     label: &str,
-    drops: Option<std::path::PathBuf>,
+    drops: Option<super::paste::DropDestination>,
     show_separator: bool,
     split: impl FnOnce(S) -> (R, W),
     trace: Trace<'_>,
@@ -718,7 +726,7 @@ where
         for focused in focus_events {
             send_focus(&mut keys, focused).await?;
         }
-        let (bytes, detaching) = pastes.feed(&typed_clean, drops.as_deref()).await;
+        let (bytes, detaching) = pastes.feed(&typed_clean, drops.as_ref()).await;
         send_keys(&mut keys, &bytes).await?;
         if detaching {
             return Ok("detach_key");
@@ -729,7 +737,7 @@ where
                 _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() => {
                     if focus.has_pending() {
                         let flushed = focus.flush();
-                        let (bytes, detaching) = pastes.feed(&flushed, drops.as_deref()).await;
+                        let (bytes, detaching) = pastes.feed(&flushed, drops.as_ref()).await;
                         send_keys(&mut keys, &bytes).await?;
                         if detaching {
                             return Ok("detach_key");
@@ -773,7 +781,7 @@ where
             } else {
                 input[..n].to_vec()
             };
-            let (bytes, detaching) = pastes.feed(&raw, drops.as_deref()).await;
+            let (bytes, detaching) = pastes.feed(&raw, drops.as_ref()).await;
             send_keys(&mut keys, &bytes).await?;
             if detaching {
                 return Ok("detach_key");
@@ -919,7 +927,6 @@ impl FocusFilter {
 
 #[cfg(any(windows, test))]
 mod win_paste {
-    use std::path::Path;
 
     const START: &[u8] = b"\x1b[200~";
     const END: &[u8] = b"\x1b[201~";
@@ -946,7 +953,7 @@ mod win_paste {
         pub(super) async fn feed(
             &mut self,
             bytes: &[u8],
-            _drops: Option<&Path>,
+            _drops: Option<&super::super::paste::DropDestination>,
         ) -> (Vec<u8>, bool) {
             self.pending.extend_from_slice(bytes);
             let mut output = Vec::new();

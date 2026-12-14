@@ -305,8 +305,19 @@ impl Shared {
                 wrap(on_heap(|| self.on_history(committee, before, limit)).await),
             Request::SessionSearch { query, committee, limit, cursor } =>
                 wrap(on_heap(|| self.on_history_search(query, committee, limit, cursor)).await),
-            Request::SessionForget { session_id } =>
-                wrap(on_heap(|| self.on_history_forget(session_id)).await),
+            Request::SessionForget { session_id } => {
+                let forgotten = on_heap(|| self.on_history_forget(session_id.clone())).await;
+                if forgotten.is_ok()
+                    && crate::transfer::valid_session_id(&session_id)
+                    && let Err(error) = crate::host::paste::remove_session_drops(
+                        &crate::paths::Paths::new(&self.home),
+                        &session_id,
+                    )
+                {
+                    tracing::warn!(%error, "a forgotten session's drops were not removed");
+                }
+                wrap(forgotten)
+            }
             Request::Timeline { session_id, direction, cursor, limit } =>
                 wrap(on_heap(|| self.on_timeline(session_id, direction, cursor, limit)).await),
             Request::PruneHosts => wrap(on_heap(|| self.on_prune_hosts()).await),
@@ -842,6 +853,9 @@ impl Shared {
             Request::SessionDrop { .. } => Reply::err(IpcError::bad_request(
                 "attachments require an upload connection on the local person socket",
             )),
+            Request::SessionFileRead { .. } => Reply::err(IpcError::bad_request(
+                "a file read requires its own connection on the local person socket",
+            )),
             Request::Watch { .. } | Request::TimelineWatch { .. } | Request::ActivityWatch { .. } => Reply::err(IpcError::bad_request(
                 "watch turns a connection into a stream; send it as the connection's request",
             )),
@@ -1244,6 +1258,14 @@ async fn serve_connection(
                         let mut shutdown = shutdown.clone();
                         tokio::select! {
                             () = Box::pin(session_drop::serve(&shared, person_peer, request, reader, write)) => {}
+                            _ = shutdown.changed() => {}
+                        }
+                        return;
+                    }
+                    Ok(request @ Request::SessionFileRead { .. }) => {
+                        let mut shutdown = shutdown.clone();
+                        tokio::select! {
+                            () = Box::pin(session_drop::serve_read(&shared, person_peer, request, write)) => {}
                             _ = shutdown.changed() => {}
                         }
                         return;

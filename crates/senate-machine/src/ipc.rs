@@ -29,7 +29,8 @@
 //! | `spawn` | `session?`, `runtime`, `committee`, `alias?`, `cwd`, `chair?`, `secretary?` | [`SpawnReply`] |
 //! | `restore` | `session?`, `senator` | [`SpawnReply`] |
 //! | `attach` | `senator` (an alias may be `committee::alias`) | Local terminal socket path |
-//! | `session_drop` | `session_id`, `name`, `size` | Ready, then the staged local path |
+//! | `session_drop` | `session_id`, `name`, `wire_size`, `kind?`, `gzip?` | Ready, then the staged path |
+//! | `session_file_read` | `session_id`, `path`, `max_bytes?`, `gzip?` | [`crate::transfer::FileHead`], then its bytes |
 //! | `aliases` | — | [`KnownAliases`](senate_core::alias::KnownAliases) |
 //! | `set_alias` | `senator`, `alias`, `committee?` | [`SenatorName`] |
 //! | `roster` | — | `Vec<`[`RosterCommittee`]`>` |
@@ -249,9 +250,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// replies while still bounded on the local same-UID IPC socket).
 pub const MAX_LINE: usize = 16 << 20;
 /// Separate from the JSON line budget: an authorized SessionDrop transfer
-/// sends exactly this many bytes at most after the daemon says it is ready.
-pub const MAX_SESSION_DROP_BYTES: u32 = 20 * 1024 * 1024;
+/// sends at most this many bytes after the daemon says it is ready, and
+/// they unpack to no more.
+pub const MAX_SESSION_DROP_BYTES: u64 = crate::transfer::MAX_SESSION_DROP_BYTES;
+/// How long a drop's or a file read's header may take to be answered.
 pub(crate) const SESSION_DROP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a drop may take to be staged after its last byte: unpacked,
+/// or passed on to the machine that runs the session.
+pub(crate) const SESSION_DROP_SETTLE: Duration = Duration::from_secs(120);
 
 /// Error codes.
 pub mod codes {
@@ -1740,12 +1746,31 @@ pub enum Request {
     /// Every Senate-hosted session this machine has a record of, and every
     /// host running with none ([`SessionsReply`]).
     Sessions,
-    /// After a successful readiness reply, send exactly `size` raw bytes.
-    /// The final reply is the saved path and closes this connection.
+    /// After a successful readiness reply, send exactly `wire_size` bytes:
+    /// a file's, gzipped when `gzip`, or (`kind: directory`) a folder's
+    /// gzipped tar. The final reply is the saved path on the machine that
+    /// runs the session and closes this connection.
     SessionDrop {
         session_id: String,
         name: String,
-        size: u32,
+        #[serde(alias = "size")]
+        wire_size: u64,
+        #[serde(default)]
+        kind: crate::transfer::DropKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
+    /// One of a session's own drops, or a file in its workspace, on the
+    /// machine that runs it: a [`crate::transfer::FileHead`] reply, then
+    /// its bytes (gzipped when it says so), and this connection closes.
+    /// Refused before any byte when it is larger than `max_bytes`.
+    SessionFileRead {
+        session_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
     },
     /// Personal activity for inclusive local calendar dates.
     Stats {
@@ -4342,6 +4367,7 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
             request,
             Request::RemoteControl { .. }
                 | Request::SessionDrop { .. }
+                | Request::SessionFileRead { .. }
                 | Request::ActivityWatch { .. }
                 | Request::TimelineWatch { .. }
                 | Request::DeskDecide { .. }
@@ -4562,28 +4588,88 @@ impl IpcClient {
         }
     }
 
-    /// Upload one file over a dedicated local connection. The daemon
-    /// checks the peer and metadata before accepting any file bytes.
+    /// Upload one file over a dedicated local connection, gzipped when
+    /// that is shorter. The daemon checks the peer and metadata before
+    /// accepting any file bytes.
     pub async fn session_drop(
-        mut self,
+        self,
         session_id: String,
         name: String,
         bytes: &[u8],
     ) -> Result<String, ClientError> {
-        let size = u32::try_from(bytes.len())
-            .map_err(|_| ClientError::Protocol("attachments are limited to 20 MiB".into()))?;
-        let request = Request::SessionDrop {
+        let (body, gzip) = crate::transfer::pack_bytes(bytes);
+        let head = crate::transfer::DropHead {
             session_id,
             name,
-            size,
+            kind: crate::transfer::DropKind::File,
+            wire_size: body.len() as u64,
+            gzip,
+        };
+        self.session_upload(head, &mut &body[..], |_| {}).await
+    }
+
+    /// Upload a drop whose head is `head`: its `wire_size` bytes are read
+    /// from `body` in chunks after the daemon accepts the head, `progress`
+    /// told the bytes sent so far. The reply is the staged path on the
+    /// machine that runs the session.
+    pub async fn session_upload(
+        mut self,
+        head: crate::transfer::DropHead,
+        body: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
+        progress: impl FnMut(u64),
+    ) -> Result<String, ClientError> {
+        if let Some(refusal) = head.refusal() {
+            return Err(ClientError::Protocol(refusal.into()));
+        }
+        let wire_size = head.wire_size;
+        let request = Request::SessionDrop {
+            session_id: head.session_id,
+            name: head.name,
+            wire_size,
+            kind: head.kind,
+            gzip: head.gzip,
         };
         self.call::<()>(&request, SESSION_DROP_TIMEOUT).await?;
-        tokio::time::timeout(SESSION_DROP_TIMEOUT, async {
-            self.writer.write_all(bytes).await?;
-            self.read_reply().await
+        crate::transfer::copy_exact(body, &mut self.writer, wire_size, progress).await?;
+        tokio::time::timeout(SESSION_DROP_SETTLE, self.read_reply())
+            .await
+            .map_err(|_| ClientError::Timeout)?
+    }
+
+    /// Open one of a session's files for reading ([`Request::SessionFileRead`]):
+    /// its head, and the connection its bytes follow on.
+    pub async fn session_file_read(
+        mut self,
+        session_id: String,
+        path: String,
+        max_bytes: Option<u64>,
+    ) -> Result<FileStream, ClientError> {
+        let request = Request::SessionFileRead {
+            session_id,
+            path,
+            max_bytes,
+            gzip: false,
+        };
+        let head: crate::transfer::FileHead = self.call(&request, SESSION_DROP_TIMEOUT).await?;
+        Ok(FileStream {
+            head,
+            reader: self.reader,
+            _writer: self.writer,
         })
-        .await
-        .map_err(|_| ClientError::Timeout)?
+    }
+}
+
+/// A file being read from a session ([`IpcClient::session_file_read`]).
+pub struct FileStream {
+    pub head: crate::transfer::FileHead,
+    reader: BufReader<OwnedReadHalf>,
+    _writer: OwnedWriteHalf,
+}
+
+impl FileStream {
+    /// The file's bytes, as its head says they come.
+    pub fn body(&mut self) -> &mut BufReader<OwnedReadHalf> {
+        &mut self.reader
     }
 }
 

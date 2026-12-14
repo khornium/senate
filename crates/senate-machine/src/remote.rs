@@ -7,7 +7,10 @@
 //! and the keepalive of its long streams ([`session`]); version 7 adds the
 //! compute nodes' persistent tunnel and their reverse streams ([`node`]);
 //! version 8 adds a node's pooled, gzipped Senate API connections
-//! ([`node_api`]) and its packed session listings.
+//! ([`node_api`]) and its packed session listings; version 9 packs the
+//! app's long lines; version 10 adds a session's drops and file reads
+//! ([`crate::transfer`]), from a paired device and between a compute node
+//! and its control plane.
 //! A call is sent at its own version, so an older machine still serves the
 //! calls it has.
 mod app;
@@ -45,7 +48,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = PACK_APP;
+const VERSION: u8 = DROP;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -61,6 +64,11 @@ const POOL: u8 = 8;
 /// The app's session and streams with their long lines gzipped
 /// ([`pack::pack_line`]), when the call asks for it (`gzip`).
 const PACK_APP: u8 = 9;
+/// A session's drops and file reads ([`crate::transfer`]).
+const DROP: u8 = 10;
+/// How long a drop's or a read's head may take to be answered: the
+/// machine may first ask a compute node for it.
+const TRANSFER_HANDSHAKE: Duration = Duration::from_secs(45);
 use authority::MAX_VALID_SECS;
 pub use pack::unpack_line;
 pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
@@ -221,6 +229,57 @@ enum Call {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         caller_is_agent: bool,
     },
+    /// A drop for a session (v10): after a `stream` reply, `wire_size`
+    /// bytes, then an `app` reply with the staged path on the machine that
+    /// runs it. Granted by `app_control`, or by `attach` for a path pasted
+    /// into a terminal (`from_terminal`).
+    SessionDrop {
+        session_id: String,
+        name: String,
+        #[serde(default)]
+        kind: crate::transfer::DropKind,
+        wire_size: u64,
+        #[serde(default)]
+        gzip: bool,
+        #[serde(default)]
+        from_terminal: bool,
+    },
+    /// A file of a session (v10): an `app` reply with its
+    /// [`crate::transfer::FileHead`], then its bytes. Granted by `app_read`.
+    SessionFileRead {
+        session_id: String,
+        path: String,
+        #[serde(default)]
+        max_bytes: Option<u64>,
+        #[serde(default)]
+        gzip: bool,
+    },
+    /// A compute node's person's drop for a session it does not run, as
+    /// [`Call::SessionDrop`] (v10). Granted by `node`, for a person only.
+    NodeSessionDrop {
+        session_id: String,
+        name: String,
+        #[serde(default)]
+        kind: crate::transfer::DropKind,
+        wire_size: u64,
+        #[serde(default)]
+        gzip: bool,
+        #[serde(default)]
+        caller_is_agent: bool,
+    },
+    /// A compute node's person's read of a file of a session it does not
+    /// run, as [`Call::SessionFileRead`] (v10). Granted by `node`, for a
+    /// person only.
+    NodeSessionFileRead {
+        session_id: String,
+        path: String,
+        #[serde(default)]
+        max_bytes: Option<u64>,
+        #[serde(default)]
+        gzip: bool,
+        #[serde(default)]
+        caller_is_agent: bool,
+    },
 }
 
 impl Envelope {
@@ -251,6 +310,10 @@ impl Call {
             | Self::NodeApi {}
             | Self::NodeRequest { .. } => NODE,
             Self::NodeApiPool { .. } => POOL,
+            Self::SessionDrop { .. }
+            | Self::SessionFileRead { .. }
+            | Self::NodeSessionDrop { .. }
+            | Self::NodeSessionFileRead { .. } => DROP,
         }
     }
 }
@@ -1870,6 +1933,205 @@ impl Client {
         Ok((self.app_stream(stream).await?, false))
     }
 
+    /// Open a transfer `call` (v10): the connection its bytes go on (a
+    /// drop's) or come on (a read's), with the machine's first reply.
+    async fn open_transfer(&self, call: Call) -> anyhow::Result<(RemoteStream, Reply)> {
+        match self.call(call, false, TRANSFER_HANDSHAKE).await {
+            Ok((_, Reply::App { reply })) if !reply.ok => Err(Refused(
+                reply
+                    .error
+                    .map_or_else(|| "the machine refused".to_owned(), |error| error.message),
+            )
+            .into()),
+            Ok(opened) => Ok(opened),
+            Err(error) if error.is::<Closed>() => Err(Refused(
+                "this machine's Senate is too old to transfer files; update it".into(),
+            )
+            .into()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Open a drop for a session on this machine (or one of its compute
+    /// nodes): `head.wire_size` bytes go on the returned connection, then
+    /// [`Self::finish_upload`]. `from_terminal`: a path pasted into a
+    /// terminal, which the `attach` grant allows too.
+    pub async fn session_drop_open(
+        &self,
+        head: crate::transfer::DropHead,
+        from_terminal: bool,
+    ) -> anyhow::Result<RemoteStream> {
+        let call = Call::SessionDrop {
+            session_id: head.session_id,
+            name: head.name,
+            kind: head.kind,
+            wire_size: head.wire_size,
+            gzip: head.gzip,
+            from_terminal,
+        };
+        match self.open_transfer(call).await? {
+            (stream, Reply::Stream) => Ok(stream),
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    /// On a compute node: open a drop for a session its control plane (or
+    /// a sibling node) runs, for the node's person.
+    pub(crate) async fn node_session_drop_open(
+        &self,
+        head: crate::transfer::DropHead,
+    ) -> anyhow::Result<RemoteStream> {
+        let call = Call::NodeSessionDrop {
+            session_id: head.session_id,
+            name: head.name,
+            kind: head.kind,
+            wire_size: head.wire_size,
+            gzip: head.gzip,
+            caller_is_agent: false,
+        };
+        match self.open_transfer(call).await? {
+            (stream, Reply::Stream) => Ok(stream),
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    /// [`Self::node_session_drop_open`] as one of the node's agents, which
+    /// the control plane refuses.
+    #[cfg(test)]
+    pub(crate) async fn node_session_drop_as_agent_for_test(
+        &self,
+        head: crate::transfer::DropHead,
+    ) -> anyhow::Result<RemoteStream> {
+        let call = Call::NodeSessionDrop {
+            session_id: head.session_id,
+            name: head.name,
+            kind: head.kind,
+            wire_size: head.wire_size,
+            gzip: head.gzip,
+            caller_is_agent: true,
+        };
+        Ok(self.open_transfer(call).await?.0)
+    }
+
+    /// The machine's last word on a drop whose bytes were sent: the
+    /// daemon's reply, the staged path or why not.
+    pub async fn finish_upload(stream: &mut RemoteStream) -> anyhow::Result<crate::ipc::Reply> {
+        let reply = tokio::time::timeout(
+            crate::ipc::SESSION_DROP_SETTLE,
+            read_message::<Reply, _>(stream, MAX_REPLY),
+        )
+        .await
+        .context("the machine did not answer the upload in time")??;
+        match reply {
+            Reply::App { reply } => Ok(reply),
+            Reply::Refused { message } => Err(refused(&message).into()),
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    /// Drop `prepared` (a file or a folder made ready on this device) for
+    /// session `session_id`: its bytes streamed, `progress` told the bytes
+    /// sent of the total. The staged path on the machine that runs it.
+    pub async fn session_drop_stream(
+        &self,
+        session_id: String,
+        prepared: crate::transfer::Prepared,
+        from_terminal: bool,
+        progress: impl FnMut(u64, u64),
+    ) -> anyhow::Result<String> {
+        let mut stream = self
+            .session_drop_open(prepared.head(session_id), from_terminal)
+            .await?;
+        crate::transfer::send_prepared(stream.get_mut(), prepared, progress).await?;
+        Self::staged(Self::finish_upload(&mut stream).await?)
+    }
+
+    /// Drop one file's `bytes` as `name` for session `session_id`, gzipped
+    /// when that is shorter.
+    pub async fn session_drop_bytes(
+        &self,
+        session_id: String,
+        name: String,
+        bytes: &[u8],
+        from_terminal: bool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> anyhow::Result<String> {
+        let (body, gzip) = crate::transfer::pack_bytes(bytes);
+        let head = crate::transfer::DropHead {
+            session_id,
+            name,
+            kind: crate::transfer::DropKind::File,
+            wire_size: body.len() as u64,
+            gzip,
+        };
+        let mut stream = self.session_drop_open(head, from_terminal).await?;
+        let (total, wire) = (bytes.len() as u64, body.len() as u64);
+        crate::transfer::copy_exact(&mut &body[..], stream.get_mut(), wire, |sent| {
+            progress(sent * total / wire.max(1), total)
+        })
+        .await?;
+        Self::staged(Self::finish_upload(&mut stream).await?)
+    }
+
+    fn staged(reply: crate::ipc::Reply) -> anyhow::Result<String> {
+        match (reply.ok, reply.result, reply.error) {
+            (true, Some(serde_json::Value::String(path)), _) => Ok(path),
+            (false, _, Some(error)) => Err(Refused(error.message).into()),
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    fn file_head(
+        opened: (RemoteStream, Reply),
+    ) -> anyhow::Result<(crate::transfer::FileHead, RemoteStream)> {
+        match opened {
+            (stream, Reply::App { reply }) if reply.ok => {
+                let head = serde_json::from_value(reply.result.unwrap_or_default())?;
+                Ok((head, stream))
+            }
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    /// Read `path` of session `session_id` (one of its drops, or a file in
+    /// its workspace) on this machine or one of its compute nodes: its head
+    /// and the connection its bytes follow on. Refused before any byte when
+    /// it is larger than `max_bytes`; `gzip`: it may come gzipped.
+    pub async fn session_file_read(
+        &self,
+        session_id: String,
+        path: String,
+        max_bytes: Option<u64>,
+        gzip: bool,
+    ) -> anyhow::Result<(crate::transfer::FileHead, RemoteStream)> {
+        let call = Call::SessionFileRead {
+            session_id,
+            path,
+            max_bytes,
+            gzip,
+        };
+        Self::file_head(self.open_transfer(call).await?)
+    }
+
+    /// On a compute node: [`Self::session_file_read`] for a session its
+    /// control plane (or a sibling node) runs, for the node's person.
+    pub(crate) async fn node_session_file_read(
+        &self,
+        session_id: String,
+        path: String,
+        max_bytes: Option<u64>,
+        gzip: bool,
+    ) -> anyhow::Result<(crate::transfer::FileHead, RemoteStream)> {
+        let call = Call::NodeSessionFileRead {
+            session_id,
+            path,
+            max_bytes,
+            gzip,
+            caller_is_agent: false,
+        };
+        Self::file_head(self.open_transfer(call).await?)
+    }
+
     /// Open the app's multiplexed session ([`session`]), packed (protocol
     /// v9) when the machine speaks it: the flag says whether it is. A
     /// machine from before v9 closes the packed call unanswered and gets a
@@ -2173,9 +2435,11 @@ impl Service {
         let device = self.device(&id).context("device expired or revoked")?;
         let _slot = match request {
             Call::NodeSession {} | Call::NodeStream { .. } => limits.node(id.clone()),
-            Call::NodeApi {} | Call::NodeApiPool { .. } | Call::NodeRequest { .. } => {
-                limits.node_api(id.clone())
-            }
+            Call::NodeApi {}
+            | Call::NodeApiPool { .. }
+            | Call::NodeRequest { .. }
+            | Call::NodeSessionDrop { .. }
+            | Call::NodeSessionFileRead { .. } => limits.node_api(id.clone()),
             _ => limits.device(id.clone()),
         }
         .context("remote request budget exhausted")?;
@@ -2304,6 +2568,93 @@ impl Service {
             Call::NodeApi {} => return self.node_api(wire, front, device, peer, None).await,
             Call::NodeApiPool { gzip } => {
                 return self.node_api(wire, front, device, peer, Some(gzip)).await;
+            }
+            Call::SessionDrop {
+                session_id,
+                name,
+                kind,
+                wire_size,
+                gzip,
+                from_terminal,
+            } => {
+                let scope = if device.scopes.app_control {
+                    Ok("control")
+                } else if from_terminal && device.scopes.attach {
+                    Ok("attach")
+                } else {
+                    Err(("control", "device has no app_control grant"))
+                };
+                let head = crate::transfer::DropHead {
+                    session_id,
+                    name,
+                    kind,
+                    wire_size,
+                    gzip,
+                };
+                let routes = crate::daemon::session_drop::Routes::ANY;
+                return self
+                    .session_drop(wire, front, (device, peer), head, (scope, routes))
+                    .await;
+            }
+            Call::NodeSessionDrop {
+                session_id,
+                name,
+                kind,
+                wire_size,
+                gzip,
+                caller_is_agent,
+            } => {
+                let scope = match (device.scopes.node, caller_is_agent) {
+                    (true, false) => Ok("node"),
+                    (true, true) => Err(("node", "only a person may add attachments")),
+                    (false, _) => Err(("node", "device has no node grant")),
+                };
+                let head = crate::transfer::DropHead {
+                    session_id,
+                    name,
+                    kind,
+                    wire_size,
+                    gzip,
+                };
+                let routes = crate::daemon::session_drop::Routes::FROM_NODE;
+                return self
+                    .session_drop(wire, front, (device, peer), head, (scope, routes))
+                    .await;
+            }
+            Call::SessionFileRead {
+                session_id,
+                path,
+                max_bytes,
+                gzip,
+            } => {
+                let scope = if device.scopes.app_read {
+                    Ok("read")
+                } else {
+                    Err(("read", "device has no app_read grant"))
+                };
+                let read = (session_id, path, max_bytes, gzip);
+                let routes = crate::daemon::session_drop::Routes::ANY;
+                return self
+                    .session_file_read(wire, front, (device, peer), read, (scope, routes))
+                    .await;
+            }
+            Call::NodeSessionFileRead {
+                session_id,
+                path,
+                max_bytes,
+                gzip,
+                caller_is_agent,
+            } => {
+                let scope = match (device.scopes.node, caller_is_agent) {
+                    (true, false) => Ok("node"),
+                    (true, true) => Err(("node", "only a person may read a session's files")),
+                    (false, _) => Err(("node", "device has no node grant")),
+                };
+                let read = (session_id, path, max_bytes, gzip);
+                let routes = crate::daemon::session_drop::Routes::FROM_NODE;
+                return self
+                    .session_file_read(wire, front, (device, peer), read, (scope, routes))
+                    .await;
             }
             Call::NodeRequest {
                 request,
@@ -2599,6 +2950,102 @@ impl Service {
         }
     }
 
+    /// A drop for a session, admitted by `scope` (its grant, or why it is
+    /// refused) and sent on by `routes`: every one audited.
+    async fn session_drop(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        (device, peer): (&Device, SocketAddr),
+        head: crate::transfer::DropHead,
+        (scope, routes): (
+            Result<&'static str, (&'static str, &'static str)>,
+            crate::daemon::session_drop::Routes,
+        ),
+    ) -> anyhow::Result<()> {
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err((scope, message)) => {
+                self.audit
+                    .app_call(device, peer, "session_drop", scope, false, "no_grant");
+                let message = message.to_owned();
+                return tokio::time::timeout(
+                    HANDSHAKE,
+                    send(&mut wire, &Reply::Refused { message }),
+                )
+                .await?;
+            }
+        };
+        let upload = match front.admit_drop(head, routes).await {
+            Ok(upload) => upload,
+            Err(error) => {
+                self.audit
+                    .app_call(device, peer, "session_drop", scope, false, "failed");
+                let reply = crate::ipc::Reply::err(error);
+                return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::App { reply }))
+                    .await?;
+            }
+        };
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        let outcome = upload.receive(&mut wire).await;
+        let audited = if outcome.is_ok() { "ok" } else { "failed" };
+        self.audit
+            .app_call(device, peer, "session_drop", scope, false, audited);
+        let reply = match outcome {
+            Ok(path) => crate::ipc::Reply::ok(&path),
+            Err(error) => crate::ipc::Reply::err(error),
+        };
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::App { reply })).await?
+    }
+
+    /// A read of a session's file, admitted by `scope` and sent on by
+    /// `routes`: every one audited.
+    async fn session_file_read(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        (device, peer): (&Device, SocketAddr),
+        (session_id, path, max_bytes, gzip): (String, String, Option<u64>, bool),
+        (scope, routes): (
+            Result<&'static str, (&'static str, &'static str)>,
+            crate::daemon::session_drop::Routes,
+        ),
+    ) -> anyhow::Result<()> {
+        let kind = "session_file_read";
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err((scope, message)) => {
+                self.audit
+                    .app_call(device, peer, kind, scope, false, "no_grant");
+                let message = message.to_owned();
+                return tokio::time::timeout(
+                    HANDSHAKE,
+                    send(&mut wire, &Reply::Refused { message }),
+                )
+                .await?;
+            }
+        };
+        let download = match front
+            .admit_read(session_id, path, max_bytes, gzip, routes)
+            .await
+        {
+            Ok(download) => download,
+            Err(error) => {
+                self.audit
+                    .app_call(device, peer, kind, scope, false, "failed");
+                let reply = crate::ipc::Reply::err(error);
+                return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::App { reply }))
+                    .await?;
+            }
+        };
+        self.audit.app_call(device, peer, kind, scope, false, "ok");
+        let reply = crate::ipc::Reply::ok(download.head());
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::App { reply })).await??;
+        download.send(&mut wire).await?;
+        wire.get_mut().shutdown().await?;
+        Ok(())
+    }
+
     /// The app's multiplexed session: many requests on one connection,
     /// each admitted and audited as a single `app_call` is; its long
     /// frames packed both ways when `gzip` (v9).
@@ -2796,7 +3243,20 @@ mod tests {
         assert!(parse(r#"{"version":7,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
+        // A drop or a file read is a v10 call: a v9 envelope does not have it.
+        let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
+        assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
+        assert!(parse(&format!(r#"{{"version":10,"call":{drop}}}"#))?.supported());
+        for call in [
+            r#"{"op":"session_file_read","session_id":"s","path":"/a"}"#,
+            r#"{"op":"node_session_drop","session_id":"s","name":"a","wire_size":1}"#,
+            r#"{"op":"node_session_file_read","session_id":"s","path":"/a"}"#,
+        ] {
+            let call: Call = serde_json::from_str(call)?;
+            assert_eq!(call.version(), DROP);
+        }
         let app = parse(r#"{"version":5,"call":{"op":"app_call","request":{"op":"status"}}}"#)?;
         assert!(app.supported());
         assert!(matches!(
@@ -2906,7 +3366,7 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, PACK_APP);
+        assert_eq!(VERSION, DROP);
         Ok(())
     }
 

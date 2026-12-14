@@ -3,7 +3,7 @@
 //! one finds it to pair.
 //!
 //! The record names the protocol version and the first 16 hex digits of
-//! the host key pin (`v=9`, `host_pin=…`); a device matches it against the
+//! the host key pin (`v=10`, `host_pin=…`); a device matches it against the
 //! pin it holds and still checks the whole key on connecting. It is
 //! registered on the interface that has the listener's address, under the
 //! computer's own name, while the listener is up. Nothing is advertised
@@ -219,11 +219,13 @@ mod tests {
     fn the_record_names_the_version_and_a_pin_prefix() {
         let record = txt(&"ab".repeat(32));
         let version = format!("v={}", super::super::VERSION);
+        assert_eq!(version, "v=10");
+        let pin = 1 + version.len();
         assert_eq!(record[0] as usize, version.len());
-        assert_eq!(&record[1..4], version.as_bytes());
-        assert_eq!(record[4] as usize, "host_pin=".len() + 16);
+        assert_eq!(&record[1..pin], version.as_bytes());
+        assert_eq!(record[pin] as usize, "host_pin=".len() + 16);
         assert_eq!(
-            &record[5..],
+            &record[pin + 1..],
             format!("host_pin={}", "ab".repeat(8)).as_bytes()
         );
         assert!(advertise("127.0.0.1:9443".parse().unwrap(), "ab").is_none());

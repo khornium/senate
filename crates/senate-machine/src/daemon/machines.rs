@@ -54,6 +54,8 @@ struct Node {
     /// The node said it reads and writes gzipped frames and timeline
     /// streams, and was told this control plane does.
     binary_pack: bool,
+    /// The node serves a session's drops and file reads (v10).
+    drops: bool,
     sessions: Vec<SessionRow>,
     local_sessions: Vec<LocalSessionRow>,
     /// When the node last sent its sessions: each one's `typed_secs_ago`
@@ -279,6 +281,7 @@ impl MachineRegistry {
             hardware,
             packed,
             binary_pack,
+            drops,
         } = hello
         else {
             return None;
@@ -327,6 +330,7 @@ impl MachineRegistry {
                     hardware,
                 },
                 binary_pack,
+                drops,
                 sessions: tagged_rows(name, sessions),
                 local_sessions: tagged_local(name, local_sessions),
                 listed_at: Instant::now(),
@@ -431,6 +435,15 @@ impl MachineRegistry {
 
     /// Whether `name` is connected now and reads and writes gzipped frames
     /// and timeline streams.
+    /// Whether node `name` is online and serves a session's drops and file
+    /// reads on reverse streams.
+    pub(crate) fn drops(&self, name: &str) -> bool {
+        lock(&self.state)
+            .nodes
+            .get(name)
+            .is_some_and(|node| node.drops)
+    }
+
     pub(crate) fn binary_pack(&self, name: &str) -> bool {
         lock(&self.state)
             .nodes

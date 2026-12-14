@@ -1332,6 +1332,7 @@ macro_rules! request_selector {
             | Request::Resume { .. }
             | Request::Sessions
             | Request::SessionDrop { .. }
+            | Request::SessionFileRead { .. }
             | Request::Stats { .. }
             | Request::SessionHistory { .. }
             | Request::SessionSearch { .. }

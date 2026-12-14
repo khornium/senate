@@ -21,18 +21,55 @@ pub(crate) mod paste {
     use std::io;
     use std::path::{Path, PathBuf};
 
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, super::HOSTED_UNSUPPORTED)
+    }
+
+    /// Where a terminal's pasted files go (none on Windows yet).
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    pub(crate) enum DropDestination {
+        Local(PathBuf),
+        Remote {
+            client: crate::remote::Client,
+            session_id: String,
+        },
+    }
+
+    #[allow(dead_code)]
+    pub(crate) enum Incoming<'a> {
+        File(&'a mut dyn io::Read),
+        Archive(&'a mut dyn io::Read),
+        Tree(&'a crate::transfer::SourceTree),
+    }
+
     pub(crate) fn store(_: &Path, _: &OsStr, _: &mut impl io::Read) -> io::Result<PathBuf> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            super::HOSTED_UNSUPPORTED,
-        ))
+        Err(unsupported())
+    }
+
+    pub(crate) fn store_drop(_: &Path, _: &OsStr, _: Incoming<'_>) -> io::Result<PathBuf> {
+        Err(unsupported())
     }
 
     pub(crate) fn drop_directory(_: &crate::Paths, _: &Path) -> io::Result<PathBuf> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            super::HOSTED_UNSUPPORTED,
-        ))
+        Err(unsupported())
+    }
+
+    pub(crate) fn session_directory(_: &crate::Paths, _: &str) -> io::Result<PathBuf> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn remove_session_drops(_: &crate::Paths, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn open_session_file(
+        _: &crate::Paths,
+        _: &str,
+        _: Option<&Path>,
+        _: &Path,
+    ) -> io::Result<(std::fs::File, String, u64)> {
+        Err(unsupported())
     }
 }
 mod picker;

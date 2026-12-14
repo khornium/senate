@@ -419,6 +419,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::RebindHost { .. }
         | Request::Sessions
         | Request::SessionDrop { .. }
+        | Request::SessionFileRead { .. }
         | Request::Stats { .. }
         | Request::SessionHistory { .. }
         | Request::SessionSearch { .. }

@@ -970,7 +970,15 @@ async fn agent_history_requests_are_refused() {
         Request::SessionDrop {
             session_id: "hidden".into(),
             name: "safe.png".into(),
-            size: 1,
+            wire_size: 1,
+            kind: Default::default(),
+            gzip: false,
+        },
+        Request::SessionFileRead {
+            session_id: "hidden".into(),
+            path: "/tmp/x".into(),
+            max_bytes: None,
+            gzip: false,
         },
     ] {
         let refused = ipc::request::<serde_json::Value>(&paths.socket(), &op, TIMEOUT, TIMEOUT)

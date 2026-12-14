@@ -31,6 +31,7 @@ use senate_machine::ipc::{
 };
 use senate_machine::local::Stream as UnixStream;
 use senate_machine::remote::{self, AppStream, Credentials};
+use senate_machine::transfer;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -104,6 +105,19 @@ impl RemoteLink {
     /// that speaks protocol v9).
     pub fn session_packed(&self) -> bool {
         self.session.packed()
+    }
+}
+
+/// A file read on this machine's socket, as a byte stream.
+struct LocalFile(ipc::FileStream);
+
+impl AsyncRead for LocalFile {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(self.0.body()).poll_read(cx, buf)
     }
 }
 
@@ -284,21 +298,111 @@ impl Link {
         })
     }
 
+    /// Stage one file's `bytes` as `name` for session `session_id`, on
+    /// whichever machine runs it, gzipped on the way when that is shorter.
+    /// `from_terminal`: a paste into a terminal, which a paired device's
+    /// `attach` grant allows too. `progress` is told the bytes sent.
     pub(crate) async fn session_drop(
         &self,
         session_id: String,
         name: String,
         bytes: &[u8],
+        from_terminal: bool,
+        mut progress: impl FnMut(u64, u64) + Send,
     ) -> Result<String, ClientError> {
-        let Self::Local(socket) = self else {
-            return Err(ClientError::Protocol(
-                "attachments are sent from the hosting Mac".into(),
-            ));
-        };
-        ipc::IpcClient::connect(socket, CONNECT_TIMEOUT)
-            .await?
-            .session_drop(session_id, name, bytes)
-            .await
+        match self {
+            Self::Local(socket) => {
+                let (body, gzip) = transfer::pack_bytes(bytes);
+                let head = transfer::DropHead {
+                    session_id,
+                    name,
+                    kind: transfer::DropKind::File,
+                    wire_size: body.len() as u64,
+                    gzip,
+                };
+                let (total, wire) = (bytes.len() as u64, body.len().max(1) as u64);
+                ipc::IpcClient::connect(socket, CONNECT_TIMEOUT)
+                    .await?
+                    .session_upload(head, &mut &body[..], |sent| {
+                        progress(sent * total / wire, total)
+                    })
+                    .await
+            }
+            Self::Remote(link) => {
+                let client = link.client();
+                client
+                    .session_drop_bytes(session_id, name, bytes, from_terminal, progress)
+                    .await
+                    .map_err(|e| remote_error(client.at(), e))
+            }
+        }
+    }
+
+    /// Stage the file or folder at `path` on this device for session
+    /// `session_id`: a folder (a macOS package too) goes as a gzipped tar,
+    /// packed into a temporary file first, never whole in memory; a file
+    /// streams from disk. `progress` is told the bytes sent of the total
+    /// (a folder's files' bytes, or the file's).
+    pub(crate) async fn session_drop_path(
+        &self,
+        session_id: String,
+        path: PathBuf,
+        from_terminal: bool,
+        mut report: impl FnMut(u64, u64) + Send,
+    ) -> Result<String, ClientError> {
+        let prepared =
+            tokio::task::spawn_blocking(move || transfer::Prepared::from_path(&path, |_| {}))
+                .await
+                .map_err(|e| ClientError::Protocol(e.to_string()))?
+                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        match self {
+            Self::Local(socket) => {
+                let head = prepared.head(session_id);
+                let total = prepared.plain_size.max(prepared.wire_size);
+                let wire = prepared.wire_size.max(1);
+                let mut body = tokio::fs::File::from_std(prepared.body);
+                ipc::IpcClient::connect(socket, CONNECT_TIMEOUT)
+                    .await?
+                    .session_upload(head, &mut body, |sent| report(sent * total / wire, total))
+                    .await
+            }
+            Self::Remote(link) => {
+                let client = link.client();
+                client
+                    .session_drop_stream(session_id, prepared, from_terminal, report)
+                    .await
+                    .map_err(|e| remote_error(client.at(), e))
+            }
+        }
+    }
+
+    /// Open `path` of session `session_id` for reading, on whichever
+    /// machine runs it: its head, and the stream its bytes follow on.
+    /// Refused before any byte when it is larger than `max_bytes`.
+    pub(crate) async fn session_file_read(
+        &self,
+        session_id: String,
+        path: String,
+        max_bytes: Option<u64>,
+    ) -> Result<(transfer::FileHead, Box<dyn AsyncRead + Send + Unpin>), ClientError> {
+        match self {
+            Self::Local(socket) => {
+                let stream = ipc::IpcClient::connect(socket, CONNECT_TIMEOUT)
+                    .await?
+                    .session_file_read(session_id, path, max_bytes)
+                    .await?;
+                let head = stream.head.clone();
+                Ok((head, Box::new(LocalFile(stream))))
+            }
+            Self::Remote(link) => {
+                let client = link.client();
+                let (head, stream) = client
+                    .session_file_read(session_id, path, max_bytes, true)
+                    .await
+                    .map_err(|e| remote_error(client.at(), e))?;
+                Ok((head, Box::new(stream)))
+            }
+        }
     }
 
     /// Open a `watch` stream.

@@ -106,6 +106,173 @@ async fn session_drop_uses_the_upload_wire_and_preserves_refusals() {
     drop(daemon);
 }
 
+/// Hears a transfer's progress.
+#[derive(Default)]
+struct Progress(Mutex<Vec<(u64, u64)>>);
+
+impl senate_app_core::TransferListener for Progress {
+    fn on_progress(&self, transferred: u64, total: u64) {
+        self.0.lock().unwrap().push((transferred, total));
+    }
+}
+
+/// A listener the core owns, reporting to `seen`.
+struct Shared(Arc<Progress>);
+
+impl senate_app_core::TransferListener for Shared {
+    fn on_progress(&self, transferred: u64, total: u64) {
+        self.0.on_progress(transferred, total);
+    }
+}
+
+#[tokio::test]
+async fn files_and_folders_stream_from_disk_and_come_back_with_progress() {
+    use senate_machine::transfer::DropKind;
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, world.clone());
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    let files = tempfile::tempdir().unwrap();
+
+    // Text compresses on the way and arrives as it was.
+    let text = "a line of a long log\n".repeat(4000);
+    let saved = core
+        .session_drop(
+            "fixture".into(),
+            "log.txt".into(),
+            text.clone().into_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved, "/tmp/senate-fake/drops/fixture/log.txt");
+    assert!(world.lock().unwrap().requests.iter().any(|request| matches!(
+        request,
+        Request::SessionDrop { gzip: true, wire_size, .. } if (*wire_size as usize) < text.len()
+    )));
+    assert_eq!(
+        world.lock().unwrap().dropped.last().unwrap().2,
+        text.as_bytes()
+    );
+
+    // A file by its path, with progress to its end.
+    let report = files.path().join("report.pdf");
+    std::fs::write(&report, vec![7u8; 300_000]).unwrap();
+    let seen = Arc::new(Progress::default());
+    let saved = core
+        .session_drop_path(
+            "fixture".into(),
+            report.display().to_string(),
+            false,
+            Some(Box::new(Shared(seen.clone()))),
+        )
+        .await
+        .unwrap();
+    assert!(saved.ends_with("/report.pdf"));
+    assert_eq!(
+        world.lock().unwrap().dropped.last().unwrap().2.len(),
+        300_000
+    );
+    let progress = seen.0.lock().unwrap().clone();
+    assert_eq!(progress.last(), Some(&(300_000, 300_000)));
+    assert!(progress.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+
+    // A folder (a macOS package) goes as a gzipped tar of its files, its
+    // links left out.
+    let package = files.path().join("Run.xcresult");
+    std::fs::create_dir_all(package.join("Data")).unwrap();
+    std::fs::write(package.join("Info.plist"), b"plist").unwrap();
+    std::fs::write(package.join("Data/blob"), vec![1u8; 5000]).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", package.join("passwd")).unwrap();
+    let saved = core
+        .session_drop_path("fixture".into(), package.display().to_string(), false, None)
+        .await
+        .unwrap();
+    assert!(saved.ends_with("/Run.xcresult"));
+    let (name, kind, tar) = world.lock().unwrap().dropped.last().cloned().unwrap();
+    assert_eq!((name.as_str(), kind), ("Run.xcresult", DropKind::Directory));
+    let mut archive = tar::Archive::new(&tar[..]);
+    let mut names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Data", "Data/blob", "Info.plist"]);
+    assert!(
+        core.session_drop_path("fixture".into(), "relative/path".into(), false, None)
+            .await
+            .is_err()
+    );
+
+    // Back again: into a new private file, a second one beside it.
+    let into = tempfile::tempdir().unwrap();
+    for expected in ["log.txt", "log 1.txt"] {
+        let seen = Arc::new(Progress::default());
+        let fetched = core
+            .session_fetch_file(
+                "fixture".into(),
+                "/tmp/senate-fake/drops/fixture/log.txt".into(),
+                into.path().display().to_string(),
+                Some(Box::new(Shared(seen.clone()))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched.name, "log.txt");
+        assert_eq!(fetched.size, text.len() as u64);
+        assert_eq!(
+            fetched.local_path,
+            into.path().join(expected).display().to_string()
+        );
+        assert_eq!(std::fs::read_to_string(&fetched.local_path).unwrap(), text);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fetched.local_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            seen.0.lock().unwrap().last(),
+            Some(&(text.len() as u64, text.len() as u64))
+        );
+    }
+    // A thumbnail's bytes, bounded before any is sent.
+    let bytes = core
+        .session_read_file_bytes(
+            "fixture".into(),
+            "/tmp/senate-fake/drops/fixture/report.pdf".into(),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), 300_000);
+    let too_big = core
+        .session_read_file_bytes(
+            "fixture".into(),
+            "/tmp/senate-fake/drops/fixture/report.pdf".into(),
+            1000,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&too_big, CoreError::Failed { message } if message.contains("more than")),
+        "{too_big:?}"
+    );
+    let outside = core
+        .session_fetch_file(
+            "fixture".into(),
+            "/etc/secret".into(),
+            into.path().display().to_string(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&outside, CoreError::Failed { message } if message.contains("own drops")),
+        "{outside:?}"
+    );
+    drop(daemon);
+}
+
 #[tokio::test]
 async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
     let (dir, socket, world) = setup();
