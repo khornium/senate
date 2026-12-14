@@ -1256,6 +1256,10 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
             "batch",
             "seat",
             "app",
+            "brief",
+            "proposal",
+            "agenda",
+            "order",
             "setup",
             "machines",
             "schedule",
@@ -1264,6 +1268,7 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
     );
     for needle in [
         "Resources:\n  committee ",
+        "Governance:\n  brief ",
         "Machine:\n  setup ",
         "First time on this machine:\n  senate setup",
     ] {

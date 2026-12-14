@@ -692,6 +692,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
         .collect();
     names.sort();
     let mut expected = [
+        "agenda",
         "answer",
         "ask",
         "card",
@@ -706,8 +707,10 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "joint",
         "launch_profiles",
         "memory_search",
+        "order",
         "parent_context",
         "post",
+        "proposal",
         "propose_decision",
         "receipt",
         "search",
