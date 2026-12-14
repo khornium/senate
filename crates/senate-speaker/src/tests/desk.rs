@@ -257,6 +257,8 @@ fn away(who: &SenatorName, offset_ms: i64) -> NewEvent {
     presence_event(
         refund(),
         &PresencePayload {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: who.clone(),

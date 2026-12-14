@@ -465,7 +465,17 @@ impl Shared {
             None
         };
         let alias = if alias.is_none() && default_alias {
-            Some(self.next_spawn_alias(runtime.into(), &committee).await?)
+            // The legacy ordinal would mask a configured committee default.
+            // Older servers have no seat-policy endpoint.
+            let configured = matches!(
+                tokio::time::timeout(ROLE_TIMEOUT, self.api.committee_seat_policy(&committee)).await,
+                Ok(Ok(info)) if info.effective.default_alias_template.is_some()
+            );
+            if configured {
+                None
+            } else {
+                Some(self.next_spawn_alias(runtime.into(), &committee).await?)
+            }
         } else {
             alias
         };

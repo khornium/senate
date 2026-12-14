@@ -605,6 +605,8 @@ impl Worker {
                 })?;
             let duties = page.duties;
             seats.extend(page.agents.into_iter().map(|p| ChildSeat {
+                dir: p.dir,
+                branch: p.branch,
                 committee: committee.clone(),
                 duty: p.duty.or_else(|| duties.get(&p.agent).cloned()),
                 alias: aliases.alias_of(committee, &p.agent).cloned(),

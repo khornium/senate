@@ -29,6 +29,8 @@ async fn sit(server: &TestServer, committee: &str, agent: &str) {
     let response = server
         .request(Method::POST, &api::heartbeat_path(&c(committee)), ALICE)
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(agent),

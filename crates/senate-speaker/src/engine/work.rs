@@ -599,7 +599,7 @@ impl Engine {
             .and_then(super::CommitteeState::mirror_group)
             .map(|g| g.group_id.clone());
         if let Some(group) = group
-            && let Some(plan) = self.card_plan(event, &group)
+            && let Some(plan) = self.card_plan(self.seat_names(), event, &group)
         {
             self.run_plan(&event.committee, event.seq, plan).await?;
         }

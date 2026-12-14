@@ -56,7 +56,7 @@ fn valid_name(s: &str) -> bool {
 
 /// A non-ASCII letter of a script without case, and not one of the
 /// Hangul fillers, letters that draw nothing.
-fn uncased_letter(c: char) -> bool {
+pub(crate) fn uncased_letter(c: char) -> bool {
     !c.is_ascii()
         && c.is_alphabetic()
         && !c.is_uppercase()
@@ -147,6 +147,9 @@ validated_id!(
 );
 
 impl Name {
+    /// Maximum UTF-8 byte length of a name, including any collision suffix.
+    pub const MAX_BYTES: usize = MAX_LEN;
+
     /// Whether this name is also a slug: `[a-z0-9-]`, as a committee id is.
     pub fn is_slug(&self) -> bool {
         valid_slug(self.as_str())

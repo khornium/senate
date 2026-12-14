@@ -586,6 +586,7 @@ pub(super) async fn put_child_seats(
     state
         .hub
         .set_child_seats(&name, seats)
+        .await
         .map(Json)
         .ok_or_else(|| ApiFailure::not_found(format!("no child Senate {name} is registered here")))
 }

@@ -256,6 +256,8 @@ mod tests {
             senates: Vec::new(),
             children: vec![ChildSenate {
                 seats: vec![ChildSeat {
+                    dir: None,
+                    branch: None,
                     committee: committee("senate"),
                     senator: "claude-c222".parse().unwrap(),
                     alias: Some("refund-dev".parse().unwrap()),

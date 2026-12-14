@@ -186,15 +186,27 @@ async fn criterion_1_a_relay_is_acknowledged_and_the_answer_lands_in_the_same_th
 
 /// alice's agent online, its bridge saying whether anything can wake it.
 async fn alice_online(hosted: Option<bool>) -> std::sync::Arc<MemoryHub> {
+    alice_with_workspace("claude", hosted, None, None).await
+}
+
+async fn alice_with_workspace(
+    primary: &str,
+    hosted: Option<bool>,
+    dir: Option<String>,
+    branch: Option<String>,
+) -> std::sync::Arc<MemoryHub> {
     let hub = bound_hub().await;
-    hub.connect(&refund(), &agent_path("alice"));
+    hub.seat(&path(primary), "alice");
+    hub.connect(&refund(), &path(primary));
     let since = chrono::Utc::now();
     hub.append(senate_core::presence_event(
         refund(),
         &senate_core::PresencePayload {
+            dir,
+            branch,
             hosted,
             paused: false,
-            agent: agent_path("alice"),
+            agent: path(primary),
             state: senate_core::PresenceState::Online,
             since,
             since_seq: Seq(1),
@@ -208,6 +220,47 @@ async fn alice_online(hosted: Option<bool>) -> std::sync::Arc<MemoryHub> {
     .await
     .expect("presence");
     hub
+}
+
+#[tokio::test]
+async fn workspace_names_show_in_status_and_mirrors_until_an_alias_is_set() {
+    let primary = "codex-01a1fc99-dcb6-404e-89c8-a727cdad8877";
+    let hub = alice_with_workspace(
+        primary,
+        Some(true),
+        Some("Repo".into()),
+        Some("feat/ui".into()),
+    )
+    .await;
+    let rig = Rig::start(hub.clone()).await;
+    rig.append(mention("pm", "/status", "status_workspace"))
+        .await;
+    rig.settle().await;
+    let status = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(status.contains("Repo (feat/ui) · "), "{status}");
+    assert!(!status.contains(primary), "{status}");
+    for (body, expected) in [("one", "Repo (feat/ui) · "), ("two", "reviewer")] {
+        if body == "two" {
+            hub.set_alias_on(&refund(), "reviewer", primary);
+        }
+        rig.append(NewEvent::new(
+            refund(),
+            Kind::Note,
+            agent_named("alice", primary),
+            body,
+        ))
+        .await;
+        rig.settle().await;
+        let mirror = rig.surface.posts().last().unwrap().markdown.clone();
+        assert!(
+            mirror.contains(expected) && mirror.ends_with(body),
+            "{mirror}"
+        );
+        if body == "two" {
+            assert!(!mirror.contains("Repo"), "{mirror}");
+        }
+    }
+    rig.stop().await;
 }
 
 /// A question relayed to an agent whose session runs outside Senate tells

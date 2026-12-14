@@ -24,6 +24,8 @@ async fn take_alias(server: &TestServer, senator: &str, committee: CommitteeId) 
     let heartbeat = server
         .request(Method::POST, &api::heartbeat_path(&committee), ALICE)
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(senator),

@@ -767,6 +767,8 @@ impl LogStore for SqliteStore {
                 out.push(HeartbeatRecord {
                     committee: committee.clone(),
                     heartbeat: Heartbeat {
+                        dir: None,
+                        branch: None,
                         hosted: None,
                         paused: false,
                         agent: agent.clone(),
@@ -806,6 +808,8 @@ impl LogStore for SqliteStore {
             Ok(Some(HeartbeatRecord {
                 committee,
                 heartbeat: Heartbeat {
+                    dir: None,
+                    branch: None,
                     hosted: None,
                     paused: false,
                     agent: agent.clone(),

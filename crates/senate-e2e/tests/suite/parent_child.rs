@@ -136,6 +136,8 @@ async fn the_parent_reaches_alices_desk_and_hears_back_in_its_own_thread() {
         world.daemon().hub.children().into_iter().find(|c| {
             c.seats.iter().any(|s| {
                 s.senator == path("codex-refund-thread")
+                    && s.dir.as_deref() == Some("work")
+                    && s.branch.is_none()
                     && s.alias.as_ref() == Some(&path("refund-dev"))
             })
         })
@@ -1186,6 +1188,8 @@ async fn the_parent_reports_a_paused_child_seat() {
         .record_heartbeat(
             &refund(),
             senate_core::api::Heartbeat {
+                dir: None,
+                branch: None,
                 hosted: None,
                 agent: path("claude"),
                 sessions: 0,

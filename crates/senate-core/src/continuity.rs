@@ -339,6 +339,12 @@ pub(crate) fn lag_words(lag: u64, locale: Locale) -> String {
 /// `meta["presence"]` of a [`Kind::Presence`] event. Server-written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresencePayload {
+    /// Basename only, never the session's full working path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Short git branch when HEAD is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub agent: SenatorName,
     pub state: PresenceState,
     /// When the state began.
@@ -472,6 +478,12 @@ pub fn presence_event(committee: CommitteeId, payload: &PresencePayload) -> NewE
 /// server, how far behind its bridge is now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPresence {
+    /// Basename only, never the session's full working path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Short git branch when HEAD is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub agent: SenatorName,
     pub state: PresenceState,
     pub since: DateTime<Utc>,
@@ -518,6 +530,8 @@ impl AgentPresence {
             new_owner: payload.new_owner.clone(),
             duty: None,
             paused: payload.paused,
+            dir: payload.dir.clone(),
+            branch: payload.branch.clone(),
             hosted: payload.hosted,
         }
     }
@@ -645,16 +659,20 @@ mod tests {
     }
 
     #[test]
-    fn hosted_is_additive_on_the_wire() {
+    fn session_hints_are_additive_on_the_wire() {
         let since = Utc::now();
         let unknown = transition("claude", PresenceState::Online, since);
         let json = serde_json::to_value(&unknown).unwrap();
-        assert!(json.get("hosted").is_none(), "None is left out: {json}");
+        for field in ["hosted", "dir", "branch"] {
+            assert!(json.get(field).is_none(), "None is left out: {json}");
+        }
         // An event from before the field reads as unknown.
         let older: PresencePayload = serde_json::from_value(json).unwrap();
         assert_eq!(older.hosted, None);
         for hosted in [Some(false), Some(true)] {
             let p = PresencePayload {
+                dir: Some("Repo".into()),
+                branch: Some("feat/ui".into()),
                 hosted,
                 ..unknown.clone()
             };
@@ -662,7 +680,10 @@ mod tests {
             assert_eq!(json["hosted"], hosted.unwrap());
             let back: PresencePayload = serde_json::from_value(json.clone()).unwrap();
             assert_eq!(back, p);
-            assert_eq!(AgentPresence::from_payload(&back, None).hosted, hosted);
+            let live = AgentPresence::from_payload(&back, None);
+            assert_eq!(live.hosted, hosted);
+            assert_eq!(live.dir, p.dir);
+            assert_eq!(live.branch, p.branch);
             // A reader that does not know the field still reads the rest.
             #[derive(Deserialize)]
             struct OlderPresence {
@@ -726,6 +747,8 @@ mod tests {
             state: PresenceState,
         }
         let paused = AgentPresence {
+            dir: None,
+            branch: None,
             hosted: None,
             agent: "claude".parse().unwrap(),
             state: PresenceState::Absent,
@@ -859,6 +882,8 @@ mod tests {
 
     fn transition(agent: &str, state: PresenceState, since: DateTime<Utc>) -> PresencePayload {
         PresencePayload {
+            dir: None,
+            branch: None,
             paused: false,
             agent: path(agent),
             state,

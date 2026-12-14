@@ -1625,6 +1625,7 @@ impl Engine {
     /// How people are shown a seat, from what the hub said last.
     fn seat_names(&self) -> render::SeatNames<'_> {
         render::SeatNames {
+            presence: None,
             aliases: &self.aliases,
             children: &self.children,
             roster: &self.roster,
@@ -2219,13 +2220,31 @@ impl Engine {
                 .into_iter()
                 .collect());
         }
+        // A live lease need not have any transition in the log yet.
+        let needs_hints = std::iter::once(&event.from)
+            .chain(&event.to)
+            .chain(&event.on_behalf_of)
+            .filter_map(Address::as_senator)
+            .any(|agent| {
+                !self.roster.is_person(agent)
+                    && self.aliases.alias_of(&event.committee, agent).is_none()
+            });
+        let presence = if needs_hints {
+            self.hub.presence(&event.committee).await.ok()
+        } else {
+            None
+        };
+        let names = self.seat_names().with_presence(
+            &event.committee,
+            presence.as_ref().map_or(&[], |p| p.agents.as_slice()),
+        );
         let state = self.committees.get(&event.committee);
         let agents = state
             .and_then(CommitteeState::agents_group)
             .map(|g| g.group.group_id.clone());
         if relayed_from(event).is_some() {
             let mut plans: Vec<MirrorPlan> = self
-                .relay_ack_plan(event, platform)
+                .relay_ack_plan(names, event, platform)
                 .await?
                 .into_iter()
                 .collect();
@@ -2233,12 +2252,12 @@ impl Engine {
                 && self.is_task_root(event)
             {
                 // Its task thread in the Agent group too.
-                plans.extend(self.card_plan(event, &agents));
+                plans.extend(self.card_plan(names, event, &agents));
             }
             return Ok(plans);
         }
         if let Some(root) = event.thread {
-            return self.reply_plans(event, root, platform).await;
+            return self.reply_plans(names, event, root, platform).await;
         }
         if agreement::is_discussion_proposal(event) {
             // Asked in the group it was agreed in, as a new root: a reply in
@@ -2266,13 +2285,16 @@ impl Engine {
                 return Ok(Vec::new());
             };
             if self.is_task_root(event) {
-                return Ok(self.card_plan(event, &group.group_id).into_iter().collect());
+                return Ok(self
+                    .card_plan(names, event, &group.group_id)
+                    .into_iter()
+                    .collect());
             }
             // A proposal's root is what a confirming reply maps back to.
             let text = if is_proposal(event, &self.roster.people()) {
-                render::proposal_root(l, self.seat_names(), event)
+                render::proposal_root(l, names, event)
             } else {
-                render::root_mirror(l, self.seat_names(), event)
+                render::root_mirror(l, names, event)
             };
             return Ok(vec![MirrorPlan {
                 to: PostTarget::NewRoot {
@@ -2289,7 +2311,12 @@ impl Engine {
 
     /// A task root as a card in `group`, with its plain mirror as the
     /// fallback text.
-    fn card_plan(&self, event: &Event, group: &str) -> Option<MirrorPlan> {
+    fn card_plan(
+        &self,
+        names: render::SeatNames<'_>,
+        event: &Event,
+        group: &str,
+    ) -> Option<MirrorPlan> {
         let l = self.locale(&event.committee);
         let state = self.committees.get(&event.committee)?;
         let thread = state.board.get(event.seq)?;
@@ -2298,19 +2325,12 @@ impl Engine {
             to: PostTarget::NewRoot {
                 group_id: group.to_owned(),
             },
-            text: render::root_mirror(l, self.seat_names(), event),
+            text: render::root_mirror(l, names, event),
             target: group.to_owned(),
             record_as: None,
             card: Some(self.seat_names().display_card(
                 Some(&event.committee),
-                &render::task_card(
-                    l,
-                    self.seat_names(),
-                    &event.committee,
-                    thread,
-                    verdict,
-                    None,
-                ),
+                &render::task_card(l, names, &event.committee, thread, verdict, None),
             )),
         })
     }
@@ -2328,6 +2348,7 @@ impl Engine {
     /// under the root's copy.
     async fn reply_plans(
         &self,
+        names: render::SeatNames<'_>,
         event: &Event,
         root: Seq,
         platform: &str,
@@ -2374,7 +2395,7 @@ impl Engine {
                         message_ref: copy.message_ref,
                         in_thread: true,
                     },
-                    text: render::thread_mirror(l, self.seat_names(), event),
+                    text: render::thread_mirror(l, names, event),
                     target: source.group_id,
                     record_as: None,
                     card: None,
@@ -2398,20 +2419,18 @@ impl Engine {
                         continue;
                     }
                     match &covering {
-                        Some(old) => {
-                            render::thread_mirror_covering(l, self.seat_names(), event, old)
-                        }
-                        None => render::thread_mirror(l, self.seat_names(), event),
+                        Some(old) => render::thread_mirror_covering(l, names, event, old),
+                        None => render::thread_mirror(l, names, event),
                     }
                 } else if event.kind == Kind::Note
                     && event.from.as_child().is_some()
                     && event.meta.get(meta::APPROVAL_WAIT) == Some(&Value::Bool(true))
                 {
-                    render::thread_mirror(l, self.seat_names(), event)
+                    render::thread_mirror(l, names, event)
                 } else if event.kind == Kind::Answer || senate_core::brief::is_seat_removed(event) {
                     match &covering {
-                        Some(old) => render::signed_covering(l, self.seat_names(), event, old),
-                        None => render::signed(l, self.seat_names(), event),
+                        Some(old) => render::signed_covering(l, names, event, old),
+                        None => render::signed(l, names, event),
                     }
                 } else {
                     continue;
@@ -2438,8 +2457,8 @@ impl Engine {
                     in_thread: true,
                 },
                 text: match &covering {
-                    Some(old) => render::thread_mirror_covering(l, self.seat_names(), event, old),
-                    None => render::thread_mirror(l, self.seat_names(), event),
+                    Some(old) => render::thread_mirror_covering(l, names, event, old),
+                    None => render::thread_mirror(l, names, event),
                 },
                 target: group,
                 record_as: None,
@@ -2454,6 +2473,7 @@ impl Engine {
     /// log thread.
     async fn relay_ack_plan(
         &self,
+        names: render::SeatNames<'_>,
         event: &Event,
         platform: &str,
     ) -> Result<Option<MirrorPlan>, Stall> {
@@ -2501,7 +2521,7 @@ impl Engine {
                 },
                 text: render::with_manual_pull(
                     l,
-                    render::relay_ack_for(l, event, &self.roster, self.seat_names()),
+                    render::relay_ack_for(l, event, &self.roster, names),
                     &self.manual_pull_names(std::slice::from_ref(event)).await,
                 ),
                 target: group,

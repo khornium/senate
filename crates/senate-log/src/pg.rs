@@ -843,6 +843,8 @@ impl LogStore for PgStore {
                 Ok(HeartbeatRecord {
                     committee: committee.clone(),
                     heartbeat: Heartbeat {
+                        dir: None,
+                        branch: None,
                         hosted: None,
                         paused: false,
                         agent: agent.clone(),
@@ -879,6 +881,8 @@ impl LogStore for PgStore {
             committee: committee.clone(),
             agent: agent.clone(),
             heartbeat: Heartbeat {
+                dir: None,
+                branch: None,
                 hosted: None,
                 paused: false,
                 agent: agent.clone(),

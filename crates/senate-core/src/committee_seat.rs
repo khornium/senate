@@ -45,6 +45,8 @@ impl CommitteeSeatChange {
     /// An explicit join grants a seat, even before the agent connects.
     pub fn joined_presence(&self, event: &Event) -> PresencePayload {
         PresencePayload {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: self.senator.clone(),
@@ -270,12 +272,24 @@ impl VisibilityFold {
     }
 }
 
+/// Session hints and authenticated identity for a committee's default alias.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeatNamingContext<'a> {
+    pub dir: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub owner: Option<&'a str>,
+    pub runtime: Option<&'a str>,
+}
+
 /// Seat admission and duplicate-duty policy for a committee (or server default).
 ///
 /// Each `None` field inherits from the layer below (runtime override →
 /// per-committee config → server-wide `[seat_policy]` default).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitteeSeatPolicy {
+    /// Optional template for a seat that has no committee alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_alias_template: Option<String>,
     /// Committee owners authorized to unseat agents and manage this committee's
     /// seat policy (in addition to Senate owners / the Speaker in person).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +316,54 @@ pub struct CommitteeSeatPolicy {
 }
 
 impl CommitteeSeatPolicy {
+    fn alias_template(&self) -> Option<&str> {
+        self.default_alias_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Expand once (a branch may itself contain braces), treating punctuation
+    /// and runs of missing parts as a single separator. Never split UTF-8.
+    pub fn render_default_alias(&self, ctx: &SeatNamingContext<'_>) -> Option<String> {
+        let mut template = self.alias_template()?;
+        let mut alias = String::new();
+        let mut separator = false;
+        'parts: while !template.is_empty() {
+            let part = if let Some((token, value)) = [
+                ("{dir}", ctx.dir),
+                ("{branch}", ctx.branch),
+                ("{owner}", ctx.owner),
+                ("{runtime}", ctx.runtime),
+            ]
+            .into_iter()
+            .find(|(token, _)| template.starts_with(token))
+            {
+                template = &template[token.len()..];
+                value.unwrap_or_default()
+            } else {
+                let (literal, rest) = template.split_at(template.chars().next()?.len_utf8());
+                template = rest;
+                literal
+            };
+            for c in part.chars().map(|c| c.to_ascii_lowercase()) {
+                if !(c.is_ascii_alphanumeric() || crate::ids::uncased_letter(c)) {
+                    separator = !alias.is_empty();
+                    continue;
+                }
+                if alias.len() + usize::from(separator) + c.len_utf8() > Name::MAX_BYTES {
+                    break 'parts;
+                }
+                if separator {
+                    alias.push('-');
+                    separator = false;
+                }
+                alias.push(c);
+            }
+        }
+        alias.parse::<SenatorName>().ok().map(|_| alias)
+    }
+
     /// Sort and deduplicate allowlist entries so stored policies are canonical.
     pub fn normalized(&self) -> Self {
         let owners = self.owners.as_ref().map(|list| {
@@ -317,6 +379,7 @@ impl CommitteeSeatPolicy {
             set.into_iter().collect()
         });
         Self {
+            default_alias_template: self.alias_template().map(str::to_owned),
             owners,
             allowed_principals,
             allowed_senators,
@@ -326,7 +389,8 @@ impl CommitteeSeatPolicy {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.owners.is_none()
+        self.alias_template().is_none()
+            && self.owners.is_none()
             && self.allowed_principals.is_none()
             && self.allowed_senators.is_none()
             && self.max_seats_per_owner.is_none()
@@ -337,6 +401,10 @@ impl CommitteeSeatPolicy {
     /// `base`'s value; `None` inherits from `base`.
     pub fn merge_over(&self, base: &Self) -> Self {
         Self {
+            default_alias_template: self
+                .alias_template()
+                .or_else(|| base.alias_template())
+                .map(str::to_owned),
             owners: self.owners.clone().or_else(|| base.owners.clone()),
             allowed_principals: self
                 .allowed_principals
@@ -538,6 +606,68 @@ mod archive_tests {
     }
 
     #[test]
+    fn default_alias_is_optional_normalized_and_inherited() {
+        let base = CommitteeSeatPolicy {
+            default_alias_template: Some("  {dir}-{branch}-{owner}-{runtime}  ".into()),
+            ..Default::default()
+        };
+        let blank = CommitteeSeatPolicy {
+            default_alias_template: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(blank.is_empty());
+        assert_eq!(blank.normalized(), CommitteeSeatPolicy::default());
+        assert_eq!(blank.merge_over(&base), base.normalized());
+        assert!(!base.is_empty());
+        let mut ctx = SeatNamingContext {
+            dir: Some("My_App"),
+            branch: Some("feat/前端_🚀É"),
+            owner: Some("Alice"),
+            runtime: Some("ACP"),
+        };
+        assert_eq!(
+            base.render_default_alias(&ctx).as_deref(),
+            Some("my-app-feat-前端-alice-acp")
+        );
+        ctx.branch = None;
+        ctx.runtime = None;
+        assert_eq!(
+            base.render_default_alias(&ctx).as_deref(),
+            Some("my-app-alice")
+        );
+        ctx.dir = None;
+        assert_eq!(base.render_default_alias(&ctx).as_deref(), Some("alice"));
+        assert_eq!(
+            base.render_default_alias(&SeatNamingContext::default()),
+            None
+        );
+        assert_eq!(blank.render_default_alias(&ctx), None);
+    }
+
+    #[test]
+    fn default_alias_validates_names_and_truncates_by_bytes() {
+        let render = |dir: &str| {
+            CommitteeSeatPolicy {
+                default_alias_template: Some("{dir}".into()),
+                ..Default::default()
+            }
+            .render_default_alias(&SeatNamingContext {
+                dir: Some(dir),
+                owner: Some("alice"),
+                ..Default::default()
+            })
+        };
+        assert_eq!(render("🚀 / É---"), None);
+        assert_eq!(render("Speaker"), None);
+        assert_eq!(render("{owner}").as_deref(), Some("owner"));
+        assert_eq!(render(&"中".repeat(25)), Some("中".repeat(21)));
+        assert_eq!(
+            render(&format!("{}-中", "a".repeat(62))),
+            Some("a".repeat(62))
+        );
+    }
+
+    #[test]
     fn seat_policy_fold_merges_checks_allowlists_and_ignores_forgeries() {
         let committee = CommitteeId::new("commons").unwrap();
         let wendell = Name::new("wendell").unwrap();
@@ -547,6 +677,7 @@ mod archive_tests {
         let bot = SenatorName::new(Name::new("a2a-bot").unwrap()).unwrap();
 
         let base = CommitteeSeatPolicy {
+            default_alias_template: None,
             owners: None,
             allowed_principals: None,
             allowed_senators: None,
@@ -554,6 +685,7 @@ mod archive_tests {
             duplicate_duty: Some(crate::DuplicateDutyPolicy::ReplaceOwn),
         };
         let over = CommitteeSeatPolicy {
+            default_alias_template: None,
             owners: Some(vec![wendell.clone()]),
             allowed_principals: Some(vec![alice.clone(), wendell.clone(), alice.clone()]),
             allowed_senators: Some(vec![bot.clone()]),

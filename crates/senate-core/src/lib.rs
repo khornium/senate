@@ -124,7 +124,7 @@ pub use chair::{ChairFold, ChairPayload, ChairSource};
 pub use committee_seat::{
     ArchiveFold, CommitteeArchive, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
     CommitteeSeatPolicyChange, CommitteeSeats, CommitteeVisibility, CommitteeVisibilityState,
-    SeatPolicyFold, VisibilityFold,
+    SeatNamingContext, SeatPolicyFold, VisibilityFold,
 };
 pub use conference::{
     AdjournConferenceRequest, CONFERENCE_PREFIX, ConferenceActionItem, ConferenceDetail,

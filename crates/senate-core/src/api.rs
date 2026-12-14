@@ -530,6 +530,12 @@ impl ChildSenate {
 /// its committees, with its duty and presence there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildSeat {
+    /// Basename only, never the session's full working path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Short git branch when HEAD is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub committee: CommitteeId,
     pub senator: SenatorName,
     /// The senator's alias on that committee in the child, when it has
@@ -687,6 +693,12 @@ pub struct Cursor {
 /// One agent's bridge saying it is alive. Leases and presence hang on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat {
+    /// Basename only, never the session's full working path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Short git branch when HEAD is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// The agent whose heartbeat this is. A machine running two agents for
     /// one person sends two.
     pub agent: SenatorName,
@@ -984,6 +996,8 @@ mod tests {
             "none is not sent"
         );
         let aliased = ChildSeat {
+            dir: Some("Repo".into()),
+            branch: Some("feat/ui".into()),
             alias: Some(path("refund-dev")),
             presence: PresenceState::Absent,
             paused: true,

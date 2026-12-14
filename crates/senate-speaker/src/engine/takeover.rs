@@ -147,15 +147,17 @@ impl Engine {
                     .iter()
                     .find(|c| c.agent == *agent)
                     .map(|c| (c.seq, now - c.ts));
-                self.seat_names().display_bylines(
-                    &render::presence_status(
-                        l,
-                        agent,
-                        presence.iter().find(|p| p.agent == *agent),
-                        checkpoint,
-                    ),
-                    committee,
-                )
+                self.seat_names()
+                    .with_presence(committee, &presence)
+                    .display_bylines(
+                        &render::presence_status(
+                            l,
+                            agent,
+                            presence.iter().find(|p| p.agent == *agent),
+                            checkpoint,
+                        ),
+                        committee,
+                    )
             })
             .collect()
     }

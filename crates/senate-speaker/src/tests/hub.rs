@@ -185,6 +185,8 @@ impl MemoryHub {
             seats
                 .iter()
                 .map(|(senator, presence)| senate_core::ChildSeat {
+                    dir: None,
+                    branch: None,
                     committee: committee.clone(),
                     senator: senator.parse().expect("senator"),
                     alias: None,

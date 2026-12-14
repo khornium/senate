@@ -528,6 +528,8 @@ pub trait Hub: Send + Sync + 'static {
             }
         }
         let payload = PresencePayload {
+            dir: current.dir.clone(),
+            branch: current.branch.clone(),
             hosted: current.hosted,
             paused: false,
             agent: agent.clone(),
@@ -635,6 +637,8 @@ pub fn reassign_transition(
         }
     }
     Ok(Some(PresencePayload {
+        dir: current.and_then(|p| p.dir.clone()),
+        branch: current.and_then(|p| p.branch.clone()),
         hosted: current.and_then(|p| p.hosted),
         paused: false,
         agent: agent.clone(),
@@ -875,6 +879,8 @@ mod tests {
 
     fn at(agent: &str, state: PresenceState, owner: Option<&str>) -> AgentPresence {
         AgentPresence {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(agent),
@@ -1142,6 +1148,8 @@ mod tests {
             Err(HubError::Rejected(_))
         ));
         let transition = |agent: &str, state| PresencePayload {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(agent),

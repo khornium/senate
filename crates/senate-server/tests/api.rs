@@ -267,6 +267,8 @@ async fn an_agent_is_seated_on_first_contact_by_any_request_that_acts_as_it() {
     let refused = server
         .request(Method::POST, &heartbeat_path(&f), ALICE)
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path("claude"),
@@ -286,6 +288,8 @@ async fn beat(server: &TestServer, token: &str, agent: &str, cursor: u64) {
     let response = server
         .request(Method::POST, &heartbeat_path(&committee()), token)
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(agent),
@@ -800,6 +804,8 @@ async fn heartbeat_is_recorded_per_agent() {
     let server = TestServer::start().await;
     let f = committee();
     let beat = Heartbeat {
+        dir: None,
+        branch: None,
         hosted: None,
         paused: false,
         agent: path("claude"),
@@ -825,6 +831,8 @@ async fn heartbeat_is_recorded_per_agent() {
 
     // A second agent of the same person beats separately.
     let other = Heartbeat {
+        dir: None,
+        branch: None,
         hosted: None,
         paused: false,
         agent: path("aider"),
@@ -906,6 +914,8 @@ async fn every_response_carries_the_epoch() {
     server.append("one").await;
     let after = |after: &str| format!("{}?after={after}", events_path(&f));
     let beat = Heartbeat {
+        dir: None,
+        branch: None,
         hosted: None,
         paused: false,
         agent: path("claude"),
@@ -1102,6 +1112,8 @@ async fn a_stream_without_heartbeats_stops_counting_after_the_grace() {
         let response = server
             .request(Method::POST, &heartbeat_path(&f), ALICE)
             .json(&Heartbeat {
+                dir: None,
+                branch: None,
                 hosted: None,
                 paused: false,
                 agent: alice.clone(),

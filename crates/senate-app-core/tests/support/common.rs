@@ -126,6 +126,8 @@ pub fn roles() -> senate_machine::ipc::RolesReply {
         }],
         children: vec![ChildSenate {
             seats: vec![ChildSeat {
+                dir: None,
+                branch: None,
                 committee: committee(),
                 senator: path("claude-c222"),
                 alias: Some(path("refund-dev")),

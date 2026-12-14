@@ -103,6 +103,8 @@ async fn directory_filters_local_and_declared_seats_by_capability_and_visibility
     child.seats = [c.as_str(), "closed"]
         .into_iter()
         .map(|id| ChildSeat {
+            dir: None,
+            branch: None,
             committee: id.parse().unwrap(),
             senator: path("delegate"),
             alias: None,
@@ -113,7 +115,9 @@ async fn directory_filters_local_and_declared_seats_by_capability_and_visibility
         .collect();
     let seats = child.seats.clone();
     hub.register_child(child).await.unwrap();
-    hub.set_child_seats(&name("satellite"), seats).unwrap();
+    hub.set_child_seats(&name("satellite"), seats)
+        .await
+        .unwrap();
 
     let fetch = |token, params| {
         let request = server.request(
