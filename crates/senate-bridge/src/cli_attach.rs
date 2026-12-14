@@ -536,6 +536,36 @@ pub(super) async fn attach_target(
     label: Option<String>,
     read_only: bool,
 ) -> anyhow::Result<()> {
+    attach_where_hosted(paths, target, label, read_only, None).await
+}
+
+/// Attach on the machine `found` names, saying so first.
+async fn attach_elsewhere(
+    paths: &Paths,
+    found: machine_route::Found,
+    selector: remote_cli::AttachSelector,
+    read_only: bool,
+) -> anyhow::Result<()> {
+    use remote_cli::AttachSelector;
+    eprintln!(
+        "{}",
+        found.route.notice(BridgeConfig::locale_at(&paths.config()))
+    );
+    // Its ID there names it exactly, whichever machine relays.
+    let selector = found.session.map_or(selector, AttachSelector::Name);
+    remote_cli::attach(paths, &found.route.via, selector, read_only).await
+}
+
+/// [`attach_target`]; with `written` (the name as the person wrote it),
+/// a session this machine does not have is looked for on the others and
+/// opened where it runs.
+async fn attach_where_hosted(
+    paths: &Paths,
+    target: ipc::AttachTarget,
+    label: Option<String>,
+    read_only: bool,
+    written: Option<&str>,
+) -> anyhow::Result<()> {
     use crate::host::diagnostics::{AttemptId, Trace};
     use std::io::Write as _;
     let trace = Trace::new(paths, AttemptId::new(), "client");
@@ -543,27 +573,38 @@ pub(super) async fn attach_target(
         ipc::AttachTarget::Senator { senator } => senator.to_string(),
         ipc::AttachTarget::Session { session_id } => session_id.clone(),
     };
-    let info: ipc::AttachInfo = ipc::request(
+    let info = ipc::request::<ipc::AttachInfo>(
         &paths.socket(),
         &Request::AttachInfo { target },
         Duration::from_secs(1),
         Duration::from_secs(6),
     )
-    .await
-    .inspect_err(|error| {
-        if !read_only {
-            let category = match error {
-                ipc::ClientError::Connect { .. } => "daemon_unreachable",
-                ipc::ClientError::Timeout => "target_lookup_timeout",
-                _ => "target_lookup_failed",
-            };
-            trace.event(
-                "failed",
-                serde_json::json!({"category": category, "stage": "target_lookup"}),
-            );
+    .await;
+    let info = match info {
+        Ok(info) => info,
+        Err(error) => {
+            // Not here: the machine that hosts it, if one does.
+            if let Some(written) = written {
+                let target = machine_route::Target::Named(&selector);
+                if let Some(found) = machine_route::find(paths, written, target).await? {
+                    let selector = remote_cli::AttachSelector::Name(selector);
+                    return attach_elsewhere(paths, found, selector, read_only).await;
+                }
+            }
+            if !read_only {
+                let category = match error {
+                    ipc::ClientError::Connect { .. } => "daemon_unreachable",
+                    ipc::ClientError::Timeout => "target_lookup_timeout",
+                    _ => "target_lookup_failed",
+                };
+                trace.event(
+                    "failed",
+                    serde_json::json!({"category": category, "stage": "target_lookup"}),
+                );
+            }
+            return Err(error).with_context(|| format!("look up terminal for {selector}"));
         }
-    })
-    .with_context(|| format!("look up terminal for {selector}"))?;
+    };
     let label = label.unwrap_or_else(|| info.primary.to_string());
     if let Some(tty) = info.tty {
         if read_only {
@@ -1066,9 +1107,11 @@ pub(super) fn run_attach(
     session: Option<String>,
     read_only: bool,
 ) -> anyhow::Result<()> {
+    use remote_cli::AttachSelector;
     let paths = Paths::from_env()?;
-    // `[remote] default_machine` applies to a named senator; the picker
-    // and an exact --session (the app's) stay on this machine.
+    let locale = BridgeConfig::locale_at(&paths.config());
+    // `--machine`, or `[remote] default_machine` for a named senator; the
+    // picker and an exact --session (the app's) start on this machine.
     let machine = crate::remote::target_machine(
         &paths,
         machine,
@@ -1076,9 +1119,8 @@ pub(super) fn run_attach(
         senator.is_some() && session.is_none(),
     )?;
     if let Some(machine) = machine {
-        use remote_cli::AttachSelector;
         let target = if let Some(written) = senator {
-            session_role::resolve(&paths, &written, Some(&machine))?
+            session_role::resolve(&paths, &written)?
                 .map_or(AttachSelector::Name(written), |holder| {
                     AttachSelector::Role(holder.candidates)
                 })
@@ -1087,14 +1129,43 @@ pub(super) fn run_attach(
         };
         return runtime(false)?.block_on(remote_cli::attach(&paths, &machine, target, read_only));
     }
-    let (target, label) = match (session, senator) {
-        (Some(session_id), _) => (ipc::AttachTarget::Session { session_id }, None),
+    // With no machine named, a session that is not here is opened on the
+    // machine that hosts it; `--local` keeps to this one.
+    let (target, label, written) = match (session, senator) {
+        (Some(session_id), _) => (
+            ipc::AttachTarget::Session {
+                session_id: session_id.clone(),
+            },
+            None,
+            Some(session_id),
+        ),
         (None, Some(name)) => {
-            let target = match session_role::resolve(&paths, &name, None)? {
-                Some(holder) => ipc::AttachTarget::Session {
-                    session_id: holder
-                        .session_id
-                        .context("the role has no local hosted session")?,
+            let target = match session_role::resolve(&paths, &name)? {
+                Some(holder) => match holder.session_id.clone() {
+                    Some(session_id) => ipc::AttachTarget::Session { session_id },
+                    None => {
+                        let found = if local {
+                            None
+                        } else {
+                            runtime(false)?.block_on(machine_route::find(
+                                &paths,
+                                &name,
+                                machine_route::Target::Role(&holder.candidates),
+                            ))?
+                        };
+                        let Some(found) = found else {
+                            anyhow::bail!(
+                                "{}",
+                                session_role::not_hosted(&name, &holder, local, locale)
+                            );
+                        };
+                        return runtime(false)?.block_on(attach_elsewhere(
+                            &paths,
+                            found,
+                            AttachSelector::Role(holder.candidates),
+                            read_only,
+                        ));
+                    }
                 },
                 None => {
                     let senator = pick_alias(name.parse()?).map_err(|error| {
@@ -1114,14 +1185,21 @@ pub(super) fn run_attach(
                     ipc::AttachTarget::Senator { senator }
                 }
             };
-            (target, Some(name))
+            (target, Some(name.clone()), Some(name))
         }
         (None, None) => match pick_attach_session()? {
-            Some(target) => (target, None),
+            Some(target) => (target, None, None),
             None => return Ok(()),
         },
     };
-    runtime(false)?.block_on(attach_target(&paths, target, label, read_only))
+    let written = written.filter(|_| !local);
+    runtime(false)?.block_on(attach_where_hosted(
+        &paths,
+        target,
+        label,
+        read_only,
+        written.as_deref(),
+    ))
 }
 
 #[cfg(test)]
@@ -1192,6 +1270,48 @@ fn an_attach_held_elsewhere_says_where_and_what_to_do() {
     assert!(
         attached_elsewhere("alpha::main", Some("/dev/ttys3"), None, Locale::Zh)
             .contains("alpha::main 已经在另一个终端里打开（ttys3）")
+    );
+}
+
+#[tokio::test]
+async fn attach_looks_on_other_machines_only_without_local() {
+    use machine_route::tests::{cluster_listing, daemon, node_home};
+    let not_here = || {
+        ipc::Reply::err(ipc::IpcError::new(
+            ipc::codes::NO_SESSION,
+            "no local session record for that ID",
+        ))
+    };
+    let target = || ipc::AttachTarget::Session {
+        session_id: "s-agy-9".into(),
+    };
+    // `--local`: the daemon is asked for its own session and nothing more.
+    let (_home, paths) = node_home();
+    let served = daemon(&paths, vec![("attach_info", not_here())]);
+    let (local, ()) = tokio::join!(
+        attach_where_hosted(&paths, target(), None, true, None),
+        served
+    );
+    let local = format!("{:#}", local.unwrap_err());
+    assert!(
+        local.contains("look up terminal for s-agy-9") && local.contains("no local session"),
+        "{local}"
+    );
+    // Without it, the session is found on the control plane and dialled
+    // there (this fixture's pairing has no keys, so the dial fails).
+    let (_home, paths) = node_home();
+    let served = daemon(
+        &paths,
+        vec![("attach_info", not_here()), ("sessions", cluster_listing())],
+    );
+    let (routed, ()) = tokio::join!(
+        attach_where_hosted(&paths, target(), None, true, Some("s-agy-9")),
+        served
+    );
+    let routed = format!("{:#}", routed.unwrap_err());
+    assert!(
+        routed.contains("paired machine studio") && !routed.contains("look up terminal"),
+        "{routed}"
     );
 }
 

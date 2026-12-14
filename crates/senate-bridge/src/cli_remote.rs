@@ -757,25 +757,35 @@ pub(super) async fn print_all(paths: &Paths, all: bool) {
     }
 }
 
-pub(super) async fn find_senators(paths: &Paths, senators: &[SenatorName]) -> Vec<Name> {
-    let names = remote::names(paths);
-    let mut locations = futures::future::join_all(names.into_iter().map(|machine| async move {
-        let client = Client::open(paths, &machine).ok()?;
-        let rows = client.list().await.ok()?;
-        rows.iter()
-            .any(|row| {
-                senators
-                    .iter()
-                    .any(|senator| row.primary == senator.as_str())
-            })
-            .then_some(machine)
-    }))
-    .await
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    locations.sort();
-    locations
+/// This machine's client for paired machine `machine`: tried at `[node]
+/// addresses` too when it is this compute node's control plane.
+fn client(paths: &Paths, machine: &Name) -> anyhow::Result<Client> {
+    let client = Client::open(paths, machine)?;
+    Ok(
+        match crate::config::NodeConfig::load(&paths.config())
+            .ok()
+            .flatten()
+        {
+            Some(node) if &node.hub == machine => client.with_fallbacks(node.addresses),
+            _ => client,
+        },
+    )
+}
+
+/// Every paired machine's listing that answered, by machine name: its own
+/// sessions and, each with its machine, its compute nodes'.
+pub(super) async fn listings(paths: &Paths) -> Vec<(Name, Vec<Row>)> {
+    let mut listings =
+        futures::future::join_all(remote::names(paths).into_iter().map(|machine| async move {
+            let rows = client(paths, &machine).ok()?.list().await.ok()?;
+            Some((machine, rows))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    listings.sort_by(|a, b| a.0.cmp(&b.0));
+    listings
 }
 
 fn tile(row: Row) -> Session {
@@ -897,7 +907,7 @@ pub(super) async fn attach(
     selector: AttachSelector,
     read_only: bool,
 ) -> anyhow::Result<()> {
-    let client = Client::open(paths, machine)?;
+    let client = client(paths, machine)?;
     let rows = client
         .list()
         .await
@@ -940,7 +950,13 @@ pub(super) async fn attach(
     eprintln!("Requesting writable remote attach (confirm on the target host if prompted).");
     use host::diagnostics::{AttemptId, Trace};
     let trace = Trace::new(paths, AttemptId::new(), "client");
-    let title = label(&row, machine);
+    // A compute node's session, relayed by `machine`, is named by its own.
+    let host = row
+        .machine
+        .as_deref()
+        .and_then(|name| Name::new(name).ok())
+        .unwrap_or_else(|| machine.clone());
+    let title = label(&row, &host);
     host::attach_remote(&client, row.session, &title, trace).await
 }
 
