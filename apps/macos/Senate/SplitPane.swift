@@ -554,6 +554,10 @@ struct SplitPaneHeader: View {
                     }
                     Text(verbatim: status == s.status ? s.statusLabel : status.label)
                         .lineLimit(1)
+                    if let machine = store.app.machineBadge(for: s) {
+                        MachinePill(info: machine, compact: true)
+                            .padding(.leading, 2)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(Theme.onSurfaceVariant)

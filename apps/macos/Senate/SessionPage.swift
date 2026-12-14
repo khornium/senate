@@ -832,6 +832,10 @@ struct SessionToolbar: ToolbarContent {
                             Text(verbatim: "·")
                             Text(L("session.yours"))
                         }
+                        if let machine = store.app.machineBadge(for: s) {
+                            MachinePill(info: machine, compact: true)
+                                .padding(.leading, 2)
+                        }
                     }
                     .font(.caption)
                     .foregroundStyle(Theme.onSurfaceVariant)

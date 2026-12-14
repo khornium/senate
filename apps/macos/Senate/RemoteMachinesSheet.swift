@@ -35,9 +35,9 @@ struct RemoteMachinesView: View {
     var body: some View {
         Form {
             Section {
-                machineRow(nil)
+                ShownMacRow(app: app, machine: nil)
                 ForEach(app.machines.machines) { machine in
-                    machineRow(machine)
+                    ShownMacRow(app: app, machine: machine)
                 }
             } header: {
                 Text(verbatim: L("remote.section.shown"))
@@ -78,40 +78,6 @@ struct RemoteMachinesView: View {
             Text(verbatim: L("remote.remove_message"))
         }
         .onDisappear { if case .paired = pairing.phase { pairing.cancel() } }
-    }
-
-    /// One choice of the Mac the app shows.
-    private func machineRow(_ machine: RemoteMachine?) -> some View {
-        let id = machine?.id
-        let chosen = app.machines.selectedId == id
-        return Button {
-            app.switchMachine(to: id)
-        } label: {
-            HStack(spacing: Theme.Space.s) {
-                Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(chosen ? Theme.primary : Theme.onSurfaceVariant)
-                    .accessibilityHidden(true)
-                Image(systemName: machine == nil ? "laptopcomputer" : "desktopcomputer")
-                    .foregroundStyle(Theme.onSurfaceVariant)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: machine?.name ?? L("remote.this_mac"))
-                        .font(Theme.Fonts.row)
-                    if let machine {
-                        Text(verbatim: machine.at)
-                            .font(Theme.Fonts.code)
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                    }
-                }
-                Spacer(minLength: 0)
-                if chosen, app.state.online {
-                    StatusDot(online: true, size: 8)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 
     @ViewBuilder private var pairSection: some View {
@@ -345,6 +311,58 @@ struct RemoteMachineBanner: View {
             .padding(.top, Theme.Space.s)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(L("remote.banner.a11y", machine.name))
+        }
+    }
+}
+
+/// One choice of the Mac the app shows (Remote Machines, and Settings →
+/// Machines): this Mac or a paired one, chosen with a click; a paired one
+/// may offer Remove.
+struct ShownMacRow: View {
+    let app: AppModel
+    let machine: RemoteMachine?
+    var onRemove: (() -> Void)?
+
+    var body: some View {
+        let id = machine?.id
+        let chosen = app.machines.selectedId == id
+        HStack(spacing: Theme.Space.s) {
+            Button {
+                app.switchMachine(to: id)
+            } label: {
+                HStack(spacing: Theme.Space.s) {
+                    Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(chosen ? Theme.primary : Theme.onSurfaceVariant)
+                        .accessibilityHidden(true)
+                    Image(systemName: machine == nil ? "laptopcomputer" : "desktopcomputer")
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: machine?.name ?? L("remote.this_mac"))
+                            .font(Theme.Fonts.row)
+                        if let machine {
+                            Text(verbatim: machine.at)
+                                .font(Theme.Fonts.code)
+                                .foregroundStyle(Theme.onSurfaceVariant)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if chosen, app.state.online {
+                        StatusDot(online: true, size: 8)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(chosen ? .isSelected : [])
+            if machine != nil, let onRemove {
+                Button(role: .destructive, action: onRemove) {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .help(L("remote.remove"))
+                .accessibilityLabel(L("remote.remove"))
+            }
         }
     }
 }

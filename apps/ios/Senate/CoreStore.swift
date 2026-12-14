@@ -62,6 +62,11 @@ final class CoreStore {
     private(set) var secretaryError: String?
     var secretaryDraft = ""
     @ObservationIgnored private var secretarySeat = ""
+    /// The machines of the Mac's control plane, as last read
+    /// (`core.machines()`): the control plane first, then its compute
+    /// nodes. Empty until read, or when the Mac cannot say.
+    private(set) var clusterMachines: [MachineSummary] = []
+    @ObservationIgnored private var clusterSeat = ""
 
     @ObservationIgnored private(set) var core: (any AppCoreProtocol)?
     @ObservationIgnored private var events: Task<Void, Never>?
@@ -159,6 +164,8 @@ final class CoreStore {
         secretaryStarting = false
         secretaryError = nil
         secretarySeat = ""
+        clusterMachines = []
+        clusterSeat = ""
     }
 
     /// Back in front: the connection may have died without a word while
@@ -185,6 +192,13 @@ final class CoreStore {
             if s.online, seat != secretarySeat || secretary == nil {
                 secretarySeat = seat
                 Task { await refreshSecretary() }
+            }
+            // The machines read again on connecting and when the sessions
+            // (and the machines they run on) come or go.
+            let cluster = s.online ? Self.clusterSignature(s) : "offline"
+            if cluster != clusterSeat {
+                clusterSeat = cluster
+                if s.online { Task { await refreshMachines() } }
             }
             notifier?.setBadge(Int(s.inboxFeed.counts.needsMe))
         case let .approval(a): notifier?.approval(a)
@@ -374,6 +388,38 @@ final class CoreStore {
     /// What to read again now (pull to refresh).
     func refresh() {
         try? core?.refresh()
+        Task { await refreshMachines() }
+    }
+
+    // MARK: Machines
+
+    func refreshMachines() async {
+        guard let core, online else { return }
+        guard let read = try? await core.machines(), self.core === core else { return }
+        if read != clusterMachines { clusterMachines = read }
+    }
+
+    private static func clusterSignature(_ state: AppState) -> String {
+        var count = 0
+        var machines = Set<String>()
+        for group in state.groups {
+            count += group.sessions.count
+            for line in group.sessions { machines.insert(line.machine ?? "") }
+        }
+        return "\(count) \(machines.sorted().joined(separator: ","))"
+    }
+
+    /// The machine of the Mac's daemon, when known.
+    var hereMachineName: String? { clusterMachines.first(where: \.isHere)?.name }
+
+    /// The machine a session's badge names: when more than one machine
+    /// runs sessions, or the session names its own; nil otherwise.
+    func machineBadge(for line: SessionLine) -> MachineSummary? {
+        guard clusterMachines.count > 1 || line.machine != nil,
+              let name = line.machine ?? hereMachineName else { return nil }
+        return clusterMachines.first { $0.name == name }
+            ?? MachineSummary(name: name, isLocal: false, isHere: false, online: true, os: "", arch: "",
+                              version: "", sessionCount: 0, profiles: [])
     }
 
     func describe(_ error: any Error) -> String {

@@ -2,6 +2,7 @@ import SenateCore
 import SwiftUI
 
 struct SessionRow: View {
+    @Environment(CoreStore.self) private var store
     let line: SessionLine
     var shortName = false
 
@@ -13,6 +14,7 @@ struct SessionRow: View {
                     Text(shortName ? line.shortName : line.displayName).font(.headline)
                     if line.chair { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                     if line.unread > 0 { Tag("\(line.unread)", tint: .blue) }
+                    if let machine = store.machineBadge(for: line) { MachineBadge(machine: machine) }
                 }
                 Text(line.title ?? line.statusLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 HStack(spacing: 4) {
@@ -27,6 +29,31 @@ struct SessionRow: View {
             Spacer()
             Text(line.lastActivity, style: .relative).font(.caption2).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// The machine a session runs on, as a small quiet pill: its symbol (the
+/// control plane a desktop, a compute node a laptop) and name.
+struct MachineBadge: View {
+    let machine: MachineSummary
+
+    var body: some View {
+        Label {
+            Text(machine.name).lineLimit(1)
+        } icon: {
+            Image(systemName: machine.isLocal ? "desktopcomputer" : "laptopcomputer")
+        }
+        .labelStyle(.titleAndIcon)
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(machine.online ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(.quaternary, in: Capsule())
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(machine.online
+            ? String(localized: "On \(machine.name)")
+            : String(localized: "On \(machine.name) (offline)"))
     }
 }
 
@@ -270,6 +297,10 @@ private struct SessionInfoPopover: View {
                 aliasField
                 Divider()
             }
+            if let machine = store.machineBadge(for: line) {
+                LabeledContent(String(localized: "Machine"), value: machine.name)
+                    .font(.caption.monospaced())
+            }
             LabeledContent(String(localized: "Directory"), value: line.dir)
                 .font(.caption.monospaced())
             if let branch = line.branch {
@@ -377,7 +408,10 @@ struct SpawnView: View {
     @Environment(\.dismiss) private var dismiss
     var initialCommittee: String? = nil
 
-    @State private var profiles: [LaunchProfileView] = []
+    /// The Mac's own profiles (with their models).
+    @State private var localProfiles: [LaunchProfileView] = []
+    /// The machine it starts on, by name; empty: the Mac's own.
+    @State private var machine = ""
     @State private var profile = ""
     @State private var runtime = "claude"
     @State private var committee = ""
@@ -392,17 +426,62 @@ struct SpawnView: View {
         return nonOffice.isEmpty ? all : nonOffice
     }
 
+    /// The directories sessions on the chosen machine run in.
     private var directories: [String] {
-        Array(Set((store.state?.sessions ?? []).map(\.dir))).sorted()
+        let here = store.hereMachineName
+        let target = machine.isEmpty ? here : machine
+        var dirs = Set<String>()
+        for group in store.state?.groups ?? [] {
+            for line in group.sessions where !line.dir.isEmpty && (line.machine ?? here) == target {
+                dirs.insert(line.dir)
+            }
+        }
+        return dirs.sorted()
+    }
+
+    /// The profiles the chosen machine offers: the Mac's own, or what its
+    /// control plane lists for a node (no model).
+    private var profiles: [LaunchProfileView] {
+        if machine.isEmpty || machine == store.hereMachineName { return localProfiles }
+        return store.clusterMachines.first { $0.name == machine }?.profiles ?? []
+    }
+
+    private var machineOnline: Bool {
+        store.clusterMachines.first { $0.name == machine }?.online ?? true
+    }
+
+    /// The machine named for people: the chosen one, else the Mac's.
+    private var targetName: String {
+        machine.isEmpty ? (store.hereMachineName ?? String(localized: "the Mac")) : machine
     }
 
     var body: some View {
         Form {
+            if store.clusterMachines.count > 1 {
+                Section {
+                    Picker(String(localized: "Machine"), selection: $machine) {
+                        ForEach(store.clusterMachines, id: \.name) { m in
+                            Label {
+                                Text(m.online ? m.name : String(localized: "\(m.name) (offline)"))
+                            } icon: {
+                                Image(systemName: m.isLocal ? "desktopcomputer" : "laptopcomputer")
+                            }
+                            .tag(m.name)
+                            .disabled(!m.online)
+                        }
+                    }
+                } footer: {
+                    if !machineOnline {
+                        Text("\(machine) is offline. Start the session on another machine, or wait until it reconnects.")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
             Section(String(localized: "How")) {
                 Picker(String(localized: "Profile"), selection: $profile) {
                     Text("None").tag("")
                     ForEach(profiles, id: \.name) { p in
-                        Text("\(p.name) · \(p.runtime)").tag(p.name)
+                        Text([p.name, p.runtime, p.model].compactMap { $0 }.joined(separator: " · ")).tag(p.name)
                     }
                 }
                 if profile.isEmpty {
@@ -415,7 +494,7 @@ struct SpawnView: View {
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Section(String(localized: "Where")) {
+            Section {
                 Picker(String(localized: "Committee"), selection: $committee) {
                     ForEach(committees, id: \.self) { Text($0).tag($0) }
                 }
@@ -427,6 +506,12 @@ struct SpawnView: View {
                     Menu(String(localized: "Recent directories")) {
                         ForEach(directories, id: \.self) { dir in Button(dir) { cwd = dir } }
                     }
+                }
+            } header: {
+                Text("Where")
+            } footer: {
+                if store.clusterMachines.count > 1 {
+                    Text("A directory on \(targetName).")
                 }
             }
             Section(String(localized: "Optional")) {
@@ -447,14 +532,21 @@ struct SpawnView: View {
                     ProgressView()
                 } else {
                     Button(String(localized: "Start")) { start() }
-                        .disabled(committee.isEmpty || cwd.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(committee.isEmpty || cwd.trimmingCharacters(in: .whitespaces).isEmpty || !machineOnline)
                 }
             }
         }
         .task {
             if committee.isEmpty { committee = initialCommittee ?? committees.first ?? "" }
             if cwd.isEmpty { cwd = directories.first ?? "" }
-            if let core = store.core { profiles = (try? await core.launchProfiles()) ?? [] }
+            if machine.isEmpty, let here = store.hereMachineName { machine = here }
+            if let core = store.core { localProfiles = (try? await core.launchProfiles()) ?? [] }
+            await store.refreshMachines()
+            if machine.isEmpty, let here = store.hereMachineName { machine = here }
+        }
+        .onChange(of: machine) {
+            // A profile the newly chosen machine does not have goes.
+            if !profile.isEmpty, !profiles.contains(where: { $0.name == profile }) { profile = "" }
         }
     }
 
@@ -465,7 +557,8 @@ struct SpawnView: View {
                 _ = try await core.spawnSession(
                     committee: committee, profile: profile.isEmpty ? nil : profile,
                     runtime: profile.isEmpty ? runtime : nil, cwd: cwd,
-                    alias: alias.isEmpty ? nil : alias, prompt: prompt.isEmpty ? nil : prompt, machine: nil)
+                    alias: alias.isEmpty ? nil : alias, prompt: prompt.isEmpty ? nil : prompt,
+                    machine: machine.isEmpty || machine == store.hereMachineName ? nil : machine)
             }
             starting = false
             if ok { dismiss() }
