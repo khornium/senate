@@ -156,6 +156,7 @@ struct CommitteeDetailView: View {
     @State private var recording = false
     @State private var decisionDraft = ""
     @State private var showPrivateMembers = false
+    @State private var showGovernance = false
 
     private var isPrivate: Bool { store.isPrivate(committee) }
 
@@ -293,6 +294,10 @@ struct CommitteeDetailView: View {
                         .disabled(!store.canControl || !store.online)
                     Button(String(localized: "Record decision"), systemImage: "checkmark.seal") { recording = true }
                         .disabled(!store.canControl || !store.online || !(store.core is AppCore))
+                    Button(String(localized: "Agendas & Orders"), systemImage: "building.columns") {
+                        showGovernance = true
+                    }
+                    .disabled(!store.online)
                     Divider()
                     if isPrivate {
                         Button(String(localized: "Private Members"), systemImage: "person.2") {
@@ -316,6 +321,9 @@ struct CommitteeDetailView: View {
         }
         .sheet(isPresented: $spawning) {
             NavigationStack { SpawnView(initialCommittee: committee) }
+        }
+        .sheet(isPresented: $showGovernance) {
+            NavigationStack { GovernanceScreen(committee: committee) }
         }
         .sheet(isPresented: $showPrivateMembers) {
             NavigationStack {

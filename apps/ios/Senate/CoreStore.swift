@@ -371,6 +371,37 @@ final class CoreStore {
         return await perform(key, op)
     }
 
+    /// A read whose result the caller shows itself; errors are thrown, not
+    /// put in the banner.
+    func read<T>(_ op: (any AppCoreProtocol) async throws -> T) async throws -> T {
+        guard let core else { throw CoreError.Invalid(message: String(localized: "Not connected to a Mac.")) }
+        return try await op(core)
+    }
+
+    /// A write the grant must cover, its result and errors the caller's.
+    func controlCall<T>(_ key: String, _ op: (any AppCoreProtocol) async throws -> T) async throws -> T {
+        guard canControl else {
+            throw CoreError.Invalid(message: String(localized: "This device may only read on this Mac. Pair it again with --ios to write."))
+        }
+        busy.insert(key)
+        defer { busy.remove(key) }
+        return try await read(op)
+    }
+
+    /// A Speaker-level act (the grant, then Face ID or Touch ID for
+    /// `reason`) whose result and errors are the caller's: a proposal's
+    /// vote, an agenda, an order's state or intake token. `op` is called
+    /// with the person verified.
+    func speakerCall<T>(_ key: String, reason: String, _ op: (any AppCoreProtocol) async throws -> T) async throws -> T {
+        guard canSpeak else {
+            throw CoreError.Invalid(message: String(localized: "This device has no Speaker grant on this Mac. Pair it again with --app-speaker."))
+        }
+        try await verifyUser(reason)
+        busy.insert(key)
+        defer { busy.remove(key) }
+        return try await read(op)
+    }
+
     /// Confirm a terminal attach on this device (Face ID / Touch ID), so
     /// the Mac attaches at once as it would for its own person. Needs the
     /// attach and Speaker grants; without them, or when the person
@@ -425,7 +456,7 @@ final class CoreStore {
     func describe(_ error: any Error) -> String {
         if let error = error as? CoreError {
             switch error {
-            case let .Invalid(message), let .Failed(message), let .Setup(message): return message
+            case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message): return message
             case .NotStarted, .AlreadyStarted: return String(localized: "The connection is starting.")
             }
         }
