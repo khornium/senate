@@ -1309,7 +1309,14 @@ macro_rules! request_selector {
             )
             | Request::Joint(
                 ipc::JointRequest::Propose { session, .. } | ipc::JointRequest::List { session },
-            ) => Some(session),
+            )
+            | Request::Proposals { session, .. }
+            | Request::ProposalGet { session, .. }
+            | Request::ProposalSubmit { session, .. }
+            | Request::Agendas { session, .. }
+            | Request::Orders { session, .. }
+            | Request::OrderMatters { session, .. }
+            | Request::OrderRunComplete { session, .. } => Some(session),
             Request::RemoteControl { .. }
             | Request::ObserveAdmin { .. }
             | Request::Schedule { .. }
@@ -1390,7 +1397,13 @@ macro_rules! request_selector {
             | Request::Approvals
             | Request::Approve { .. }
             | Request::ApproveSession { .. }
-            | Request::Watch { .. } => None,
+            | Request::Watch { .. }
+            | Request::ProposalResolve { .. }
+            | Request::AgendaPut { .. }
+            | Request::OrderRunNow { .. }
+            | Request::OrderStatePut { .. }
+            | Request::OrderMatterDelete { .. }
+            | Request::OrderTokenManage { .. } => None,
         }
     };
 }

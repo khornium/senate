@@ -1463,6 +1463,256 @@ impl ApiClient {
             .await?;
         Ok(checked(resp).await?.json().await?)
     }
+
+    // ---- governance: proposals, agendas, standing orders -------------------
+    // (`senate_core::api::governance`)
+
+    /// `GET /v1/committees/{c}/proposals?state=`: proposals, newest first.
+    pub async fn proposals(
+        &self,
+        committee: &CommitteeId,
+        state: api::ProposalStateFilter,
+    ) -> Result<api::ProposalsPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(committee, &["proposals"]));
+        let query = api::ProposalsQuery { state };
+        let resp = self.authed(self.http.get(url)).query(&query).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `GET /v1/committees/{c}/proposals/{root_seq}`: one proposal whole.
+    pub async fn proposal(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+    ) -> Result<api::ProposalDetail, ApiClientError> {
+        let _permit = self.short_request().await;
+        let root = root_seq.0.to_string();
+        let url = self.url(&governance_path(committee, &["proposals", &root]));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `POST /v1/committees/{c}/proposals/{root_seq}/resolve`: a person
+    /// approves or rejects the revision they read.
+    pub async fn resolve_proposal(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+        request: &api::ResolveProposalRequest,
+    ) -> Result<api::ResolveProposalResponse, ApiClientError> {
+        let _permit = self.short_request().await;
+        let root = root_seq.0.to_string();
+        let url = self.url(&governance_path(
+            committee,
+            &["proposals", &root, "resolve"],
+        ));
+        let resp = self
+            .authed(self.http.post(url))
+            .json(request)
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `GET /v1/committees/{c}/agendas`: every agenda, most recently set
+    /// first.
+    pub async fn agendas(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<api::AgendasPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(committee, &["agendas"]));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `PUT /v1/committees/{c}/agendas/{name}`: a person who governs the
+    /// committee sets an agenda directly.
+    pub async fn put_agenda(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+        request: &api::PutAgendaRequest,
+    ) -> Result<senate_core::AgendaRecord, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(committee, &["agendas", name.as_str()]));
+        let resp = self.authed(self.http.put(url)).json(request).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `GET /v1/committees/{c}/orders`: the standing orders and how each
+    /// is running.
+    pub async fn orders(&self, committee: &CommitteeId) -> Result<api::OrdersPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(committee, &["orders"]));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `POST /v1/committees/{c}/orders/{name}/run`: a person's Run-Now.
+    pub async fn run_order(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+        request: &api::RunOrderRequest,
+    ) -> Result<api::RunOrderResponse, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(
+            committee,
+            &["orders", name.as_str(), "run"],
+        ));
+        let resp = self
+            .authed(self.http.post(url))
+            .json(request)
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `PUT /v1/committees/{c}/orders/{name}/state`: pause, resume or
+    /// revoke.
+    pub async fn put_order_state(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+        request: &api::PutOrderStateRequest,
+    ) -> Result<senate_core::StandingOrderRecord, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(
+            committee,
+            &["orders", name.as_str(), "state"],
+        ));
+        let resp = self.authed(self.http.put(url)).json(request).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `GET /v1/committees/{c}/orders/{name}/matters`: the pending pool.
+    pub async fn order_matters(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+    ) -> Result<api::PendingMattersPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(
+            committee,
+            &["orders", name.as_str(), "matters"],
+        ));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `DELETE /v1/committees/{c}/orders/{name}/matters/{matter}`: dismiss
+    /// one pending matter. The matter key is any printable ASCII, so it is
+    /// percent-encoded as one path segment.
+    pub async fn delete_order_matter(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+        matter: &str,
+    ) -> Result<(), ApiClientError> {
+        // A URL normalizes a `.` or `..` segment away, so neither can be
+        // named in a path.
+        if matches!(matter, "." | "..") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("matter {matter:?} cannot be named in a URL path"),
+            )
+            .into());
+        }
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(
+            committee,
+            &["orders", name.as_str(), "matters", matter],
+        ));
+        let resp = self.authed(self.http.delete(url)).send().await?;
+        checked(resp).await?;
+        Ok(())
+    }
+
+    /// `POST /v1/committees/{c}/orders/{name}/tokens`: issue, rotate,
+    /// revoke or list an order's intake grants.
+    pub async fn order_tokens(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+        admin: &api::OrderTokenAdmin,
+    ) -> Result<api::OrderTokenResponse, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&governance_path(
+            committee,
+            &["orders", name.as_str(), "tokens"],
+        ));
+        let resp = self.authed(self.http.post(url)).json(admin).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// `POST /v1/orders/runs/claim`: the oldest unclaimed worktree run for
+    /// `machine`, on a committee this token's person may access.
+    pub async fn claim_order_run(
+        &self,
+        machine: &senate_core::Name,
+    ) -> Result<Option<api::ClaimedOrderRun>, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url("/v1/orders/runs/claim");
+        let request = api::ClaimOrderRunRequest {
+            machine: machine.clone(),
+        };
+        let resp = self
+            .authed(self.http.post(url))
+            .json(&request)
+            .send()
+            .await?;
+        let page: api::ClaimOrderRunResponse = checked(resp).await?.json().await?;
+        Ok(page.run)
+    }
+
+    /// `POST /v1/committees/{c}/orders/{name}/runs/{run_id}/complete`.
+    pub async fn complete_order_run(
+        &self,
+        committee: &CommitteeId,
+        name: &senate_core::Name,
+        run_id: &senate_core::EventId,
+        request: &api::CompleteOrderRunRequest,
+    ) -> Result<api::CompleteOrderRunResponse, ApiClientError> {
+        let _permit = self.short_request().await;
+        let run = run_id.to_string();
+        let url = self.url(&governance_path(
+            committee,
+            &["orders", name.as_str(), "runs", &run, "complete"],
+        ));
+        let resp = self
+            .authed(self.http.post(url))
+            .json(request)
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+}
+
+/// `/v1/committees/{committee}/<segments…>`, each segment percent-encoded.
+fn governance_path(committee: &CommitteeId, segments: &[&str]) -> String {
+    let mut path = format!("/v1/committees/{}", encode_segment(committee.as_str()));
+    for segment in segments {
+        path.push('/');
+        path.push_str(&encode_segment(segment));
+    }
+    path
+}
+
+/// One URL path segment: unreserved characters as they are, every other
+/// byte as `%XX`, so a matter key with `/`, `?`, `#` or `%` stays one
+/// segment.
+fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 async fn checked(resp: Response) -> Result<Response, ApiClientError> {
@@ -1768,6 +2018,67 @@ mod tests {
             let heads = heads.lock().unwrap();
             assert!(asked_gzip(&heads[0]));
             assert!(!asked_gzip(&heads[1]));
+        }
+
+        fn request_line(head: &str) -> &str {
+            head.lines().next().unwrap_or_default()
+        }
+
+        #[tokio::test]
+        async fn governance_calls_hit_the_documented_routes() {
+            let (url, heads) = serve(200, br#"{"run":null}"#.to_vec(), None).await;
+            let api = ApiClient::new(&url, "t").unwrap();
+            let machine = senate_core::Name::new("mbp").unwrap();
+            assert_eq!(api.claim_order_run(&machine).await.unwrap(), None);
+            let (url, more) = serve(204, Vec::new(), None).await;
+            let api = ApiClient::new(&url, "t").unwrap();
+            let order = senate_core::Name::new("site-sync").unwrap();
+            api.delete_order_matter(&committee(), &order, "issue/42?x#y")
+                .await
+                .unwrap();
+            let heads = heads.lock().unwrap();
+            assert_eq!(
+                request_line(&heads[0]),
+                "post /v1/orders/runs/claim http/1.1"
+            );
+            let more = more.lock().unwrap();
+            assert_eq!(
+                request_line(&more[0]),
+                "delete /v1/committees/refund-v2/orders/site-sync/matters/issue%2f42%3fx%23y http/1.1"
+            );
+        }
+
+        #[tokio::test]
+        async fn proposals_name_their_state_filter() {
+            let page = serde_json::json!({
+                "committee": "refund-v2", "head": 9, "proposals": []
+            });
+            let (url, heads) = serve(200, serde_json::to_vec(&page).unwrap(), None).await;
+            let api = ApiClient::new(&url, "t").unwrap();
+            let got = api
+                .proposals(&committee(), api::ProposalStateFilter::All)
+                .await
+                .unwrap();
+            assert_eq!(got.head, Seq(9));
+            assert_eq!(
+                request_line(&heads.lock().unwrap()[0]),
+                "get /v1/committees/refund-v2/proposals?state=all http/1.1"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_dot_segment_matter_is_refused_before_it_is_sent() {
+            let (url, heads) = serve(204, Vec::new(), None).await;
+            let api = ApiClient::new(&url, "t").unwrap();
+            let order = senate_core::Name::new("o").unwrap();
+            for matter in [".", ".."] {
+                assert!(
+                    api.delete_order_matter(&committee(), &order, matter)
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(heads.lock().unwrap().is_empty());
         }
     }
 }

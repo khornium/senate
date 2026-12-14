@@ -472,6 +472,10 @@ impl Shared {
             return Err(IpcError::bad_request("`body` is empty"));
         }
         let root = self.task_root(&committee, thread).await?;
+        // A standing order's run, kept for [`Shared::settle_advisory_run`].
+        let order_run = senate_core::standing_order::OrderRunPayload::of(&root)
+            .is_some()
+            .then(|| root.clone());
         let thread = root.seq;
         let asker = root
             .on_behalf_of
@@ -569,6 +573,10 @@ impl Shared {
             }
             None => None,
         };
+        // A session's answer on an advisory standing-order run settles
+        // the run ([`Shared::settle_advisory_run`]).
+        let settles = (!acting.as_person && !companion && session.is_some() && order_run.is_some())
+            .then(|| body.clone());
         let mut event = NewEvent::new(committee, Kind::Answer, from, body)
             .with_to(to)
             .in_thread(thread);
@@ -596,6 +604,9 @@ impl Shared {
             event = event.with_id(id);
         }
         let mut posted = self.post(event).await?;
+        if let (Some(answer), Some(run)) = (settles, order_run) {
+            self.settle_advisory_run(&run, &answer).await;
+        }
         if let Some(there) = opened_with_chair_of {
             self.note_chair_changed(&mut posted, &there).await;
         }

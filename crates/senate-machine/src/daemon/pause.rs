@@ -59,6 +59,8 @@ impl Shared {
             .await?;
         let target = self.resolve_stop(senator, None, false).await?;
         auth.check_target(&target.committee, false)?;
+        // Paused on purpose: presence goes at once, not after the grace.
+        self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(PAUSE_TIMEOUT_SECS));
         self.pause_target(
             &auth,

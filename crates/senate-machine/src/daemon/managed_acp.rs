@@ -297,7 +297,25 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Send { .. }
         | Request::ChatThread { .. }
         | Request::BatchReceipt { .. }
-        | Request::Thread { .. } => None,
+        | Request::Thread { .. }
+        // Governance reads, and opening or revising a proposal as itself.
+        | Request::Proposals { .. }
+        | Request::ProposalGet { .. }
+        | Request::ProposalSubmit { .. }
+        | Request::Agendas { .. }
+        | Request::Orders { .. }
+        | Request::OrderMatters { .. }
+        | Request::OrderRunComplete { .. } => None,
+
+        // A person resolves, enacts, runs and administers: never an agent.
+        Request::ProposalResolve { .. }
+        | Request::AgendaPut { .. }
+        | Request::OrderRunNow { .. }
+        | Request::OrderStatePut { .. }
+        | Request::OrderMatterDelete { .. }
+        | Request::OrderTokenManage { .. } => Some(forbidden(
+            "Managed ACP seats cannot perform person-only governance operations.",
+        )),
 
         Request::Conference(conference) => match conference {
             crate::ipc::ConferenceRequest::Convene { .. }
