@@ -332,7 +332,8 @@ mod tests {
     }
 
     /// Hostile Markdown: whatever it says, the HTML holds only the
-    /// renderer's tags and attributes, and links only http(s) and mailto.
+    /// renderer's tags and attributes, and links only http(s), mailto, and
+    /// local absolute `file:///` URLs (never remote `file://host/`).
     #[test]
     fn hostile_markdown_renders_only_the_fixed_set() {
         const CORPUS: &[&str] = &[
@@ -347,6 +348,7 @@ mod tests {
             "[x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)",
             "[x](vbscript:msgbox(1))",
             "[x](file:///etc/passwd)",
+            "[x](file://evil/share)",
             "![x](https://example.com/a.png)",
             "![x\\\"onerror=\"alert(1)](x)",
             "<div style=\"background:url(https://example.com)\">x</div>",
@@ -398,7 +400,14 @@ mod tests {
             "a",
             "span",
         ];
-        const ATTRS: &[&str] = &["href", "start", "data-language", "data-state", "class"];
+        const ATTRS: &[&str] = &[
+            "href",
+            "title",
+            "start",
+            "data-language",
+            "data-state",
+            "class",
+        ];
         let s = MarkdownStore::new();
         for (i, text) in CORPUS.iter().enumerate() {
             let key = format!("h{i}");
@@ -426,7 +435,8 @@ mod tests {
                             assert!(
                                 v.starts_with("http://")
                                     || v.starts_with("https://")
-                                    || v.starts_with("mailto:"),
+                                    || v.starts_with("mailto:")
+                                    || v.starts_with("file:///"),
                                 "href {v:?} from {text:?}"
                             );
                         }

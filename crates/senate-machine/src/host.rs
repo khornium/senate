@@ -212,6 +212,7 @@ impl Tty {
         }
     }
 
+    #[cfg(unix)]
     async fn output(&self, bytes: &[u8]) -> Vec<u8> {
         self.process_output(bytes, false).await
     }

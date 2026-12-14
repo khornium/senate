@@ -105,7 +105,7 @@ impl BoundProcess {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn from_parts(boot: &str, pid: u32, birth: u64) -> Self {
         Self {
             boot: boot.into(),

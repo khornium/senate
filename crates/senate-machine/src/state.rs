@@ -2759,7 +2759,7 @@ impl Store {
     }
 
     /// Set a session's last activity to `at` (tests only).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_last_seen(&self, id: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
         self.conn().execute(
             "UPDATE sessions SET last_seen = ?2 WHERE session_id = ?1",
