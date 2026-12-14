@@ -50,7 +50,9 @@ senate watch --machine wyak
 senate attach --machine wyak main
 ```
 
-A client that mostly drives one machine can make it the default for `senate watch`, `senate attach <senator>` and `senate session list`; `--machine` still picks another, and `--local` this one:
+`senate attach <senator>` (a name, an alias, `<committee>::chair`, `secretary`, `speaker`, or `--session <id>`) needs no `--machine`: when the session is not on this machine, Senate finds the machine that hosts it and connects there, saying `Connecting to wyak…` first. It asks you to choose with `--machine` only when two or more other machines host a session by that name, and `--local` never leaves this machine.
+
+A client that mostly drives one machine can make it the default for `senate watch`, `senate attach <senator>` and `senate session list`; `--machine` still picks another, and `--local` this one. With a default set, a named senator is looked up there rather than found automatically:
 
 ```toml
 [remote]
@@ -106,7 +108,9 @@ On the MacBook, `senate`, the TUI and Senate.app keep using the local socket:
 
 - `senate machines`, `senate session list` and `senate setup node status` show every machine. Each session carries its machine, and `session list` adds a MACHINE column. When the control plane cannot be reached, you get this machine's own sessions and the control plane shows as offline.
 - `senate spawn claude --machine studio` (or MCP `spawn(machine=…)`) starts a session on another machine through the control plane. An agent's cross-machine spawn needs the control plane's `[remote] allow_agent_spawn_from`.
+- `senate attach <senator>` opens a session on another machine without `--machine`: through that machine's own pairing when this machine has one, else through the control plane, which relays a terminal to any of its nodes (`Connecting to mini via studio…`).
 - A request about a session this machine has (timeline, stop, approve, find) is served here with no network hop. A session it does not have goes to the control plane, which sends it on to its machine. A request the control plane sent to the node is always served there and never sent back.
+- A stop with a checkpoint (`senate session stop` without `--force`), `resume`, `restore`, `replace` and `restart` are served only on the session's own machine: asked elsewhere, they name that machine. `senate session stop --force` is relayed.
 - Each machine still decides for itself: its trusted repositories, session limit, review modes, and a writable attach's confirmation.
 
 Revoke a node like any device: `senate setup remote revoke <device-id>` on the control plane ends its tunnel and API access at once.

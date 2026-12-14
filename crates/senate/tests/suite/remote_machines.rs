@@ -606,12 +606,26 @@ async fn remote_test_child() {
         .output()
         .await
         .unwrap();
+    // The role's holder runs on the paired machine: attach goes there by
+    // itself (and, with no terminal here, stops at needing one).
     assert!(!role_elsewhere.status.success());
-    let hint = String::from_utf8_lossy(&role_elsewhere.stderr);
+    let said = String::from_utf8_lossy(&role_elsewhere.stderr);
     assert!(
-        hint.contains("session on target")
-            && hint.contains("senate attach --machine target refund-v2::chair"),
-        "{hint}"
+        said.contains("Connecting to target") && !said.contains("--machine"),
+        "{said}"
+    );
+    // `--local` never leaves this machine.
+    let local_only = senate(client.paths.home())
+        .args(["attach", "--local", "refund-v2::chair"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!local_only.status.success());
+    let said = String::from_utf8_lossy(&local_only.stderr);
+    assert!(
+        said.contains("has no Senate-owned session on this machine")
+            && !said.contains("Connecting to"),
+        "{said}"
     );
     pair(
         &target,

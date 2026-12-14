@@ -158,13 +158,33 @@ async fn resolve(paths: &Paths, name: &str) -> anyhow::Result<String> {
 pub(super) fn show(name: &str, json: bool) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
-    let role = super::session_role::resolve(&paths, name, None)?;
+    use super::machine_route::{self, Target};
+    let role = super::session_role::resolve(&paths, name)?;
     let rt = runtime(false)?;
+    // A session this machine has no record of may be another machine's:
+    // the daemon reads its conversation there by its ID.
     let id = match role {
-        Some(holder) => holder
-            .session_id
-            .context("the role has no local hosted session")?,
-        None => rt.block_on(resolve(&paths, name))?,
+        Some(holder) => match holder.session_id.clone() {
+            Some(id) => id,
+            None => rt
+                .block_on(machine_route::session_elsewhere(
+                    &paths,
+                    Target::Role(&holder.candidates),
+                ))
+                .with_context(|| super::session_role::not_hosted(name, &holder, false, locale))?,
+        },
+        None => match rt.block_on(resolve(&paths, name)) {
+            Ok(id) => id,
+            Err(error) => {
+                match rt.block_on(machine_route::session_elsewhere(
+                    &paths,
+                    Target::Named(name),
+                )) {
+                    Some(id) => id,
+                    None => return Err(error),
+                }
+            }
+        },
     };
     if json {
         let mut items = Vec::new();

@@ -130,7 +130,7 @@ Press `/` or `Ctrl-P` to search committees and sessions, including stopped sessi
 
 Use `--machine NAME` for a paired machine. Its grants determine which metadata and actions are available. Basic watch pairings support viewing and use a separate grant for attaching. Lifecycle actions require app control. Speaker approvals require verified user presence on a supported device.
 
-Session commands accept `<committee>::chair` for that committee's current chair, and `chair` for the committee shown by `senate committee where` in this directory. `secretary` selects a hosted agent working at the Speaker's desk (also `<committee>::secretary`, or qualified with the Senate path). `speaker` selects the Speaker when an agent holds the office. For a role on a paired machine, use `senate attach --machine <machine> <committee>::chair`. On the local machine, interactive attach can reopen a stopped role holder's session.
+Session commands accept `<committee>::chair` for that committee's current chair, and `chair` for the committee shown by `senate committee where` in this directory. `secretary` selects a hosted agent working at the Speaker's desk (also `<committee>::secretary`, or qualified with the Senate path). `speaker` selects the Speaker when an agent holds the office. `senate attach` finds the machine a role holder (or any named senator) runs on and connects there; `--machine <machine>` names one yourself, and `--local` keeps to this machine. On the local machine, interactive attach can reopen a stopped role holder's session.
 
 `senate spawn` seats the session on `--committee` when given, else on the committee bound in `--dir`, else on this directory's; when `--dir` binds none, it says on stderr which committee it used.
 

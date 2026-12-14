@@ -47,6 +47,8 @@ mod cli_secretary;
 mod cli_terminal;
 #[path = "cli_update.rs"]
 mod cli_update;
+#[path = "cli_machine_route.rs"]
+mod machine_route;
 #[path = "cli_remote.rs"]
 mod remote_cli;
 #[path = "cli_session_role.rs"]
@@ -535,12 +537,14 @@ stdin.")]
     /// the session, its size is left as it is, and any number of people can
     /// look at once, beside whoever is attached. It never starts a session. Ctrl-] leaves.
     Attach {
-        /// Connect to an already-running session on a paired machine.
-        /// Without it, a named senator is looked up on `[remote]
-        /// default_machine` when senate.toml sets one.
+        /// Connect to an already-running session through this paired
+        /// machine. Without it, Senate finds the machine a named senator
+        /// runs on and connects there (or looks on `[remote]
+        /// default_machine` when senate.toml sets one).
         #[arg(long, add = ArgValueCandidates::new(remote_cli::complete_machines))]
         machine: Option<Name>,
-        /// Attach on this machine, ignoring `[remote] default_machine`.
+        /// Attach on this machine only: never look on another, and ignore
+        /// `[remote] default_machine`.
         #[arg(long, conflicts_with = "machine")]
         local: bool,
         /// Primary name, alias, chair, committee::chair, secretary or speaker.

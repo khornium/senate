@@ -685,14 +685,14 @@ fn resolve_session_roles(paths: &Paths, names: Vec<String>) -> anyhow::Result<Ve
     names
         .into_iter()
         .map(|name| {
-            Ok(session_role::resolve(paths, &name, None)?
+            Ok(session_role::resolve(paths, &name)?
                 .map_or(name, |holder| holder.primary.to_string()))
         })
         .collect()
 }
 
 fn session_senator(paths: &Paths, written: &str) -> anyhow::Result<AliasName> {
-    if let Some(holder) = session_role::resolve(paths, written, None)? {
+    if let Some(holder) = session_role::resolve(paths, written)? {
         return Ok(AliasName::bare(holder.primary));
     }
     pick_alias(written.parse()?)
@@ -914,6 +914,19 @@ async fn pause_sessions(
             locale.pick("没有要停止的会话。", "No session to stop.")
         );
     }
+    // The daemon stops with a checkpoint only on a session's own machine.
+    let here = crate::remote::local_machine_name(paths);
+    let (stop, away): (Vec<_>, Vec<_>) = stop
+        .into_iter()
+        .partition(|row| machine_route::elsewhere(row, &here).is_none());
+    for row in &away {
+        let machine = machine_route::elsewhere(row, &here).unwrap_or_default();
+        eprintln!(
+            "{}",
+            machine_route::graceful_stop_elsewhere(&row.label(), machine, locale)
+        );
+    }
+    let named = matches!(selector, crate::sessions::StopSelector::Named(_));
     if dry_run {
         for row in &stop {
             println!(
@@ -951,8 +964,8 @@ async fn pause_sessions(
             }
         }
     }
-    if matches!(selector, crate::sessions::StopSelector::Named(_)) {
-        failed += kept.len();
+    if named {
+        failed += kept.len() + away.len();
     }
     anyhow::ensure!(failed == 0, "{failed} session(s) could not be stopped");
     Ok(())
@@ -988,9 +1001,28 @@ async fn resume_sessions(
             .collect::<anyhow::Result<_>>()?,
         _ => {
             let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
+            // A sweep resumes this machine's own: the daemon resumes a
+            // session only on the machine that has it.
+            let here = crate::remote::local_machine_name(paths);
             crate::sessions::select_for_resume(&reply.rows, selector)
                 .map_err(anyhow::Error::msg)?
                 .into_iter()
+                .filter(|row| match machine_route::elsewhere(row, &here) {
+                    Some(machine) => {
+                        let label = row.label();
+                        eprintln!(
+                            "{}",
+                            machine_route::only_on_its_machine(
+                                &label,
+                                machine,
+                                &format!("senate session resume {label}"),
+                                locale,
+                            )
+                        );
+                        false
+                    }
+                    None => true,
+                })
                 .map(|row| (row.label(), AliasName::bare(row.primary.clone())))
                 .collect()
         }
@@ -1046,7 +1078,14 @@ async fn resume_sessions(
             }
             Err(error) => {
                 failed += 1;
-                eprintln!("{}: {error}", label.clone());
+                let error = machine_route::explain_elsewhere(
+                    paths,
+                    &label,
+                    &format!("senate session resume {label}"),
+                    error.into(),
+                )
+                .await;
+                eprintln!("{label}: {error:#}");
             }
         }
     }
@@ -1093,8 +1132,24 @@ async fn restart_hosts(
         );
     }
     let mut failures = 0;
+    let here = crate::remote::local_machine_name(paths);
     for row in rows {
         let label = row.label();
+        // The daemon restarts a terminal only on the machine that has it:
+        // one named here fails, a sweep leaves it to its own machine.
+        if let Some(machine) = machine_route::elsewhere(row, &here) {
+            eprintln!(
+                "{}",
+                machine_route::only_on_its_machine(
+                    &label,
+                    machine,
+                    &format!("senate session restart {label}"),
+                    locale,
+                )
+            );
+            failures += usize::from(!all_outdated);
+            continue;
+        }
         let busy = row.working
             || row
                 .typed_secs_ago
@@ -1915,9 +1970,9 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
         }
         SessionCmd::Rebind { host, to } => {
             let paths = Paths::from_env()?;
-            let host = session_role::resolve(&paths, &host, None)?
+            let host = session_role::resolve(&paths, &host)?
                 .map_or(host, |holder| holder.primary.to_string());
-            let to = match session_role::resolve(&paths, &to, None)? {
+            let to = match session_role::resolve(&paths, &to)? {
                 Some(holder) => AliasName::bare(holder.primary),
                 None => to.parse()?,
             };
@@ -1958,6 +2013,7 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             }
             let paths = Paths::from_env()?;
             let senator = session_senator(&paths, &senator)?;
+            let named = senator.to_string();
             launch(
                 &Request::Restore {
                     senator,
@@ -1967,6 +2023,14 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 output,
                 attach,
             )
+            .or_else(|error| {
+                Err(runtime(false)?.block_on(machine_route::explain_elsewhere(
+                    &paths,
+                    &named,
+                    &format!("senate session restore {named}"),
+                    error,
+                )))
+            })
         }
         SessionCmd::Replace {
             senator,
@@ -1990,8 +2054,10 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             }
             let paths = Paths::from_env()?;
             let senator = session_senator(&paths, &senator)?;
+            let named = senator.to_string();
             let locale = BridgeConfig::locale_at(&paths.config());
-            let reply: crate::ipc::ReplaceReply = runtime(false)?.block_on(ipc::request(
+            let rt = runtime(false)?;
+            let reply: crate::ipc::ReplaceReply = match rt.block_on(ipc::request(
                 &paths.socket(),
                 &Request::Replace {
                     senator,
@@ -2000,7 +2066,17 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 },
                 Duration::from_secs(1),
                 REPLACE_TIMEOUT,
-            ))?;
+            )) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return Err(rt.block_on(machine_route::explain_elsewhere(
+                        &paths,
+                        &named,
+                        &format!("senate session replace {named}"),
+                        error.into(),
+                    )));
+                }
+            };
             println!(
                 "{}",
                 output.text(&crate::sessions::render_replace(&reply, locale))
