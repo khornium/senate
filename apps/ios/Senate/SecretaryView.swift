@@ -62,7 +62,7 @@ private struct SecretaryIntroView: View {
                 if let error = store.secretaryError {
                     Text(error)
                         .font(.callout)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Theme.danger)
                         .textSelection(.enabled)
                 }
 
@@ -86,25 +86,25 @@ private struct SecretaryIntroView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
         }
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if canCompose {
-                VStack(spacing: 0) {
+                ComposerDock {
                     if store.secretarySession == nil, let person = store.state?.person {
                         Text(String(localized: "As \(person), in \(store.secretaryCommittee); your first message starts it"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 6)
-                            .padding(.horizontal)
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                            .padding(.horizontal, 8)
                     }
-                    Composer(
+                } card: {
+                    ComposerCard(
                         text: $store.secretaryDraft,
                         placeholder: String(localized: "What are you working on?"),
-                        canSend: store.canControl && (!needsSpeakerToStart || store.canSpeak)
+                        enabled: store.canControl && (!needsSpeakerToStart || store.canSpeak),
+                        caption: store.secretaryStarting ? String(localized: "Starting…") : nil
                     ) {
                         await store.askSecretary()
                     }
                 }
-                .background(.bar)
             }
         }
         .navigationTitle(String(localized: "Secretary"))

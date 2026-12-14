@@ -16,6 +16,8 @@ struct ThreadDetailView: View {
     @State private var showInfo = false
     @State private var closing = false
     @State private var decision = ""
+    @State private var box = PageBox()
+    @State private var bottomInset: CGFloat = 0
 
     /// When the thread last changed, as the Inbox knows it: read again then.
     private var revision: UInt64? {
@@ -27,8 +29,27 @@ struct ThreadDetailView: View {
     }
 
     var body: some View {
-        ConversationView(content: view.map { .thread($0) }, person: store.state?.person)
-            .ignoresSafeArea(edges: .bottom)
+        let page = box.page
+        ConversationView(content: view.map { .thread($0) }, person: store.state?.person,
+                         page: page, bottomInset: bottomInset + 12)
+            .underBottomBars($bottomInset)
+            .overlay(alignment: .trailing) {
+                if page.turns.markers.count >= 2 {
+                    TurnScrubber(markers: page.turns.markers, activeID: page.turns.activeID) { page.jumpToTurn($0) }
+                        .frame(width: 44)
+                        .padding(.vertical, 12)
+                        .padding(.bottom, bottomInset + 12)
+                        .ignoresSafeArea(.all, edges: .bottom)
+                }
+            }
+            .overlay(alignment: .top) {
+                if page.find.visible {
+                    FindBar(find: page.find, search: { page.search($0, forward: $1, again: $2) }, close: page.closeFind)
+                        .padding(.top, 8)
+                        .padding(.horizontal, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
             .overlay {
                 if view == nil {
                     if let problem {
@@ -39,22 +60,34 @@ struct ThreadDetailView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 0) {
-                    actionBar
-                    Composer(text: $reply, placeholder: String(localized: "Reply"), canSend: store.canControl) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ComposerDock {
+                    actionPills
+                } card: {
+                    ComposerCard(text: $reply, placeholder: String(localized: "Reply"),
+                                 enabled: store.canControl && view?.state != "archived",
+                                 caption: view?.state == "archived" ? String(localized: "Closed") : nil,
+                                 mentions: ComposerMentions.candidates(
+                                     groups: store.state?.groups ?? [], committee: ref.committee,
+                                     roster: store.state?.senates.first?.roster.first { $0.committee == ref.committee })) {
                         let body = reply
                         let ok = await store.control("reply") { core in
                             try await core.reply(committee: ref.committee, thread: ref.root, body: body)
                         }
                         if ok {
-                            reply = ""
+                            if reply == body { reply = "" }
                             await load()
                         }
                     }
                 }
-                .background(.bar)
             }
+            .background {
+                Button("") { page.showFind() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+            .animation(.snappy(duration: 0.2), value: page.find.visible)
             .navigationTitle(view?.title ?? "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -64,15 +97,15 @@ struct ThreadDetailView: View {
                             .font(.headline)
                             .lineLimit(1)
                         HStack(spacing: 4) {
-                            Text(ref.committee).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            Text(ref.committee).font(.caption2.monospaced()).foregroundStyle(Theme.onSurfaceVariant)
                             if let state = view?.stateLabel {
-                                Tag(state, tint: .gray)
+                                Chip(state)
                             }
                             if let phase = view?.phase {
-                                Tag(phase, tint: .blue)
+                                Chip(phase, tone: .accent)
                             }
                             if view?.awaitingAcceptance == true {
-                                Tag(String(localized: "to accept"), tint: .orange)
+                                Chip(String(localized: "to accept"), tone: .attention)
                             }
                         }
                     }
@@ -85,9 +118,18 @@ struct ThreadDetailView: View {
                                     .presentationCompactAdaptation(.popover)
                             }
                     }
-                    Button(String(localized: "Refresh"), systemImage: "arrow.clockwise") {
-                        Task { await load() }
+                    Menu {
+                        Button(String(localized: "Find in Conversation…"), systemImage: "magnifyingglass") { box.page.showFind() }
+                        Button(String(localized: "Refresh"), systemImage: "arrow.clockwise") {
+                            Task { await load() }
+                        }
+                        Button(String(localized: "Copy thread ref"), systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = "\(ref.committee)#\(ref.root)"
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
+                    .accessibilityLabel(String(localized: "More"))
                 }
             }
             .alert(String(localized: "Close this thread?"), isPresented: $closing) {
@@ -101,33 +143,39 @@ struct ThreadDetailView: View {
             .onChange(of: revision) { Task { await load() } }
     }
 
-    /// Take, Accept and Close, over the reply box.
-    private var actionBar: some View {
+    /// Take, Accept and Close: glass capsules just above the reply card.
+    @ViewBuilder private var actionPills: some View {
         let archived = view?.state == "archived"
-        return HStack(spacing: 8) {
-            Button(String(localized: "Take"), systemImage: "hand.raised") {
-                Task {
-                    await store.control("take") { try await $0.take(committee: ref.committee, thread: ref.root) }
-                    await load()
-                }
-            }
-            if view?.awaitingAcceptance == true {
-                Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
+        if view != nil, !archived {
+            HStack(spacing: 8) {
+                Button {
                     Task {
-                        await store.control("accept") { try await $0.accept(committee: ref.committee, thread: ref.root) }
+                        await store.control("take") { try await $0.take(committee: ref.committee, thread: ref.root) }
                         await load()
                     }
+                } label: {
+                    Label(String(localized: "Take"), systemImage: "hand.raised")
                 }
-                .tint(Theme.success)
+                .buttonStyle(.pill(.glass))
+                if view?.awaitingAcceptance == true {
+                    Button {
+                        Task {
+                            await store.control("accept") { try await $0.accept(committee: ref.committee, thread: ref.root) }
+                            await load()
+                        }
+                    } label: {
+                        Label(String(localized: "Accept"), systemImage: "checkmark.seal")
+                    }
+                    .buttonStyle(.pill(.success))
+                }
+                Spacer(minLength: 0)
+                Button(role: .destructive) { closing = true } label: {
+                    Label(String(localized: "Close"), systemImage: "archivebox")
+                }
+                .buttonStyle(.pill(.glass))
             }
-            Spacer(minLength: 0)
-            Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) { closing = true }
+            .disabled(!store.canControl)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(!store.canControl || view == nil || archived)
-        .padding(.horizontal)
-        .padding(.top, 8)
     }
 
     /// Close the thread, recording the decision written first (the
@@ -240,7 +288,7 @@ struct EventRow: View {
             if let via = event.via {
                 Text(Mentions.shared.plain(via, committee: committee)).font(.caption).foregroundStyle(.secondary)
             }
-            if let badge = event.executionAuthBadge { Tag(badge, tint: .purple) }
+            if let badge = event.executionAuthBadge { Chip(badge, tone: .agent) }
             if let status = event.status {
                 StatusBlock(status: status, committee: committee)
             } else {
@@ -250,7 +298,7 @@ struct EventRow: View {
             }
         }
         .padding(.vertical, 4)
-        .listRowBackground(event.mine ? Color.accentColor.opacity(0.06) : nil)
+        .listRowBackground(event.mine ? Theme.primaryContainer.opacity(0.35) : nil)
     }
 }
 
@@ -264,7 +312,7 @@ struct StatusBlock: View {
             ForEach(Array(status.steps.enumerated()), id: \.offset) { _, step in
                 Label(step.label, systemImage: step.done ? "checkmark.circle.fill" : "circle")
                     .font(.caption)
-                    .foregroundStyle(step.done ? .green : .secondary)
+                    .foregroundStyle(step.done ? Theme.success : Theme.onSurfaceVariant)
             }
             ForEach(Array(status.links.enumerated()), id: \.offset) { _, link in
                 if let url = URL(string: link.url), ["http", "https"].contains(url.scheme ?? "") {
@@ -296,68 +344,3 @@ extension Mentions {
     }
 }
 
-/// A text box and a clean send button without shortcut hints, kept above the keyboard.
-/// `leading` sits before the text box (a session's attachment menu);
-/// `hasAttachments` lets a note go with no text.
-struct Composer<Leading: View>: View {
-    @Binding var text: String
-    let placeholder: String
-    let canSend: Bool
-    var hasAttachments = false
-    let leading: Leading
-    let send: () async -> Void
-    @State private var sending = false
-    @FocusState private var focused: Bool
-
-    init(text: Binding<String>, placeholder: String, canSend: Bool, hasAttachments: Bool = false,
-         @ViewBuilder leading: () -> Leading, send: @escaping () async -> Void) {
-        _text = text
-        self.placeholder = placeholder
-        self.canSend = canSend
-        self.hasAttachments = hasAttachments
-        self.leading = leading()
-        self.send = send
-    }
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            leading
-            TextField(placeholder, text: $text, axis: .vertical)
-                .lineLimit(1...6)
-                .focused($focused)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.background.secondary, in: .rect(cornerRadius: 18))
-                .disabled(!canSend)
-            Button {
-                Task {
-                    sending = true
-                    await send()
-                    sending = false
-                }
-            } label: {
-                if sending {
-                    ProgressView()
-                } else {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
-                }
-            }
-            .disabled(!canSend || sending || (!hasAttachments && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-            .accessibilityLabel(String(localized: "Send"))
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(.bar)
-        .overlay(alignment: .top) {
-            if !canSend {
-                Text("This device may only read here.").font(.caption2).foregroundStyle(.secondary).offset(y: -16)
-            }
-        }
-    }
-}
-
-extension Composer where Leading == EmptyView {
-    init(text: Binding<String>, placeholder: String, canSend: Bool, send: @escaping () async -> Void) {
-        self.init(text: text, placeholder: placeholder, canSend: canSend, leading: { EmptyView() }, send: send)
-    }
-}

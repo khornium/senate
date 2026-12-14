@@ -1,13 +1,15 @@
 import Foundation
+import SenateCore
 import Observation
 
-/// Where the app is: the 3-tab section shown (`Inbox`, `Secretary`, `Committees`),
+/// Where the app is: the section shown (`Inbox`, `Secretary`, `Committees`,
+/// `History`),
 /// what is open in it, and pairing links. Opened from a `senate://` link
 /// (a pairing QR code, a notification) as well as by taps.
 @Observable
 final class Router {
     enum Section: String, CaseIterable, Identifiable, Hashable {
-        case inbox, secretary, committees
+        case inbox, secretary, committees, history
 
         var id: String { rawValue }
     }
@@ -48,10 +50,21 @@ final class Router {
         let id: String
     }
 
+    /// An ended session opened from History or a search: read only.
+    struct PastRef: Hashable {
+        let sessionId: String
+        /// Its History row, when read (its name, whether it can restore).
+        var row: HistoryRow?
+    }
+
     var section: Section = .inbox
     var inboxFilter: InboxFilter = .all
+    /// The Inbox's filter menu: one committee, one kind of item.
+    var inboxCommittee: String?
+    var inboxKind: InboxKind = .all
     var thread: ThreadRef?
     var deskItem: DeskRef?
+    var proposal: ProposalRef?
     var session: String?
     var committee: CommitteeRef?
     var conference: ConferenceRef?
@@ -64,6 +77,17 @@ final class Router {
     var autoPair = false
     /// Presents the top-bar Account / Machines / Settings sheet.
     var showingAccount = false
+    /// An ended session to read (History, a search hit).
+    var past: PastRef?
+    /// Quick Jump (⌘K) is open.
+    var quickJump = false
+
+    /// Open a live session wherever the shell shows sessions.
+    func open(session id: String, terminal mode: TerminalMode? = nil) {
+        section = .committees
+        terminal = mode
+        session = id
+    }
 
     /// `senate://pair?code=…`, `senate://thread/<committee>/<root>`,
     /// `senate://session/<id>`, `senate://committee/<name>`,
@@ -109,6 +133,8 @@ final class Router {
             section = .secretary
         case "committees", "conferences", "sessions":
             section = .committees
+        case "history":
+            section = .history
         case "machines":
             showingAccount = true
         default:

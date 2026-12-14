@@ -489,7 +489,7 @@ struct SpeakerGateTests {
 struct LinkTests {
     @Test func linksOpenWhereTheySay() {
         let router = Router()
-        #expect(Router.Section.allCases == [.inbox, .secretary, .committees])
+        #expect(Router.Section.allCases == [.inbox, .secretary, .committees, .history])
 
         router.open(URL(string: "senate://thread/refund-v2/118")!)
         #expect(router.thread == Router.ThreadRef(committee: "refund-v2", root: 118))
