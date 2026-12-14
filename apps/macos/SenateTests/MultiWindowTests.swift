@@ -186,6 +186,7 @@ import SenateCore
         let two = CoreStore(app: app)
         try await connected(app)
         one.place = .session("s-lead")
+        try await until { app.timelines.followers["s-lead"] == 1 }
         two.place = .session("s-codex")
         try await until { app.timelines.followers.count == 2 }
         _ = one.page
