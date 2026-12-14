@@ -2769,7 +2769,7 @@ async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
         },
     );
     let remote = RemoteDrop {
-        client: terminal,
+        to: crate::host::dnd::DropTo::Paired(terminal),
         session_id: "studio-1".into(),
     };
     let here = tempfile::tempdir().unwrap();
@@ -2856,8 +2856,8 @@ async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
 
     // A machine that refuses: the drop is reported not done, nothing typed.
     let refusing = RemoteDrop {
-        client: hub
-            .device(
+        to: crate::host::dnd::DropTo::Paired(
+            hub.device(
                 "reader",
                 Scopes {
                     app_read: true,
@@ -2865,6 +2865,7 @@ async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
                 },
             )
             .1,
+        ),
         session_id: "studio-1".into(),
     };
     let before = std::fs::read_dir(&staged).unwrap().count();
@@ -2880,4 +2881,279 @@ async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
     assert_eq!(fed.replies, b"\x1b]72;t=r:o=0\x1b\\");
     assert!(fed.typed.is_empty());
     assert_eq!(std::fs::read_dir(&staged).unwrap().count(), before);
+}
+
+// ---- a session's terminal, wherever it runs -----------------------------
+
+/// Through `terminal`, a fixture node's: its greeting, then keys echoed.
+#[cfg(unix)]
+async fn echoed_through(terminal: super::super::session_terminal::Terminal) {
+    let (mut near, far) = tokio::io::duplex(4096);
+    let relaying = tokio::spawn(terminal.relay(far));
+    let mut screen = [0u8; 7];
+    within(near.read_exact(&mut screen)).await.unwrap();
+    assert_eq!(&screen, b"screen:");
+    near.write_all(b"keys").await.unwrap();
+    near.flush().await.unwrap();
+    let mut echoed = [0u8; 4];
+    within(near.read_exact(&mut echoed)).await.unwrap();
+    assert_eq!(&echoed, b"keys");
+    drop(near);
+    relaying.abort();
+}
+
+/// The person on a control plane attaches to and watches a compute node's
+/// session through the node's tunnel, verified as this machine's own; a
+/// compute node's person reaches its control plane's sessions and a
+/// sibling node's through its control plane, where the node's word that
+/// its person was verified counts only with the grants a paired device's
+/// would need. An agent of the node is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn machines_session_terminals_reach_a_session_wherever_it_runs() {
+    use super::super::session_drop::Routes;
+    use super::super::session_terminal::Asker;
+    let person = Asker {
+        name: "this machine's person",
+        verified: true,
+    };
+    let hub = Hub::start().await;
+    let desk = TestNode::new();
+    let (_desk, _desk_stop) = hub.connect("desk", desk.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, _stop) = node_daemon(&hub, &dir.path().join("laptop")).await;
+    hub.until("both nodes online", |hub| {
+        hub.front.machines().online("desk") && hub.front.machines().online("laptop")
+    })
+    .await;
+    until_linked(&link, true).await;
+    session_in(&hub.front, "studio-1", dir.path());
+    session_in(&laptop, "laptop-1", dir.path());
+    laptop.machines().publish();
+    hub.until("the laptop's session listed", |hub| {
+        hub.front.machines().find_session_node("laptop-1").is_some()
+    })
+    .await;
+
+    // Control plane -> compute node: down the node's tunnel, verified.
+    let attach = within(hub.front.open_session_terminal(
+        "node-session-1",
+        (true, false),
+        person,
+        Routes::ANY,
+    ))
+    .await
+    .unwrap();
+    echoed_through(attach).await;
+    let watch = within(hub.front.open_session_terminal(
+        "node-session-1",
+        (false, true),
+        person,
+        Routes::ANY,
+    ))
+    .await
+    .unwrap();
+    echoed_through(watch).await;
+    let streams = lock(&desk.streams).clone();
+    assert!(streams.contains(&NodeStreamTarget::Attach {
+        session: "node-session-1".into(),
+        user_verified: true,
+    }));
+    assert!(streams.contains(&NodeStreamTarget::Watch {
+        session: "node-session-1".into(),
+        report_views: true,
+    }));
+    // A daemon node answers for its own session: no host runs it here.
+    let refused =
+        within(
+            hub.front
+                .open_session_terminal("laptop-1", (true, false), person, Routes::ANY),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.message.contains("no hosted session"), "{refused:?}");
+
+    // Compute node -> sibling node, through the control plane. The laptop
+    // holds only the `node` grant: its verified person does not stand for
+    // the sibling's confirmation.
+    lock(&desk.streams).clear();
+    let attach =
+        within(laptop.open_session_terminal("node-session-1", (true, false), person, Routes::ANY))
+            .await
+            .unwrap();
+    echoed_through(attach).await;
+    let watch =
+        within(laptop.open_session_terminal("node-session-1", (false, false), person, Routes::ANY))
+            .await
+            .unwrap();
+    echoed_through(watch).await;
+    let streams = lock(&desk.streams).clone();
+    assert!(
+        streams.contains(&NodeStreamTarget::Attach {
+            session: "node-session-1".into(),
+            user_verified: false,
+        }),
+        "{streams:?}"
+    );
+    assert!(!streams.iter().any(|target| matches!(
+        target,
+        NodeStreamTarget::Attach {
+            user_verified: true,
+            ..
+        }
+    )));
+    // Compute node -> control plane: its own session, served there.
+    let refused =
+        within(laptop.open_session_terminal("studio-1", (false, false), person, Routes::ANY))
+            .await
+            .err()
+            .unwrap();
+    assert!(refused.message.contains("no hosted session"), "{refused:?}");
+    // A session no machine runs.
+    let unknown =
+        within(laptop.open_session_terminal("nowhere", (false, false), person, Routes::ANY))
+            .await
+            .err()
+            .unwrap();
+    assert!(!unknown.message.is_empty());
+    assert!(
+        within(laptop.open_session_terminal("../escape", (false, false), person, Routes::ANY))
+            .await
+            .is_err()
+    );
+
+    // One of the node's agents is refused at the control plane.
+    let agent =
+        within(
+            link.client
+                .node_terminal_as("node-session-1".into(), (true, false), false, true),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(agent.is::<crate::remote::Refused>(), "{agent:#}");
+    assert!(agent.to_string().contains("only a person"), "{agent:#}");
+
+    // A device with the grants that make its verification count: its
+    // verified person stands for the sibling's confirmation, as a paired
+    // device's does; unverified, it does not.
+    let (_, trusted) = hub.device(
+        "trusted-node",
+        Scopes {
+            node: true,
+            attach: true,
+            app_speaker: true,
+            ..Scopes::default()
+        },
+    );
+    lock(&desk.streams).clear();
+    drop(
+        within(trusted.node_terminal("node-session-1".into(), true, false, true))
+            .await
+            .unwrap(),
+    );
+    drop(
+        within(trusted.node_terminal("node-session-1".into(), true, false, false))
+            .await
+            .unwrap(),
+    );
+    hub.until("both attaches asked of the sibling", |_| {
+        lock(&desk.streams).len() >= 2
+    })
+    .await;
+    let streams = lock(&desk.streams).clone();
+    for verified in [true, false] {
+        assert!(
+            streams.contains(&NodeStreamTarget::Attach {
+                session: "node-session-1".into(),
+                user_verified: verified,
+            }),
+            "{streams:?}"
+        );
+    }
+    // Without the node grant, none.
+    let (_, phone) = hub.device(
+        "phone",
+        Scopes {
+            watch: true,
+            attach: true,
+            app_speaker: true,
+            ..Scopes::default()
+        },
+    );
+    let refused = within(phone.node_terminal("node-session-1".into(), false, false, true))
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("no node grant"), "{refused:#}");
+
+    // Every one audited on the control plane.
+    let audit = std::fs::read_to_string(hub.dir.path().join("remote/audit-app.jsonl")).unwrap();
+    assert!(
+        audit.contains("node_attach") && audit.contains("node_watch"),
+        "{audit}"
+    );
+}
+
+/// On the local socket: the person's (proven) request streams the
+/// terminal after an `ok` line; one with no proof of its caller is
+/// refused before anything opens.
+#[cfg(unix)]
+#[tokio::test]
+async fn machines_a_session_terminal_on_the_local_socket_is_the_persons() {
+    let hub = Hub::start().await;
+    let desk = TestNode::new();
+    let (_desk, _desk_stop) = hub.connect("desk", desk.clone());
+    hub.until("desk online", |hub| hub.front.machines().online("desk"))
+        .await;
+    let home = crate::testenv::short_tempdir().unwrap();
+    let socket = home.path().join("t.sock");
+    let listener = crate::local::Listener::bind(&socket).unwrap();
+    let request = || Request::SessionTerminal {
+        session_id: "node-session-1".into(),
+        attach: true,
+        report_views: false,
+    };
+    for (peer, served) in [(None, false), (Some(std::process::id()), true)] {
+        let (accepted, client) =
+            tokio::join!(listener.accept(), crate::local::Stream::connect(&socket));
+        let (server, _) = accepted.unwrap();
+        let (read, write) = server.into_split();
+        let front = hub.front.clone();
+        let serving = tokio::spawn(async move {
+            super::super::session_terminal::serve(
+                &front,
+                peer,
+                request(),
+                tokio::io::BufReader::new(read),
+                write,
+            )
+            .await;
+        });
+        let mut client = tokio::io::BufReader::new(client.unwrap());
+        let mut line = String::new();
+        within(client.read_line(&mut line)).await.unwrap();
+        let reply: Reply = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply.ok, served, "{line}");
+        if served {
+            let mut screen = [0u8; 7];
+            within(client.read_exact(&mut screen)).await.unwrap();
+            assert_eq!(&screen, b"screen:");
+            client.get_mut().write_all(b"keys").await.unwrap();
+            let mut echoed = [0u8; 4];
+            within(client.read_exact(&mut echoed)).await.unwrap();
+            assert_eq!(&echoed, b"keys");
+        } else {
+            within(serving).await.unwrap();
+        }
+    }
+    // Only the person's own: the node attaches as verified here.
+    assert_eq!(
+        lock(&desk.streams).clone(),
+        vec![NodeStreamTarget::Attach {
+            session: "node-session-1".into(),
+            user_verified: true,
+        }]
+    );
 }

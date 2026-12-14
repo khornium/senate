@@ -395,6 +395,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::RestartHost { .. }
         | Request::Attach { .. }
         | Request::OpenViewer { .. }
+        | Request::SessionTerminal { .. }
         | Request::Terminal { .. }
         | Request::PruneHosts
         | Request::CleanupPlan { .. }

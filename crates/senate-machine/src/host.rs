@@ -109,6 +109,7 @@ pub use picker::{Choice, pick, pick_in, pick_session};
 pub use terminal::{Busy, attach};
 pub use terminal::{
     TakenOver, TakeoverUnsupported, attach_local, attach_local_with, attach_remote,
+    attach_through_daemon,
 };
 
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);

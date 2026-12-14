@@ -1795,6 +1795,20 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gzip: bool,
     },
+    /// A hosted session's terminal, wherever in the cluster it runs: this
+    /// machine's own, a compute node's (down its reverse tunnel) or, on a
+    /// compute node, its control plane's or a sibling node's (up the
+    /// node's link). After an `ok` reply the connection carries the remote
+    /// terminal stream ([`crate::remote::viewer`]): writable when
+    /// `attach`, else a read-only watch that may acknowledge painted
+    /// screens (`report_views`). The person's own, on the local socket.
+    SessionTerminal {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        attach: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_views: bool,
+    },
     /// Personal activity for inclusive local calendar dates.
     Stats {
         from: chrono::NaiveDate,
@@ -4808,6 +4822,82 @@ impl IpcClient {
             reader: self.reader,
             _writer: self.writer,
         })
+    }
+
+    /// Turn this connection into session `session_id`'s terminal stream
+    /// ([`Request::SessionTerminal`]), wherever in the cluster it runs:
+    /// writable when `attach` (the machine that runs it may first ask its
+    /// own person, so this may take a minute), else read-only.
+    pub async fn session_terminal(
+        mut self,
+        session_id: String,
+        attach: bool,
+        report_views: bool,
+    ) -> Result<SessionTerminalStream, ClientError> {
+        let request = Request::SessionTerminal {
+            session_id,
+            attach,
+            report_views,
+        };
+        let timeout = if attach {
+            SESSION_TERMINAL_ATTACH_TIMEOUT
+        } else {
+            SESSION_TERMINAL_WATCH_TIMEOUT
+        };
+        self.call::<Value>(&request, timeout).await?;
+        Ok(SessionTerminalStream {
+            reader: self.reader,
+            writer: self.writer,
+        })
+    }
+}
+
+/// How long a writable [`Request::SessionTerminal`] may take to open: the
+/// machine that runs the session may ask its person first.
+pub const SESSION_TERMINAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(80);
+/// How long a read-only [`Request::SessionTerminal`] may take to open.
+pub const SESSION_TERMINAL_WATCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A session's terminal stream on the local socket
+/// ([`IpcClient::session_terminal`]): the remote terminal protocol
+/// ([`crate::remote::viewer`]) both ways. Bytes already read past the reply
+/// stay in its buffer.
+pub struct SessionTerminalStream {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl tokio::io::AsyncRead for SessionTerminalStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SessionTerminalStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.writer).poll_shutdown(cx)
     }
 }
 

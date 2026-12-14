@@ -3,12 +3,15 @@ import SenateCore
 import SwiftTerm
 import SwiftUI
 
-/// A hosted session's terminal on a paired Mac, drawn here by SwiftTerm
-/// from the core's `TerminalStream` (the session page's terminal while the
-/// app shows that Mac; `EmbeddedTerminalView` runs `senate attach` for
-/// this Mac's own sessions). With the attach and Speaker grants Touch ID
-/// here confirms the attach; otherwise that Mac asks its person first.
-/// With the watch grant alone it is shown, read-only.
+/// A hosted session's terminal on another machine, drawn here by SwiftTerm
+/// from the core's `TerminalStream`: the session page's terminal for a
+/// paired Mac's sessions, and for those another machine of this Mac's
+/// cluster runs (a compute node's, or on a node its control plane's or a
+/// sibling's), which this Mac's daemon relays; `EmbeddedTerminalView` runs
+/// `senate attach` for this Mac's own. On a paired Mac, with the attach
+/// and Speaker grants Touch ID here confirms the attach; otherwise that Mac
+/// asks its person first; with the watch grant alone it is shown,
+/// read-only. Through this Mac's daemon its person is proven already.
 @Observable
 final class RemoteTerminalController: NSObject, TerminalViewDelegate {
     /// What the pane says over the terminal (connecting, ended, refused).
@@ -21,6 +24,8 @@ final class RemoteTerminalController: NSObject, TerminalViewDelegate {
     @ObservationIgnored private var stream: TerminalStream?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var size: (rows: UInt16, cols: UInt16) = (24, 80)
+    /// The app's text zoom (⌘+ / ⌘- / ⌘0), as the embedded terminal's.
+    @ObservationIgnored private(set) var fontScale: Double = 1.0
     @ObservationIgnored private(set) var sessionId: String?
     /// Files and pictures dropped or pasted on the terminal while attached,
     /// sent to the session's drops on that Mac.
@@ -29,7 +34,7 @@ final class RemoteTerminalController: NSObject, TerminalViewDelegate {
     func makeOrReuseView() -> TerminalView {
         if let view { return view }
         let view = DropTerminalView(frame: .zero)
-        view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.font = Self.font(for: fontScale)
         view.drops = drops
         drops.view = view
         drops.accepting = { [weak self] in self?.interactive == true }
@@ -43,40 +48,69 @@ final class RemoteTerminalController: NSObject, TerminalViewDelegate {
         return view
     }
 
-    /// Open `sessionId`'s terminal on the app's paired Mac: attached when
+    /// The terminal's font at the app's text zoom `scale`.
+    func setFontScale(_ scale: Double) {
+        let clamped = AppModel.clampTextZoom(scale)
+        guard abs(clamped - fontScale) > 0.001 else { return }
+        fontScale = clamped
+        view?.font = Self.font(for: clamped)
+    }
+
+    private static func font(for scale: Double) -> NSFont {
+        let size = (13.0 * scale * 2.0).rounded() / 2.0
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    /// Open `sessionId`'s terminal. On the app's paired Mac: attached when
     /// the grant allows it (after Touch ID when it holds the Speaker's),
-    /// else watched.
-    func open(app: AppModel, sessionId: String) async {
+    /// else watched. On this Mac's daemon (a session `machineName`, another
+    /// machine of its cluster, runs): attached, the daemon relaying it.
+    func open(app: AppModel, sessionId: String, machineName: String? = nil) async {
         close()
         self.sessionId = sessionId
         ended = false
         drops.sessionId = sessionId
         drops.core = { [weak app] in app?.core }
-        guard let core = app.core, let machine = app.remote else {
+        guard let core = app.core else {
             fail(L("remote.terminal.unavailable"))
             return
         }
-        let attach = machine.scopes.attach
-        guard attach || machine.scopes.watch else {
-            fail(L("remote.terminal.no_grant", machine.name))
-            return
-        }
+        let attach: Bool
         var verified = false
-        if attach {
-            do {
-                verified = try await app.verifyUser(L("remote.verify.attach", machine.name))
-            } catch {
-                fail(describe(error))
+        var allowOn: String?
+        if let machine = app.remote {
+            attach = machine.scopes.attach
+            guard attach || machine.scopes.watch else {
+                fail(L("remote.terminal.no_grant", machine.name))
                 return
             }
-            // Another session opened meanwhile.
-            guard self.sessionId == sessionId else { return }
+            if attach {
+                do {
+                    verified = try await app.verifyUser(L("remote.verify.attach", machine.name))
+                } catch {
+                    fail(describe(error))
+                    return
+                }
+                // Another session opened meanwhile.
+                guard self.sessionId == sessionId else { return }
+            }
+            allowOn = machine.name
+        } else {
+            // This Mac's own daemon: its person is proven on the socket,
+            // and the machine that runs the session takes that word.
+            guard machineName != nil else {
+                fail(L("remote.terminal.unavailable"))
+                return
+            }
+            attach = true
+            verified = true
         }
         let (stream, continuation) = AsyncStream.makeStream(of: RemoteTerminalEvent.self)
         let listener = RemoteTerminalEvents(continuation)
         do {
             if attach {
-                status = verified ? L("remote.terminal.connecting") : L("remote.terminal.allow_on_mac", machine.name)
+                status = verified || allowOn == nil
+                    ? L("remote.terminal.connecting") : L("remote.terminal.allow_on_mac", allowOn ?? "")
                 self.stream = try core.openAttach(
                     sessionId: sessionId, rows: size.rows, cols: size.cols,
                     listener: listener, userVerified: verified
@@ -196,10 +230,13 @@ nonisolated final class RemoteTerminalEvents: TerminalListener {
     }
 }
 
-/// The session page's terminal while the app shows a paired Mac.
+/// The session page's terminal for a session another machine runs: the
+/// paired Mac the app shows, or (`machineName`) another machine of this
+/// Mac's cluster.
 struct RemoteTerminalPane: View {
     let store: CoreStore
     let sessionId: String
+    var machineName: String? = nil
     let isActive: Bool
     @State private var controller = RemoteTerminalController()
 
@@ -219,7 +256,7 @@ struct RemoteTerminalPane: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if controller.ended {
                         Button(LFallback("session.terminal_reattach", "Reconnect")) {
-                            Task { await controller.open(app: store.app, sessionId: sessionId) }
+                            Task { await controller.open(app: store.app, sessionId: sessionId, machineName: machineName) }
                         }
                         .buttonStyle(.pill(.filled))
                     }
@@ -240,7 +277,10 @@ struct RemoteTerminalPane: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: sessionId) {
-            await controller.open(app: store.app, sessionId: sessionId)
+            await controller.open(app: store.app, sessionId: sessionId, machineName: machineName)
+        }
+        .onChange(of: store.app.textZoom, initial: true) { _, zoom in
+            controller.setFontScale(zoom)
         }
         .onChange(of: isActive, initial: true) { _, active in
             Task { @MainActor in controller.setFocused(active) }

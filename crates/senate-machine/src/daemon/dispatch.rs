@@ -386,7 +386,7 @@ impl Shared {
             },
             Request::Status => wrap(self.on_status()),
             Request::NativeAuthorityCandidate { .. } | Request::AuthorizeNativeAuthority { .. } |
-            Request::RemoteControl { .. } | Request::ObserveAdmin { .. } | Request::SetCard { .. } | Request::OpenViewer { .. } => {
+            Request::RemoteControl { .. } | Request::ObserveAdmin { .. } | Request::SetCard { .. } | Request::OpenViewer { .. } | Request::SessionTerminal { .. } => {
                 Reply::err(IpcError::bad_request("local person socket only"))
             }
             Request::Profiles => wrap(self.launch_profiles()),
@@ -1351,6 +1351,14 @@ async fn serve_connection(
                         let mut shutdown = shutdown.clone();
                         tokio::select! {
                             () = Box::pin(session_drop::serve(&shared, person_peer, request, reader, write)) => {}
+                            _ = shutdown.changed() => {}
+                        }
+                        return;
+                    }
+                    Ok(request @ Request::SessionTerminal { .. }) => {
+                        let mut shutdown = shutdown.clone();
+                        tokio::select! {
+                            () = Box::pin(session_terminal::serve(&shared, person_peer, request, reader, write)) => {}
                             _ = shutdown.changed() => {}
                         }
                         return;

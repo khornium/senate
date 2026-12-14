@@ -843,6 +843,20 @@ impl Watch {
         }
         Ok(watch)
     }
+    /// [`Self::remote_viewer`] over any stream of the remote terminal
+    /// protocol: one this machine's daemon relays.
+    pub(crate) async fn stream_viewer(
+        stream: impl AsyncRead + AsyncWrite + Send + 'static,
+        receipts: bool,
+    ) -> anyhow::Result<Self> {
+        let (from, to) = tokio::io::split(stream);
+        let mut watch = Self::remote(from).await?;
+        if receipts {
+            watch.to = Some(Box::new(to));
+        }
+        Ok(watch)
+    }
+
     pub(crate) async fn remote(
         mut stream: impl AsyncRead + Send + Unpin + 'static,
     ) -> anyhow::Result<Self> {

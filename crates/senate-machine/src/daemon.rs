@@ -220,6 +220,7 @@ mod session_attention;
 pub(crate) mod session_drop;
 mod session_history;
 mod session_ops;
+pub(crate) mod session_terminal;
 mod session_timeline;
 use crate::host::evidence::{self, Hook};
 mod spawn_attempt;
