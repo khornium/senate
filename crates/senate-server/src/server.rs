@@ -333,6 +333,7 @@ impl ServerBuilder {
                 .inspect_err(|_| supervisor.stop(None))?,
         );
         let scheduler = triggers.start().await;
+        let watchdog = crate::watchdog::Watchdog::new(hub.clone(), config.watchdog.clone()).start();
         let managed = senate_core::managed::Health::default();
         let mut app = http::router(AppState {
             managed: managed.clone(),
@@ -395,6 +396,7 @@ impl ServerBuilder {
             managed,
             seat_transports,
             scheduler,
+            watchdog,
             local_bridge,
             hub,
             local_addr,
@@ -553,6 +555,8 @@ pub struct Running {
     pub managed: senate_core::managed::Health,
     pub seat_transports: std::collections::BTreeMap<senate_core::Name, LocalBridge>,
     scheduler: Option<JoinHandle<()>>,
+    /// The obligation watchdog ([`crate::watchdog`]), when enabled.
+    watchdog: Option<JoinHandle<()>>,
     pub local_bridge: Option<LocalBridge>,
     pub hub: Arc<ServerHub>,
     pub local_addr: SocketAddr,
@@ -619,7 +623,10 @@ impl Running {
     /// Stop accepting connections, stop the supervision tree (which ends
     /// every open SSE stream), then wait for in-flight requests to finish.
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
-        if let Some(task) = self.scheduler.take() {
+        for task in [self.scheduler.take(), self.watchdog.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
             let _ = task.await;
         }
@@ -648,7 +655,10 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(task) = self.scheduler.take() {
+        for task in [self.scheduler.take(), self.watchdog.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
         if self.supervisor_task.is_some() {
