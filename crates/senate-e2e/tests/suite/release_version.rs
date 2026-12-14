@@ -1,4 +1,4 @@
-//! The release version is written in three files (docs/release.md). They
+//! The release version is written in four files (docs/release.md). They
 //! agree in this repository, and `scripts/deploy/bump-version.sh` moves all of
 //! them together and nothing else.
 
@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// The files that state the version, from the repository root.
-const PLACES: [&str; 3] = ["Cargo.toml", "apps/macos/project.yml", "README.md"];
+const PLACES: [&str; 4] = [
+    "Cargo.toml",
+    "apps/macos/project.yml",
+    "apps/ios/Senate.xcodeproj/project.xcproj",
+    "README.md",
+];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -97,6 +102,11 @@ fn a_bump_changes_every_place_and_only_the_version() {
             .contains("senate-core = { path = \"crates/senate-core\", version = \"9.8.7\" }")
     );
     assert!(read(root, "apps/macos/project.yml").contains("MARKETING_VERSION: \"9.8.7\""));
+    assert!(
+        read(root, "apps/ios/Senate.xcodeproj/project.xcproj")
+            .contains("\"MARKETING_VERSION\": \"9.8.7\","),
+        "the iOS project follows"
+    );
     assert!(
         read(root, "README.md").contains("| [`senated`](crates/senated) | `9.8.7` |"),
         "the README's crate table follows"

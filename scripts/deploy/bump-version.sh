@@ -14,6 +14,9 @@
 #   Cargo.toml                the workspace version, and the version of each
 #                             workspace crate in [workspace.dependencies]
 #   apps/macos/project.yml    MARKETING_VERSION
+#   apps/ios/Senate.xcodeproj/project.xcproj
+#                             "MARKETING_VERSION" (apps/ios/scripts/make-project.sh
+#                             writes it from Cargo.toml; checked in)
 #   README.md                 the Version column of the crate table
 #
 # It edits files and lock files only. It never commits, tags, pushes or
@@ -33,7 +36,7 @@ while [ $# -gt 0 ]; do
       root="$(cd "$2" && pwd)"
       shift
       ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     -*) echo "bump-version.sh: unknown option $1" >&2; exit 2 ;;
     *)
       [ -z "$new" ] || { echo "bump-version.sh: one version, not \"$new\" and \"$1\"" >&2; exit 2; }
@@ -47,8 +50,9 @@ die() { echo "bump-version.sh: $*" >&2; exit 1; }
 
 workspace="$root/Cargo.toml"
 app="$root/apps/macos/project.yml"
+ios="$root/apps/ios/Senate.xcodeproj/project.xcproj"
 readme="$root/README.md"
-for file in "$workspace" "$app" "$readme"; do
+for file in "$workspace" "$app" "$ios" "$readme"; do
   [ -f "$file" ] || die "$file is missing"
 done
 
@@ -63,6 +67,7 @@ places() {
   grep -n -H -E '^version = "' "$workspace" | sed -n 1p
   grep -n -H -E '^senate[a-z0-9-]* = \{ path = "crates/[^"]*", version = "' "$workspace"
   grep -n -H -E '^ *MARKETING_VERSION: ' "$app"
+  grep -n -H -E '^ *"MARKETING_VERSION": ' "$ios"
   grep -n -H -E '^\| \[`senate[a-z0-9-]*`\]\(crates/[a-z0-9-]*\) \| `' "$readme"
 }
 
@@ -83,7 +88,7 @@ if [ "$check" = 1 ]; then
   exit 0
 fi
 
-[ -n "$new" ] || { sed -n '2,20p' "$0" >&2; exit 2; }
+[ -n "$new" ] || { sed -n '2,23p' "$0" >&2; exit 2; }
 echo "$new" | grep -q -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
   || die "\"$new\" is not a version like 0.14.0"
 [ "$new" != "$current" ] || die "the version is already $current"
@@ -105,6 +110,8 @@ rewrite "$workspace" \
   -e "/^senate[a-z0-9-]* = { path = \"crates\\//s/version = \"$old_re\"/version = \"$new\"/"
 rewrite "$app" \
   -e "s/^\\( *MARKETING_VERSION: \\)\"$old_re\"/\\1\"$new\"/"
+rewrite "$ios" \
+  -e "s/^\\( *\"MARKETING_VERSION\": \\)\"$old_re\"/\\1\"$new\"/"
 rewrite "$readme" \
   -e "/^| \\[\`senate[a-z0-9-]*\`\\](crates\\//s/| \`$old_re\` |/| \`$new\` |/"
 

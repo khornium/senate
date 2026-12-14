@@ -3023,10 +3023,16 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
     (h, typed)
 }
 
+/// A screenshot dragged from its thumbnail lives in a temporary folder the
+/// system soon cleans up. A paste (⌘V) of its quoted path reaches the TUI
+/// byte for byte: nothing is staged or rewritten. A drop (`SessionDrop`,
+/// what the app and an OSC 72 attach send) is staged in the session's own
+/// drops, which outlive the original and the session's stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quoted_screenshot_drop_outlives_the_original() {
     let (h, alias, typed) = watched_session().await;
-    let session = watched_hosts(&h).pop().unwrap().canonicalize().unwrap();
+    let rows: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let session_id = rows.rows[0].session_id.clone();
     let ephemeral = h
         .dir
         .path()
@@ -3035,25 +3041,41 @@ async fn a_quoted_screenshot_drop_outlives_the_original() {
     let original = ephemeral.join("Screenshot with spaces.png");
     std::fs::write(&original, b"fixture image bytes").unwrap();
 
-    let keys = format!("\x1b[200~\"{}\"\x1b[201~\r\x1d", original.display());
-    attach(&h, &alias, keys.as_bytes()).await;
+    let paste = format!("\x1b[200~\"{}\"\x1b[201~", original.display());
+    attach(&h, &alias, format!("{paste}\r\x1d").as_bytes()).await;
     let pasted = eventually("the hosted TUI to receive the paste", TIMEOUT, || {
         std::fs::read_to_string(&typed).ok()
     })
     .await;
-    std::fs::remove_file(&original).unwrap();
-    let path = pasted
-        .trim_end_matches('\n')
-        .strip_prefix("\x1b[200~\"")
-        .and_then(|paste| paste.strip_suffix("\"\x1b[201~"))
-        .expect("the paste retains its quotes and framing");
-    let copied = PathBuf::from(path);
     assert_eq!(
-        std::fs::read(&copied).expect("the pasted path is readable after temporary-file cleanup"),
+        pasted.trim_end_matches('\n'),
+        paste,
+        "a paste reaches the TUI as it was typed"
+    );
+
+    let staged = ipc::IpcClient::connect(&h.socket(), TIMEOUT)
+        .await
+        .unwrap()
+        .session_drop(
+            session_id.clone(),
+            original.file_name().unwrap().to_str().unwrap().into(),
+            &std::fs::read(&original).unwrap(),
+        )
+        .await
+        .unwrap();
+    let staged = PathBuf::from(staged);
+    std::fs::remove_file(&original).unwrap();
+    assert_eq!(
+        std::fs::read(&staged).expect("the drop is readable after temporary-file cleanup"),
         b"fixture image bytes"
     );
-    assert!(copied.starts_with(session.join("drops")));
-    assert_eq!(copied.file_name(), original.file_name());
+    let drops = h.socket().parent().unwrap().join("drops").join(&session_id);
+    assert!(
+        staged.starts_with(&drops) || staged.starts_with(drops.canonicalize().unwrap()),
+        "{}",
+        staged.display()
+    );
+    assert_eq!(staged.file_name(), original.file_name());
 
     let _: senate_bridge::ipc::StopReply = call(
         &h,
@@ -3065,7 +3087,7 @@ async fn a_quoted_screenshot_drop_outlives_the_original() {
         },
     )
     .await;
-    assert!(!copied.exists(), "the session owns the staged file");
+    assert!(staged.exists(), "the session owns the drop's lifetime");
 }
 
 /// Read the PTY as one screen, including markers arriving in the same read.
@@ -7422,8 +7444,9 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
         "never resumed"
     );
     // `senate status` says why: the paused one was resumed; the one stopped
-    // on purpose was never a candidate.
-    let status: ipc::StatusReply = call(&h, &Request::Status).await;
+    // on purpose was never a candidate. The try is recorded once the resume
+    // returns, which can be a moment after its terminal shows running: until
+    // then it reads as the claimed try (`interrupted`).
     let kept = reply
         .rows
         .iter()
@@ -7431,6 +7454,22 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
         .unwrap()
         .primary
         .clone();
+    let status = eventually("the resume recorded", Duration::from_secs(15), || {
+        let status = futures::executor::block_on(ipc::request::<ipc::StatusReply>(
+            &h.socket(),
+            &Request::Status,
+            TIMEOUT,
+            TIMEOUT,
+        ))
+        .ok()?;
+        (!status.auto_resume.is_empty()
+            && status
+                .auto_resume
+                .iter()
+                .all(|record| record.reason() != "interrupted"))
+        .then_some(status)
+    })
+    .await;
     assert_eq!(status.auto_resume.len(), 1, "{:?}", status.auto_resume);
     assert_eq!(status.auto_resume[0].agent, kept);
     assert_eq!(status.auto_resume[0].reason(), "resumed");

@@ -16,7 +16,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -778,12 +778,15 @@ pub async fn send_file<W: AsyncWrite + Unpin + ?Sized>(
 /// own framing.
 pub(crate) const MAX_TAR_STREAM: u64 = MAX_SESSION_DROP_BYTES + TAR_OVERHEAD;
 
-/// Whether `path` names something inside `root` (both canonical).
+/// Whether `path` names something inside `root` (both canonical). Only
+/// `host::paste`, which is Unix only, asks.
+#[cfg(unix)]
 pub(crate) fn within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
-        && path
-            .strip_prefix(root)
-            .is_ok_and(|rest| rest.components().all(|c| matches!(c, Component::Normal(_))))
+        && path.strip_prefix(root).is_ok_and(|rest| {
+            rest.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
 }
 
 #[cfg(test)]

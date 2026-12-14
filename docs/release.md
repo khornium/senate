@@ -29,6 +29,7 @@ file:
 | :--- | :--- |
 | `Cargo.toml` | the workspace version, and the version of each workspace crate in `[workspace.dependencies]` |
 | `apps/macos/project.yml` | `MARKETING_VERSION` |
+| `apps/ios/Senate.xcodeproj/project.xcproj` | `"MARKETING_VERSION"` (generated from `Cargo.toml` by `apps/ios/scripts/make-project.sh`, and checked in) |
 | `README.md` | the Version column of the crate table |
 | `Cargo.lock` | `cargo update -w` |
 

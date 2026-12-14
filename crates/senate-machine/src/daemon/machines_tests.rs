@@ -2407,6 +2407,7 @@ async fn drop_through(
 }
 
 /// Read `path` of `session` through `front` itself.
+#[cfg(unix)]
 async fn read_through(front: &Front, session: &str, path: &str) -> Result<Vec<u8>, IpcError> {
     let download = front
         .admit_read(
@@ -2430,7 +2431,10 @@ async fn read_through(front: &Front, session: &str, path: &str) -> Result<Vec<u8
 /// A phone drops to the control plane's own session, to a daemon node's
 /// (two hops, spliced) and to a fixture node's, and reads them back; a
 /// compute node drops and reads through its control plane, to it and to a
-/// sibling node. Every hop keeps its own sandbox.
+/// sibling node. Every hop keeps its own sandbox. Unix only: Windows hosts
+/// have no drop directory (`host::paste` answers `Unsupported`) and the
+/// sandbox escape below is a Unix symlink.
+#[cfg(unix)]
 #[tokio::test]
 async fn machines_drops_and_reads_reach_a_session_wherever_it_runs() {
     let hub = Hub::start().await;

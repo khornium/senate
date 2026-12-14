@@ -94,5 +94,7 @@ jobs:
       - name: Test workspace
         # Platform-specific integration suites are gated in-tree with `#![cfg(unix)]`,
         # Postgres tests skip when SENATE_TEST_DATABASE_URL is unset, and live/hardware
-        # tests are marked `#[ignore]`.
-        run: cargo test --locked --workspace --no-fail-fast
+        # tests are marked `#[ignore]`. Four test threads, as docs/release.md
+        # gates a release: the hosted suites time real daemons and terminals,
+        # which an unbounded pool starves on a 2-vCPU runner.
+        run: cargo test --locked --workspace --no-fail-fast -- --test-threads=4

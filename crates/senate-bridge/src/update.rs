@@ -2717,6 +2717,7 @@ mod tests {
     }
 
     /// A plan with nothing in it, for tests to fill in.
+    #[cfg(unix)]
     fn dry_plan() -> Plan {
         Plan {
             repo: CRATE.into(),
