@@ -230,6 +230,9 @@ final class CoreStore {
     var inboxItemType: InboxView.ItemType = .all
     /// The Quick Jump palette (⌘K) is open.
     var quickJumpShown = false
+    /// The main pane's Chat | Terminal view mode: per-window in memory so
+    /// multiple windows and separate test processes never interfere.
+    var sessionViewMode: SessionViewMode = .chat
     /// A second session beside the window's main pane (`SplitPane`): its
     /// own store over the same app model. Nil while the window is unsplit.
     var split: SplitPane?
@@ -1391,10 +1394,10 @@ final class CoreStore {
         }
     }
 
-    /// Open a hosted session's built-in terminal inside Senate.
+    /// Open a hosted session's built-in terminal inside this window.
     func attach(_ session: HostedSession) {
-        if SessionViewMode.stored() == .chat {
-            UserDefaults.standard.set(SessionViewMode.terminal.rawValue, forKey: SessionViewMode.key)
+        if sessionViewMode == .chat {
+            sessionViewMode = .terminal
         }
         select(.session(session.sessionId))
         showWindow()

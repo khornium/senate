@@ -81,12 +81,48 @@ import SenateCore
         one.search = "env"
         one.inspectorShown = false
         two.inspectorShown = true
+        one.sessionViewMode = .terminal
         #expect(!two.quickJumpShown)
         #expect(two.search.isEmpty)
         #expect(!one.inspectorShown && two.inspectorShown)
+        #expect(one.sessionViewMode == .terminal && two.sessionViewMode == .chat)
         // App-wide preferences are every window's.
         one.showInactive = true
         #expect(two.showInactive)
+    }
+
+    @Test func attachFlipsOnlyTargetWindowWithoutWritingUserDefaults() async throws {
+        let app = app()
+        let one = CoreStore(app: app)
+        let two = CoreStore(app: app)
+        let before = UserDefaults.standard.object(forKey: SessionViewMode.key) as? String
+
+        let hosted = HostedSession(
+            displayName: "lead",
+            active: true,
+            label: "refund-v2::lead",
+            sessionId: "s-lead",
+            mention: "[senator::lead]",
+            committee: "refund-v2",
+            runtime: "claude",
+            model: nil,
+            dir: "/work",
+            running: true,
+            startedAt: nil,
+            attached: false,
+            typedSecsAgo: nil,
+            promptTool: nil,
+            promptSince: nil,
+            promptAnswerable: false,
+            paused: false,
+            hostWarning: nil
+        )
+        one.attach(hosted)
+
+        #expect(one.sessionViewMode == .terminal)
+        #expect(two.sessionViewMode == .chat)
+        #expect(one.place == .session("s-lead"))
+        #expect((UserDefaults.standard.object(forKey: SessionViewMode.key) as? String) == before)
     }
 
     @Test func windowsFollowDifferentSessionsAtOnce() async throws {

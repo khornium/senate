@@ -134,8 +134,6 @@ struct SenateCommands: Commands {
     let app: AppModel
     /// The focused main window's store: what these commands act on.
     @FocusedValue(\.windowStore) private var focused
-    /// The session page's Chat | Terminal, the one the page reads.
-    @AppStorage(SessionViewMode.key) private var sessionMode: SessionViewMode = .chat
 
     /// The window acted on: the focused one, else the one last used.
     private var store: CoreStore? { focused ?? app.front }
@@ -298,12 +296,18 @@ struct SenateCommands: Commands {
             // an A2A seat has none at all. Keep every menu item visible and
             // disabled when inactive rather than hiding items dynamically.
             let terminal = online && active?.terminalAvailable == true && active?.isA2A != true
-            // The focused pane's: a split pane has its own.
+            // The focused pane's: a split pane has its own, else this window's.
             let split = store?.splitFocused == true ? store?.split : nil
             SessionModeItems(
                 mode: Binding(
-                    get: { terminal ? split?.mode ?? sessionMode : .chat },
-                    set: { if let split { split.mode = $0 } else { sessionMode = $0 } }
+                    get: { terminal ? split?.mode ?? store?.sessionViewMode ?? .chat : .chat },
+                    set: {
+                        if let split {
+                            split.mode = $0
+                        } else {
+                            store?.sessionViewMode = $0
+                        }
+                    }
                 ),
                 enabled: terminal
             )

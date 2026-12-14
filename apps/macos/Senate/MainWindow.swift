@@ -1152,7 +1152,6 @@ private struct SessionMenu: View {
     let store: CoreStore
     let session: SessionLine
     var onUnseat: () -> Void = {}
-    @AppStorage(SessionViewMode.key) private var mode: SessionViewMode = .chat
 
     var body: some View {
         OpenInNewWindowButton(store: store, place: .session(session.sessionId))
@@ -1164,7 +1163,7 @@ private struct SessionMenu: View {
             if h.running {
                 ForEach(SessionViewMode.allCases) { m in
                     Button {
-                        mode = m
+                        store.sessionViewMode = m
                         store.select(.session(session.sessionId))
                     } label: {
                         Label(L("session.open_\(m.rawValue)"), systemImage: m.symbol)

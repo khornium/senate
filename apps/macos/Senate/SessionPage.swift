@@ -166,7 +166,6 @@ private struct SessionPageContent: View {
     let session: SessionLine
     let pane: SplitPane?
 
-    @AppStorage(SessionViewMode.key) private var storedMode: SessionViewMode = .chat
     /// Whether this page's pane has the window's focus (always, unsplit):
     /// only that pane's terminal takes the keyboard.
     @Environment(\.paneFocused) private var paneFocused
@@ -180,11 +179,11 @@ private struct SessionPageContent: View {
     /// seat (which has none: chat only).
     private var terminalAvailable: Bool { session.terminalAvailable }
 
-    /// The mode chosen: the pane's own, else the one remembered.
+    /// The mode chosen: the split pane's own, else this window's.
     private var chosenMode: SessionViewMode {
-        get { pane?.mode ?? storedMode }
+        get { pane?.mode ?? store.sessionViewMode }
         nonmutating set {
-            if let pane { pane.mode = newValue } else { storedMode = newValue }
+            if let pane { pane.mode = newValue } else { store.sessionViewMode = newValue }
         }
     }
 
