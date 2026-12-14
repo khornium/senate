@@ -132,6 +132,8 @@ async fn server_over_postgres() {
     let beat = server
         .request(Method::POST, &heartbeat_path(&committee()), BOB)
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path("claude"),

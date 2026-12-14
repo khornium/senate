@@ -63,6 +63,14 @@ fn conference_target(event: &Event, agent: &SenatorName) -> bool {
         })
 }
 
+async fn workspace_hints(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
+    let dir = cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    (dir, crate::checkpoint::branch(cwd).await)
+}
+
 impl Shared {
     // ---- log epochs and resyncs -------------------------------------------
 
@@ -1224,7 +1232,15 @@ impl Shared {
                 return;
             }
         };
+        // A seat can have multiple sessions. Use both hints from the most
+        // recently active one, even if HEAD has changed since registration.
+        let (dir, branch) = match sessions.iter().max_by_key(|s| s.last_seen) {
+            Some(session) => workspace_hints(&session.cwd).await,
+            None => (None, None),
+        };
         let beat = Heartbeat {
+            dir,
+            branch,
             hosted: self.hosted(&sessions),
             paused: false,
             agent: agent.clone(),
@@ -1281,6 +1297,8 @@ impl Shared {
             .flatten()
             .is_some_and(|p| &p.committee == committee);
         let beat = Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused,
             agent: agent.clone(),
@@ -1301,6 +1319,42 @@ mod tests {
     use super::*;
     use crate::session::CommitteeSource;
     use futures::FutureExt as _;
+
+    #[tokio::test]
+    async fn workspace_hints_only_send_basename_and_attached_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("MyRepo");
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(workspace_hints(&root).await, (Some("MyRepo".into()), None));
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "feat/test"]);
+        assert_eq!(
+            workspace_hints(&root).await,
+            (Some("MyRepo".into()), Some("feat/test".into()))
+        );
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "test",
+        ]);
+        git(&["checkout", "-q", "--detach"]);
+        assert_eq!(workspace_hints(&root).await, (Some("MyRepo".into()), None));
+    }
 
     fn conference_fixture(home: &Path) -> Arc<Shared> {
         let codex = CodexAppServerAdapter {

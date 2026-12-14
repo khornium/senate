@@ -74,7 +74,7 @@ pub struct CommitteeSeat {
     /// How a relay names it: the agent's own name (`codex`) here, or
     /// `<child>::<senator>` for a child's seat.
     pub target: String,
-    /// How people are shown it, when it has an alias: the alias for an
+    /// How people are shown it, when it has an alias or workspace label: the alias for an
     /// agent here, `refund-dev（carol-desk）` for a child's seat. Display
     /// only; a relay names `target`.
     pub shown: Option<String>,

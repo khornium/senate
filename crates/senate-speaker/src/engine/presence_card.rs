@@ -237,8 +237,8 @@ impl Engine {
             if agents.is_empty() {
                 return Ok(());
             }
-            let names = self.seat_names();
-            let card = names.display_card(
+            let names = self.seat_names().with_presence(committee, &agents);
+            let card = self.seat_names().display_card(
                 Some(committee),
                 &render::presence_card(l, names, committee, &agents, |ts| zone.stamp(ts)),
             );

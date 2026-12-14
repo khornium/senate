@@ -56,12 +56,14 @@ locale = "en"
 # committees can override any field statically under `[seat_policy.committees.<id>]`
 # or at runtime via `senate committee policy` / `@Speaker /seat-policy`.
 # [seat_policy]
+# default_alias_template = "{dir}-{branch}-{owner}"  # also accepts {runtime}
 # duplicate_duty = "replace_own"   # "off" | "reject" | "replace_own" (default)
 # max_seats_per_owner = 2
 # allowed_principals = ["alice", "bob"]
 # allowed_senators = ["a2a-helper"]
 #
 # [seat_policy.committees.commons]
+# default_alias_template = "{dir}-{owner}"
 # owners = ["wendell", "miaoking"]
 # allowed_principals = ["wendell", "miaoking"]
 # max_seats_per_owner = 1

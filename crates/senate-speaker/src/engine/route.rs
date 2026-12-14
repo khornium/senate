@@ -287,7 +287,10 @@ impl Engine {
         let l = self.locale(committee);
         let mut seats = Vec::new();
         for agent in agents.into_iter().filter(|a| *a != self.me) {
-            let shown = self.seat_names().agent(committee, &agent);
+            let shown = self
+                .seat_names()
+                .with_presence(committee, &page.agents)
+                .agent(committee, &agent);
             seats.push(CommitteeSeat {
                 shown: (shown != agent.as_str()).then_some(shown),
                 duty: page.duties.get(&agent).cloned(),
@@ -314,7 +317,7 @@ impl Engine {
         for child in &children {
             let child_online = child.is_online(now);
             for seat in child.seats.iter().filter(|s| s.committee == *committee) {
-                let shown = seat.alias.as_ref().map(ToString::to_string).or_else(|| {
+                let shown = crate::render::child_label(seat).or_else(|| {
                     let short = senate_core::alias::short_name(&seat.senator);
                     (short != seat.senator.as_str()).then_some(short)
                 });

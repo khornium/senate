@@ -29,6 +29,7 @@ pub(super) enum SeatPolicyCommand {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SeatPolicyPatch {
+    pub default_alias_template: Option<Option<String>>,
     pub owners: Option<Option<Vec<Name>>>,
     pub allowed_principals: Option<Option<Vec<Name>>>,
     pub allowed_senators: Option<Option<Vec<SenatorName>>>,
@@ -73,6 +74,11 @@ pub(super) fn parse_seat_policy_args(raw: &str, l: Locale) -> Result<SeatPolicyC
             })
         };
         match key.as_str() {
+            "alias" | "default_alias_template" | "别名" => {
+                let val = next(i + 1)?;
+                i += 2;
+                patch.default_alias_template = Some((!is_clear_word(val)).then(|| val.to_owned()));
+            }
             "owners" | "owner" | "管理员" => {
                 let val = next(i + 1)?;
                 i += 2;
@@ -176,8 +182,8 @@ pub(super) fn parse_seat_policy_args(raw: &str, l: Locale) -> Result<SeatPolicyC
 
 pub(super) fn seat_policy_usage(l: Locale) -> &'static str {
     l.pick(
-        "用法：/seat-policy [show | reset | owners <a,b|clear> | allow <a,b|clear> | senators <a,b|clear> | max <N|unlimited> | duplicate <off|reject|replace_own>]",
-        "Usage: /seat-policy [show | reset | owners <a,b|clear> | allow <a,b|clear> | senators <a,b|clear> | max <N|unlimited> | duplicate <off|reject|replace_own>]",
+        "用法：/seat-policy [show | reset | owners <a,b|clear> | allow <a,b|clear> | senators <a,b|clear> | max <N|unlimited> | duplicate <off|reject|replace_own> | alias <{dir}-{branch}-{owner}|clear>]",
+        "Usage: /seat-policy [show | reset | owners <a,b|clear> | allow <a,b|clear> | senators <a,b|clear> | max <N|unlimited> | duplicate <off|reject|replace_own> | alias <{dir}-{branch}-{owner}|clear>]",
     )
 }
 
@@ -215,13 +221,17 @@ pub(super) fn format_policy_body(l: Locale, policy: &CommitteeSeatPolicy) -> Str
         .max_seats_per_owner
         .map(|n| n.to_string())
         .unwrap_or_else(|| l.pick("不限".to_string(), "unlimited".to_string()));
+    let alias = policy
+        .default_alias_template
+        .as_deref()
+        .unwrap_or(l.pick("未设置", "unset"));
     let dup = policy.effective_duplicate_duty();
     l.pick(
         format!(
-            "委员会管理员 (owners)：{owners}\n允许归属人 (allowed_principals)：{principals}\n特批席位 (allowed_senators)：{senators}\n每人席位上限 (max_seats_per_owner)：{cap}\n相同职责策略 (duplicate_duty)：{dup}"
+            "委员会管理员 (owners)：{owners}\n允许归属人 (allowed_principals)：{principals}\n特批席位 (allowed_senators)：{senators}\n每人席位上限 (max_seats_per_owner)：{cap}\n相同职责策略 (duplicate_duty)：{dup}\n默认别名模板 (default_alias_template)：{alias}"
         ),
         format!(
-            "owners: {owners}\nallowed_principals: {principals}\nallowed_senators: {senators}\nmax_seats_per_owner: {cap}\nduplicate_duty: {dup}"
+            "owners: {owners}\nallowed_principals: {principals}\nallowed_senators: {senators}\nmax_seats_per_owner: {cap}\nduplicate_duty: {dup}\ndefault_alias_template: {alias}"
         ),
     )
 }
@@ -763,6 +773,9 @@ impl Engine {
             SeatPolicyCommand::Update(patch) => {
                 let current = self.hub.committee_seat_policy(&committee).await?;
                 let mut next = current.override_policy.unwrap_or(current.effective);
+                if let Some(alias) = patch.default_alias_template {
+                    next.default_alias_template = alias;
+                }
                 if let Some(owners) = patch.owners {
                     next.owners = owners;
                 }

@@ -121,6 +121,8 @@ fn a_seat_without_a_duty_is_nudged_at_session_start() {
     let f = CommitteeId::new("refund-v2").unwrap();
     let me: SenatorName = "claude".parse().unwrap();
     let seat = |duty: Option<&str>| senate_core::AgentPresence {
+        dir: None,
+        branch: None,
         agent: me.clone(),
         state: senate_core::PresenceState::Online,
         since: chrono::Utc::now(),

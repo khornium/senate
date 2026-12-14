@@ -1248,6 +1248,8 @@ mod tests {
         log.push(presence_event(
             c(),
             &PresencePayload {
+                dir: None,
+                branch: None,
                 hosted: None,
                 paused: false,
                 agent: "copilot".parse().unwrap(),
@@ -1579,6 +1581,8 @@ mod tests {
         log.push(presence_event(
             c(),
             &PresencePayload {
+                dir: None,
+                branch: None,
                 hosted: Some(true),
                 paused: false,
                 agent: old_worker.clone(),
@@ -1601,6 +1605,8 @@ mod tests {
         log.push(presence_event(
             c(),
             &PresencePayload {
+                dir: None,
+                branch: None,
                 hosted: Some(true),
                 paused: false,
                 agent: active_chair.clone(),

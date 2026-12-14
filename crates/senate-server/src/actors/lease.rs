@@ -92,6 +92,8 @@ struct Agent {
     /// What its bridge last said about waking it
     /// ([`PresencePayload::hosted`]); stamped on what is written for it.
     hosted: Option<bool>,
+    dir: Option<String>,
+    branch: Option<String>,
 }
 
 impl Agent {
@@ -109,6 +111,8 @@ impl Agent {
             left: None,
             pausing: false,
             paused: false,
+            dir: None,
+            branch: None,
             hosted: None,
         }
     }
@@ -178,6 +182,8 @@ impl Leases {
                     left: None,
                     pausing: p.paused,
                     paused: p.paused,
+                    dir: p.dir.clone(),
+                    branch: p.branch.clone(),
                     hosted: p.hosted,
                 },
             );
@@ -218,16 +224,21 @@ impl Leases {
     /// What `agent`'s bridge said with its heartbeat about waking it
     /// ([`PresencePayload::hosted`]): kept for its next transition and the
     /// live view. A bridge that does not say leaves it unknown.
-    pub(crate) fn report_hosted(
+    pub(crate) fn report_session(
         &mut self,
         agent: &SenatorName,
         hosted: Option<bool>,
+        dir: Option<String>,
+        branch: Option<String>,
         wall: DateTime<Utc>,
     ) {
-        self.agents
+        let entry = self
+            .agents
             .entry(agent.clone())
-            .or_insert_with(|| Agent::new(wall))
-            .hosted = hosted;
+            .or_insert_with(|| Agent::new(wall));
+        entry.hosted = hosted;
+        entry.dir = dir;
+        entry.branch = branch;
     }
 
     pub(crate) fn join(&mut self, payload: &PresencePayload, seq: Seq) {
@@ -330,6 +341,8 @@ impl Leases {
         };
         let paused = target == PresenceState::Absent && entry.pausing;
         (current != Some(target) || paused != entry.paused).then(|| PresencePayload {
+            dir: entry.dir.clone(),
+            branch: entry.branch.clone(),
             paused,
             agent: agent.clone(),
             state: target,
@@ -376,6 +389,8 @@ impl Leases {
             entry.restored = false;
         }
         PresencePayload {
+            dir: entry.dir.clone(),
+            branch: entry.branch.clone(),
             paused: false,
             agent: agent.clone(),
             state: PresenceState::Online,
@@ -405,6 +420,8 @@ impl Leases {
             Some(PresenceState::TakenOver) => Ok(None),
             Some(PresenceState::Disconnected | PresenceState::Absent) => {
                 Ok(Some(PresencePayload {
+                    dir: entry.dir.clone(),
+                    branch: entry.branch.clone(),
                     paused: false,
                     agent: agent.clone(),
                     state: PresenceState::TakenOver,
@@ -453,6 +470,10 @@ impl Leases {
         entry.new_owner = payload.new_owner.clone();
         entry.restored = false;
         entry.paused = payload.paused;
+        if payload.dir.is_some() || payload.branch.is_some() {
+            entry.dir.clone_from(&payload.dir);
+            entry.branch.clone_from(&payload.branch);
+        }
         if payload.hosted.is_some() {
             entry.hosted = payload.hosted;
         }
@@ -464,6 +485,8 @@ impl Leases {
             .iter()
             .filter_map(|(agent, a)| {
                 Some(AgentPresence {
+                    dir: a.dir.clone(),
+                    branch: a.branch.clone(),
                     paused: a.paused,
                     agent: agent.clone(),
                     state: a.state?,
@@ -544,7 +567,13 @@ mod tests {
         };
         let mut l = Leases::new(T);
         let mut seq = 0;
-        l.report_hosted(&alice(), Some(false), c.wall);
+        l.report_session(
+            &alice(),
+            Some(false),
+            Some("project".into()),
+            Some("main".into()),
+            c.wall,
+        );
         assert!(l.view(Seq(10)).is_empty(), "no state yet");
         step(&mut l, &c, 0, Some(0), &mut seq);
         assert_eq!(l.view(Seq(10))[0].hosted, Some(false));
@@ -554,9 +583,11 @@ mod tests {
             .expect("disconnected");
         assert_eq!(lost.state, PresenceState::Disconnected);
         assert_eq!(lost.hosted, Some(false));
+        assert_eq!(lost.dir.as_deref(), Some("project"));
+        assert_eq!(lost.branch.as_deref(), Some("main"));
         l.apply(&lost, Seq(11));
         // A hosted session comes back; a join without the field keeps it.
-        l.report_hosted(&alice(), Some(true), wall);
+        l.report_session(&alice(), Some(true), Some("project".into()), None, wall);
         let (now, wall) = c.at(210);
         let back = l
             .decide(&alice(), Some(now), None, now, wall, Seq(12))
@@ -574,6 +605,7 @@ mod tests {
             Seq(14),
         );
         assert_eq!(l.view(Seq(14))[0].hosted, Some(true));
+        assert_eq!(l.view(Seq(14))[0].branch, None);
     }
 
     #[test]
@@ -725,6 +757,8 @@ mod tests {
         let carol = path("aider");
         let committee = senate_core::CommitteeId::new("f").unwrap();
         let mk = |agent: &SenatorName, state, ago: i64| PresencePayload {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: agent.clone(),

@@ -61,17 +61,63 @@ pub(crate) fn child_seat_name(l: Locale, alias: impl std::fmt::Display, child: &
     }
 }
 
+/// Workspace hints come from a bridge, not the roster. Keep them short
+/// and out of mention, control and Markdown syntax.
+fn workspace_label(dir: Option<&str>, branch: Option<&str>) -> Option<String> {
+    let clean = |value: &str| {
+        let text: String = value
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | '/') {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
+    };
+    match (dir.and_then(clean), branch.and_then(clean)) {
+        (Some(dir), Some(branch)) => Some(format!("{dir} ({branch})")),
+        (dir, branch) => dir.or(branch),
+    }
+}
+
+pub(crate) fn child_label(seat: &senate_core::ChildSeat) -> Option<String> {
+    if let Some(alias) = &seat.alias {
+        return Some(alias.to_string());
+    }
+    let label = workspace_label(seat.dir.as_deref(), seat.branch.as_deref())?;
+    Some(if seat.senator.is_session_name() {
+        label
+    } else {
+        format!("{label} · {}", seat.senator)
+    })
+}
+
 /// What the Speaker knows of how people are shown a seat: the aliases
 /// here, the seats child Senates declare with theirs, and what the roster's
-/// people are called. A seat with no alias is shown by its id.
+/// people are called. Unaliased sessions prefer live workspace hints.
 #[derive(Clone, Copy)]
 pub(crate) struct SeatNames<'a> {
     pub aliases: &'a senate_core::alias::CommitteeAliases,
+    pub presence: Option<(&'a CommitteeId, &'a [AgentPresence])>,
     pub children: &'a [senate_core::ChildSenate],
     pub roster: &'a Roster,
 }
 
-impl SeatNames<'_> {
+impl<'a> SeatNames<'a> {
+    pub(crate) fn with_presence(
+        mut self,
+        committee: &'a CommitteeId,
+        agents: &'a [AgentPresence],
+    ) -> Self {
+        self.presence = Some((committee, agents));
+        self
+    }
+
     /// What people in a chat call the principal `handle`, when the roster
     /// gives a name other than its handle ([`Principal::display_name`]):
     /// `魏德宏` for `weidehong`.
@@ -169,7 +215,7 @@ impl SeatNames<'_> {
     }
 
     /// An agent as people are shown it on `committee`: its alias there;
-    /// else, for a session seat (`codex-01a25e07-…`) whose owner the roster
+    /// else its workspace when known. For a session seat (`codex-01a25e07-…`) whose owner the roster
     /// knows, that person with the runtime (`谭淼清·codex`), with the
     /// short id after it when that person has several such seats
     /// (`谭淼清·codex(01a25e07)`); else its short name.
@@ -180,6 +226,27 @@ impl SeatNames<'_> {
 
     /// [`Self::agent`]'s owner label, when it applies.
     fn owned(&self, committee: &CommitteeId, agent: &SenatorName) -> Option<String> {
+        if self.aliases.alias_of(committee, agent).is_none()
+            && !self.roster.is_person(agent)
+            && let Some((here, agents)) = self.presence
+            && here == committee
+            && let Some(p) = agents.iter().find(|p| p.agent == *agent)
+            && let Some(label) = workspace_label(p.dir.as_deref(), p.branch.as_deref())
+        {
+            // Named agents already have a human handle. Keep their mention
+            // usable alongside the workspace, never a UUID primary.
+            if !agent.is_session_name() {
+                return Some(format!("{label} · {}", senator(agent)));
+            }
+            let owner = self
+                .roster
+                .owner_of(agent)
+                .map(|o| self.person_or_handle(o));
+            return Some(match owner {
+                Some(owner) => format!("{label} · {owner}"),
+                None => format!("{label} · {}", senate_core::alias::short_name(agent)),
+            });
+        }
         let (runtime, id) = self.unaliased_session(committee, agent)?;
         let owner = self.roster.owner_of(agent)?;
         let siblings = self
@@ -326,7 +393,7 @@ impl SeatNames<'_> {
             .seats
             .iter()
             .find(|s| s.committee == *committee && s.senator == *senator)?;
-        Some(child_seat_name(l, declared.alias.as_ref()?, child))
+        Some(child_seat_name(l, child_label(declared)?, child))
     }
 
     /// A seat in a child Senate as people are shown it: [`Self::child`],
@@ -3242,6 +3309,7 @@ mod tests {
         static NONE: std::sync::LazyLock<senate_core::alias::CommitteeAliases> =
             std::sync::LazyLock::new(Default::default);
         SeatNames {
+            presence: None,
             aliases: &NONE,
             children: &[],
             roster: no_roster(),
@@ -3282,6 +3350,8 @@ mod tests {
     fn bob_desk(alias: Option<&str>) -> Vec<senate_core::ChildSenate> {
         let mut child = senate_core::ChildSenate::new(name("bob-desk"), path("speaker-bob"));
         child.seats.push(senate_core::ChildSeat {
+            dir: None,
+            branch: None,
             committee: CommitteeId::new("payments").unwrap(),
             senator: path("codex-01a1fc99"),
             alias: alias.map(path),
@@ -3293,11 +3363,32 @@ mod tests {
     }
 
     #[test]
+    fn child_workspace_hints_are_display_only_and_cannot_inject_mentions() {
+        let mut children = bob_desk(None);
+        children[0].seats[0].branch = Some("feat/payments".into());
+        let names = SeatNames {
+            children: &children,
+            ..no_names()
+        };
+        let by = Some("/senate/bob-desk::payments::senator::codex-01a1fc99");
+        assert_eq!(
+            thread_mirror(Locale::En, names, &child_answer(by)),
+            "**feat/payments (bob-desk) → [senator::claude]**\nok"
+        );
+        assert_eq!(
+            workspace_label(Some("[senator::alice]\n**repo**"), None).as_deref(),
+            Some("senator alice repo")
+        );
+        assert_eq!(workspace_label(None, None), None);
+    }
+
+    #[test]
     fn a_child_seats_answer_is_credited_to_the_seat() {
         let by = Some("/senate/bob-desk::payments::senator::codex-01a1fc99");
         let aliases = senate_core::alias::CommitteeAliases::default();
         let children = bob_desk(Some("billing-dev"));
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &children,
             roster: no_roster(),
@@ -3318,6 +3409,7 @@ mod tests {
         // With no alias declared, its id with the child.
         let children = bob_desk(None);
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &children,
             roster: no_roster(),
@@ -3344,6 +3436,7 @@ mod tests {
         let children = bob_desk(Some("billing-dev"));
         let aliases = senate_core::alias::CommitteeAliases::default();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &children,
             roster: no_roster(),
@@ -3845,6 +3938,8 @@ mod tests {
         );
 
         let presence = AgentPresence {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path("claude"),
@@ -3897,6 +3992,8 @@ mod tests {
         assert_eq!(age(Locale::Zh, chrono::Duration::days(3)), "3 天");
 
         let reassigned = PresencePayload {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path("claude"),
@@ -4349,6 +4446,8 @@ mod tests {
 
     fn seat_at(agent: &str, state: PresenceState, minute: i64) -> AgentPresence {
         AgentPresence {
+            dir: None,
+            branch: None,
             agent: path(agent),
             state,
             since: chrono::DateTime::from_timestamp(1_800_000_000 + minute * 60, 0)
@@ -4481,6 +4580,8 @@ mod tests {
     #[test]
     fn an_online_agent_that_only_pulls_says_so() {
         let online = PresencePayload {
+            dir: None,
+            branch: None,
             hosted: Some(false),
             paused: false,
             agent: path("claude"),
@@ -4644,6 +4745,7 @@ mod tests {
             )
             .expect("alias");
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -4669,6 +4771,7 @@ mod tests {
         let roster = named_roster();
         let aliases = senate_core::alias::CommitteeAliases::default();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -4774,6 +4877,7 @@ mod tests {
         let roster = named_roster();
         let aliases = senate_core::alias::CommitteeAliases::default();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -4848,6 +4952,7 @@ mod tests {
         let roster = named_roster();
         let aliases = senate_core::alias::CommitteeAliases::default();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -4899,6 +5004,7 @@ mod tests {
             .set(&committee(), path("架构师"), path("claude"))
             .expect("alias");
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -4973,6 +5079,7 @@ mod tests {
         let roster = owners_roster();
         let aliases = senate_core::alias::CommitteeAliases::default();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -5018,6 +5125,7 @@ mod tests {
             .set(&committee(), path("架构师"), path(CODEX_A))
             .expect("alias");
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -5037,6 +5145,7 @@ mod tests {
         let roster = owners_roster();
         let aliases = senate_core::alias::CommitteeAliases::default();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,
@@ -5088,6 +5197,7 @@ mod tests {
             .set(&committee(), path("cloud-codex-agent"), path(CODEX_UUID))
             .unwrap();
         let names = SeatNames {
+            presence: None,
             aliases: &aliases,
             children: &[],
             roster: &roster,

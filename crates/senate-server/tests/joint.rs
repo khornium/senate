@@ -70,6 +70,8 @@ async fn seed(server: &Running) {
             .record_heartbeat(
                 &id(c),
                 Heartbeat {
+                    dir: None,
+                    branch: None,
                     hosted: None,
                     agent: path(who),
                     sessions: 1,

@@ -950,6 +950,8 @@ mod tests {
             trigger: None,
         }];
         brief.presence = vec![AgentPresence {
+            dir: None,
+            branch: None,
             hosted: None,
             agent,
             state: PresenceState::Online,

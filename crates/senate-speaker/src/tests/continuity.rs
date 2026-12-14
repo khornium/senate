@@ -46,6 +46,8 @@ pub(crate) fn presence_of(who: &SenatorName, state: PresenceState, offset_ms: i6
     presence_event(
         refund(),
         &PresencePayload {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: who.clone(),

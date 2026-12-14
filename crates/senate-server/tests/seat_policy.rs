@@ -121,6 +121,7 @@ async fn admission_allowlist_and_runtime_policy_override_and_reset() {
     per_committee.insert(
         c.clone(),
         CommitteeSeatPolicy {
+            default_alias_template: None,
             owners: None,
             allowed_principals: Some(vec![Name::new("alice").unwrap()]),
             allowed_senators: Some(vec![path("bob-special")]),
@@ -178,6 +179,7 @@ async fn admission_allowlist_and_runtime_policy_override_and_reset() {
         .request(Method::PUT, &api::committee_seat_policy_path(&c), ALICE)
         .json(&SetCommitteeSeatPolicy {
             policy: Some(CommitteeSeatPolicy {
+                default_alias_template: None,
                 owners: None,
                 allowed_principals: Some(vec![
                     Name::new("alice").unwrap(),
@@ -276,6 +278,8 @@ async fn duplicate_duty_replace_own_replaces_offline_seat_and_refuses_online_or_
     // 3. Another owner (Bob) with the same duty also gets 409, even after claude-old goes offline.
     drop(stream_old);
     let leave = senate_core::api::Heartbeat {
+        dir: None,
+        branch: None,
         agent: path("claude-old"),
         cursor: Seq::ZERO,
         sessions: 0,
@@ -470,5 +474,187 @@ async fn senate_owners_and_committee_owners_can_unseat_and_update_policy() {
     assert_eq!(info.senator, path("codex-bob"));
     assert_eq!(info.removed_aliases, vec![path("bob-worker")]);
 
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_aliases_follow_admission_and_preserve_explicit_names() {
+    let c = committee();
+    let config: SeatPolicyConfig = toml::from_str(
+        r#"
+        default_alias_template = "worker-{owner}-{runtime}"
+        [committees.refund-v2]
+        default_alias_template = "{dir}-{branch}-{owner}"
+    "#,
+    )
+    .unwrap();
+    let server = start_with_policy(SeatDutyPolicy::Off, config, Some("alice")).await;
+    let hub = &server.running.hub;
+    let a = path("codex-1");
+    let b = path("codex-2");
+    let d = path("codex-3");
+    let beat = |agent| api::Heartbeat {
+        agent,
+        sessions: 1,
+        cursor: Seq::ZERO,
+        left: false,
+        paused: false,
+        hosted: Some(true),
+        dir: Some("My_App".into()),
+        branch: Some("feat/前端".into()),
+    };
+    let send = |agent| {
+        server
+            .request(Method::POST, &api::heartbeat_path(&c), ALICE)
+            .json(&beat(agent))
+            .send()
+    };
+    hub.act_as(&name("alice"), &a).await.unwrap();
+    hub.take_seat(&c, &a).await;
+    assert_eq!(
+        hub.aliases().await.unwrap().alias_of(&c, &a),
+        None,
+        "wait for workspace metadata"
+    );
+    assert_eq!(
+        send(a.clone()).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let page = hub.presence(&c).await.unwrap();
+    assert_eq!(page.agents[0].dir.as_deref(), Some("My_App"));
+    assert_eq!(page.agents[0].branch.as_deref(), Some("feat/前端"));
+    assert_eq!(
+        send(b.clone()).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(b.clone()).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let aliases = hub.aliases().await.unwrap();
+    assert_eq!(
+        aliases.alias_of(&c, &a),
+        Some(&path("my-app-feat-前端-alice"))
+    );
+    assert_eq!(
+        aliases.alias_of(&c, &b),
+        Some(&path("my-app-feat-前端-alice-2"))
+    );
+    set_alias(&server, ALICE, &c, d.as_str(), "reviewer").await;
+    assert_eq!(
+        send(d.clone()).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        hub.aliases().await.unwrap().alias_of(&c, &d),
+        Some(&path("reviewer"))
+    );
+    let other = CommitteeId::new("other").unwrap();
+    assert!(
+        join_seat(&server, ALICE, &other, a.as_str(), None)
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        hub.aliases().await.unwrap().alias_of(&other, &a),
+        Some(&path("worker-alice-codex"))
+    );
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_defaults_are_scoped_to_the_declaration_and_respect_local_and_explicit_aliases() {
+    let server = start_with_policy(
+        SeatDutyPolicy::Off,
+        SeatPolicyConfig::default(),
+        Some("alice"),
+    )
+    .await;
+    let hub = &server.running.hub;
+    let c = committee();
+    let child = name("alice-desk");
+    hub.register_child(api::ChildSenate::new(child.clone(), path("alice")))
+        .await
+        .unwrap();
+    let seat = |agent, alias| api::ChildSeat {
+        committee: c.clone(),
+        senator: path(agent),
+        alias,
+        presence: senate_core::PresenceState::Online,
+        dir: Some("Repo".into()),
+        branch: None,
+        duty: None,
+        paused: false,
+    };
+    let seats = vec![
+        seat("codex-child", None),
+        seat("claude-child", Some(path("repo-alice-2"))),
+    ];
+    let before = hub.set_child_seats(&child, seats.clone()).await.unwrap();
+    assert!(before.seats[0].alias.is_none());
+    let policy = CommitteeSeatPolicy {
+        default_alias_template: Some("{dir}-{branch}-{owner}".into()),
+        ..Default::default()
+    };
+    hub.set_committee_seat_policy(
+        &c,
+        senate_core::CommitteeSeatPolicyChange {
+            policy: Some(policy),
+            by: name("alice"),
+        },
+        EventId::new(),
+    )
+    .await
+    .unwrap();
+    set_alias(&server, ALICE, &c, "codex-local", "repo-alice").await;
+    for _ in 0..2 {
+        let declared = hub.set_child_seats(&child, seats.clone()).await.unwrap();
+        assert_eq!(declared.seats[0].alias, Some(path("repo-alice-3")));
+        assert_eq!(declared.seats[1].alias, Some(path("repo-alice-2")));
+        assert!(
+            hub.aliases()
+                .await
+                .unwrap()
+                .alias_of(&c, &path("codex-child"))
+                .is_none()
+        );
+    }
+    let mut reordered = seats;
+    reordered.insert(0, seat("agy-new", None));
+    let declared = hub.set_child_seats(&child, reordered).await.unwrap();
+    assert_eq!(declared.seats[0].alias, Some(path("repo-alice-4")));
+    assert_eq!(declared.seats[1].alias, Some(path("repo-alice-3")));
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_defaults_leave_room_for_utf8_suffixes() {
+    let c = committee();
+    let base = "中".repeat(21);
+    let server = start_with_policy(
+        SeatDutyPolicy::Off,
+        SeatPolicyConfig {
+            default: CommitteeSeatPolicy {
+                default_alias_template: Some(base.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let (a, b) = tokio::join!(
+        server.heartbeat(ALICE, "codex-a"),
+        server.heartbeat(BOB, "codex-b")
+    );
+    assert!(a.status().is_success() && b.status().is_success());
+    let aliases = server.running.hub.aliases().await.unwrap();
+    assert!(aliases.get(&c, &path(&base)).is_some());
+    assert!(
+        aliases
+            .get(&c, &path(&format!("{}-2", "中".repeat(20))))
+            .is_some()
+    );
     server.running.shutdown().await.unwrap();
 }

@@ -138,6 +138,8 @@ impl TestServer {
             token,
         )
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(agent),

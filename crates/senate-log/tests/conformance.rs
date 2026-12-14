@@ -822,6 +822,8 @@ async fn heartbeats_keep_the_latest_per_agent(store: Arc<dyn LogStore>) {
         .record_heartbeat(
             &f,
             Heartbeat {
+                dir: None,
+                branch: None,
                 hosted: None,
                 paused: false,
                 agent: claude.clone(),
@@ -835,6 +837,8 @@ async fn heartbeats_keep_the_latest_per_agent(store: Arc<dyn LogStore>) {
         .unwrap();
     let second = senate_log::now();
     let beat = Heartbeat {
+        dir: None,
+        branch: None,
         hosted: None,
         paused: false,
         agent: claude.clone(),
@@ -862,6 +866,8 @@ async fn heartbeats_keep_the_latest_per_agent(store: Arc<dyn LogStore>) {
             .is_none()
     );
     let other = Heartbeat {
+        dir: None,
+        branch: None,
         hosted: None,
         paused: false,
         agent: codex.clone(),

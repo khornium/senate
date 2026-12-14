@@ -48,6 +48,8 @@ async fn leave(server: &TestServer) {
     let left = server
         .request(Method::POST, &api::heartbeat_path(&committee()), ALICE)
         .json(&Heartbeat {
+            dir: None,
+            branch: None,
             hosted: None,
             paused: false,
             agent: path(AGENT),

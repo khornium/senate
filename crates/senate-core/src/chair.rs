@@ -176,6 +176,8 @@ mod tests {
         presence_event(
             c(),
             &PresencePayload {
+                dir: None,
+                branch: None,
                 hosted: None,
                 paused: false,
                 agent: name(agent),

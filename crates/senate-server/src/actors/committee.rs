@@ -512,8 +512,13 @@ impl CommitteeState {
         self.args
             .presence
             .heartbeat(&self.args.committee, agent, heartbeat.cursor);
-        self.leases
-            .report_hosted(agent, heartbeat.hosted, chrono::Utc::now());
+        self.leases.report_session(
+            agent,
+            heartbeat.hosted,
+            heartbeat.dir.clone(),
+            heartbeat.branch.clone(),
+            chrono::Utc::now(),
+        );
         self.contact(agent).await;
         self.check_lease(agent).await;
         self.args

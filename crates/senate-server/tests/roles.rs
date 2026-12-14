@@ -1503,6 +1503,7 @@ async fn a_question_for_an_offline_child_senate_awaits_the_office() {
 
     // The child declares itself again: nothing of it awaits the office.
     hub.set_child_seats(&common::name("north-desk"), Vec::new())
+        .await
         .unwrap();
     let page = docket(&server, &committee(), "speaker").await;
     assert_eq!(offline(&page), []);
@@ -1867,6 +1868,8 @@ async fn a_child_senate_declares_its_seats_as_its_speaker() {
     let seats_route = senate_core::api::child_seats_path(&child);
     let seats = |duty: &str| ChildSeats {
         seats: vec![ChildSeat {
+            dir: None,
+            branch: None,
             committee: committee(),
             senator: path("responder"),
             alias: Some(path("refund-desk")),

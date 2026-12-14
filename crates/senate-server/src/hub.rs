@@ -56,6 +56,7 @@ use crate::seats::Seats;
 
 mod conference;
 mod joint;
+mod naming;
 pub(crate) mod secretary;
 mod secretary_work;
 pub(crate) mod triggers;
@@ -437,11 +438,27 @@ impl ServerHub {
     /// known of a child (it is neither online nor known to be offline,
     /// [`ChildSenate::is_offline`]) until it declares them again, on its
     /// next poll. `None`: no such child.
-    pub fn set_child_seats(&self, name: &Name, seats: Vec<ChildSeat>) -> Option<ChildSenate> {
+    pub async fn set_child_seats(
+        &self,
+        name: &Name,
+        mut seats: Vec<ChildSeat>,
+    ) -> Option<ChildSenate> {
+        let policies = self.child_policies(&seats).await;
+        let aliases = self.aliases.read().await;
         let mut children = self
             .children
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        if !policies.is_empty() {
+            naming::name_child_seats(
+                name,
+                &mut seats,
+                &children,
+                &policies,
+                &aliases,
+                &self.seats.snapshot(),
+            );
+        }
         let child = children.get_mut(name)?;
         child.seats = seats;
         child.last_seen = Some(chrono::Utc::now());
@@ -1449,6 +1466,8 @@ impl ServerHub {
             .await
         {
             tracing::warn!(%committee, agent = %senator, "a seat was not recorded: {e}");
+        } else {
+            self.name_session(committee, senator, None).await;
         }
     }
 
@@ -1519,6 +1538,7 @@ impl ServerHub {
                 reply,
             })
             .await??;
+        self.name_session(committee, agent, None).await;
         // Only the proxy may hold a strong sender, or the stream never closes.
         drop(sender);
         Ok(LiveStream {
@@ -1596,7 +1616,12 @@ impl ServerHub {
             CommitteeMsg::Heartbeat(heartbeat.clone(), reply)
         })
         .await?
-        .map_err(log_error)
+        .map_err(log_error)?;
+        if !heartbeat.left {
+            self.name_session(committee, &heartbeat.agent, Some(&heartbeat))
+                .await;
+        }
+        Ok(())
     }
 
     /// Read the seat fence in the same order as explicit changes.
@@ -1735,8 +1760,6 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
-        let default_policy = self.seat_policy.for_committee(committee);
-        let global_default = self.seat_policy.default.normalized();
         let snap = if self.committee_exists(committee).await? {
             self.ask_writer(committee, CommitteeMsg::SeatPolicy).await?
         } else {
@@ -1747,6 +1770,21 @@ impl ServerHub {
                 initial_binder: None,
             }
         };
+        Ok(self.policy_info(committee, snap))
+    }
+
+    fn policy_info(
+        &self,
+        committee: &CommitteeId,
+        snap: crate::actors::committee::SeatPolicySnapshot,
+    ) -> senate_core::api::CommitteeSeatPolicyInfo {
+        let default_policy = self.seat_policy.for_committee(committee);
+        let mut global_default = self.seat_policy.default.normalized();
+        // Admission overrides replace the static committee rules. An omitted
+        // naming template still inherits the committee's configured default.
+        global_default
+            .default_alias_template
+            .clone_from(&default_policy.default_alias_template);
         let mut effective = match &snap.override_policy {
             Some(over) => over.merge_over(&global_default),
             None => default_policy.clone(),
@@ -1761,14 +1799,14 @@ impl ServerHub {
         {
             effective.owners = Some(vec![binder]);
         }
-        Ok(senate_core::api::CommitteeSeatPolicyInfo {
+        senate_core::api::CommitteeSeatPolicyInfo {
             committee: committee.clone(),
             effective,
             override_policy: snap.override_policy,
             default_policy,
             updated_by: snap.updated_by,
             seq: snap.seq,
-        })
+        }
     }
 
     /// Set or clear (`change.policy = None`) a committee's runtime seat policy override.
@@ -1787,30 +1825,7 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        let default_policy = self.seat_policy.for_committee(committee);
-        let global_default = self.seat_policy.default.normalized();
-        let mut effective = match &snap.override_policy {
-            Some(over) => over.merge_over(&global_default),
-            None => default_policy.clone(),
-        };
-        if effective.owners.is_none()
-            && let Some(binder) = snap.initial_binder
-            && self
-                .seats
-                .snapshot()
-                .principal(&binder)
-                .is_some_and(|p| p.kind.is_person())
-        {
-            effective.owners = Some(vec![binder]);
-        }
-        Ok(senate_core::api::CommitteeSeatPolicyInfo {
-            committee: committee.clone(),
-            effective,
-            override_policy: snap.override_policy,
-            default_policy,
-            updated_by: snap.updated_by,
-            seq: snap.seq,
-        })
+        Ok(self.policy_info(committee, snap))
     }
 
     /// Whether `person` is a Senate owner (configured in `owners` or holding
@@ -1861,7 +1876,9 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        if info.action == senate_core::CommitteeSeatAction::Unseat && !keep_alias {
+        if info.action == senate_core::CommitteeSeatAction::Join {
+            self.name_session(committee, &info.senator, None).await;
+        } else if !keep_alias {
             info.removed_aliases = self
                 .remove_all_aliases_on_committee(committee, &info.senator)
                 .await?;
@@ -2074,6 +2091,12 @@ impl Hub for ServerHub {
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
         let appended = self.commit(event).await?;
+        if !appended.duplicate
+            && let Some(agent) = appended.event.from.as_senator()
+        {
+            self.name_session(&appended.event.committee, agent, None)
+                .await;
+        }
         self.deliver_secretary_summon(&appended.event).await?;
         if !appended.duplicate
             && let Err(e) = self.relay_answer(&appended.event).await

@@ -276,3 +276,70 @@ async fn batch_unseat_validates_skips_and_executes_after_one_confirmation() {
         "expected 3 unseat events, got {unseated_count}"
     );
 }
+
+#[tokio::test]
+async fn seat_policy_alias_can_be_confirmed_shown_and_cleared() {
+    for locale in [Locale::En, Locale::Zh] {
+        let hub = MemoryHub::new();
+        hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+        hub.set_senate_owners(&["pm"]);
+        let rig = Rig::start_config(
+            hub.clone(),
+            FakeSurface::new(),
+            ScriptedBrain::new(),
+            config_in(locale),
+        )
+        .await;
+        let template = "{dir}-{branch}-{owner}";
+        for (id, value, expected) in [("set", template, Some(template)), ("clear", "clear", None)] {
+            let ask = rig
+                .append(mention("pm", &format!("/seat-policy alias {value}"), id))
+                .await;
+            rig.settle().await;
+            let prompt = rig.surface.posts().last().unwrap().clone();
+            assert!(
+                prompt.markdown.contains("default_alias_template"),
+                "{}",
+                prompt.markdown
+            );
+            assert_ne!(
+                hub.committee_seat_policy(&refund())
+                    .await
+                    .unwrap()
+                    .effective
+                    .default_alias_template
+                    .as_deref(),
+                expected
+            );
+            rig.append(in_thread(
+                "pm",
+                locale.pick("确认", "yes"),
+                &format!("yes-{id}"),
+                ask.seq,
+                prompt.thread_ref.clone(),
+                &prompt.message_ref,
+            ))
+            .await;
+            rig.settle().await;
+            assert_eq!(
+                hub.committee_seat_policy(&refund())
+                    .await
+                    .unwrap()
+                    .effective
+                    .default_alias_template
+                    .as_deref(),
+                expected
+            );
+            rig.append(mention("pm", "/seat-policy", &format!("show-{id}")))
+                .await;
+            rig.settle().await;
+            let shown = rig.surface.posts().last().unwrap().markdown.clone();
+            assert!(
+                shown.contains("default_alias_template")
+                    && shown.contains(expected.unwrap_or(locale.pick("未设置", "unset"))),
+                "{shown}"
+            );
+        }
+        rig.stop().await;
+    }
+}
