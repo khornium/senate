@@ -426,6 +426,9 @@ impl Shared {
         } else {
             None
         };
+        if alias.is_some() {
+            self.forget_aliases();
+        }
         let previous = session.committee().cloned();
         let session = self
             .store

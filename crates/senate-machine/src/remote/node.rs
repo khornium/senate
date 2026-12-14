@@ -46,8 +46,13 @@ pub use super::session::{KEEPALIVE, SILENCE_LIMIT};
 /// for; the stream's id is good for that long, and once.
 pub const STREAM_TTL: Duration = Duration::from_secs(15);
 /// How often a node looks at its sessions when nothing told it they
-/// changed.
-pub const NODE_REFRESH: Duration = Duration::from_secs(5);
+/// changed: a change it hosts wakes it at once ([`NodeHandler::changed`]),
+/// so this only bounds what no event announces.
+pub const NODE_REFRESH: Duration = Duration::from_secs(60);
+/// How far a session's `typed_secs_ago` may drift from its last sent value
+/// (aged by the time since) and still be the same keystroke: the listing
+/// counts whole seconds.
+const TYPED_SLACK: u64 = 2;
 /// The most calls a node runs at once; another is refused.
 pub(crate) const MAX_NODE_CALLS: usize = 16;
 /// The most reverse streams a node keeps open at once.
@@ -72,6 +77,12 @@ pub enum NodeUp {
         sessions: Vec<SessionRow>,
         #[serde(default)]
         local_sessions: Vec<LocalSessionRow>,
+        /// The node sends its sessions gzipped ([`NodeUp::SessionsPacked`])
+        /// once the control plane says it reads them
+        /// ([`NodeDown::PackSessions`]). Sent only when true: a v7 control
+        /// plane leaves it unread and never says so.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        packed: bool,
     },
     /// Its sessions now.
     SessionsUpdated {
@@ -79,6 +90,11 @@ pub enum NodeUp {
         sessions: Vec<SessionRow>,
         #[serde(default)]
         local_sessions: Vec<LocalSessionRow>,
+    },
+    /// Its sessions now, as [`NodeUp::SessionsUpdated`]'s JSON, gzipped and
+    /// in base64: only after [`NodeDown::PackSessions`].
+    SessionsPacked {
+        gzip: String,
     },
     /// The node's reply to call `id`, as its local socket gives it.
     Reply {
@@ -115,6 +131,9 @@ pub enum NodeDown {
         stream_id: String,
         target: NodeStreamTarget,
     },
+    /// The control plane reads [`NodeUp::SessionsPacked`]: sent only to a
+    /// node whose hello said it sends them, as an older node refuses it.
+    PackSessions {},
     Keepalive {},
 }
 
@@ -186,10 +205,60 @@ impl NodeHello {
 }
 
 /// A node's sessions, as its `sessions` lists them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSessions {
+    #[serde(default)]
     pub sessions: Vec<SessionRow>,
+    #[serde(default)]
     pub local_sessions: Vec<LocalSessionRow>,
+}
+
+impl NodeSessions {
+    /// Whether `self`, listed `elapsed` after `last`, says nothing `last`
+    /// did not: each session's `typed_secs_ago` grows with the clock, so it
+    /// is the same keystroke when it is `last`'s aged by `elapsed`.
+    pub(crate) fn unchanged_since(&self, last: &Self, elapsed: Duration) -> bool {
+        let elapsed = elapsed.as_secs();
+        self.local_sessions == last.local_sessions
+            && self.sessions.len() == last.sessions.len()
+            && self.sessions.iter().zip(&last.sessions).all(|(now, then)| {
+                let typed = match (now.typed_secs_ago, then.typed_secs_ago) {
+                    (None, None) => true,
+                    (Some(now), Some(then)) => {
+                        now.abs_diff(then.saturating_add(elapsed)) <= TYPED_SLACK
+                    }
+                    _ => false,
+                };
+                typed
+                    && SessionRow {
+                        typed_secs_ago: None,
+                        ..now.clone()
+                    } == SessionRow {
+                        typed_secs_ago: None,
+                        ..then.clone()
+                    }
+            })
+    }
+
+    /// As a [`NodeUp::SessionsPacked`] frame.
+    pub(crate) fn packed(&self) -> anyhow::Result<NodeUp> {
+        use base64::Engine;
+        let json = serde_json::to_vec(self)?;
+        let gzip = super::pack::gzip(&json)?;
+        Ok(NodeUp::SessionsPacked {
+            gzip: base64::engine::general_purpose::STANDARD.encode(gzip),
+        })
+    }
+
+    /// What a [`NodeUp::SessionsPacked`] frame holds, no larger unpacked
+    /// than a frame may be.
+    pub(crate) fn unpacked(gzip: &str) -> anyhow::Result<Self> {
+        use base64::Engine;
+        let gzip = base64::engine::general_purpose::STANDARD.decode(gzip)?;
+        Ok(serde_json::from_slice(&super::pack::gunzip(
+            &gzip, MAX_REPLY,
+        )?)?)
+    }
 }
 
 /// A connection either side can read and write.
@@ -401,6 +470,9 @@ async fn serve_tunnel<H: NodeHandler>(
     let (up, lines) = mpsc::channel::<Vec<u8>>(MAX_NODE_CALLS * 2);
     let hello = handler.hello().await;
     let mut last = handler.sessions().await;
+    let mut last_at = tokio::time::Instant::now();
+    // Whether the control plane reads packed sessions: it says so.
+    let mut packing = false;
     up.send(frame(&NodeUp::Hello {
         os: hello.os,
         arch: hello.arch,
@@ -409,6 +481,7 @@ async fn serve_tunnel<H: NodeHandler>(
         trusted_repos: hello.trusted_repos,
         sessions: last.sessions.clone(),
         local_sessions: last.local_sessions.clone(),
+        packed: true,
     })?)
     .await
     .context("the compute node tunnel closed")?;
@@ -462,6 +535,7 @@ async fn serve_tunnel<H: NodeHandler>(
                                 drop(permit);
                             });
                         }
+                        Ok(Ok(NodeDown::PackSessions {})) => packing = true,
                         Ok(Ok(NodeDown::Keepalive {})) => {}
                         Ok(Err(error)) => return Err(error),
                         Err(_) => anyhow::bail!("the control plane went silent"),
@@ -469,15 +543,14 @@ async fn serve_tunnel<H: NodeHandler>(
                 }
                 () = handler.changed() => {
                     let now = handler.sessions().await;
-                    if now != last {
-                        let update = NodeUp::SessionsUpdated {
-                            sessions: now.sessions.clone(),
-                            local_sessions: now.local_sessions.clone(),
-                        };
-                        if up.send(frame(&update)?).await.is_err() {
+                    // An idle node's listing differs only in how long ago
+                    // someone typed: nothing to send.
+                    if !now.unchanged_since(&last, last_at.elapsed()) {
+                        if up.send(sessions_frame(&now, packing)?).await.is_err() {
                             return Ok(());
                         }
                         last = now;
+                        last_at = tokio::time::Instant::now();
                     }
                 }
             }
@@ -493,6 +566,27 @@ async fn serve_tunnel<H: NodeHandler>(
             }
         }),
         () = writing => Ok(()),
+    }
+}
+
+/// `sessions` as the frame the control plane reads: packed when it reads
+/// that and packing saves anything.
+fn sessions_frame(sessions: &NodeSessions, packing: bool) -> anyhow::Result<Vec<u8>> {
+    let plain = frame(&NodeUp::SessionsUpdated {
+        sessions: sessions.sessions.clone(),
+        local_sessions: sessions.local_sessions.clone(),
+    });
+    if !packing
+        || plain
+            .as_ref()
+            .is_ok_and(|line| line.len() < super::pack::MIN_PACKED)
+    {
+        return plain;
+    }
+    match (sessions.packed().and_then(|packed| frame(&packed)), plain) {
+        (Ok(packed), Ok(plain)) if plain.len() <= packed.len() => Ok(plain),
+        (Ok(packed), _) => Ok(packed),
+        (Err(_), plain) => plain,
     }
 }
 
@@ -571,6 +665,115 @@ mod tests {
             .readiness(),
             ATTACH_HANDSHAKE
         );
+        Ok(())
+    }
+
+    fn row(id: &str, title: &str, typed: Option<u64>) -> SessionRow {
+        let mut row: SessionRow = serde_json::from_value(serde_json::json!({
+            "host_id": senate_core::EventId::new(),
+            "session_id": id,
+            "primary": "claude-node",
+            "committee": "west",
+            "runtime": "claude",
+            "state": "running",
+            "dir": "/node/work",
+            "tty": "/node/tty",
+            "title": title,
+        }))
+        .unwrap();
+        row.typed_secs_ago = typed;
+        row
+    }
+
+    fn listing(rows: Vec<SessionRow>) -> NodeSessions {
+        NodeSessions {
+            sessions: rows,
+            local_sessions: Vec::new(),
+        }
+    }
+
+    /// An idle node's listing changes only in `typed_secs_ago`, which grows
+    /// with the clock: that is no change. A keystroke, or anything else, is.
+    #[test]
+    fn an_idle_nodes_typed_clock_is_not_a_change() {
+        let then = listing(vec![row("a", "t", Some(5)), row("b", "t", None)]);
+        let mut row_a = then.sessions[0].clone();
+        let row_b = then.sessions[1].clone();
+        // Listed again 60s later: 5s became 65s.
+        row_a.typed_secs_ago = Some(65);
+        let idle = listing(vec![row_a.clone(), row_b.clone()]);
+        assert!(idle.unchanged_since(&then, Duration::from_secs(60)));
+        // A second's rounding either way is the same keystroke.
+        row_a.typed_secs_ago = Some(66);
+        let rounded = listing(vec![row_a.clone(), row_b.clone()]);
+        assert!(rounded.unchanged_since(&then, Duration::from_secs(60)));
+        // The person typed again: the clock went back.
+        row_a.typed_secs_ago = Some(1);
+        let typed = listing(vec![row_a.clone(), row_b.clone()]);
+        assert!(!typed.unchanged_since(&then, Duration::from_secs(60)));
+        // Typed for the first time.
+        let mut first = row_b.clone();
+        first.typed_secs_ago = Some(0);
+        let mut aged = then.sessions[0].clone();
+        aged.typed_secs_ago = Some(65);
+        assert!(
+            !listing(vec![aged.clone(), first]).unchanged_since(&then, Duration::from_secs(60))
+        );
+        // Any other field is a change, as is a session coming or going.
+        let mut retitled = aged.clone();
+        retitled.title = Some("new".into());
+        assert!(
+            !listing(vec![retitled, row_b.clone()]).unchanged_since(&then, Duration::from_secs(60))
+        );
+        assert!(!listing(vec![aged]).unchanged_since(&then, Duration::from_secs(60)));
+        assert!(then.unchanged_since(&then, Duration::ZERO));
+    }
+
+    /// A listing packs to a fraction of its JSON and back, only once the
+    /// control plane said it reads packed listings and only when that is
+    /// smaller; a packed body too large unpacked is refused.
+    #[test]
+    fn a_listing_packs_when_the_control_plane_reads_it() -> anyhow::Result<()> {
+        let big = listing(
+            (0..40)
+                .map(|i| row(&format!("s{i}"), "a transcript title", Some(i)))
+                .collect(),
+        );
+        let plain = sessions_frame(&big, false)?;
+        let packed = sessions_frame(&big, true)?;
+        assert!(
+            packed.len() * 4 < plain.len(),
+            "{} vs {}",
+            packed.len(),
+            plain.len()
+        );
+        let NodeUp::SessionsPacked { gzip } = serde_json::from_slice(&packed)? else {
+            panic!("not packed");
+        };
+        assert_eq!(NodeSessions::unpacked(&gzip)?, big);
+        assert!(matches!(
+            serde_json::from_slice(&plain)?,
+            NodeUp::SessionsUpdated { .. }
+        ));
+        // Too small to be worth it.
+        let small = listing(Vec::new());
+        assert!(matches!(
+            serde_json::from_slice(&sessions_frame(&small, true)?)?,
+            NodeUp::SessionsUpdated { .. }
+        ));
+        // Unpacked past a frame's limit.
+        use base64::Engine;
+        let bomb = super::super::pack::gzip(&vec![b' '; MAX_REPLY + 1])?;
+        let bomb = base64::engine::general_purpose::STANDARD.encode(bomb);
+        assert!(NodeSessions::unpacked(&bomb).is_err());
+        // A hello says the node packs; one from before says nothing and
+        // reads as not packing.
+        let hello: NodeUp = serde_json::from_value(serde_json::json!({
+            "type": "hello", "os": "macos", "arch": "aarch64", "version": "0.35.0"
+        }))?;
+        assert!(matches!(hello, NodeUp::Hello { packed: false, .. }));
+        let pack = serde_json::to_value(NodeDown::PackSessions {})?;
+        assert_eq!(pack["type"], "pack_sessions");
         Ok(())
     }
 

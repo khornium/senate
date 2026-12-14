@@ -194,6 +194,10 @@ pub(crate) mod machines;
 pub(crate) mod managed_acp;
 mod model_catalog;
 pub(crate) mod node_mode;
+
+/// How long a session listing uses the aliases it last fetched
+/// ([`Shared::session_aliases`]).
+const SESSION_ALIAS_TTL: Duration = Duration::from_secs(60);
 mod nudge;
 mod observe;
 mod observe_tools;
@@ -1978,6 +1982,33 @@ impl Shared {
             reader = reader.with_chair(committee, chair);
         }
         reader.with_aliases(lock(&self.display_aliases).as_ref().map(|(_, a)| a.clone()))
+    }
+
+    /// The Senate's aliases for a session listing: as fetched within
+    /// [`SESSION_ALIAS_TTL`], else fetched now (the last known when the
+    /// Senate does not answer in time). On a compute node each fetch is a
+    /// request to its control plane, and the listing runs whenever its
+    /// sessions change. Forgotten whenever this daemon changes an alias
+    /// ([`Self::forget_aliases`]).
+    pub(super) async fn session_aliases(&self) -> Option<senate_core::alias::KnownAliases> {
+        let cached = lock(&self.display_aliases).clone();
+        if let Some((at, aliases)) = &cached
+            && at.elapsed() < SESSION_ALIAS_TTL
+        {
+            return Some(aliases.clone());
+        }
+        match tokio::time::timeout(Duration::from_secs(2), self.api.aliases()).await {
+            Ok(Ok(aliases)) => {
+                *lock(&self.display_aliases) = Some((Instant::now(), aliases.clone()));
+                Some(aliases)
+            }
+            _ => cached.map(|(_, aliases)| aliases),
+        }
+    }
+
+    /// An alias changed here: the next listing asks the Senate again.
+    pub(super) fn forget_aliases(&self) {
+        *lock(&self.display_aliases) = None;
     }
 
     async fn refresh_display_aliases(&self) {

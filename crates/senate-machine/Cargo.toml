@@ -35,6 +35,7 @@ senate-a2a = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 futures = { workspace = true }
 bytes = { workspace = true }
+flate2 = { workspace = true }
 http = "1"
 async-trait = { workspace = true }
 reqwest = { workspace = true }

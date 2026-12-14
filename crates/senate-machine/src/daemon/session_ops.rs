@@ -63,10 +63,7 @@ impl Shared {
     ) -> Result<crate::ipc::SessionsReply, IpcError> {
         // An alias is the Senate's to say; one that does not answer in time
         // leaves each session under its senator's own name.
-        let aliases = tokio::time::timeout(Duration::from_secs(2), self.api.aliases())
-            .await
-            .ok()
-            .and_then(Result::ok);
+        let aliases = self.session_aliases().await;
         self.session_rows(include_transcript, aliases).await
     }
 
@@ -330,6 +327,8 @@ impl Shared {
             .set_committee_seat(committee, request)
             .await
             .map_err(server_error)?;
+        // A seat's aliases go and come with it.
+        self.forget_aliases();
         if info.action == senate_core::CommitteeSeatAction::Unseat {
             match self.store.clear_paused_on(&info.senator, committee) {
                 Ok(true) => self.publish(WatchEvent::Sessions),
@@ -832,6 +831,9 @@ impl Shared {
                     .set_alias(&session.agent, &hint, session.committee(), true),
             )
             .await;
+            if matches!(alias, Ok(Ok(_))) {
+                self.forget_aliases();
+            }
             let note = match alias {
                 Ok(Ok(name)) if report.event == HookEvent::SessionStart => {
                     Some(match self.locale {

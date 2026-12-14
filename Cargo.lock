@@ -2980,6 +2980,7 @@ dependencies = [
  "clap",
  "dirs",
  "eventsource-stream",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",

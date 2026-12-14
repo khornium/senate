@@ -181,6 +181,7 @@ mod tests {
             changes: tokio::sync::watch::channel(()).0,
             audit: audit::Audit::open(dir.path())?,
             fixed_authority: true,
+            speaks: crate::remote::VERSION.into(),
         });
 
         let config = server(&service, false)?;
