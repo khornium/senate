@@ -73,6 +73,7 @@ impl RefusalWarnings {
 
 #[derive(Default)]
 pub(crate) struct Scope {
+    slots: macos::VerificationSlots,
     home: PathBuf,
     hosted: HashSet<u64>,
     allow_any_terminal: bool,
@@ -539,6 +540,7 @@ impl Scope {
             hosted,
             allow_any_terminal: !security.user_presence_auth_enabled(),
             trusted_terminals: security.trusted_terminals.clone(),
+            slots: macos::VerificationSlots::default(),
             receipts: Mutex::default(),
             refusal_warnings: Mutex::default(),
         });
@@ -565,6 +567,7 @@ impl Scope {
         request: [u8; 32],
         kind: ProofKind,
     ) -> Result<String, Refusal> {
+        let _slot = self.slots.enter().ok_or(Refusal::Busy)?;
         if token[1] != rustix::process::geteuid().as_raw() {
             return Err(Refusal::WrongUser);
         }
@@ -932,6 +935,12 @@ mod tests {
         let own_coalition = coalition(pid, Some(audit[7])).unwrap();
         let request = Sha256::digest(b"fixture").into();
         let eligible = Scope::default();
+        let held: Vec<_> = (0..8).map(|_| eligible.slots.enter().unwrap()).collect();
+        assert_eq!(
+            eligible.issue(audit, request, ProofKind::Session),
+            Err(Refusal::Busy)
+        );
+        drop(held);
         assert!(eligible.issue(audit, request, ProofKind::Session).is_ok());
         assert_eq!(
             eligible.issue(audit, request, ProofKind::App),

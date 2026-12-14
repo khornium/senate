@@ -1057,7 +1057,25 @@ pub mod macos {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
+    // A timed-out XPC caller does not cancel synchronous Security.framework
+    // work. Never queue waiting workers on the same pool trust evaluation
+    // needs for progress. Each listener has its own small budget.
+    pub(crate) struct VerificationSlots(tokio::sync::Semaphore);
+
+    impl Default for VerificationSlots {
+        fn default() -> Self {
+            Self(tokio::sync::Semaphore::new(8))
+        }
+    }
+
+    impl VerificationSlots {
+        pub(crate) fn enter(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+            self.0.try_acquire().ok()
+        }
+    }
+
     struct Context {
+        slots: VerificationSlots,
         home: PathBuf,
         queue: Arc<Queue>,
     }
@@ -1654,6 +1672,7 @@ pub mod macos {
         let name = CString::new(service_name(paths.home())).ok()?;
         let requirement = requirement("dev.senate.app")?;
         let context = Box::new(Context {
+            slots: VerificationSlots::default(),
             home: paths.home().canonicalize().ok()?,
             queue,
         });
@@ -1691,6 +1710,9 @@ pub mod macos {
             return;
         };
         let audit = unsafe { &*audit.cast::<[u32; 8]>() };
+        let Some(_slot) = context.slots.enter() else {
+            return;
+        };
         let response = if message.home != context.home || !trusted_app(&context.home, audit) {
             AppReply::WrongHome
         } else {
