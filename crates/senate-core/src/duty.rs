@@ -98,6 +98,80 @@ pub fn normalize(duty: &str) -> String {
     duty.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Canonical comparison key for duplicate-duty detection: [`normalize`],
+/// lowercased, with spaces around common separators (`/`, `·`, `|`, `:`, `：`,
+/// `-`, `—`, `–`, `,`, `，`) collapsed so `"commons / 审批"` and `"commons/审批"`
+/// match without false positives on distinct duties.
+pub fn dedup_key(duty: &str) -> String {
+    let norm = normalize(duty).to_lowercase();
+    let is_sep = |c: char| {
+        matches!(
+            c,
+            '/' | '·' | '|' | ':' | '：' | '-' | '—' | '–' | ',' | '，'
+        )
+    };
+    let mut out = String::with_capacity(norm.len());
+    let mut chars = norm.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ' ' {
+            let prev_sep = out.chars().next_back().is_some_and(is_sep);
+            let next_sep = chars.peek().copied().is_some_and(is_sep);
+            if prev_sep || next_sep {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How the server handles an agent taking a seat or setting a duty that matches
+/// another active (non-unseated) agent's duty on the same committee.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateDutyPolicy {
+    /// Do not check for duplicate duties.
+    Off,
+    /// Refuse any duplicate duty with `409 Conflict`.
+    Reject,
+    /// When all conflicting seats belong to the same owner and are offline
+    /// (not `online`), automatically unseat those stale seats and admit the new
+    /// one; otherwise refuse with `409 Conflict`.
+    #[default]
+    ReplaceOwn,
+}
+
+impl DuplicateDutyPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Reject => "reject",
+            Self::ReplaceOwn => "replace_own",
+        }
+    }
+}
+
+impl std::fmt::Display for DuplicateDutyPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DuplicateDutyPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "reject" => Ok(Self::Reject),
+            "replace_own" | "replace-own" => Ok(Self::ReplaceOwn),
+            other => Err(format!(
+                "unknown duplicate_duty policy `{other}` (expected off, reject, or replace_own)"
+            )),
+        }
+    }
+}
+
 /// Whether this Senate asks its agents' seats to declare a duty
 /// (`seat_duty_policy` in the server's configuration, told to every client
 /// by `/v1/me`). People, the built-in Speaker and secretary, and the seats
@@ -566,5 +640,40 @@ mod tests {
             assert!(payload.check().is_ok(), "{duty:?}");
             assert!(check_duty_quality(duty, Locale::En).is_err(), "{duty:?}");
         }
+    }
+
+    #[test]
+    fn dedup_key_folds_case_whitespace_and_separator_spacing() {
+        assert_eq!(
+            dedup_key("  Commons / 飞书审批  私信 "),
+            dedup_key("commons/飞书审批 私信")
+        );
+        assert_eq!(dedup_key("senate : 远程同步"), dedup_key("senate:远程同步"));
+        assert_ne!(
+            dedup_key("commons / 飞书审批"),
+            dedup_key("commons / 日历同步")
+        );
+        assert_eq!(dedup_key("   "), "");
+    }
+
+    #[test]
+    fn duplicate_duty_policy_round_trips() {
+        for (policy, raw) in [
+            (DuplicateDutyPolicy::Off, "off"),
+            (DuplicateDutyPolicy::Reject, "reject"),
+            (DuplicateDutyPolicy::ReplaceOwn, "replace_own"),
+        ] {
+            assert_eq!(serde_json::to_value(policy).unwrap(), raw);
+            assert_eq!(
+                serde_json::from_value::<DuplicateDutyPolicy>(raw.into()).unwrap(),
+                policy
+            );
+            assert_eq!(raw.parse::<DuplicateDutyPolicy>().unwrap(), policy);
+        }
+        assert_eq!(
+            "replace-own".parse::<DuplicateDutyPolicy>().unwrap(),
+            DuplicateDutyPolicy::ReplaceOwn
+        );
+        assert!("invalid".parse::<DuplicateDutyPolicy>().is_err());
     }
 }

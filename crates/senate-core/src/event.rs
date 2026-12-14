@@ -784,6 +784,9 @@ pub mod meta {
     /// A committee's visibility (public vs private) and allowlisted members
     /// ([`crate::CommitteeVisibility`]). Server only.
     pub const COMMITTEE_VISIBILITY: &str = "committee_visibility";
+    /// A committee's seat admission and duplicate-duty policy
+    /// ([`crate::CommitteeSeatPolicyChange`]). Server only.
+    pub const COMMITTEE_SEAT_POLICY: &str = "committee_seat_policy";
     /// `answer` from an agent: `true` when its bridge's companion session (a
     /// headless fork of the developer's last session) wrote it rather than
     /// an interactive session. Shown as a word after the author's label

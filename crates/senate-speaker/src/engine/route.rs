@@ -985,6 +985,9 @@ fn named(intent: Intent, said: &str, target: &str) -> Intent {
             from: swap(from),
             to: swap(to),
         },
+        Intent::Unseat { target } => Intent::Unseat {
+            target: swap(target),
+        },
         other => other,
     }
 }

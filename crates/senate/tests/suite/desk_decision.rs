@@ -513,6 +513,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
                 id: Default::default(),
                 acted_by: None,
                 duty: None,
+                keep_alias: false,
             },
         },
         Request::SetCard {

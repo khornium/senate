@@ -292,6 +292,10 @@ pub fn committee_visibility_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/visibility")
 }
 
+pub fn committee_seat_policy_path(committee: &CommitteeId) -> String {
+    format!("/v1/committees/{committee}/seat-policy")
+}
+
 pub fn secretaries_of_path(senator: &SenatorName) -> String {
     format!("{SECRETARIES_PATH}/{senator}")
 }
@@ -348,6 +352,11 @@ pub struct SetCommitteeSeat {
     /// Senate, ignores it. `None` from an older client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duty: Option<String>,
+    /// With an unseat: keep the senator's aliases on this committee instead of
+    /// releasing them. Defaults to `false` (unseating frees the seat's aliases
+    /// on this committee so they do not stay occupied).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_alias: bool,
 }
 
 /// The current explicit state, including after replay of an older operation.
@@ -358,6 +367,9 @@ pub struct CommitteeSeatInfo {
     pub action: crate::CommitteeSeatAction,
     pub seq: Seq,
     pub duplicate: bool,
+    /// Aliases on this committee released by an unseat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_aliases: Vec<SenatorName>,
 }
 
 /// `PUT /v1/committees/{committee}/archive`: archive or unarchive it. Only
@@ -411,6 +423,31 @@ pub struct CommitteeVisibilityInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitteeSeatStatus {
     pub unseated: bool,
+}
+
+/// `PUT /v1/committees/{committee}/seat-policy`: set or clear (`policy: None`)
+/// a committee's runtime seat admission & duplicate-duty policy override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCommitteeSeatPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::CommitteeSeatPolicy>,
+    /// Reuse the id when retrying the operation.
+    pub id: crate::EventId,
+}
+
+/// Effective seat policy for one committee, alongside its runtime override and
+/// static server default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitteeSeatPolicyInfo {
+    pub committee: CommitteeId,
+    pub effective: crate::CommitteeSeatPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_policy: Option<crate::CommitteeSeatPolicy>,
+    pub default_policy: crate::CommitteeSeatPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<Name>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<Seq>,
 }
 
 /// `GET /v1/secretaries`: every secretary relation, principal → its

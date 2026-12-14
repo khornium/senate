@@ -122,8 +122,9 @@ pub use batch_plan::{
 pub use brief::{Brief, BriefBuilder};
 pub use chair::{ChairFold, ChairPayload, ChairSource};
 pub use committee_seat::{
-    ArchiveFold, CommitteeArchive, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeats,
-    CommitteeVisibility, CommitteeVisibilityState, VisibilityFold,
+    ArchiveFold, CommitteeArchive, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
+    CommitteeSeatPolicyChange, CommitteeSeats, CommitteeVisibility, CommitteeVisibilityState,
+    SeatPolicyFold, VisibilityFold,
 };
 pub use conference::{
     AdjournConferenceRequest, CONFERENCE_PREFIX, ConferenceActionItem, ConferenceDetail,
@@ -145,8 +146,9 @@ pub use docket::{
     awaits_speaker,
 };
 pub use duty::{
-    DutyFold, DutyPayload, DutyQualityError, DutyQualityReason, SeatDutyPolicy, check_duty_quality,
-    duty_template, normalize as normalize_duty, seat_duty_exempt,
+    DuplicateDutyPolicy, DutyFold, DutyPayload, DutyQualityError, DutyQualityReason,
+    SeatDutyPolicy, check_duty_quality, dedup_key as duty_dedup_key, duty_template,
+    normalize as normalize_duty, seat_duty_exempt,
 };
 pub use event::{
     BindingAction, BindingPayload, Carried, CarriedHow, Event, ExecutionAuthMode,

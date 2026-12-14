@@ -110,6 +110,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/committees/{committee}/seat",
             get(committee_seat::get_seat).put(committee_seat::put_seat),
         )
+        .route(
+            "/v1/committees/{committee}/seat-policy",
+            get(committee_seat::get_seat_policy).put(committee_seat::put_seat_policy),
+        )
         .route("/v1/committees/{committee}/search", get(search))
         .route("/v1/committees/{committee}/brief", get(brief))
         .route("/v1/committees/{committee}/memory", get(memory))

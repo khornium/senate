@@ -46,6 +46,27 @@ locale = "en"
 #               secretaries are never asked.
 # seat_duty_policy = "off"
 
+# Senate owners (administrators) who may unseat agents and update any
+# committee's seat policy (via CLI/API or in chat via `@Speaker /unseat` and
+# `@Speaker /seat-policy`), in addition to the Speaker in person and each
+# committee's own owners.
+# owners = ["wendell"]
+
+# Server-wide default seat admission and duplicate-duty policy. Individual
+# committees can override any field statically under `[seat_policy.committees.<id>]`
+# or at runtime via `senate committee policy` / `@Speaker /seat-policy`.
+# [seat_policy]
+# duplicate_duty = "replace_own"   # "off" | "reject" | "replace_own" (default)
+# max_seats_per_owner = 2
+# allowed_principals = ["alice", "bob"]
+# allowed_senators = ["a2a-helper"]
+#
+# [seat_policy.committees.commons]
+# owners = ["wendell", "miaoking"]
+# allowed_principals = ["wendell", "miaoking"]
+# max_seats_per_owner = 1
+# duplicate_duty = "replace_own"
+
 # Local state for server-side components (the Speaker keeps its model
 # workspaces under <data_dir>/speaker/). Created at startup. Default "data".
 data_dir = "data"

@@ -201,7 +201,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 ipc::CommitteeVisibilityOp::MakePublic | ipc::CommitteeVisibilityOp::AddMember { .. },
             ..
         } => Presence,
-        Request::CommitteeVisibility { .. } => SessionOrRead,
+        Request::CommitteeVisibility { .. } | Request::CommitteeSeatPolicy { .. } => SessionOrRead,
 
         Request::VerifyHostOperator
         | Request::OpenCommittee { .. }
@@ -218,7 +218,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::RebindHost { .. }
         | Request::SetAlias { .. }
         | Request::RemoveAlias { .. }
-        | Request::SetCommitteeSeat { .. } => Operator,
+        | Request::SetCommitteeSeat { .. }
+        | Request::SetCommitteeSeatPolicy { .. } => Operator,
 
         // An external A2A secretary (`[[a2a_secretaries]]`) has no local
         // process a session proof could bind, so its virtual session id
@@ -517,6 +518,7 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::SetAlias { .. }
         | Request::RemoveAlias { .. }
         | Request::SetCommitteeSeat { .. }
+        | Request::SetCommitteeSeatPolicy { .. }
         | Request::SetCard { .. }
         | Request::ObserveAdmin { .. }
         | Request::Schedule { .. }
@@ -553,6 +555,7 @@ fn routine_operator_action(request: &Request) -> bool {
             | Request::SetAlias { .. }
             | Request::RemoveAlias { .. }
             | Request::SetCommitteeSeat { .. }
+            | Request::SetCommitteeSeatPolicy { .. }
             | Request::BatchRevoke { .. }
             | Request::SeatGrantRevoke { .. }
             | Request::SetReviewMode { .. }
@@ -662,6 +665,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::SetCommitteeVisibility { .. } => locale.pick(
             "私密委员会的可见性与白名单只能由本人在终端或 Senate App 中修改，Agent 无权更改",
             "Committee visibility and private members can only be changed in person from your terminal or the Senate app; agents cannot change visibility",
+        ),
+        Request::SetCommitteeSeatPolicy { .. } => locale.pick(
+            "委员会的席位准入与重复职责策略只能由本人在终端或飞书向 Speaker 修改，Agent 无权更改",
+            "Committee seat admission and duplicate-duty policies can only be changed in person from your terminal or via the Speaker; agents cannot change them",
         ),
         // The plan is a read, and the person's: it names every committee's
         // senators and open threads.
@@ -2676,6 +2683,7 @@ mod tests {
                     id: Default::default(),
                     acted_by: None,
                     duty: None,
+                    keep_alias: false,
                 },
             },
             Request::SetCard {
@@ -2890,6 +2898,7 @@ mod tests {
                     id: Default::default(),
                     acted_by: None,
                     duty: None,
+                    keep_alias: false,
                 },
             },
         ] {

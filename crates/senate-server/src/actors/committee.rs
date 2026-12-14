@@ -43,9 +43,10 @@ use senate_core::api::{
 use senate_core::hub::SCAN_PAGE;
 use senate_core::{
     Address, AgentPresence, Appended, ArchiveFold, ChairPayload, CommitteeArchive, CommitteeId,
-    CommitteeSeatAction, CommitteeSeatChange, CommitteeSeats, CommitteeVisibility, Event, EventId,
-    HubError, Kind, Locale, Name, NewEvent, People, PresenceBoard, PresencePayload, SenatorName,
-    Seq, VisibilityFold, presence_event, reassign_event,
+    CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy, CommitteeSeatPolicyChange,
+    CommitteeSeats, CommitteeVisibility, Event, EventId, HubError, Kind, Locale, Name, NewEvent,
+    People, PresenceBoard, PresencePayload, SeatPolicyFold, SenatorName, Seq, VisibilityFold,
+    presence_event, reassign_event,
 };
 use senate_log::{LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -56,6 +57,15 @@ use super::presence::{ConnId, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
 use crate::chairs::ChairView;
 use crate::seats::Seats;
+
+/// Snapshot of a committee's folded runtime seat policy override and initial binder.
+#[derive(Debug, Clone)]
+pub(crate) struct SeatPolicySnapshot {
+    pub override_policy: Option<CommitteeSeatPolicy>,
+    pub updated_by: Option<Name>,
+    pub seq: Option<Seq>,
+    pub initial_binder: Option<Name>,
+}
 
 pub(crate) enum CommitteeMsg {
     Append(Box<NewEvent>, RpcReplyPort<Result<Appended, LogError>>),
@@ -111,6 +121,16 @@ pub(crate) enum CommitteeMsg {
         locale: Locale,
         reply: RpcReplyPort<Result<CommitteeVisibilityInfo, LogError>>,
     },
+    /// Current runtime seat-policy override folded from the log, plus the first
+    /// human binder (fallback committee owner when no explicit owners are set).
+    SeatPolicy(RpcReplyPort<SeatPolicySnapshot>),
+    /// Set or clear (`policy: None`) the committee's runtime seat-policy override.
+    SetSeatPolicy {
+        change: CommitteeSeatPolicyChange,
+        id: EventId,
+        locale: Locale,
+        reply: RpcReplyPort<Result<SeatPolicySnapshot, LogError>>,
+    },
     SetSeat {
         change: CommitteeSeatChange,
         id: EventId,
@@ -158,6 +178,8 @@ pub(crate) struct CommitteeState {
     archive: ArchiveFold,
     /// Whether the committee is private and who may access it ([`CommitteeVisibility`]).
     visibility: VisibilityFold,
+    /// Runtime seat admission & duplicate-duty policy override ([`CommitteeSeatPolicyChange`]).
+    seat_policy: SeatPolicyFold,
     ticker: Option<JoinHandle<()>>,
     /// Whether the log already shows an agent's seat (a `presence`, or an
     /// event written as an agent). The first agent's seat makes it the
@@ -244,6 +266,7 @@ impl CommitteeState {
             self.chair.observe(&appended.event);
             self.archive.observe(&appended.event);
             self.visibility.observe(&appended.event);
+            self.seat_policy.observe(&appended.event);
             if !appended.duplicate && seq != self.fanned.next() {
                 tracing::warn!(
                     committee = %self.args.committee,
@@ -499,6 +522,42 @@ impl CommitteeState {
             .await
     }
 
+    fn seat_policy_snapshot(&self) -> SeatPolicySnapshot {
+        SeatPolicySnapshot {
+            override_policy: self.seat_policy.override_policy().cloned(),
+            updated_by: self.seat_policy.updated_by().cloned(),
+            seq: self.seat_policy.changed_at(),
+            initial_binder: self.seat_policy.initial_binder().cloned(),
+        }
+    }
+
+    async fn set_seat_policy(
+        &mut self,
+        mut change: CommitteeSeatPolicyChange,
+        id: EventId,
+        locale: Locale,
+    ) -> Result<SeatPolicySnapshot, LogError> {
+        let committee = self.args.committee.clone();
+        change.policy = change.policy.map(|p| p.normalized());
+        let by = &change.by;
+        let body = match (&change.policy, locale) {
+            (Some(_), Locale::Zh) => {
+                format!("{by} 更新了委员会 `{committee}` 的席位准入与重复职责策略。")
+            }
+            (Some(_), Locale::En) => format!(
+                "{by} updated the seat admission and duplicate-duty policy of `{committee}`."
+            ),
+            (None, Locale::Zh) => {
+                format!("{by} 重置了委员会 `{committee}` 的席位策略覆盖（恢复服务端默认）。")
+            }
+            (None, Locale::En) => format!(
+                "{by} reset the runtime seat policy override of `{committee}` to server defaults."
+            ),
+        };
+        let _ = self.commit(change.event(committee, id, body)).await?;
+        Ok(self.seat_policy_snapshot())
+    }
+
     fn seat_receipt(
         &self,
         change: CommitteeSeatChange,
@@ -518,6 +577,7 @@ impl CommitteeState {
             action,
             seq,
             duplicate: appended.duplicate,
+            removed_aliases: Vec::new(),
         })
     }
 
@@ -655,6 +715,7 @@ async fn restore_views(
         ChairView,
         ArchiveFold,
         VisibilityFold,
+        SeatPolicyFold,
     ),
     LogError,
 > {
@@ -663,6 +724,7 @@ async fn restore_views(
     let mut chair = ChairView::new(people.clone());
     let mut archive = ArchiveFold::default();
     let mut visibility = VisibilityFold::default();
+    let mut seat_policy = SeatPolicyFold::default();
     let mut after = Seq::ZERO;
     loop {
         let page = store.read(committee, after, SCAN_PAGE).await?;
@@ -678,9 +740,10 @@ async fn restore_views(
             chair.observe(event);
             archive.observe(event);
             visibility.observe(event);
+            seat_policy.observe(event);
         }
     }
-    Ok((board, authors, chair, archive, visibility))
+    Ok((board, authors, chair, archive, visibility, seat_policy))
 }
 
 impl Actor for CommitteeActor {
@@ -696,7 +759,7 @@ impl Actor for CommitteeActor {
         let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
         let people = args.seats.snapshot().people();
-        let (board, authors, chair, archive, visibility) =
+        let (board, authors, chair, archive, visibility, seat_policy) =
             restore_views(args.store.as_ref(), &args.committee, &people).await?;
         let seats = board.seats().clone();
         let active = board.agents();
@@ -750,6 +813,7 @@ impl Actor for CommitteeActor {
             chair,
             archive,
             visibility,
+            seat_policy,
             ticker: None,
             seat_logged,
         })
@@ -934,6 +998,18 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_visibility(change, id, locale).await;
+                reply_or_log(reply, result);
+            }
+            CommitteeMsg::SeatPolicy(reply) => {
+                reply_or_log(reply, state.seat_policy_snapshot());
+            }
+            CommitteeMsg::SetSeatPolicy {
+                change,
+                id,
+                locale,
+                reply,
+            } => {
+                let result = state.set_seat_policy(change, id, locale).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SetSeat {

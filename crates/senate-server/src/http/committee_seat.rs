@@ -2,12 +2,13 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use senate_core::api::{
-    CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeSeatStatus, CommitteeVisibilityInfo,
-    SetCommitteeArchive, SetCommitteeSeat, SetCommitteeVisibility,
+    CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeSeatPolicyInfo, CommitteeSeatStatus,
+    CommitteeVisibilityInfo, SetCommitteeArchive, SetCommitteeSeat, SetCommitteeSeatPolicy,
+    SetCommitteeVisibility,
 };
 use senate_core::{
-    Address, CommitteeArchive, CommitteeSeatChange, CommitteeVisibility, Name, SenatorKind,
-    SenatorName,
+    Address, CommitteeArchive, CommitteeSeatChange, CommitteeSeatPolicyChange, CommitteeVisibility,
+    Name, SenatorKind, SenatorName,
 };
 use serde::Deserialize;
 
@@ -57,9 +58,21 @@ pub(super) async fn put_seat(
         id,
         acted_by,
         duty,
+        keep_alias,
     } = json_body(body)?;
-    let senator = state.hub.primary_name(&senator, Some(&committee)).await?;
+    let mut senator = state.hub.primary_name(&senator, Some(&committee)).await?;
     let roster = state.hub.roster_now();
+    // An unseat by alias releases that alias on the first call. If the client
+    // retries with the same `id` and alias name, recover the primary senator
+    // from the already-recorded event so idempotent replay still succeeds.
+    if !roster.is_agent(&senator)
+        && action == senate_core::CommitteeSeatAction::Unseat
+        && let Some(existing) = state.hub.get_by_id(&committee, &id).await?
+        && let Some(recorded) = CommitteeSeatChange::of(&existing)
+        && recorded.action == action
+    {
+        senator = recorded.senator;
+    }
     if !roster.is_agent(&senator) {
         return Err(ApiFailure::bad_request(format!(
             "{} must name an agent of this Senate",
@@ -70,9 +83,15 @@ pub(super) async fn put_seat(
     let office = acted_by.as_ref().is_some_and(|agent| {
         state.hub.built_in() != Some(agent) && roster.may_act_for_office(&person.0, agent)
     });
-    if !(owns || office) {
+    let may_unseat_as_admin = action == senate_core::CommitteeSeatAction::Unseat
+        && caller.0.is_none()
+        && state
+            .hub
+            .may_govern_committee(&person.0, &committee)
+            .await?;
+    if !(owns || office || may_unseat_as_admin) {
         return Err(ApiFailure::forbidden(format!(
-            "{} may change the committee seat of {} only as its owner or for the Speaker's office",
+            "{} may change the committee seat of {} only as its owner, a committee/Senate owner, or for the Speaker's office",
             person.0,
             Address::senator(&senator)
         )));
@@ -89,7 +108,77 @@ pub(super) async fn put_seat(
         by: person.0,
     };
     Ok(Json(
-        state.hub.set_committee_seat(&committee, change, id).await?,
+        state
+            .hub
+            .set_committee_seat(&committee, change, id, keep_alias)
+            .await?,
+    ))
+}
+
+/// `GET /v1/committees/{committee}/seat-policy`: read the effective seat
+/// admission and duplicate-duty policy for `committee`.
+pub(super) async fn get_seat_policy(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<CommitteeSeatPolicyInfo>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
+    Ok(Json(state.hub.committee_seat_policy(&committee).await?))
+}
+
+/// `PUT /v1/committees/{committee}/seat-policy`: set or clear (`policy: None`)
+/// a committee's runtime seat admission and duplicate-duty policy override.
+///
+/// Allowed for the Speaker in person or the committee owner (never agents).
+pub(super) async fn put_seat_policy(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<SetCommitteeSeatPolicy>, JsonRejection>,
+) -> Result<Json<CommitteeSeatPolicyInfo>, ApiFailure> {
+    let committee = committee_path(path)?;
+    if caller.0.is_some() {
+        return Err(ApiFailure::forbidden(
+            "agents may not change a committee's seat policy",
+        ));
+    }
+    let roster = state.hub.roster_now();
+    if !roster
+        .principal(&person.0)
+        .is_some_and(|p| p.kind.is_person())
+    {
+        return Err(ApiFailure::forbidden(
+            "only a human principal may change a committee's seat policy",
+        ));
+    }
+    state
+        .require_committee_access(&person, &committee, None)
+        .await?;
+    if !state
+        .hub
+        .may_govern_committee(&person.0, &committee)
+        .await?
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "only a Senate owner (or Speaker in person) or a committee owner may change the seat policy of `{committee}`; {} is not",
+            person.0
+        )));
+    }
+    let SetCommitteeSeatPolicy { policy, id } = json_body(body)?;
+    let change = CommitteeSeatPolicyChange {
+        policy,
+        by: person.0,
+    };
+    Ok(Json(
+        state
+            .hub
+            .set_committee_seat_policy(&committee, change, id)
+            .await?,
     ))
 }
 

@@ -208,6 +208,9 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         try record("remove_private_member:\(committee):\(member)")
         return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice"])
     }
+    func unseatSenator(committee: String, senator: String, userVerified: Bool) async throws {
+        try record("unseat:\(committee):\(senator):\(userVerified)")
+    }
     func reply(committee: String, thread: UInt64, body: String) async throws {
         await hold()
         try record("reply \(committee) \(thread) \(body)")

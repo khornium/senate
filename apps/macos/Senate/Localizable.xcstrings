@@ -5073,6 +5073,74 @@
         }
       }
     },
+    "session.unseat": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unseat from Committee…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移出委员会…"
+          }
+        }
+      }
+    },
+    "session.unseat_confirm": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unseat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移出委员会"
+          }
+        }
+      }
+    },
+    "session.unseat_message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnects this agent from %@, stops routing new messages to it there, and frees its aliases on that committee. The committee log stays untouched."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将断开此 Agent 在 %@ 的连接、停止向其路由新消息，并释放它在该委员会的别名。委员会历史日志不会受影响。"
+          }
+        }
+      }
+    },
+    "session.unseat_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unseat %@ from %@?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确定将 %@ 移出 %@？"
+          }
+        }
+      }
+    },
     "session.reasoning": {
       "extractionState": "manual",
       "localizations": {

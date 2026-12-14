@@ -1915,6 +1915,18 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
     },
+    /// Read a committee's effective seat admission & duplicate-duty policy.
+    CommitteeSeatPolicy {
+        committee: CommitteeId,
+    },
+    /// Set or clear (`policy: None`) a committee's runtime seat policy override.
+    SetCommitteeSeatPolicy {
+        committee: CommitteeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<senate_core::CommitteeSeatPolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<EventId>,
+    },
     /// The archived committees (`senate committees --archived`, the app's
     /// Show archived).
     ArchivedCommittees,

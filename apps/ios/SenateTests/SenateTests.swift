@@ -265,6 +265,9 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         record("remove_member \(committee) \(member)")
         return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice"])
     }
+    func unseatSenator(committee: String, senator: String, userVerified: Bool) async throws {
+        record("unseat \(committee) \(senator) verified=\(userVerified)")
+    }
     func watchActivity(committees _: [String]?, after _: [String: UInt64], listener _: ActivityListener) throws -> UInt64 { 0 }
     func watchTimeline(sessionId _: String, after _: UInt64, listener _: TimelineListener) throws {}
 }

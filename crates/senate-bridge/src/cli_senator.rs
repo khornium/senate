@@ -118,6 +118,9 @@ pub(super) struct SeatArgs {
     /// Reuse the same operation id when retrying.
     #[arg(long)]
     id: Option<EventId>,
+    /// Keep this senator's aliases on the committee when unseating (default: release them).
+    #[arg(long)]
+    keep_alias: bool,
     /// Print the server's current seat state as JSON.
     #[arg(long)]
     json: bool,
@@ -359,6 +362,7 @@ fn seat(action: CommitteeSeatAction, args: SeatArgs, output: Output) -> anyhow::
         id: args.id.unwrap_or_default(),
         acted_by: args.acted_by,
         duty: None,
+        keep_alias: args.keep_alias,
     };
     let reply: senate_core::api::CommitteeSeatInfo = runtime(false)?.block_on(daemon_call(
         &paths,
@@ -373,13 +377,32 @@ fn seat(action: CommitteeSeatAction, args: SeatArgs, output: Output) -> anyhow::
     let locale = BridgeConfig::locale_at(&paths.config());
     let seat = senate_core::Address::senator(&reply.senator).in_text();
     match reply.action {
-        CommitteeSeatAction::Unseat => output.print(&locale.pick(
-            format!("{seat} 已从 {} 除席（seq {}）", reply.committee, reply.seq),
-            format!(
-                "{seat} unseated from {} (seq {})",
-                reply.committee, reply.seq
-            ),
-        )),
+        CommitteeSeatAction::Unseat => {
+            let freed = if reply.removed_aliases.is_empty() {
+                String::new()
+            } else {
+                let list = reply
+                    .removed_aliases
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                locale.pick(
+                    format!("，已释放别名：{list}"),
+                    format!(", freed aliases: {list}"),
+                )
+            };
+            output.print(&locale.pick(
+                format!(
+                    "{seat} 已从 {} 除席（seq {}）{freed}",
+                    reply.committee, reply.seq
+                ),
+                format!(
+                    "{seat} unseated from {} (seq {}){freed}",
+                    reply.committee, reply.seq
+                ),
+            ));
+        }
         CommitteeSeatAction::Join => output.print(&locale.pick(
             format!("{seat} 已加入 {}（seq {}）", reply.committee, reply.seq),
             format!("{seat} joined {} (seq {})", reply.committee, reply.seq),

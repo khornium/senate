@@ -42,6 +42,7 @@ fn change(senator: &str, action: CommitteeSeatAction) -> SetCommitteeSeat {
         id: EventId::new(),
         acted_by: None,
         duty: None,
+        keep_alias: false,
     }
 }
 
@@ -122,6 +123,7 @@ async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
     assert_eq!(removed.action, CommitteeSeatAction::Unseat);
     assert_eq!(removed.senator, primary);
     assert!(!removed.duplicate);
+    assert_eq!(removed.removed_aliases, vec![path("reviewer")]);
     loop {
         let event = stream.event().await.unwrap();
         if event.seq == removed.seq {
@@ -247,13 +249,8 @@ async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
         .json()
         .await
         .unwrap();
-    assert_eq!(alias_result.get(&alias.alias), Some(&primary));
-    let joined = change_seat(
-        &server,
-        ALICE,
-        &change("reviewer", CommitteeSeatAction::Join),
-    )
-    .await;
+    assert_eq!(alias_result.get(&alias.alias), None);
+    let joined = change_seat(&server, ALICE, &change(PRIMARY, CommitteeSeatAction::Join)).await;
     assert_eq!(joined.senator, primary);
     assert_eq!(joined.action, CommitteeSeatAction::Join);
     let replay = change_seat(&server, ALICE, &remove).await;

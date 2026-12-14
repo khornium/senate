@@ -1032,6 +1032,44 @@ impl AppCore {
         Ok(info.into())
     }
 
+    /// Remove `senator` from `committee` and release its aliases there
+    /// (`senate senator unseat`).
+    #[uniffi::method(default(user_verified = false))]
+    pub async fn unseat_senator(
+        &self,
+        committee: String,
+        senator: String,
+        user_verified: bool,
+    ) -> Result<(), CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let senator: senate_core::SenatorName =
+            senator
+                .trim()
+                .parse()
+                .map_err(|e: senate_core::SenatorNameError| CoreError::Invalid {
+                    message: e.to_string(),
+                })?;
+        let request = Request::SetCommitteeSeat {
+            committee,
+            request: senate_core::api::SetCommitteeSeat {
+                senator,
+                action: senate_core::CommitteeSeatAction::Unseat,
+                id: senate_core::EventId::new(),
+                acted_by: None,
+                duty: None,
+                keep_alias: false,
+            },
+        };
+        self.on_runtime_as(user_verified, move |driver| async move {
+            let _: senate_core::api::CommitteeSeatInfo = driver.read(&request).await?;
+            driver.refresh(crate::model::Refresh::Sessions).await;
+            driver.refresh(crate::model::Refresh::Roster).await;
+            driver.refresh(crate::model::Refresh::Aliases).await;
+            Ok(())
+        })
+        .await
+    }
+
     /// Unarchive a committee, as the person (`senate committees unarchive
     /// <name>`): the Speaker in person only, which the server checks. The
     /// roster is read again after.

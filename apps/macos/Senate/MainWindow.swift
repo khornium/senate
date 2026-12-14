@@ -428,6 +428,7 @@ private struct Sidebar: View {
     /// The quiet committees shown: opened by the person, or by choosing
     /// one of them elsewhere (Quick Jump, a link).
     @State private var quietExpanded = false
+    @State private var unseatingSession: SessionLine?
     @FocusState private var listFocused: Bool
 
     var body: some View {
@@ -455,6 +456,27 @@ private struct Sidebar: View {
             set: { store.privateMembersCommittee = $0?.committee }
         )) { target in
             PrivateMembersSheet(store: store, committee: target.committee)
+        }
+        .confirmationDialog(
+            L(
+                "session.unseat_title",
+                unseatingSession.map { SessionPage.shortName(for: $0) } ?? "",
+                unseatingSession?.committee ?? ""
+            ),
+            isPresented: Binding(
+                get: { unseatingSession != nil },
+                set: { if !$0 { unseatingSession = nil } }
+            )
+        ) {
+            Button(L("session.unseat_confirm"), role: .destructive) {
+                if let target = unseatingSession {
+                    unseatingSession = nil
+                    Task { _ = await store.unseatSenator(target) }
+                }
+            }
+            Button(L("app.cancel"), role: .cancel) { unseatingSession = nil }
+        } message: {
+            Text(verbatim: L("session.unseat_message", unseatingSession?.committee ?? ""))
         }
         .onChange(of: store.committeeFocusRequests) { listFocused = true }
     }
@@ -652,7 +674,11 @@ private struct Sidebar: View {
             )
             .padding(.leading, 18)
             .tag(CoreStore.Place.session(session.sessionId))
-            .contextMenu { SessionMenu(store: store, session: session) }
+            .contextMenu {
+                SessionMenu(store: store, session: session) {
+                    unseatingSession = session
+                }
+            }
             // Dragged onto the content: open beside the main pane.
             .draggable(SessionDragPayload(
                 sessionId: session.sessionId,
@@ -1124,6 +1150,7 @@ private struct SessionRow: View {
 private struct SessionMenu: View {
     let store: CoreStore
     let session: SessionLine
+    var onUnseat: () -> Void = {}
     @AppStorage(SessionViewMode.key) private var mode: SessionViewMode = .chat
 
     var body: some View {
@@ -1145,6 +1172,13 @@ private struct SessionMenu: View {
                 Divider()
             }
             SessionActions(store: store, hosted: h, style: .menu)
+            Divider()
+        }
+        if session.committee != nil {
+            Button(role: .destructive) { onUnseat() } label: {
+                Label(L("session.unseat"), systemImage: "person.badge.minus")
+            }
+            .disabled(!store.state.online)
             Divider()
         }
         CopySenator(label: session.hosted?.label, mention: session.mention)

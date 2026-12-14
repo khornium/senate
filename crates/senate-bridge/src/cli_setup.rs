@@ -991,6 +991,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
                 id: Default::default(),
                 acted_by: None,
                 duty: None,
+                keep_alias: false,
             },
         },
         Request::SetCard {

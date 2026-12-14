@@ -21,10 +21,34 @@ use std::time::Duration;
 
 use senate_core::api::SSE_PING_SECS;
 use senate_core::{
-    DEFAULT_SENATE_NAME, Locale, Name, Roster, RosterConfig, SeatDutyPolicy, SenatePath,
-    SenatorName,
+    CommitteeId, CommitteeSeatPolicy, DEFAULT_SENATE_NAME, Locale, Name, Roster, RosterConfig,
+    SeatDutyPolicy, SenatePath, SenatorName,
 };
 use serde::Deserialize;
+
+/// Server-wide and per-committee seat admission & duplicate-duty policy
+/// (`[seat_policy]` in `senated.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct SeatPolicyConfig {
+    /// Default policy applied to every committee unless overridden.
+    #[serde(flatten)]
+    pub default: CommitteeSeatPolicy,
+    /// Per-committee static overrides (`[seat_policy.committees.<id>]`).
+    #[serde(default)]
+    pub committees: std::collections::BTreeMap<CommitteeId, CommitteeSeatPolicy>,
+}
+
+impl SeatPolicyConfig {
+    /// Static default policy for `committee` (per-committee config overlaid on
+    /// top of server default).
+    pub fn for_committee(&self, committee: &CommitteeId) -> CommitteeSeatPolicy {
+        let base = self.default.normalized();
+        match self.committees.get(committee) {
+            Some(specific) => specific.merge_over(&base),
+            None => base,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -67,6 +91,17 @@ pub struct ServerConfig {
     /// clearing of an active one. Told to every client by `/v1/me`.
     #[serde(default, skip_serializing_if = "SeatDutyPolicy::is_off")]
     pub seat_duty_policy: SeatDutyPolicy,
+    /// Seat admission & duplicate-duty policy (`[seat_policy]` and
+    /// `[seat_policy.committees.<id>]`). Runtime overrides written through
+    /// `PUT /v1/committees/{committee}/seat-policy` take precedence per committee.
+    #[serde(default)]
+    pub seat_policy: SeatPolicyConfig,
+    /// Senate owners (administrators) authorized to govern committee seats and
+    /// seat policies across this Senate (in addition to the Speaker in person
+    /// and each committee's own owners). Private layers such as `commons` pass
+    /// their admin handles here.
+    #[serde(default)]
+    pub owners: Vec<Name>,
     /// Where server-side components keep local state (the Speaker's
     /// workspaces live under `<data_dir>/speaker/`).
     #[serde(default = "default_data_dir")]
@@ -168,6 +203,8 @@ impl ServerConfig {
             database_url: senate_log::MEMORY_URL.into(),
             locale: Locale::default(),
             seat_duty_policy: SeatDutyPolicy::default(),
+            seat_policy: SeatPolicyConfig::default(),
+            owners: Vec::new(),
             data_dir: default_data_dir(),
             sse_ping_secs: SSE_PING_SECS,
             presence_grace_secs: DEFAULT_PRESENCE_GRACE_SECS,
@@ -342,6 +379,8 @@ impl fmt::Debug for ServerConfig {
             .field("lease_secs", &self.lease_secs)
             .field("locale", &self.locale)
             .field("seat_duty_policy", &self.seat_duty_policy)
+            .field("seat_policy", &self.seat_policy)
+            .field("owners", &self.owners)
             .field("roster", &self.roster)
             .field("tokens", &self.tokens)
             .field("extra", &self.extra.keys().collect::<Vec<_>>())

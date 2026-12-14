@@ -303,6 +303,18 @@ pub enum Intent {
         query: String,
         replacement: Option<String>,
     },
+    /// Remove an agent's seat from the bound committee (and release its
+    /// committee aliases). Allowed for the agent's owner, a committee owner,
+    /// or a Senate owner; always confirmed before running.
+    Unseat { target: String },
+    /// View or update the bound committee's seat admission and duplicate-duty
+    /// policy (`args` empty / `show` = read-only view; mutations require a
+    /// committee owner or Senate owner and confirmation).
+    #[serde(rename = "seat_policy")]
+    SeatPolicy {
+        #[serde(default)]
+        args: String,
+    },
     /// Nothing to do but say `reply` (which may be empty: say nothing).
     None { reply: String },
 }
@@ -313,15 +325,19 @@ impl Intent {
     /// a yes before running it. Relays, `status`, `recall` and `none` run at
     /// once, as they do in intent mode.
     pub fn changes_state(&self) -> bool {
-        !matches!(
-            self,
+        match self {
             Self::Relay { .. }
-                | Self::Status
-                | Self::StatusAll
-                | Self::Recall
-                | Self::Remember { .. }
-                | Self::None { .. }
-        )
+            | Self::Status
+            | Self::StatusAll
+            | Self::Recall
+            | Self::Remember { .. }
+            | Self::None { .. } => false,
+            Self::SeatPolicy { args } => {
+                let trimmed = args.trim();
+                !(trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") || trimmed == "查看")
+            }
+            _ => true,
+        }
     }
 }
 

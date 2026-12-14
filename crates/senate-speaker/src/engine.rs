@@ -192,6 +192,7 @@ mod offline;
 mod presence_card;
 mod reply_progress;
 mod route;
+mod seat_governance;
 mod takeover;
 mod tasks;
 mod work;
@@ -863,6 +864,16 @@ enum PendingAction {
         payload: senate_core::MemoryPayload,
         body: String,
     },
+    /// Remove an agent's seat from `committee` (and free its committee aliases).
+    Unseat {
+        committee: CommitteeId,
+        senator: SenatorName,
+    },
+    /// Set or clear (`policy: None`) `committee`'s runtime seat policy override.
+    SeatPolicy {
+        committee: CommitteeId,
+        policy: Option<senate_core::CommitteeSeatPolicy>,
+    },
 }
 
 impl PendingAction {
@@ -891,7 +902,9 @@ impl PendingAction {
             | Self::Recall { committee }
             | Self::Work { committee, .. }
             | Self::Reassign { committee, .. }
-            | Self::Memory { committee, .. } => committee,
+            | Self::Memory { committee, .. }
+            | Self::Unseat { committee, .. }
+            | Self::SeatPolicy { committee, .. } => committee,
             Self::Relay { event } => &event.committee,
         }
     }
@@ -909,7 +922,9 @@ impl PendingAction {
             | Self::Recall { committee }
             | Self::Work { committee, .. }
             | Self::Reassign { committee, .. }
-            | Self::Memory { committee, .. } => Some(committee),
+            | Self::Memory { committee, .. }
+            | Self::Unseat { committee, .. }
+            | Self::SeatPolicy { committee, .. } => Some(committee),
             Self::Relay { event } => Some(&event.committee),
         }
     }
@@ -963,6 +978,12 @@ impl PendingAction {
                 Some(owner) if agent == to => render::describe_handback(l, committee, agent, owner),
                 _ => render::describe_reassign(l, committee, agent, to),
             },
+            Self::Unseat { committee, senator } => {
+                seat_governance::describe_unseat(l, committee, senator)
+            }
+            Self::SeatPolicy { committee, policy } => {
+                seat_governance::describe_seat_policy(l, committee, policy.as_ref())
+            }
         }
     }
 }
@@ -3394,6 +3415,8 @@ impl Engine {
                 instruction,
             } => self.request_work(chat, &target, &instruction).await,
             Intent::Reassign { from, to } => self.request_reassign(chat, &from, &to).await,
+            Intent::Unseat { target } => self.request_unseat(chat, &target).await,
+            Intent::SeatPolicy { args } => self.request_seat_policy(chat, &args).await,
             Intent::Remember { query } => {
                 let hits = self
                     .hub
@@ -3859,13 +3882,26 @@ impl Engine {
             return Ok(());
         };
         if chat.is_simulated()
-            && pending
-                .actions
-                .iter()
-                .any(|a| matches!(a, PendingAction::Memory { .. }))
+            && pending.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    PendingAction::Memory { .. }
+                        | PendingAction::Unseat { .. }
+                        | PendingAction::SeatPolicy { .. }
+                )
+            })
         {
-            self.reply_to_chat(chat, render::simulated_memory_edit(l))
-                .await?;
+            let msg = if pending.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    PendingAction::Unseat { .. } | PendingAction::SeatPolicy { .. }
+                )
+            }) {
+                seat_governance::simulated_seat_governance(l)
+            } else {
+                render::simulated_memory_edit(l)
+            };
+            self.reply_to_chat(chat, msg).await?;
             return Ok(());
         }
         let text = match confirmation(&chat.body, &self.config.bot_name) {
@@ -4172,6 +4208,14 @@ impl Engine {
                 .execute_reassign(committee, agent, to, requester, strict)
                 .await
                 .map_err(ActionError::from),
+            PendingAction::Unseat { committee, senator } => {
+                self.execute_unseat(committee, senator, requester, trigger)
+                    .await
+            }
+            PendingAction::SeatPolicy { committee, policy } => {
+                self.execute_seat_policy(committee, policy.as_ref(), requester, trigger)
+                    .await
+            }
         }
     }
 
@@ -4407,7 +4451,10 @@ impl Engine {
             Intent::InviteToAgentGroup { .. } | Intent::SetOutputLevel { .. } => {
                 Err(render::agents_need_binding(l))
             }
-            Intent::Work { .. } | Intent::Reassign { .. } => Err(render::work_needs_binding(l)),
+            Intent::Work { .. }
+            | Intent::Reassign { .. }
+            | Intent::Unseat { .. }
+            | Intent::SeatPolicy { .. } => Err(render::work_needs_binding(l)),
             Intent::None { reply } => Err(reply.trim().to_owned()),
         };
         let text = match action {

@@ -1,0 +1,579 @@
+//! Chat-driven seat governance for the Speaker:
+//! - `/unseat <agent-or-alias>` (`/除席`, `/移除`): unseat an agent from the
+//!   bound committee and release its committee aliases. Allowed for the agent's
+//!   owner, a committee owner, or a Senate owner (never agents, guests, or
+//!   simulated chat).
+//! - `/seat-policy [args]` (`/policy`, `/席位策略`, `/准入`): view or update
+//!   the bound committee's seat admission and duplicate-duty policy. Viewing is
+//!   open to committee members; mutating requires a committee owner or Senate
+//!   owner (never agents, guests, or simulated chat) and human confirmation.
+//! - Auto-seeding initial committee owner on `/bind` when the committee has no
+//!   configured or recorded owners yet.
+
+use senate_core::api::CommitteeSeatPolicyInfo;
+use senate_core::{
+    Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
+    CommitteeSeatPolicyChange, DuplicateDutyPolicy, Event, HubError, Locale, Name, SenatorName,
+};
+
+use super::{ActionError, Engine, Flow, PendingAction, Settled, Stall, Waiting, derived_event_id};
+use crate::brain::Intent;
+
+/// What `/seat-policy <args>` asks to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SeatPolicyCommand {
+    Show,
+    Reset,
+    Update(SeatPolicyPatch),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SeatPolicyPatch {
+    pub owners: Option<Option<Vec<Name>>>,
+    pub allowed_principals: Option<Option<Vec<Name>>>,
+    pub allowed_senators: Option<Option<Vec<SenatorName>>>,
+    pub max_seats_per_owner: Option<Option<u32>>,
+    pub duplicate_duty: Option<DuplicateDutyPolicy>,
+}
+
+fn is_clear_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "clear" | "none" | "any" | "unlimited" | "不限" | "清空" | "无"
+    )
+}
+
+fn split_items(raw: &str) -> Vec<&str> {
+    raw.split([',', '，', '、'])
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(super) fn parse_seat_policy_args(raw: &str, l: Locale) -> Result<SeatPolicyCommand, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") || trimmed == "查看" {
+        return Ok(SeatPolicyCommand::Show);
+    }
+    if trimmed.eq_ignore_ascii_case("reset") || trimmed == "重置" {
+        return Ok(SeatPolicyCommand::Reset);
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut patch = SeatPolicyPatch::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        let key = tokens[i].to_ascii_lowercase();
+        let next = |idx: usize| -> Result<&str, String> {
+            tokens.get(idx).copied().ok_or_else(|| {
+                l.pick(
+                    format!("`{}` 缺少参数值。{}", tokens[i], seat_policy_usage(l)),
+                    format!("`{}` requires a value. {}", tokens[i], seat_policy_usage(l)),
+                )
+            })
+        };
+        match key.as_str() {
+            "owners" | "owner" | "管理员" => {
+                let val = next(i + 1)?;
+                i += 2;
+                if is_clear_word(val) {
+                    patch.owners = Some(None);
+                } else {
+                    let mut list = Vec::new();
+                    for item in split_items(val) {
+                        let name = Name::new(item).map_err(|e| {
+                            l.pick(
+                                format!("无效的管理员用户名 `{item}`：{e}"),
+                                format!("invalid owner handle `{item}`: {e}"),
+                            )
+                        })?;
+                        list.push(name);
+                    }
+                    patch.owners = Some(Some(list));
+                }
+            }
+            "allow" | "principals" | "allowed_principals" | "允许" => {
+                let val = next(i + 1)?;
+                i += 2;
+                if is_clear_word(val) {
+                    patch.allowed_principals = Some(None);
+                } else {
+                    let mut list = Vec::new();
+                    for item in split_items(val) {
+                        let name = Name::new(item).map_err(|e| {
+                            l.pick(
+                                format!("无效的用户名 `{item}`：{e}"),
+                                format!("invalid principal handle `{item}`: {e}"),
+                            )
+                        })?;
+                        list.push(name);
+                    }
+                    patch.allowed_principals = Some(Some(list));
+                }
+            }
+            "senators" | "allowed_senators" | "特批" => {
+                let val = next(i + 1)?;
+                i += 2;
+                if is_clear_word(val) {
+                    patch.allowed_senators = Some(None);
+                } else {
+                    let mut list = Vec::new();
+                    for item in split_items(val) {
+                        let senator: SenatorName = item.parse().map_err(|e| {
+                            l.pick(
+                                format!("无效的席位名 `{item}`：{e}"),
+                                format!("invalid senator name `{item}`: {e}"),
+                            )
+                        })?;
+                        list.push(senator);
+                    }
+                    patch.allowed_senators = Some(Some(list));
+                }
+            }
+            "max" | "max_seats" | "max_seats_per_owner" | "上限" => {
+                let val = next(i + 1)?;
+                i += 2;
+                if is_clear_word(val) {
+                    patch.max_seats_per_owner = Some(None);
+                } else {
+                    let n: u32 = val.parse().map_err(|_| {
+                        l.pick(
+                            format!("`max` 需要非负整数或 `unlimited`，收到 `{val}`。"),
+                            format!(
+                                "`max` expects a non-negative integer or `unlimited`, got `{val}`."
+                            ),
+                        )
+                    })?;
+                    patch.max_seats_per_owner = Some(Some(n));
+                }
+            }
+            "duplicate" | "dup" | "duplicate_duty" | "重复职责" => {
+                let val = next(i + 1)?;
+                i += 2;
+                let dup: DuplicateDutyPolicy = val.parse().map_err(|e| {
+                    l.pick(
+                        format!(
+                            "无效的 duplicate 策略 `{val}`（可选：off / reject / replace_own）。"
+                        ),
+                        format!("{e}."),
+                    )
+                })?;
+                patch.duplicate_duty = Some(dup);
+            }
+            other => {
+                return Err(l.pick(
+                    format!("不认识的策略项 `{other}`。{}", seat_policy_usage(l)),
+                    format!(
+                        "unknown seat-policy clause `{other}`. {}",
+                        seat_policy_usage(l)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(SeatPolicyCommand::Update(patch))
+}
+
+pub(super) fn seat_policy_usage(l: Locale) -> &'static str {
+    l.pick(
+        "用法：/seat-policy [show | reset | owners <a,b|clear> | allow <a,b|clear> | senators <a,b|clear> | max <N|unlimited> | duplicate <off|reject|replace_own>]",
+        "Usage: /seat-policy [show | reset | owners <a,b|clear> | allow <a,b|clear> | senators <a,b|clear> | max <N|unlimited> | duplicate <off|reject|replace_own>]",
+    )
+}
+
+pub(super) fn format_policy_body(l: Locale, policy: &CommitteeSeatPolicy) -> String {
+    let owners = match &policy.owners {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => l.pick(
+            "（仅 Senate 负责人）".to_string(),
+            "(Senate owners only)".to_string(),
+        ),
+    };
+    let principals = match &policy.allowed_principals {
+        None => l.pick("不限".to_string(), "any".to_string()),
+        Some(list) if list.is_empty() => l.pick("禁止".to_string(), "none".to_string()),
+        Some(list) => list
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let senators = match &policy.allowed_senators {
+        None => l.pick("不限".to_string(), "any".to_string()),
+        Some(list) if list.is_empty() => l.pick("无".to_string(), "none".to_string()),
+        Some(list) => list
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let cap = policy
+        .max_seats_per_owner
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| l.pick("不限".to_string(), "unlimited".to_string()));
+    let dup = policy.effective_duplicate_duty();
+    l.pick(
+        format!(
+            "委员会管理员 (owners)：{owners}\n允许归属人 (allowed_principals)：{principals}\n特批席位 (allowed_senators)：{senators}\n每人席位上限 (max_seats_per_owner)：{cap}\n相同职责策略 (duplicate_duty)：{dup}"
+        ),
+        format!(
+            "owners: {owners}\nallowed_principals: {principals}\nallowed_senators: {senators}\nmax_seats_per_owner: {cap}\nduplicate_duty: {dup}"
+        ),
+    )
+}
+
+pub(super) fn render_policy_info(l: Locale, info: &CommitteeSeatPolicyInfo) -> String {
+    let source = if info.override_policy.is_some() {
+        l.pick("运行时覆盖", "runtime override")
+    } else {
+        l.pick("服务端默认", "server default")
+    };
+    let header = l.pick(
+        format!("委员会 `{}` 席位策略（{source}）：", info.committee),
+        format!("Committee `{}` seat policy ({source}):", info.committee),
+    );
+    format!("{header}\n{}", format_policy_body(l, &info.effective))
+}
+
+pub(super) fn describe_unseat(l: Locale, committee: &CommitteeId, senator: &SenatorName) -> String {
+    l.pick(
+        format!("将 `{senator}` 从委员会 `{committee}` 除席并释放其委员会别名"),
+        format!("unseat `{senator}` from `{committee}` and release its committee aliases"),
+    )
+}
+
+pub(super) fn describe_seat_policy(
+    l: Locale,
+    committee: &CommitteeId,
+    policy: Option<&CommitteeSeatPolicy>,
+) -> String {
+    match policy {
+        None => l.pick(
+            format!("重置委员会 `{committee}` 的席位策略覆盖（恢复服务端默认）"),
+            format!("reset the runtime seat policy override of `{committee}` to server defaults"),
+        ),
+        Some(p) => l.pick(
+            format!(
+                "更新委员会 `{committee}` 的席位策略：\n{}",
+                format_policy_body(l, p)
+            ),
+            format!(
+                "update the seat policy of `{committee}`:\n{}",
+                format_policy_body(l, p)
+            ),
+        ),
+    }
+}
+
+pub(super) fn simulated_seat_governance(l: Locale) -> &'static str {
+    l.pick(
+        "模拟消息不能除席 Agent 或修改委员会席位策略；请在真实群聊中操作。",
+        "Simulated messages cannot unseat agents or change committee seat policies; do this in a real chat.",
+    )
+}
+
+impl Engine {
+    fn human_person(&self, from: &Address) -> Option<Name> {
+        let Address::Senator(senator) = from else {
+            return None;
+        };
+        self.roster
+            .principal(senator.name())
+            .filter(|p| p.kind.is_person())
+            .map(|p| p.handle.clone())
+    }
+
+    pub(super) async fn request_unseat(
+        &mut self,
+        chat: &Event,
+        target: &str,
+    ) -> Result<Flow, Stall> {
+        let committee = chat.committee.clone();
+        let l = self.locale(&committee);
+        if chat.is_simulated() {
+            return self.say(chat, simulated_seat_governance(l)).await;
+        }
+        let Some(person) = self.human_person(&chat.from) else {
+            return self
+                .say(
+                    chat,
+                    l.pick(
+                        "只有已认证的人类成员可以移除 Agent 席位。",
+                        "Only an authenticated human member may unseat an agent.",
+                    ),
+                )
+                .await;
+        };
+        let raw = target.trim().trim_start_matches('@');
+        if raw.is_empty() {
+            return self
+                .say(
+                    chat,
+                    l.pick(
+                        "请指定要移除的 Agent 名称或别名，例如 `/unseat reviewer`。",
+                        "Name the agent or alias to unseat, e.g. `/unseat reviewer`.",
+                    ),
+                )
+                .await;
+        }
+
+        // First try resolving via committee aliases or direct senator name.
+        let aliases = self.hub.aliases().await.unwrap_or_default();
+        let resolved_agent = if let Ok(parsed) = raw.parse::<SenatorName>() {
+            match aliases.resolve_bare(&parsed, Some(&committee)) {
+                senate_core::alias::AliasMatch::One(primary)
+                | senate_core::alias::AliasMatch::Ambiguous {
+                    own: Some(primary), ..
+                } => Some(primary),
+                _ if self.roster.is_agent(&parsed) => Some(parsed),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let senator = match resolved_agent {
+            Some(agent) => agent,
+            None => {
+                let waiting = Waiting::Intent {
+                    intent: Intent::Unseat {
+                        target: raw.to_owned(),
+                    },
+                    said: raw.to_owned(),
+                    confirm: true,
+                };
+                match self.settle(chat, raw, "", waiting).await? {
+                    Settled::To(agent) if !self.roster.is_person(&agent) => agent,
+                    Settled::To(_) => {
+                        let msg = l.pick(
+                            format!("`{raw}` 是人类成员，不能被除席。"),
+                            format!("`{raw}` is a person and cannot be unseated."),
+                        );
+                        return self.say(chat, &msg).await;
+                    }
+                    Settled::Unknown | Settled::Child(_) => {
+                        let msg = l.pick(
+                            format!("在委员会 `{committee}` 里找不到可移除的 Agent `{raw}`。"),
+                            format!("Could not find an agent `{raw}` to unseat on `{committee}`."),
+                        );
+                        return self.say(chat, &msg).await;
+                    }
+                    Settled::Asked => return Ok(Flow::Done),
+                }
+            }
+        };
+
+        if self.roster.built_in() == Some(&senator) || self.roster.is_person(&senator) {
+            let msg = l.pick(
+                format!("`{senator}` 不是可除席的普通 Agent 席位。"),
+                format!("`{senator}` is not an ordinary agent seat and cannot be unseated."),
+            );
+            return self.say(chat, &msg).await;
+        }
+
+        let owns_agent = self.roster.owner_of(&senator) == Some(&person);
+        let may_govern = self.hub.may_govern_committee(&person, &committee).await?;
+        if !owns_agent && !may_govern {
+            let owner_hint = self
+                .roster
+                .owner_of(&senator)
+                .map(|o| format!(" ({o})"))
+                .unwrap_or_default();
+            let msg = l.pick(
+                format!(
+                    "无权移除 `{senator}`{owner_hint}：只有该 Agent 的归属人、本委员会管理员或当前 Senate 负责人可以执行除席。"
+                ),
+                format!(
+                    "You are not authorized to unseat `{senator}`{owner_hint}: only its owner, a committee owner, or a Senate owner may unseat it."
+                ),
+            );
+            return self.say(chat, &msg).await;
+        }
+
+        self.restate_or_run(chat, PendingAction::Unseat { committee, senator }, true)
+            .await?;
+        Ok(Flow::Done)
+    }
+
+    pub(super) async fn execute_unseat(
+        &self,
+        committee: &CommitteeId,
+        senator: &SenatorName,
+        requester: &Address,
+        trigger: &str,
+    ) -> Result<String, ActionError> {
+        let l = self.locale(committee);
+        let Some(person) = self.human_person(requester) else {
+            return Err(ActionError::Refused);
+        };
+        let owns_agent = self.roster.owner_of(senator) == Some(&person);
+        let may_govern = self
+            .hub
+            .may_govern_committee(&person, committee)
+            .await
+            .map_err(|e| ActionError::Retry(Stall::Hub(e)))?;
+        if !owns_agent && !may_govern {
+            return Err(ActionError::Refused);
+        }
+        let id = derived_event_id(&[
+            "speaker-unseat",
+            committee.as_str(),
+            senator.as_str(),
+            trigger,
+        ]);
+        let change = CommitteeSeatChange {
+            senator: senator.clone(),
+            action: CommitteeSeatAction::Unseat,
+            by: person,
+        };
+        let info = self
+            .hub
+            .set_committee_seat(committee, change, id, false)
+            .await
+            .map_err(|e| match e {
+                HubError::Rejected(msg) => ActionError::NotRun(msg),
+                other => ActionError::Retry(Stall::Hub(other)),
+            })?;
+        let freed = if info.removed_aliases.is_empty() {
+            String::new()
+        } else {
+            let list = info
+                .removed_aliases
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            l.pick(
+                format!("，并已释放别名：{list}"),
+                format!(", and freed aliases: {list}"),
+            )
+        };
+        Ok(l.pick(
+            format!(
+                "已将 `{}` 从委员会 `{}` 除席（seq {}）{freed}。",
+                info.senator, info.committee, info.seq
+            ),
+            format!(
+                "Unseated `{}` from `{}` (seq {}){freed}.",
+                info.senator, info.committee, info.seq
+            ),
+        ))
+    }
+
+    pub(super) async fn request_seat_policy(
+        &mut self,
+        chat: &Event,
+        args: &str,
+    ) -> Result<Flow, Stall> {
+        let committee = chat.committee.clone();
+        let l = self.locale(&committee);
+        let cmd = match parse_seat_policy_args(args, l) {
+            Ok(cmd) => cmd,
+            Err(msg) => return self.say(chat, &msg).await,
+        };
+        if matches!(cmd, SeatPolicyCommand::Show) {
+            let info = self.hub.committee_seat_policy(&committee).await?;
+            return self.say(chat, &render_policy_info(l, &info)).await;
+        }
+        if chat.is_simulated() {
+            return self.say(chat, simulated_seat_governance(l)).await;
+        }
+        let Some(person) = self.human_person(&chat.from) else {
+            return self
+                .say(
+                    chat,
+                    l.pick(
+                        "只有已认证的人类管理员可以修改委员会席位策略。",
+                        "Only an authenticated human owner may change a committee's seat policy.",
+                    ),
+                )
+                .await;
+        };
+        if !self.hub.may_govern_committee(&person, &committee).await? {
+            let msg = l.pick(
+                format!(
+                    "无权修改委员会 `{committee}` 的席位策略：只有当前 Senate 负责人或本委员会管理员可以操作。"
+                ),
+                format!(
+                    "You are not authorized to change `{committee}`'s seat policy: only a Senate owner or committee owner may do so."
+                ),
+            );
+            return self.say(chat, &msg).await;
+        }
+
+        let next_policy = match cmd {
+            SeatPolicyCommand::Show => unreachable!(),
+            SeatPolicyCommand::Reset => None,
+            SeatPolicyCommand::Update(patch) => {
+                let current = self.hub.committee_seat_policy(&committee).await?;
+                let mut next = current.override_policy.unwrap_or(current.effective);
+                if let Some(owners) = patch.owners {
+                    next.owners = owners;
+                }
+                if let Some(principals) = patch.allowed_principals {
+                    next.allowed_principals = principals;
+                }
+                if let Some(senators) = patch.allowed_senators {
+                    next.allowed_senators = senators;
+                }
+                if let Some(cap) = patch.max_seats_per_owner {
+                    next.max_seats_per_owner = cap;
+                }
+                if let Some(dup) = patch.duplicate_duty {
+                    next.duplicate_duty = Some(dup);
+                }
+                Some(next.normalized())
+            }
+        };
+
+        self.restate_or_run(
+            chat,
+            PendingAction::SeatPolicy {
+                committee,
+                policy: next_policy,
+            },
+            true,
+        )
+        .await?;
+        Ok(Flow::Done)
+    }
+
+    pub(super) async fn execute_seat_policy(
+        &self,
+        committee: &CommitteeId,
+        policy: Option<&CommitteeSeatPolicy>,
+        requester: &Address,
+        trigger: &str,
+    ) -> Result<String, ActionError> {
+        let l = self.locale(committee);
+        let Some(person) = self.human_person(requester) else {
+            return Err(ActionError::Refused);
+        };
+        let may_govern = self
+            .hub
+            .may_govern_committee(&person, committee)
+            .await
+            .map_err(|e| ActionError::Retry(Stall::Hub(e)))?;
+        if !may_govern {
+            return Err(ActionError::Refused);
+        }
+        let id = derived_event_id(&["speaker-seat-policy", committee.as_str(), trigger]);
+        let change = CommitteeSeatPolicyChange {
+            policy: policy.cloned(),
+            by: person,
+        };
+        let info = self
+            .hub
+            .set_committee_seat_policy(committee, change, id)
+            .await
+            .map_err(|e| match e {
+                HubError::Rejected(msg) => ActionError::NotRun(msg),
+                other => ActionError::Retry(Stall::Hub(other)),
+            })?;
+        Ok(render_policy_info(l, &info))
+    }
+}

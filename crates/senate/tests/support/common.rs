@@ -601,6 +601,7 @@ async fn set_seat(
         action: request.action,
         seq: event.seq,
         duplicate,
+        removed_aliases: Vec::new(),
     })
     .into_response()
 }

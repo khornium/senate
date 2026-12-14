@@ -91,6 +91,8 @@ pub(crate) struct HubParts {
     pub seats: Arc<Seats>,
     pub locale: Locale,
     pub seat_duty_policy: senate_core::SeatDutyPolicy,
+    pub seat_policy: crate::config::SeatPolicyConfig,
+    pub owners: Vec<Name>,
     pub speaker: Option<SpeakerSeat>,
     pub built_in: Option<SenatorName>,
     pub notes: Vec<String>,
@@ -110,6 +112,8 @@ pub struct ServerHub {
     seats: Arc<Seats>,
     locale: Locale,
     seat_duty_policy: senate_core::SeatDutyPolicy,
+    seat_policy: crate::config::SeatPolicyConfig,
+    owners: Vec<Name>,
     /// Who worked the desk first when the server started (the older
     /// single seat; [`ServerHub::office`] is the live view).
     speaker: Option<SpeakerSeat>,
@@ -300,6 +304,8 @@ impl ServerHub {
             seats,
             locale,
             seat_duty_policy,
+            seat_policy,
+            owners,
             speaker,
             built_in,
             notes,
@@ -318,6 +324,8 @@ impl ServerHub {
             seats,
             locale,
             seat_duty_policy,
+            seat_policy,
+            owners,
             speaker,
             built_in,
             notes,
@@ -684,6 +692,42 @@ impl ServerHub {
             .map_err(log_error)?;
         *aliases = next;
         Ok(())
+    }
+
+    /// Remove every alias standing for `primary` on `committee`. Returns the
+    /// removed alias names (sorted), empty when none existed.
+    pub(crate) async fn remove_all_aliases_on_committee(
+        &self,
+        committee: &CommitteeId,
+        primary: &SenatorName,
+    ) -> Result<Vec<SenatorName>, HubError> {
+        let mut aliases = self.aliases.write().await;
+        let to_remove: Vec<SenatorName> = aliases
+            .iter()
+            .filter(|q| &q.committee == committee && &q.primary == primary)
+            .map(|q| q.alias)
+            .collect();
+        if to_remove.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut next = aliases.clone();
+        for alias in &to_remove {
+            next.remove(committee, alias);
+        }
+        registry::put_aliases(self.store.as_ref(), &next)
+            .await
+            .map_err(log_error)?;
+        *aliases = next;
+        Ok(to_remove)
+    }
+
+    /// Look up one event in `committee`'s log by its client operation `id`.
+    pub(crate) async fn get_by_id(
+        &self,
+        committee: &CommitteeId,
+        id: &EventId,
+    ) -> Result<Option<Event>, HubError> {
+        self.store.get_by_id(committee, id).await.map_err(log_error)
     }
 
     /// Whether `person` may remove `primary`'s aliases: it runs the agent,
@@ -1685,20 +1729,144 @@ impl ServerHub {
         Ok(true)
     }
 
+    /// Current seat admission & duplicate-duty policy for `committee`, combining
+    /// server config defaults, per-committee static config, and any runtime log override.
+    pub async fn committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
+        let default_policy = self.seat_policy.for_committee(committee);
+        let global_default = self.seat_policy.default.normalized();
+        let snap = if self.committee_exists(committee).await? {
+            self.ask_writer(committee, CommitteeMsg::SeatPolicy).await?
+        } else {
+            crate::actors::committee::SeatPolicySnapshot {
+                override_policy: None,
+                updated_by: None,
+                seq: None,
+                initial_binder: None,
+            }
+        };
+        let mut effective = match &snap.override_policy {
+            Some(over) => over.merge_over(&global_default),
+            None => default_policy.clone(),
+        };
+        if effective.owners.is_none()
+            && let Some(binder) = snap.initial_binder
+            && self
+                .seats
+                .snapshot()
+                .principal(&binder)
+                .is_some_and(|p| p.kind.is_person())
+        {
+            effective.owners = Some(vec![binder]);
+        }
+        Ok(senate_core::api::CommitteeSeatPolicyInfo {
+            committee: committee.clone(),
+            effective,
+            override_policy: snap.override_policy,
+            default_policy,
+            updated_by: snap.updated_by,
+            seq: snap.seq,
+        })
+    }
+
+    /// Set or clear (`change.policy = None`) a committee's runtime seat policy override.
+    pub(crate) async fn set_committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::CommitteeSeatPolicyChange,
+        id: EventId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
+        let snap = self
+            .ask_writer(committee, |reply| CommitteeMsg::SetSeatPolicy {
+                change: change.clone(),
+                id: id.clone(),
+                locale: self.locale,
+                reply,
+            })
+            .await?
+            .map_err(log_error)?;
+        let default_policy = self.seat_policy.for_committee(committee);
+        let global_default = self.seat_policy.default.normalized();
+        let mut effective = match &snap.override_policy {
+            Some(over) => over.merge_over(&global_default),
+            None => default_policy.clone(),
+        };
+        if effective.owners.is_none()
+            && let Some(binder) = snap.initial_binder
+            && self
+                .seats
+                .snapshot()
+                .principal(&binder)
+                .is_some_and(|p| p.kind.is_person())
+        {
+            effective.owners = Some(vec![binder]);
+        }
+        Ok(senate_core::api::CommitteeSeatPolicyInfo {
+            committee: committee.clone(),
+            effective,
+            override_policy: snap.override_policy,
+            default_policy,
+            updated_by: snap.updated_by,
+            seq: snap.seq,
+        })
+    }
+
+    /// Whether `person` is a Senate owner (configured in `owners` or holding
+    /// the Speaker's seat in person) or a committee owner of `committee` (from
+    /// `CommitteeSeatPolicy::owners` or private `CommitteeVisibility::owner`).
+    pub async fn may_govern_committee(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+    ) -> Result<bool, HubError> {
+        let roster = self.seats.snapshot();
+        if !roster.principal(person).is_some_and(|p| p.kind.is_person()) {
+            return Ok(false);
+        }
+        if self.owners.contains(person) {
+            return Ok(true);
+        }
+        let speaker_in_person = roster.office().is_some_and(|office| {
+            office.kind == senate_core::SenatorKind::Person
+                && office.speaker.name().name() == person
+        });
+        if speaker_in_person {
+            return Ok(true);
+        }
+        if self.committee_visibility(committee).await?.owner.as_ref() == Some(person) {
+            return Ok(true);
+        }
+        Ok(self
+            .committee_seat_policy(committee)
+            .await?
+            .effective
+            .is_owner(person))
+    }
+
     pub(crate) async fn set_committee_seat(
         &self,
         committee: &CommitteeId,
         change: CommitteeSeatChange,
         id: EventId,
+        keep_alias: bool,
     ) -> Result<CommitteeSeatInfo, HubError> {
-        self.ask_writer(committee, |reply| CommitteeMsg::SetSeat {
-            change: change.clone(),
-            id: id.clone(),
-            locale: self.locale,
-            reply,
-        })
-        .await?
-        .map_err(log_error)
+        let mut info = self
+            .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
+                change: change.clone(),
+                id: id.clone(),
+                locale: self.locale,
+                reply,
+            })
+            .await?
+            .map_err(log_error)?;
+        if info.action == senate_core::CommitteeSeatAction::Unseat && !keep_alias {
+            info.removed_aliases = self
+                .remove_all_aliases_on_committee(committee, &info.senator)
+                .await?;
+        }
+        Ok(info)
     }
 
     /// Send `event` to its committee's writer.
@@ -2123,6 +2291,40 @@ impl Hub for ServerHub {
     /// seat's duty from the log.
     fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
         self.seat_duty_policy
+    }
+
+    async fn set_committee_seat(
+        &self,
+        committee: &CommitteeId,
+        change: CommitteeSeatChange,
+        id: EventId,
+        keep_alias: bool,
+    ) -> Result<CommitteeSeatInfo, HubError> {
+        ServerHub::set_committee_seat(self, committee, change, id, keep_alias).await
+    }
+
+    async fn committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
+        ServerHub::committee_seat_policy(self, committee).await
+    }
+
+    async fn set_committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::CommitteeSeatPolicyChange,
+        id: EventId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
+        ServerHub::set_committee_seat_policy(self, committee, change, id).await
+    }
+
+    async fn may_govern_committee(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+    ) -> Result<bool, HubError> {
+        ServerHub::may_govern_committee(self, person, committee).await
     }
 
     async fn committee_chair(

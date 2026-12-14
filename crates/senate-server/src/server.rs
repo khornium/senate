@@ -286,6 +286,8 @@ impl ServerBuilder {
             seats,
             locale: config.locale,
             seat_duty_policy: config.seat_duty_policy,
+            seat_policy: config.seat_policy.clone(),
+            owners: config.owners.clone(),
             speaker,
             built_in,
             notes: said,

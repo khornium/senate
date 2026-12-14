@@ -1240,6 +1240,44 @@ impl Shared {
             .map_err(|error| self.refusal(error))
     }
 
+    pub(super) async fn on_committee_seat_policy(
+        &self,
+        committee: CommitteeId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, IpcError> {
+        self.api
+            .committee_seat_policy(&committee)
+            .await
+            .map_err(|error| match error.status() {
+                Some(404 | 405) => IpcError::bad_request(self.locale.pick(
+                    "这个 Senate 的服务器版本太旧，不支持委员会席位策略；请先升级它。",
+                    "This Senate's server is too old to support committee seat policies; upgrade it first.",
+                )),
+                _ => self.refusal(error),
+            })
+    }
+
+    pub(super) async fn on_set_committee_seat_policy(
+        &self,
+        committee: CommitteeId,
+        policy: Option<senate_core::CommitteeSeatPolicy>,
+        id: Option<EventId>,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, IpcError> {
+        let request = senate_core::api::SetCommitteeSeatPolicy {
+            policy,
+            id: id.unwrap_or_default(),
+        };
+        self.api
+            .set_committee_seat_policy(&committee, &request)
+            .await
+            .map_err(|error| match error.status() {
+                Some(404 | 405) => IpcError::bad_request(self.locale.pick(
+                    "这个 Senate 的服务器版本太旧，不支持委员会席位策略；请先升级它。",
+                    "This Senate's server is too old to support committee seat policies; upgrade it first.",
+                )),
+                _ => self.refusal(error),
+            })
+    }
+
     pub(super) async fn on_set_committee_visibility(
         &self,
         committee: CommitteeId,

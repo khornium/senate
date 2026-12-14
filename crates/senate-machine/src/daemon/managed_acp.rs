@@ -438,6 +438,8 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::ArchiveCommittee { .. }
         | Request::CommitteeVisibility { .. }
         | Request::SetCommitteeVisibility { .. }
+        | Request::CommitteeSeatPolicy { .. }
+        | Request::SetCommitteeSeatPolicy { .. }
         | Request::ArchivedCommittees
         | Request::FindSession { .. }
         | Request::DefaultSecretary

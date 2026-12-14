@@ -212,6 +212,7 @@ async fn global_aliases_move_to_the_committees_their_agents_sit_in() {
             id: EventId::new(),
             acted_by: None,
             duty: None,
+            keep_alias: false,
         })
         .send()
         .await

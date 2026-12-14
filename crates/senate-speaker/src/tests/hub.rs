@@ -12,6 +12,13 @@ use senate_core::{
 };
 use tokio::sync::broadcast;
 
+#[derive(Default, Clone)]
+struct StoredSeatPolicy {
+    policy: Option<senate_core::CommitteeSeatPolicy>,
+    updated_by: Option<Name>,
+    seq: Option<Seq>,
+}
+
 #[derive(Default)]
 struct State {
     logs: BTreeMap<CommitteeId, Vec<Event>>,
@@ -24,6 +31,8 @@ struct State {
     children: Vec<senate_core::ChildSenate>,
     aliases: senate_core::alias::CommitteeAliases,
     seat_duty_policy: senate_core::SeatDutyPolicy,
+    senate_owners: Vec<Name>,
+    seat_policies: BTreeMap<CommitteeId, StoredSeatPolicy>,
     last_ts: Option<DateTime<Utc>>,
     gets: usize,
     reads: usize,
@@ -119,6 +128,22 @@ impl MemoryHub {
             .roster
             .seat(agent.clone(), &owner)
             .expect("seatable");
+    }
+
+    pub(crate) fn set_senate_owners(&self, owners: &[&str]) {
+        self.lock().senate_owners = owners
+            .iter()
+            .map(|h| Name::new(*h).expect("handle"))
+            .collect();
+    }
+
+    pub(crate) fn set_alias_on(&self, committee: &CommitteeId, alias: &str, primary: &str) {
+        let alias: SenatorName = alias.parse().expect("alias");
+        let primary: SenatorName = primary.parse().expect("primary");
+        self.lock()
+            .aliases
+            .set(committee, alias, primary)
+            .expect("alias");
     }
 
     /// What this Senate asks of its agent seats about a duty (`off` unless
@@ -590,5 +615,106 @@ impl Hub for MemoryHub {
             .append(senate_core::reassign_event(committee.clone(), &payload, by))
             .await?;
         Ok(Some(appended.event))
+    }
+
+    async fn set_committee_seat(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::CommitteeSeatChange,
+        id: EventId,
+        keep_alias: bool,
+    ) -> Result<senate_core::api::CommitteeSeatInfo, HubError> {
+        let appended = self.append(change.event(committee.clone(), id)).await?;
+        let mut removed_aliases = Vec::new();
+        if change.action == senate_core::CommitteeSeatAction::Unseat {
+            let mut state = self.lock();
+            state
+                .connected
+                .remove(&(committee.clone(), change.senator.clone()));
+            state
+                .seats
+                .remove(&(committee.clone(), change.senator.clone()));
+            if !keep_alias {
+                let aliases: Vec<SenatorName> = state
+                    .aliases
+                    .iter()
+                    .filter(|q| &q.committee == committee && q.primary == change.senator)
+                    .map(|q| q.alias)
+                    .collect();
+                for alias in &aliases {
+                    state.aliases.remove(committee, alias);
+                }
+                removed_aliases = aliases;
+            }
+        }
+        Ok(senate_core::api::CommitteeSeatInfo {
+            committee: committee.clone(),
+            senator: change.senator,
+            action: change.action,
+            seq: appended.event.seq,
+            duplicate: appended.duplicate,
+            removed_aliases,
+        })
+    }
+
+    async fn committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
+        let state = self.lock();
+        let stored = state
+            .seat_policies
+            .get(committee)
+            .cloned()
+            .unwrap_or_default();
+        let effective = stored.policy.clone().unwrap_or_default();
+        Ok(senate_core::api::CommitteeSeatPolicyInfo {
+            committee: committee.clone(),
+            effective,
+            override_policy: stored.policy,
+            default_policy: senate_core::CommitteeSeatPolicy::default(),
+            updated_by: stored.updated_by,
+            seq: stored.seq,
+        })
+    }
+
+    async fn set_committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::CommitteeSeatPolicyChange,
+        id: EventId,
+    ) -> Result<senate_core::api::CommitteeSeatPolicyInfo, HubError> {
+        let normalized = change.policy.as_ref().map(|p| p.normalized());
+        let appended = self
+            .append(change.event(committee.clone(), id, String::new()))
+            .await?;
+        {
+            let mut state = self.lock();
+            state.seat_policies.insert(
+                committee.clone(),
+                StoredSeatPolicy {
+                    policy: normalized,
+                    updated_by: Some(change.by.clone()),
+                    seq: Some(appended.event.seq),
+                },
+            );
+        }
+        self.committee_seat_policy(committee).await
+    }
+
+    async fn may_govern_committee(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+    ) -> Result<bool, HubError> {
+        let state = self.lock();
+        if state.senate_owners.contains(person) {
+            return Ok(true);
+        }
+        Ok(state
+            .seat_policies
+            .get(committee)
+            .and_then(|s| s.policy.as_ref())
+            .is_some_and(|p| p.is_owner(person)))
     }
 }

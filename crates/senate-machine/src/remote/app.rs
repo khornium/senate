@@ -117,6 +117,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Desk { set: None }
         | Request::SeatGrants { .. }
         | Request::CommitteeVisibility { .. }
+        | Request::CommitteeSeatPolicy { .. }
         | Request::Directory { .. }
         | Request::Memory { .. }
         | Request::Joint(crate::ipc::JointRequest::List { .. })
@@ -212,7 +213,8 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
             crate::ipc::JointRequest::Open { .. } | crate::ipc::JointRequest::Dissolve { .. },
         )
         | Request::SetSecretarySession { .. }
-        | Request::SetCommitteeSeat { .. } => Speaker,
+        | Request::SetCommitteeSeat { .. }
+        | Request::SetCommitteeSeatPolicy { .. } => Speaker,
 
         // Notably `session_drop` (an upload connection whose reply is a
         // path on this Mac's disk) and `remote_control` (pairing).

@@ -87,6 +87,7 @@ async fn join(
             id: EventId::new(),
             acted_by: None,
             duty: duty.map(str::to_owned),
+            keep_alias: false,
         })
         .send()
         .await
@@ -102,6 +103,7 @@ async fn unseat(server: &TestServer, token: &str, senator: &str) {
             id: EventId::new(),
             acted_by: None,
             duty: None,
+            keep_alias: false,
         })
         .send()
         .await

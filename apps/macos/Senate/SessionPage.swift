@@ -174,6 +174,7 @@ private struct SessionPageContent: View {
     @State private var terminalController = EmbeddedTerminalController()
     /// The page's width: the prompt above the input card takes its margins.
     @State private var contentWidth: CGFloat = 0
+    @State private var confirmUnseat = false
 
     /// The session has a terminal to show: hosted, running, and not an A2A
     /// seat (which has none: chat only).
@@ -241,9 +242,21 @@ private struct SessionPageContent: View {
                 SessionToolbar(
                     store: store,
                     session: session,
-                    mode: modeBinding
+                    mode: modeBinding,
+                    onUnseat: { confirmUnseat = true }
                 )
             }
+        }
+        .confirmationDialog(
+            L("session.unseat_title", SessionPage.shortName(for: session), session.committee ?? ""),
+            isPresented: $confirmUnseat
+        ) {
+            Button(L("session.unseat_confirm"), role: .destructive) {
+                Task { _ = await store.unseatSenator(session) }
+            }
+            Button(L("app.cancel"), role: .cancel) {}
+        } message: {
+            Text(verbatim: L("session.unseat_message", session.committee ?? ""))
         }
         .onAppear {
             terminalController.setFontScale(store.app.textZoom)
@@ -770,6 +783,7 @@ struct SessionToolbar: ToolbarContent {
     let store: CoreStore
     let session: SessionLine
     @Binding var mode: SessionViewMode
+    var onUnseat: () -> Void = {}
 
     var body: some ToolbarContent {
         let s = session
@@ -845,6 +859,14 @@ struct SessionToolbar: ToolbarContent {
                     }
                     .help(L("session.force_stop_help"))
                     .disabled(disabled)
+                    Divider()
+                }
+                if let committee = s.committee {
+                    let busy = store.isBusy("unseat:\(committee):\(Mentions.id(s.mention))") || !store.state.online
+                    Button(role: .destructive) { onUnseat() } label: {
+                        Label(L("session.unseat"), systemImage: "person.badge.minus")
+                    }
+                    .disabled(busy)
                     Divider()
                 }
                 if let label = s.hosted?.label, Mentions.isAlias(label) {

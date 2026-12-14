@@ -124,6 +124,64 @@ pub(super) enum CommitteeCmd {
         #[arg(long)]
         remove: Vec<senate_core::Name>,
     },
+    /// View or update a committee's seat admission and duplicate-duty policy.
+    #[command(after_help = "Examples:
+  senate committee policy commons
+  senate committee policy commons --allow-principal wendell --owner wendell
+  senate committee policy commons --max-seats-per-owner 1
+  senate committee policy commons --duplicate-duty reject
+  senate committee policy commons --reset")]
+    Policy {
+        /// The committee.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
+        committee: CommitteeId,
+        /// Replace the committee owners list (repeatable).
+        #[arg(long = "owner", value_name = "PERSON")]
+        owners: Vec<senate_core::Name>,
+        /// Clear the committee owners list.
+        #[arg(long, conflicts_with = "owners")]
+        clear_owners: bool,
+        /// Replace the allowed principal list (repeatable).
+        #[arg(long = "allow-principal", value_name = "PERSON")]
+        allow_principals: Vec<senate_core::Name>,
+        /// Clear the allowed principal restriction.
+        #[arg(long, conflicts_with = "allow_principals")]
+        clear_principals: bool,
+        /// Replace the allowed senator list (repeatable).
+        #[arg(long = "allow-senator", value_name = "SENATOR")]
+        allow_senators: Vec<SenatorName>,
+        /// Clear the allowed senator restriction.
+        #[arg(long, conflicts_with = "allow_senators")]
+        clear_senators: bool,
+        /// Maximum active ordinary agent seats per owner on this committee.
+        #[arg(long, value_name = "N")]
+        max_seats_per_owner: Option<u32>,
+        /// Remove the per-owner seat limit.
+        #[arg(long, conflicts_with = "max_seats_per_owner")]
+        unlimited_seats: bool,
+        /// Duplicate-duty handling: off, reject, or replace_own.
+        #[arg(long, value_name = "POLICY")]
+        duplicate_duty: Option<senate_core::DuplicateDutyPolicy>,
+        /// Reset runtime override back to server config defaults.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "owners",
+                "clear_owners",
+                "allow_principals",
+                "clear_principals",
+                "allow_senators",
+                "clear_senators",
+                "max_seats_per_owner",
+                "unlimited_seats",
+                "duplicate_duty",
+            ]
+        )]
+        reset: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -758,6 +816,148 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
                     )
                 );
             }
+            Ok(())
+        }
+        CommitteeCmd::Policy {
+            committee,
+            owners,
+            clear_owners,
+            allow_principals,
+            clear_principals,
+            allow_senators,
+            clear_senators,
+            max_seats_per_owner,
+            unlimited_seats,
+            duplicate_duty,
+            reset,
+            json,
+        } => {
+            let rt = runtime(false)?;
+            let mutating = reset
+                || !owners.is_empty()
+                || clear_owners
+                || !allow_principals.is_empty()
+                || clear_principals
+                || !allow_senators.is_empty()
+                || clear_senators
+                || max_seats_per_owner.is_some()
+                || unlimited_seats
+                || duplicate_duty.is_some();
+            let info: senate_core::api::CommitteeSeatPolicyInfo = if reset {
+                rt.block_on(daemon_call(
+                    &paths,
+                    &Request::SetCommitteeSeatPolicy {
+                        committee: committee.clone(),
+                        policy: None,
+                        id: None,
+                    },
+                ))?
+            } else if mutating {
+                let current: senate_core::api::CommitteeSeatPolicyInfo =
+                    rt.block_on(daemon_call(
+                        &paths,
+                        &Request::CommitteeSeatPolicy {
+                            committee: committee.clone(),
+                        },
+                    ))?;
+                let mut next = current.override_policy.unwrap_or(current.effective);
+                if clear_owners {
+                    next.owners = None;
+                } else if !owners.is_empty() {
+                    next.owners = Some(owners);
+                }
+                if clear_principals {
+                    next.allowed_principals = None;
+                } else if !allow_principals.is_empty() {
+                    next.allowed_principals = Some(allow_principals);
+                }
+                if clear_senators {
+                    next.allowed_senators = None;
+                } else if !allow_senators.is_empty() {
+                    next.allowed_senators = Some(allow_senators);
+                }
+                if unlimited_seats {
+                    next.max_seats_per_owner = None;
+                } else if let Some(limit) = max_seats_per_owner {
+                    next.max_seats_per_owner = Some(limit);
+                }
+                if let Some(dup) = duplicate_duty {
+                    next.duplicate_duty = Some(dup);
+                }
+                rt.block_on(daemon_call(
+                    &paths,
+                    &Request::SetCommitteeSeatPolicy {
+                        committee: committee.clone(),
+                        policy: Some(next.normalized()),
+                        id: None,
+                    },
+                ))?
+            } else {
+                rt.block_on(daemon_call(
+                    &paths,
+                    &Request::CommitteeSeatPolicy {
+                        committee: committee.clone(),
+                    },
+                ))?
+            };
+            if json {
+                return print_json(&info);
+            }
+            let eff = &info.effective;
+            let owners_text = match &eff.owners {
+                Some(list) if !list.is_empty() => list
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => locale.pick(
+                    "（仅 Senate 负责人）".to_string(),
+                    "(Senate owners only)".to_string(),
+                ),
+            };
+            let principals = match &eff.allowed_principals {
+                None => locale.pick("不限".to_string(), "any".to_string()),
+                Some(list) if list.is_empty() => {
+                    locale.pick("禁止".to_string(), "none".to_string())
+                }
+                Some(list) => list
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            let senators = match &eff.allowed_senators {
+                None => locale.pick("不限".to_string(), "any".to_string()),
+                Some(list) if list.is_empty() => locale.pick("无".to_string(), "none".to_string()),
+                Some(list) => list
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            let cap = eff
+                .max_seats_per_owner
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| locale.pick("不限".to_string(), "unlimited".to_string()));
+            let dup = eff.effective_duplicate_duty();
+            let source = if info.override_policy.is_some() {
+                locale.pick("运行时覆盖", "runtime override")
+            } else {
+                locale.pick("服务端默认", "server default")
+            };
+            println!(
+                "{}",
+                locale.pick(
+                    format!(
+                        "{} 席位策略（{source}）：\n  委员会管理员 (owners): {owners_text}\n  允许归属人 (allowed_principals): {principals}\n  特批席位 (allowed_senators): {senators}\n  每人席位上限 (max_seats_per_owner): {cap}\n  相同职责策略 (duplicate_duty): {dup}",
+                        info.committee
+                    ),
+                    format!(
+                        "{} seat policy ({source}):\n  owners: {owners_text}\n  allowed_principals: {principals}\n  allowed_senators: {senators}\n  max_seats_per_owner: {cap}\n  duplicate_duty: {dup}",
+                        info.committee
+                    ),
+                )
+            );
             Ok(())
         }
         CommitteeCmd::List { archived: true, .. } => {

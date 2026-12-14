@@ -920,6 +920,29 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    /// Read a committee's effective seat admission & duplicate-duty policy.
+    pub async fn committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<api::CommitteeSeatPolicyInfo, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::committee_seat_policy_path(committee));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// Set or clear (`request.policy = None`) a committee's runtime seat policy.
+    pub async fn set_committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+        request: &api::SetCommitteeSeatPolicy,
+    ) -> Result<api::CommitteeSeatPolicyInfo, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::committee_seat_policy_path(committee));
+        let resp = self.authed(self.http.put(url)).json(request).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn set_committee_seat(
         &self,
         committee: &CommitteeId,

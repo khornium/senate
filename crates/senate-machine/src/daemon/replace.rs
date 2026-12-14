@@ -404,6 +404,7 @@ impl Shared {
                     id,
                     acted_by: auth.acted_by.clone(),
                     duty: None,
+                    keep_alias: false,
                 };
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
                 self.seed_chair(&record.committee).await;

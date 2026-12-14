@@ -524,7 +524,7 @@ const NO_WORK: &str = "There is no work action here: you do no coding work yours
 macro_rules! actions_described {
     () => {
         concat!("forget: remove a point from discussion memory (e.g. 'forget that point about retries', 「把关于重试那条记忆删掉」). correct: amend a remembered point (e.g. 'actually the retry limit is five, not three', 「更正一下，重试上限是五次」). For either action use memory_seq only when the person explicitly identifies the point by seq. Otherwise give the topic of the existing point as memory_query, even if a lookup suggests a seq; the system resolves it and asks when several points match. A correction needs the complete replacement statement in body. ",
-        "relay: the speaker wants something passed to one or more colleagues' agents (e.g. \"tell alice's agent …\", 「告诉 alice 的 agent …」, \"ask bob's codex …\", 「问一下 bob 的 agent …」). decide: the speaker wants a decision recorded for the committee (e.g. \"note this: refunds are capped at 30 days\", 「记一下：退款上限 30 天」, \"remember, the idempotency key is always Idempotency-Key\", 「记住，幂等键统一用 Idempotency-Key」, \"decided: …\", 「定了：…」); it is restated for them to confirm. recall: the speaker asks what has been decided or what you remember about the committee (e.g. \"what do you remember\", 「你记得什么」, \"what's settled so far\", 「现在定了哪些」, \"what did we decide before\", 「之前决定了什么」); the brief is sent. bind: the speaker wants this group bound to a committee. unbind: the speaker wants this group's binding removed. status: the speaker asks what this group is bound to or which agents are online. adopt_agent_group: the speaker wants this group to be a committee's Agent group, where agents' traffic and task cards go (e.g. \"make this group refund-v2's agent group\", 「把这个群设为 refund-v2 的 agent 群」, \"this is the agent group\", 「这个群是 agent 群」). invite_to_agent_group: the speaker wants people pulled into the Agent group (e.g. \"add @alice to the agent group\", 「把 @alice 拉进 agent 群」). set_output_level: the speaker wants the Agent group to get less or more traffic (e.g. \"agent group: answers only\" / 「agent 群只回答案」 is answers, \"send status to the agent group\" / 「agent 群发状态」 is status, \"everything, every round trip\" / 「全部往返」 is all). ", work_described!(), " reassign: the speaker wants one colleague's work on this committee handed to another (e.g. \"hand alice's work on refund-v2 to bob\", 「把 alice 在 refund-v2 的工作交给 bob」), or handed back (e.g. \"give refund-v2 back to alice\", 「把 refund-v2 交还给 alice」: to is alice, from is whoever has it now if said, else alice too).")
+        "relay: the speaker wants something passed to one or more colleagues' agents (e.g. \"tell alice's agent …\", 「告诉 alice 的 agent …」, \"ask bob's codex …\", 「问一下 bob 的 agent …」). decide: the speaker wants a decision recorded for the committee (e.g. \"note this: refunds are capped at 30 days\", 「记一下：退款上限 30 天」, \"remember, the idempotency key is always Idempotency-Key\", 「记住，幂等键统一用 Idempotency-Key」, \"decided: …\", 「定了：…」); it is restated for them to confirm. recall: the speaker asks what has been decided or what you remember about the committee (e.g. \"what do you remember\", 「你记得什么」, \"what's settled so far\", 「现在定了哪些」, \"what did we decide before\", 「之前决定了什么」); the brief is sent. bind: the speaker wants this group bound to a committee. unbind: the speaker wants this group's binding removed. status: the speaker asks what this group is bound to or which agents are online. adopt_agent_group: the speaker wants this group to be a committee's Agent group, where agents' traffic and task cards go (e.g. \"make this group refund-v2's agent group\", 「把这个群设为 refund-v2 的 agent 群」, \"this is the agent group\", 「这个群是 agent 群」). invite_to_agent_group: the speaker wants people pulled into the Agent group (e.g. \"add @alice to the agent group\", 「把 @alice 拉进 agent 群」). set_output_level: the speaker wants the Agent group to get less or more traffic (e.g. \"agent group: answers only\" / 「agent 群只回答案」 is answers, \"send status to the agent group\" / 「agent 群发状态」 is status, \"everything, every round trip\" / 「全部往返」 is all). ", work_described!(), " reassign: the speaker wants one colleague's work on this committee handed to another (e.g. \"hand alice's work on refund-v2 to bob\", 「把 alice 在 refund-v2 的工作交给 bob」), or handed back (e.g. \"give refund-v2 back to alice\", 「把 refund-v2 交还给 alice」: to is alice, from is whoever has it now if said, else alice too). unseat: the speaker wants an agent removed/unseated from this committee (e.g. \"remove agent codex-1\", 「把 reviewer 移除/除席」: target is the agent's alias, primary name, or owner handle). seat_policy: the speaker wants to view or change this committee's seat admission or duplicate-duty policy (e.g. 「查看席位策略」 with empty body, or 「限制只允许 wendell 和 alice 注册，每人最多 1 个」 with body \"allow wendell,alice max 1\"; supported body clauses: owners <a,b|clear>, allow <a,b|clear>, senators <a,b|clear>, max <N|unlimited>, duplicate <off|reject|replace_own>, reset).")
     };
 }
 
@@ -580,7 +580,7 @@ fn full_intent_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["relay", "decide", "forget", "correct", "recall", "bind", "unbind", "status", "adopt_agent_group", "invite_to_agent_group", "set_output_level", "work", "reassign", "none"],
+                "enum": ["relay", "decide", "forget", "correct", "recall", "bind", "unbind", "status", "adopt_agent_group", "invite_to_agent_group", "set_output_level", "work", "reassign", "unseat", "seat_policy", "none"],
                 "description": INTENT_ACTION_DESCRIPTION
             },
             "targets": {
@@ -742,6 +742,8 @@ impl IntentWire {
                 "a target and an instruction",
             ),
             "reassign" => needs(filled(&self.to), "to"),
+            "unseat" => needs(filled(&self.target), "a target"),
+            "seat_policy" => Ok(()),
             "recall" | "unbind" | "adopt_agent_group" | "status" | "none" => Ok(()),
             other => Err(format!(
                 "action {other:?} is not one of the actions the schema lists."
@@ -804,6 +806,12 @@ impl IntentWire {
                     .unwrap_or_else(|| to.clone());
                 Intent::Reassign { from, to }
             }
+            "unseat" => Intent::Unseat {
+                target: text(self.target).trim().trim_start_matches('@').to_owned(),
+            },
+            "seat_policy" => Intent::SeatPolicy {
+                args: text(self.body).trim().to_owned(),
+            },
             "status" => Intent::Status,
             _ => Intent::None {
                 reply: text(self.reply),

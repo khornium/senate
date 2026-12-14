@@ -1027,6 +1027,7 @@ async fn chair_handover_notifies_both_sessions_and_keeps_the_catalog_stable() {
                     id: senate_core::EventId::new(),
                     acted_by: None,
                     duty: None,
+                    keep_alias: false,
                 },
             })
             .await;
@@ -1229,6 +1230,7 @@ async fn restoring_an_unseated_senator_requires_explicit_rejoin_before_capacity(
                 id: senate_core::EventId::new(),
                 acted_by: None,
                 duty: None,
+                keep_alias: false,
             },
         };
         let _: CommitteeSeatInfo = desk.ipc(seat(CommitteeSeatAction::Unseat)).await;
@@ -1313,6 +1315,7 @@ async fn a_refused_stream_waits_for_its_seat_and_opens_when_it_is_given_back() {
             id: senate_core::EventId::new(),
             acted_by: None,
             duty: None,
+            keep_alias: false,
         },
     };
     let stream = || async {

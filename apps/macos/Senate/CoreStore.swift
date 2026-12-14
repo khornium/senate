@@ -1600,6 +1600,15 @@ final class CoreStore {
         }
     }
 
+    @discardableResult
+    func unseatSenator(_ session: SessionLine) async -> Bool {
+        guard let committee = session.committee else { return false }
+        let senator = Mentions.id(session.mention)
+        return await run("unseat:\(committee):\(senator)") { core in
+            try await core.unseatSenator(committee: committee, senator: senator, userVerified: false)
+        }
+    }
+
     /// Run an action on the core, its error shown in this window.
     @discardableResult
     func run(_ key: String, _ op: (any AppCoreProtocol) async throws -> Void) async -> Bool {

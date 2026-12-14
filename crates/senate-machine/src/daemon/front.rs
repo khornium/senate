@@ -1313,6 +1313,8 @@ macro_rules! request_selector {
             | Request::ArchiveCommittee { .. }
             | Request::CommitteeVisibility { .. }
             | Request::SetCommitteeVisibility { .. }
+            | Request::CommitteeSeatPolicy { .. }
+            | Request::SetCommitteeSeatPolicy { .. }
             | Request::ArchivedCommittees
             | Request::FindSession { .. }
             | Request::DefaultSecretary

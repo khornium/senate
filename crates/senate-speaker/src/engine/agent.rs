@@ -666,9 +666,10 @@ impl Engine {
                     Intent::InviteToAgentGroup { .. } | Intent::SetOutputLevel { .. } => {
                         Err(render::agents_need_binding(l))
                     }
-                    Intent::Work { .. } | Intent::Reassign { .. } => {
-                        Err(render::work_needs_binding(l))
-                    }
+                    Intent::Work { .. }
+                    | Intent::Reassign { .. }
+                    | Intent::Unseat { .. }
+                    | Intent::SeatPolicy { .. } => Err(render::work_needs_binding(l)),
                     Intent::None { reply } => Err(reply),
                 }
             };

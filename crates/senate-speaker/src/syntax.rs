@@ -25,8 +25,8 @@ use crate::brain::{Intent, RelayKind};
 /// The one-line reminder of the fixed syntax.
 pub(crate) fn usage(locale: Locale) -> &'static str {
     locale.pick(
-        "固定写法：/tell <name> <内容>、/decide [--supersedes <seq>] <决策>、/brief、/memory [<关键词>]、/forget <seq>、/correct <seq> <内容>、/bind <committee>、/unbind、/status、/agents [<committee>]、/invite <handle>、/output answers|status|all、/work <name> <要做的事>、/reassign <from> <to>",
-        "Commands: /tell <name> <text>, /decide [--supersedes <seq>] <decision>, /brief, /memory [<words>], /forget <seq>, /correct <seq> <text>, /bind <committee>, /unbind, /status [--all], /agents [<committee>], /invite <handle>, /output answers|status|all, /work <name> <what to do>, /reassign <from> <to>",
+        "固定写法：/tell <name> <内容>、/decide [--supersedes <seq>] <决策>、/brief、/memory [<关键词>]、/forget <seq>、/correct <seq> <内容>、/bind <committee>、/unbind、/status、/unseat <agent>、/seat-policy [参数]、/agents [<committee>]、/invite <handle>、/output answers|status|all、/work <name> <要做的事>、/reassign <from> <to>",
+        "Commands: /tell <name> <text>, /decide [--supersedes <seq>] <decision>, /brief, /memory [<words>], /forget <seq>, /correct <seq> <text>, /bind <committee>, /unbind, /status [--all], /unseat <agent>, /seat-policy [args], /agents [<committee>], /invite <handle>, /output answers|status|all, /work <name> <what to do>, /reassign <from> <to>",
     )
 }
 
@@ -139,6 +139,24 @@ pub(crate) fn parse_command(text: &str, locale: Locale) -> Option<Result<Intent,
                     l.pick("/reassign <原负责人> <新负责人>", "/reassign <from> <to>"),
                 )),
             }
+        }
+        "unseat" | "除席" | "移除" => {
+            let target = args.trim().trim_start_matches('@');
+            if !target.is_empty() && !target.contains(char::is_whitespace) {
+                Ok(Intent::Unseat {
+                    target: target.to_owned(),
+                })
+            } else {
+                Err(wrong_use(
+                    l,
+                    l.pick("/unseat <agent或别名>", "/unseat <agent-or-alias>"),
+                ))
+            }
+        }
+        "seat-policy" | "seat_policy" | "policy" | "席位策略" | "准入" => {
+            Ok(Intent::SeatPolicy {
+                args: args.trim().to_owned(),
+            })
         }
         "tell" => match args.find(char::is_whitespace) {
             Some(at) if !args[at..].trim().is_empty() => {

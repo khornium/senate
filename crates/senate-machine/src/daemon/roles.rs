@@ -1562,6 +1562,7 @@ impl Shared {
                     id: id.unwrap_or_default(),
                     acted_by: Some(speaker.clone()),
                     duty: None,
+                    keep_alias: false,
                 },
             )
             .await

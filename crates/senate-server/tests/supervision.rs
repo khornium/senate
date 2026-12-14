@@ -412,6 +412,7 @@ async fn a_writer_rebuilds_the_seat_fence_after_a_lost_commit_ack() {
         id: EventId::new(),
         acted_by: None,
         duty: None,
+        keep_alias: false,
     };
     let seat = |request: &SetCommitteeSeat| {
         server

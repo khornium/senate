@@ -110,6 +110,14 @@ impl Shared {
                 action,
                 id,
             } => wrap(on_heap(|| self.on_set_committee_visibility(committee, action, id)).await),
+            Request::CommitteeSeatPolicy { committee } => {
+                wrap(on_heap(|| self.on_committee_seat_policy(committee)).await)
+            }
+            Request::SetCommitteeSeatPolicy {
+                committee,
+                policy,
+                id,
+            } => wrap(on_heap(|| self.on_set_committee_seat_policy(committee, policy, id)).await),
             Request::Joint(joint) => match joint {
                 ipc::JointRequest::Open { mandate } => {
                     wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error))

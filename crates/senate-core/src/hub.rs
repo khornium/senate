@@ -219,6 +219,63 @@ pub trait Hub: Send + Sync + 'static {
         crate::SeatDutyPolicy::Off
     }
 
+    /// Explicitly seat or unseat an agent on `committee`. When unseating with
+    /// `keep_alias == false`, the hub also releases the agent's aliases on
+    /// `committee`. The default refuses; the server implements it so the
+    /// Speaker can execute person-authorized unseat commands directly.
+    async fn set_committee_seat(
+        &self,
+        committee: &CommitteeId,
+        change: crate::CommitteeSeatChange,
+        id: crate::EventId,
+        keep_alias: bool,
+    ) -> Result<crate::api::CommitteeSeatInfo, HubError> {
+        let _ = (committee, change, id, keep_alias);
+        Err(HubError::Unavailable(
+            "this hub does not support changing committee seats".into(),
+        ))
+    }
+
+    /// Read a committee's effective seat admission & duplicate-duty policy.
+    async fn committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<crate::api::CommitteeSeatPolicyInfo, HubError> {
+        Ok(crate::api::CommitteeSeatPolicyInfo {
+            committee: committee.clone(),
+            effective: crate::CommitteeSeatPolicy::default(),
+            override_policy: None,
+            default_policy: crate::CommitteeSeatPolicy::default(),
+            updated_by: None,
+            seq: None,
+        })
+    }
+
+    /// Set or clear (`change.policy = None`) a committee's runtime seat policy.
+    async fn set_committee_seat_policy(
+        &self,
+        committee: &CommitteeId,
+        change: crate::CommitteeSeatPolicyChange,
+        id: crate::EventId,
+    ) -> Result<crate::api::CommitteeSeatPolicyInfo, HubError> {
+        let _ = (committee, change, id);
+        Err(HubError::Unavailable(
+            "this hub does not support changing committee seat policies".into(),
+        ))
+    }
+
+    /// Whether `person` is a Senate owner (including Speaker in person) or a
+    /// committee owner of `committee`, authorized to govern its seats and seat
+    /// policy (e.g. unseating any agent on the committee or updating its policy).
+    async fn may_govern_committee(
+        &self,
+        person: &crate::Name,
+        committee: &CommitteeId,
+    ) -> Result<bool, HubError> {
+        let _ = (person, committee);
+        Ok(false)
+    }
+
     /// The committee's chair ([`crate::chair`]), when it has one. The
     /// default scans the log, which tells a chair that was set, the first
     /// agent seated, or the committee's creator; the server keeps the fold.
