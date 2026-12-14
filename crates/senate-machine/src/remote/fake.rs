@@ -1,5 +1,6 @@
 //! A stand-in paired machine for a client's tests (`fake-proofs` only):
-//! a protocol v6 listener on loopback (or a v5 one, as an older machine)
+//! a protocol v9 listener on loopback (or a v6–v8 one, which has no packed
+//! app lines, or a v5 one, as older machines)
 //! that admits the app's requests as the real one does
 //! ([`super::app::admit`]) and serves them from a local daemon socket, a
 //! fake daemon's. Its keys are made for the test; the returned
@@ -15,12 +16,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls::DistinguishedName;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpListener;
 
 use super::{
-    APP, Call, Credentials, Envelope, MAX_APP_REQUEST, Pipe, Reply, SESSION, SILENCE_LIMIT, Scopes,
-    app, read_message, send, session, tls,
+    APP, Call, Credentials, Envelope, MAX_APP_REQUEST, POOL, Pipe, Reply, SESSION, SILENCE_LIMIT,
+    Scopes, app, read_message, send, session, tls,
 };
 use crate::ipc::{self, Request};
 
@@ -30,6 +31,10 @@ pub struct Options {
     /// It speaks protocol v6 (sessions, stream keepalives); else it is a
     /// v5 machine, which closes a v6 call unanswered.
     pub v6: bool,
+    /// With `v6`, it speaks protocol v9 too (packed app sessions and
+    /// streams); else it is a v8 machine, which closes a v9 call
+    /// unanswered.
+    pub pack: bool,
     /// How long it stays quiet on a session or v6 stream before a
     /// keepalive.
     pub keepalive: Duration,
@@ -39,6 +44,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             v6: true,
+            pack: true,
             keepalive: super::KEEPALIVE,
         }
     }
@@ -57,6 +63,12 @@ struct Counts {
     sessions: AtomicUsize,
     single_calls: AtomicUsize,
     session_calls: AtomicUsize,
+    packed_sessions: AtomicUsize,
+    packed_streams: AtomicUsize,
+    /// What the daemon wrote on the app streams, and what reached the
+    /// device of it.
+    stream_bytes_in: AtomicUsize,
+    stream_bytes_out: AtomicUsize,
 }
 
 impl Stand {
@@ -78,6 +90,25 @@ impl Stand {
     /// Requests it served on sessions.
     pub fn session_calls(&self) -> usize {
         self.counts.session_calls.load(Ordering::SeqCst)
+    }
+
+    /// Sessions it served packed (v9).
+    pub fn packed_sessions(&self) -> usize {
+        self.counts.packed_sessions.load(Ordering::SeqCst)
+    }
+
+    /// App streams it served packed (v9).
+    pub fn packed_streams(&self) -> usize {
+        self.counts.packed_streams.load(Ordering::SeqCst)
+    }
+
+    /// The bytes the daemon wrote on the kept-alive app streams, and the
+    /// bytes the device was sent of them (packed, or with keepalives).
+    pub fn stream_bytes(&self) -> (usize, usize) {
+        (
+            self.counts.stream_bytes_in.load(Ordering::SeqCst),
+            self.counts.stream_bytes_out.load(Ordering::SeqCst),
+        )
     }
 
     pub fn abort(&self) {
@@ -186,13 +217,18 @@ async fn serve(
     let mut wire = Pipe::new(tls);
     let envelope = read_message::<Envelope, _>(&mut wire, MAX_APP_REQUEST).await?;
     anyhow::ensure!(envelope.supported(), "unknown remote protocol version");
-    // An older machine knows nothing after v5: it closes the connection.
+    // An older machine knows nothing after v5 (or v8): it closes the
+    // connection.
     anyhow::ensure!(
         options.v6 || envelope.version <= APP,
         "unknown remote protocol version"
     );
+    anyhow::ensure!(
+        options.pack || envelope.version <= POOL,
+        "unknown remote protocol version"
+    );
     let keepalive = envelope.version >= SESSION;
-    let stream = match envelope.call {
+    let (stream, packed) = match envelope.call {
         Call::App {
             request,
             user_verified,
@@ -208,19 +244,22 @@ async fn serve(
             };
             return send(&mut wire, &answer).await;
         }
-        Call::AppSession {} => {
+        Call::AppSession { gzip } => {
             if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
                 let message = "device has no app grant".into();
                 return send(&mut wire, &Reply::Refused { message }).await;
             }
             counts.sessions.fetch_add(1, Ordering::SeqCst);
+            if gzip {
+                counts.packed_sessions.fetch_add(1, Ordering::SeqCst);
+            }
             send(&mut wire, &Reply::Stream).await?;
             let (reader, writer) = tokio::io::split(wire);
             let socket = &socket;
             session::serve(
                 reader,
                 writer,
-                (options.keepalive, SILENCE_LIMIT),
+                (options.keepalive, SILENCE_LIMIT, gzip),
                 |request, user_verified| async move {
                     counts.session_calls.fetch_add(1, Ordering::SeqCst);
                     match app::admit(&request, &scopes, user_verified) {
@@ -234,9 +273,17 @@ async fn serve(
             .await;
             return Ok(());
         }
-        Call::AppWatch {} => Request::Watch { app: true },
-        Call::TimelineWatch { session_id, after } => Request::TimelineWatch { session_id, after },
-        Call::ActivityWatch { committees, after } => Request::ActivityWatch { committees, after },
+        Call::AppWatch { gzip } => (Request::Watch { app: true }, gzip),
+        Call::TimelineWatch {
+            session_id,
+            after,
+            gzip,
+        } => (Request::TimelineWatch { session_id, after }, gzip),
+        Call::ActivityWatch {
+            committees,
+            after,
+            gzip,
+        } => (Request::ActivityWatch { committees, after }, gzip),
         _ => {
             let message = "not served by the stand-in machine".into();
             return send(&mut wire, &Reply::Refused { message }).await;
@@ -251,17 +298,73 @@ async fn serve(
     daemon
         .write_all(&ipc::request_line(&socket, &stream).await?)
         .await?;
-    if !keepalive {
+    if !keepalive && !packed {
         tokio::io::copy_bidirectional(&mut wire, &mut daemon).await?;
         return Ok(());
     }
+    if packed {
+        counts.packed_streams.fetch_add(1, Ordering::SeqCst);
+    }
     let (from_daemon, mut to_daemon) = tokio::io::split(daemon);
     let (mut from_device, to_device) = tokio::io::split(wire);
+    let from_daemon = Counted(from_daemon, &counts.stream_bytes_in);
+    let to_device = Counted(to_device, &counts.stream_bytes_out);
     tokio::select! {
-        relayed = session::relay(from_daemon, to_device, options.keepalive) => relayed?,
+        relayed = session::relay(from_daemon, to_device, options.keepalive, packed) => relayed?,
         copied = tokio::io::copy(&mut from_device, &mut to_daemon) => { copied?; }
     }
     Ok(())
+}
+
+/// A stream that counts the bytes read from it or written to it.
+struct Counted<'a, S>(S, &'a AtomicUsize);
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+        self.1
+            .fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+        polled
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<'_, S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.0).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = polled {
+            self.1.fetch_add(n, Ordering::SeqCst);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// `line` (its newline at the end) as a v9 stream sends it: packed when
+/// that is shorter. For a reader's tests.
+pub fn pack_line(line: Vec<u8>) -> Vec<u8> {
+    super::pack::pack_line(line)
 }
 
 /// One request to the daemon, its reply line as the reply.

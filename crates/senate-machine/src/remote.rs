@@ -45,7 +45,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = POOL;
+const VERSION: u8 = PACK_APP;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -58,7 +58,11 @@ const SESSION: u8 = 6;
 const NODE: u8 = 7;
 /// A compute node's pooled Senate API connections.
 const POOL: u8 = 8;
+/// The app's session and streams with their long lines gzipped
+/// ([`pack::pack_line`]), when the call asks for it (`gzip`).
+const PACK_APP: u8 = 9;
 use authority::MAX_VALID_SECS;
+pub use pack::unpack_line;
 pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
 const HANDSHAKE: Duration = Duration::from_secs(6);
 /// How long one address may take to connect before the next is tried.
@@ -155,12 +159,20 @@ enum Call {
         #[serde(default)]
         user_verified: bool,
     },
-    /// The app's `watch` stream.
-    AppWatch {},
+    /// The app's `watch` stream. `gzip` (v9): its long lines packed
+    /// ([`pack::pack_line`]); sent only when true, so the call is a v5
+    /// one's, byte for byte, without it. So for the other app streams and
+    /// the session.
+    AppWatch {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
     /// One session's timeline as it grows.
     TimelineWatch {
         session_id: String,
         after: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
     },
     /// Committee activity as it happens.
     ActivityWatch {
@@ -168,10 +180,15 @@ enum Call {
         committees: Option<Vec<senate_core::CommitteeId>>,
         #[serde(default)]
         after: BTreeMap<senate_core::CommitteeId, senate_core::Seq>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
     },
     /// One long connection for many of the app's requests, each with its
-    /// own id ([`session`]).
-    AppSession {},
+    /// own id ([`session`]); `gzip` (v9): its long frames packed both ways.
+    AppSession {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
     /// A compute node's persistent tunnel to this machine ([`node`]).
     NodeSession {},
     /// A compute node's reverse stream, opened because this machine asked
@@ -220,11 +237,15 @@ impl Call {
             Self::Enroll { .. } | Self::List { .. } | Self::Watch { .. } | Self::Attach { .. } => {
                 PAIRING
             }
+            Self::AppWatch { gzip: true }
+            | Self::TimelineWatch { gzip: true, .. }
+            | Self::ActivityWatch { gzip: true, .. }
+            | Self::AppSession { gzip: true } => PACK_APP,
             Self::App { .. }
-            | Self::AppWatch {}
+            | Self::AppWatch { .. }
             | Self::TimelineWatch { .. }
             | Self::ActivityWatch { .. } => APP,
-            Self::AppSession {} => SESSION,
+            Self::AppSession { .. } => SESSION,
             Self::NodeSession {}
             | Self::NodeStream { .. }
             | Self::NodeApi {}
@@ -281,6 +302,50 @@ pub enum AppStream {
         committees: Option<Vec<senate_core::CommitteeId>>,
         after: BTreeMap<senate_core::CommitteeId, senate_core::Seq>,
     },
+}
+
+impl AppStream {
+    /// The call that opens it; `gzip`: its long lines packed (v9).
+    fn call(self, gzip: bool) -> Call {
+        match self {
+            Self::Watch => Call::AppWatch { gzip },
+            Self::Timeline { session_id, after } => Call::TimelineWatch {
+                session_id,
+                after,
+                gzip,
+            },
+            Self::Activity { committees, after } => Call::ActivityWatch {
+                committees,
+                after,
+                gzip,
+            },
+        }
+    }
+}
+
+/// How an app stream's lines come ([`Client::app_stream_packed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamMode {
+    /// As the daemon writes them (a machine from before v6).
+    Plain,
+    /// With a blank line while it is quiet (v6): it is dead after
+    /// [`SILENCE_LIMIT`] of silence.
+    KeptAlive,
+    /// Kept alive, and each long line packed (v9): read with
+    /// [`unpack_line`].
+    Packed,
+}
+
+impl StreamMode {
+    /// Whether the machine writes a blank line while the stream is quiet.
+    pub fn kept_alive(self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+
+    /// Whether its long lines come packed.
+    pub fn packed(self) -> bool {
+        matches!(self, Self::Packed)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1246,6 +1311,14 @@ async fn read_message<T: DeserializeOwned, S: AsyncRead + Unpin>(
     stream: &mut Pipe<S>,
     limit: usize,
 ) -> anyhow::Result<T> {
+    Ok(serde_json::from_slice(&read_line(stream, limit).await?)?)
+}
+
+/// One whole line, its newline included, of at most `limit` bytes.
+async fn read_line<S: AsyncRead + Unpin>(
+    stream: &mut Pipe<S>,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let n = stream
         .take(u64::try_from(limit)? + 1)
@@ -1258,7 +1331,7 @@ async fn read_message<T: DeserializeOwned, S: AsyncRead + Unpin>(
         n <= limit && bytes.last() == Some(&b'\n'),
         "invalid remote message framing"
     );
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 async fn send<T: Serialize, S: AsyncWrite + Unpin>(
@@ -1400,6 +1473,9 @@ pub struct Client {
     /// Until when this machine is taken for one from before protocol v7
     /// (it closed a v7 call unanswered).
     before_node: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// Until when this machine is taken for one from before protocol v9
+    /// (it closed a packed app session or stream unanswered).
+    before_pack_app: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// Other addresses the machine may answer at (`host:port`), tried in
     /// order when `at` does not connect: a Mac Studio's mesh address when
     /// the laptop is away from its network.
@@ -1424,6 +1500,7 @@ impl Client {
             config,
             legacy: Arc::default(),
             before_node: Arc::default(),
+            before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::default(),
         })
@@ -1442,6 +1519,7 @@ impl Client {
             config,
             legacy: Arc::default(),
             before_node: Arc::default(),
+            before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::default(),
         })
@@ -1459,6 +1537,7 @@ impl Client {
             at,
             legacy: Arc::default(),
             before_node: Arc::default(),
+            before_pack_app: Arc::default(),
             reached: Arc::default(),
             ..self.clone()
         }
@@ -1533,6 +1612,18 @@ impl Client {
     /// the device's budget).
     fn mark_legacy(&self) {
         *locked(&self.legacy) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
+    }
+
+    /// Whether this machine is taken for one from before protocol v9 now:
+    /// its app session and streams go unpacked.
+    fn before_pack_app(&self) -> bool {
+        locked(&self.before_pack_app).is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// Take this machine for one from before protocol v9 for a while, as
+    /// [`Self::mark_legacy`] does for v6.
+    fn mark_before_pack_app(&self) {
+        *locked(&self.before_pack_app) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
     async fn call(
@@ -1727,14 +1818,34 @@ impl Client {
 
     /// Open one of the app's streams; its lines follow on the connection.
     pub async fn app_stream(&self, stream: AppStream) -> anyhow::Result<RemoteStream> {
-        let call = match stream {
-            AppStream::Watch => Call::AppWatch {},
-            AppStream::Timeline { session_id, after } => Call::TimelineWatch { session_id, after },
-            AppStream::Activity { committees, after } => Call::ActivityWatch { committees, after },
-        };
-        let (stream, reply) = self.call(call, false, HANDSHAKE).await?;
+        let (stream, reply) = self.call(stream.call(false), false, HANDSHAKE).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         Ok(stream)
+    }
+
+    /// [`Self::app_stream_kept_alive`], with its long lines packed (protocol
+    /// v9) when the machine speaks it: read each with [`unpack_line`] when
+    /// the mode says [`StreamMode::Packed`]. A machine from before closes
+    /// the packed call unanswered and is asked as before.
+    pub async fn app_stream_packed(
+        &self,
+        stream: AppStream,
+    ) -> anyhow::Result<(RemoteStream, StreamMode)> {
+        if !self.legacy() && !self.before_pack_app() {
+            match self.call(stream.clone().call(true), false, HANDSHAKE).await {
+                Ok((opened, Reply::Stream)) => return Ok((opened, StreamMode::Packed)),
+                Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() => self.mark_before_pack_app(),
+                Err(error) => return Err(error),
+            }
+        }
+        let (opened, kept_alive) = self.app_stream_kept_alive(stream).await?;
+        let mode = if kept_alive {
+            StreamMode::KeptAlive
+        } else {
+            StreamMode::Plain
+        };
+        Ok((opened, mode))
     }
 
     /// [`Self::app_stream`] with the keepalive of protocol v6 when the
@@ -1746,16 +1857,10 @@ impl Client {
         stream: AppStream,
     ) -> anyhow::Result<(RemoteStream, bool)> {
         if !self.legacy() {
-            let call = match stream.clone() {
-                AppStream::Watch => Call::AppWatch {},
-                AppStream::Timeline { session_id, after } => {
-                    Call::TimelineWatch { session_id, after }
-                }
-                AppStream::Activity { committees, after } => {
-                    Call::ActivityWatch { committees, after }
-                }
-            };
-            match self.call_at(call, SESSION, false, HANDSHAKE).await {
+            match self
+                .call_at(stream.clone().call(false), SESSION, false, HANDSHAKE)
+                .await
+            {
                 Ok((opened, Reply::Stream)) => return Ok((opened, true)),
                 Ok(_) => bail!("unexpected remote reply"),
                 Err(error) if error.is::<Closed>() => self.mark_legacy(),
@@ -1765,11 +1870,27 @@ impl Client {
         Ok((self.app_stream(stream).await?, false))
     }
 
-    /// Open the app's multiplexed session ([`session`]).
-    async fn open_session(&self) -> anyhow::Result<RemoteStream> {
-        let (stream, reply) = self.call(Call::AppSession {}, false, HANDSHAKE).await?;
+    /// Open the app's multiplexed session ([`session`]), packed (protocol
+    /// v9) when the machine speaks it: the flag says whether it is. A
+    /// machine from before v9 closes the packed call unanswered and gets a
+    /// v6 session; one from before v6 closes that too ([`Closed`]).
+    async fn open_session(&self) -> anyhow::Result<(RemoteStream, bool)> {
+        if !self.before_pack_app() {
+            match self
+                .call(Call::AppSession { gzip: true }, false, HANDSHAKE)
+                .await
+            {
+                Ok((stream, Reply::Stream)) => return Ok((stream, true)),
+                Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() => self.mark_before_pack_app(),
+                Err(error) => return Err(error),
+            }
+        }
+        let (stream, reply) = self
+            .call(Call::AppSession { gzip: false }, false, HANDSHAKE)
+            .await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
-        Ok(stream)
+        Ok((stream, false))
     }
 
     /// Enroll this client's key with an offer's secret. `own` is its
@@ -1862,6 +1983,7 @@ impl Client {
                 config: tls::client(&dir, &machine)?,
                 legacy: Arc::default(),
                 before_node: Arc::default(),
+                before_pack_app: Arc::default(),
                 fallbacks: Arc::default(),
                 reached: Arc::default(),
             };
@@ -2144,24 +2266,35 @@ impl Service {
                 };
                 return reply(&mut wire, answer).await;
             }
-            Call::AppWatch {} => {
+            Call::AppWatch { gzip } => {
+                let framing = (keepalive, gzip);
                 return self
-                    .app_stream(wire, front, device, peer, (AppStream::Watch, keepalive))
+                    .app_stream(wire, front, device, peer, (AppStream::Watch, framing))
                     .await;
             }
-            Call::TimelineWatch { session_id, after } => {
+            Call::TimelineWatch {
+                session_id,
+                after,
+                gzip,
+            } => {
                 let stream = AppStream::Timeline { session_id, after };
                 return self
-                    .app_stream(wire, front, device, peer, (stream, keepalive))
+                    .app_stream(wire, front, device, peer, (stream, (keepalive, gzip)))
                     .await;
             }
-            Call::ActivityWatch { committees, after } => {
+            Call::ActivityWatch {
+                committees,
+                after,
+                gzip,
+            } => {
                 let stream = AppStream::Activity { committees, after };
                 return self
-                    .app_stream(wire, front, device, peer, (stream, keepalive))
+                    .app_stream(wire, front, device, peer, (stream, (keepalive, gzip)))
                     .await;
             }
-            Call::AppSession {} => return self.app_session(wire, front, device, peer).await,
+            Call::AppSession { gzip } => {
+                return self.app_session(wire, front, device, peer, gzip).await;
+            }
             Call::NodeSession {} => return self.node_session(wire, front, device, peer).await,
             Call::NodeStream { stream_id } => {
                 return self
@@ -2317,14 +2450,16 @@ impl Service {
         terminal::relay(wire, host, attach, report_views).await
     }
 
-    /// One of the app's streams, for a device with the app's read grant.
+    /// One of the app's streams, for a device with the app's read grant:
+    /// with keepalive lines (v6) and its long lines packed (`gzip`, v9)
+    /// when the call asked for them.
     async fn app_stream(
         &self,
         mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
         front: &Arc<crate::daemon::Front>,
         device: &Device,
         peer: SocketAddr,
-        (stream, keepalive): (AppStream, bool),
+        (stream, (keepalive, gzip)): (AppStream, (bool, bool)),
     ) -> anyhow::Result<()> {
         let kind = match stream {
             AppStream::Watch => "app_watch",
@@ -2347,16 +2482,18 @@ impl Service {
             .app_call(device, peer, kind, read.as_str(), false, "ok");
         tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
         let (reader, writer) = tokio::io::split(wire);
-        if !keepalive {
+        // A packed call is a v9 one, which keeps its stream alive too.
+        if !keepalive && !gzip {
             front
                 .remote_app_stream(stream, BufReader::new(reader), writer)
                 .await;
             return Ok(());
         }
         // The daemon writes its lines into a pipe; the relay passes them
-        // on whole, with a blank line between them while it is quiet.
+        // on whole (packed when asked), with a blank line between them
+        // while it is quiet.
         let (lines, relayed) = tokio::io::duplex(64 * 1024);
-        let relay = session::relay(relayed, writer, KEEPALIVE);
+        let relay = session::relay(relayed, writer, KEEPALIVE, gzip);
         tokio::pin!(relay);
         tokio::select! {
             () = front.remote_app_stream(stream, BufReader::new(reader), lines) => {
@@ -2463,13 +2600,15 @@ impl Service {
     }
 
     /// The app's multiplexed session: many requests on one connection,
-    /// each admitted and audited as a single `app_call` is.
+    /// each admitted and audited as a single `app_call` is; its long
+    /// frames packed both ways when `gzip` (v9).
     async fn app_session(
         &self,
         mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
         front: &Arc<crate::daemon::Front>,
         device: &Device,
         peer: SocketAddr,
+        gzip: bool,
     ) -> anyhow::Result<()> {
         let scopes = &device.scopes;
         if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
@@ -2485,7 +2624,7 @@ impl Service {
         session::serve(
             reader,
             writer,
-            (KEEPALIVE, SILENCE_LIMIT),
+            (KEEPALIVE, SILENCE_LIMIT, gzip),
             |request, user_verified| async move {
                 let kind = app::kind(&request);
                 match app::admit(&request, scopes, user_verified) {
@@ -2656,7 +2795,8 @@ mod tests {
         assert!(parse(r#"{"version":6,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":7,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
         let app = parse(r#"{"version":5,"call":{"op":"app_call","request":{"op":"status"}}}"#)?;
         assert!(app.supported());
         assert!(matches!(
@@ -2674,10 +2814,10 @@ mod tests {
         // A client sends each call at its own version, so an older machine
         // still serves the calls it has.
         assert_eq!(Call::List { attention: false }.version(), 4);
-        assert_eq!(Call::AppWatch {}.version(), 5);
+        assert_eq!(Call::AppWatch { gzip: false }.version(), 5);
         assert!(parse(r#"{"version":5,"call":{"op":"app_watch","extra":1}}"#).is_err());
         // The session is version 6's, and so is a stream's keepalive.
-        assert_eq!(Call::AppSession {}.version(), 6);
+        assert_eq!(Call::AppSession { gzip: false }.version(), 6);
         assert!(!parse(r#"{"version":5,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_session"}}"#)?.supported());
         assert!(parse(r#"{"version":6,"call":{"op":"app_watch"}}"#)?.supported());
@@ -2702,8 +2842,71 @@ mod tests {
         assert!(!parse(r#"{"version":7,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":8,"call":{"op":"node_api_pool"}}"#)?.supported());
-        assert_eq!(Call::AppSession {}.version(), 6);
+        assert_eq!(Call::AppSession { gzip: false }.version(), 6);
         assert_eq!(Call::List { attention: true }.version(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_app_calls_are_version_nine_and_unpacked_ones_unchanged() -> anyhow::Result<()> {
+        let parse = |text: &str| serde_json::from_str::<Envelope>(text);
+        let timeline = |gzip| Call::TimelineWatch {
+            session_id: "s".into(),
+            after: 3,
+            gzip,
+        };
+        let activity = |gzip| Call::ActivityWatch {
+            committees: None,
+            after: BTreeMap::new(),
+            gzip,
+        };
+        // Unpacked, each is the call it was, byte for byte, at its own
+        // version: a v5, v6 or v8 machine serves it as before.
+        let unpacked = [
+            (Call::AppWatch { gzip: false }, r#"{"op":"app_watch"}"#, APP),
+            (
+                timeline(false),
+                r#"{"op":"timeline_watch","session_id":"s","after":3}"#,
+                APP,
+            ),
+            (
+                activity(false),
+                r#"{"op":"activity_watch","committees":null,"after":{}}"#,
+                APP,
+            ),
+            (
+                Call::AppSession { gzip: false },
+                r#"{"op":"app_session"}"#,
+                SESSION,
+            ),
+        ];
+        for (call, wire, version) in unpacked {
+            assert_eq!(serde_json::to_string(&call)?, wire);
+            assert_eq!(call.version(), version, "{wire}");
+        }
+        // Packed, each is version 9's, and says so.
+        for call in [
+            Call::AppWatch { gzip: true },
+            timeline(true),
+            activity(true),
+            Call::AppSession { gzip: true },
+        ] {
+            assert_eq!(call.version(), PACK_APP);
+            let wire = serde_json::to_value(&call)?;
+            assert_eq!(wire["gzip"], true, "{wire}");
+            let envelope = Envelope {
+                version: call.version(),
+                call,
+            };
+            assert!(envelope.supported());
+        }
+        // A machine before v9 refuses it: the envelope's version, or (sent
+        // at an older one) the call's.
+        assert!(!parse(r#"{"version":8,"call":{"op":"app_session","gzip":true}}"#)?.supported());
+        assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
+        assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
+        assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
+        assert_eq!(VERSION, PACK_APP);
         Ok(())
     }
 

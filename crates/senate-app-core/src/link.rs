@@ -6,7 +6,9 @@
 //! remote listener's protocol v5, mutually authenticated TLS with pinned
 //! keys). Either way the requests and their replies are the bridge's IPC
 //! types, line for line: the Mac serves a paired device's request as the
-//! signed app's own, within the device's grant.
+//! signed app's own, within the device's grant. A Mac that speaks protocol
+//! v9 sends the long ones gzipped, and they are unpacked here
+//! ([`remote::unpack_line`]).
 //!
 //! Requests use the bridge's own clients ([`ipc::request`],
 //! [`remote::Client`]). The streams are read here: `watch` answers once and
@@ -96,6 +98,12 @@ impl RemoteLink {
     /// Whether the request connection is open now.
     pub fn session_connected(&self) -> bool {
         self.session.connected()
+    }
+
+    /// Whether the open request connection packs its long frames (a Mac
+    /// that speaks protocol v9).
+    pub fn session_packed(&self) -> bool {
+        self.session.packed()
     }
 }
 
@@ -220,6 +228,7 @@ impl Link {
     /// Open a stream: `request` on its own connection, whose lines follow.
     async fn open(&self, request: &Request) -> Result<WatchStream, ClientError> {
         let mut idle = None;
+        let mut packed = false;
         let reader: Box<dyn AsyncRead + Send + Unpin> =
             match self {
                 Self::Local(socket) => {
@@ -257,19 +266,21 @@ impl Link {
                         _ => return Err(ClientError::Protocol("not a stream".into())),
                     };
                     let client = remote.client();
-                    let (stream, kept_alive) = client
-                        .app_stream_kept_alive(stream)
+                    let (stream, mode) = client
+                        .app_stream_packed(stream)
                         .await
                         .map_err(|e| remote_error(client.at(), e))?;
                     // A Mac that keeps the stream alive is gone once it
                     // has been silent this long.
-                    idle = kept_alive.then_some(remote::SILENCE_LIMIT);
+                    idle = mode.kept_alive().then_some(remote::SILENCE_LIMIT);
+                    packed = mode.packed();
                     Box::new(stream)
                 }
             };
         Ok(WatchStream {
             reader: BufReader::new(reader),
             idle,
+            packed,
         })
     }
 
@@ -420,6 +431,9 @@ pub struct WatchStream {
     /// How long it may stay silent before it is taken for dead: a paired
     /// Mac that keeps it alive writes a blank line while it is quiet.
     idle: Option<Duration>,
+    /// A paired Mac packs its long lines (protocol v9): `:gz <N>` and the
+    /// gzip of the line after it.
+    packed: bool,
 }
 
 impl WatchStream {
@@ -453,30 +467,48 @@ impl WatchStream {
     }
 
     async fn line(&mut self) -> Result<Option<String>, ClientError> {
-        let mut buf = Vec::new();
-        let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
-        let mut taken = (&mut self.reader).take(limit);
-        let read = taken.read_until(b'\n', &mut buf);
-        let n = match self.idle {
+        let packed = self.packed;
+        let reader = &mut self.reader;
+        let read = async move {
+            let mut buf = Vec::new();
+            let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
+            let n = (&mut *reader)
+                .take(limit)
+                .read_until(b'\n', &mut buf)
+                .await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if buf.last() != Some(&b'\n') {
+                return Err(ClientError::Protocol(if buf.len() > MAX_LINE {
+                    format!("line longer than {MAX_LINE} bytes")
+                } else {
+                    "connection closed mid-line".into()
+                }));
+            }
+            if !packed {
+                buf.pop();
+                return Ok(Some(buf));
+            }
+            // A packed line's bytes follow its header: read whole, and
+            // unpacked to no more than a plain line may be.
+            remote::unpack_line(buf, reader, MAX_LINE)
+                .await
+                .map(Some)
+                .map_err(|e| match e.downcast::<std::io::Error>() {
+                    Ok(io) => ClientError::Io(io),
+                    Err(e) => ClientError::Protocol(format!("{e:#}")),
+                })
+        };
+        let buf = match self.idle {
             // Silent past its keepalives: the connection is gone.
             Some(idle) => tokio::time::timeout(idle, read)
                 .await
                 .map_err(|_| ClientError::Timeout)??,
             None => read.await?,
         };
-        if n == 0 {
-            return Ok(None);
-        }
-        if buf.last() != Some(&b'\n') {
-            return Err(ClientError::Protocol(if buf.len() > MAX_LINE {
-                format!("line longer than {MAX_LINE} bytes")
-            } else {
-                "connection closed mid-line".into()
-            }));
-        }
-        buf.pop();
-        String::from_utf8(buf)
-            .map(Some)
+        buf.map(String::from_utf8)
+            .transpose()
             .map_err(|e| ClientError::Protocol(e.to_string()))
     }
 }
@@ -1049,5 +1081,53 @@ mod tests {
             Duration::from_millis(350)
         );
         assert_eq!(b.next(Duration::ZERO), Duration::from_millis(100));
+    }
+
+    fn stream(wire: Vec<u8>, packed: bool) -> WatchStream {
+        WatchStream {
+            reader: BufReader::new(Box::new(std::io::Cursor::new(wire))),
+            idle: Some(remote::SILENCE_LIMIT),
+            packed,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_packed_stream_reads_whole_lines_and_refuses_one_past_the_limit() {
+        let items = vec![r#"{"seq":1,"kind":"assistant_message","text":"a step"}"#; 2000];
+        let long = format!(r#"{{"items":[{}]}}"#, items.join(","));
+        let mut wire = remote::fake::pack_line(format!("{long}\n").into_bytes());
+        assert!(wire.starts_with(b":gz ") && wire.len() * 3 < long.len());
+        // A keepalive, a short line as it is, the long one again.
+        wire.extend_from_slice(b"\n{\"b\":2}\n");
+        wire.extend(remote::fake::pack_line(format!("{long}\n").into_bytes()));
+        // A few kilobytes standing for more than any line may be.
+        let mut bomb = vec![b' '; MAX_LINE + 1];
+        bomb.push(b'\n');
+        let bomb = remote::fake::pack_line(bomb);
+        assert!(bomb.len() < MAX_LINE / 100);
+        wire.extend(&bomb);
+
+        let mut packed = stream(wire.clone(), true);
+        assert_eq!(packed.content_line().await.unwrap().unwrap(), long);
+        assert_eq!(packed.line().await.unwrap().unwrap(), "");
+        assert_eq!(packed.content_line().await.unwrap().unwrap(), r#"{"b":2}"#);
+        assert_eq!(packed.content_line().await.unwrap().unwrap(), long);
+        match packed.line().await {
+            Err(ClientError::Protocol(message)) => {
+                assert!(message.contains("too large"), "{message}");
+            }
+            other => panic!("a bomb read as {other:?}"),
+        }
+
+        // A stream that is not packed (an older Mac) takes the header for
+        // a line like any other: nothing is unpacked.
+        let mut plain = stream(wire, false);
+        let header = plain.line().await.unwrap().unwrap();
+        assert!(header.starts_with(":gz "), "{header}");
+
+        // Cut short inside a packed line: an error, not a line.
+        let cut = remote::fake::pack_line(format!("{long}\n").into_bytes());
+        let mut cut = stream(cut[..cut.len() - 5].to_vec(), true);
+        assert!(cut.line().await.is_err());
     }
 }
