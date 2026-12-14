@@ -43,8 +43,35 @@ pub(super) enum TimelineStatus {
     Unavailable,
 }
 
-/// What the lines are drawn for: columns, dim, tools expanded, locale.
-type Style = (u16, bool, bool, Locale);
+#[derive(PartialEq, Eq)]
+pub(super) struct Labels {
+    assistant: String,
+    user: String,
+}
+
+impl Labels {
+    pub(super) fn new(session: &super::Session, person: Option<&str>, locale: Locale) -> Self {
+        let base = if session.alias.is_empty() {
+            &session.primary
+        } else {
+            &session.alias
+        };
+        let assistant = if base.is_empty() {
+            locale.pick("助手", "Assistant").to_owned()
+        } else if session.committee.is_empty() || base.contains("::") {
+            base.clone()
+        } else {
+            format!("{}::{base}", session.committee)
+        };
+        let user = person.unwrap_or_else(|| locale.pick("用户", "User"));
+        Self {
+            assistant: format!("◆ {assistant}"),
+            user: format!("▸ {user}"),
+        }
+    }
+}
+
+type Style = (u16, bool, bool, Locale, Labels);
 
 /// The rendered timeline, kept by block so a streaming update redraws only
 /// the blocks that changed or were added: the tail, nearly always.
@@ -74,7 +101,7 @@ impl CachedLines {
     /// from the first block on: blocks trimmed off the front are dropped
     /// and what follows the first change is drawn again.
     fn refresh(&mut self, items: &[TimelineItem], tools_expanded: bool, widths: Widths) {
-        let Some((cols, dim, _, locale)) = self.style else {
+        let Some((cols, dim, _, locale, ref labels)) = self.style else {
             return;
         };
         let first = items.first().map_or(u64::MAX, |item| item.seq);
@@ -123,6 +150,7 @@ impl CachedLines {
             tools_expanded,
             cols,
             ItemLook {
+                labels,
                 dim,
                 locale,
                 widths,
@@ -217,12 +245,29 @@ impl TimelineState {
         true
     }
 
-    /// Ensure rendered lines are cached for `(cols, dim, tools_expanded, locale)` and return
-    /// them. A new generation in the same style redraws only what changed.
+    #[cfg(test)]
     fn lines(&mut self, cols: u16, dim: bool, locale: Locale, widths: Widths) -> &[String] {
-        let style = (cols, dim, self.tools_expanded, locale);
+        self.lines_for(
+            cols,
+            dim,
+            locale,
+            widths,
+            Labels::new(&Default::default(), None, locale),
+        )
+    }
+
+    /// A new generation in the same style redraws only what changed.
+    fn lines_for(
+        &mut self,
+        cols: u16,
+        dim: bool,
+        locale: Locale,
+        widths: Widths,
+        labels: Labels,
+    ) -> &[String] {
+        let style = (cols, dim, self.tools_expanded, locale, labels);
         let cache = self.cache.get_or_insert_with(CachedLines::default);
-        if cache.style != Some(style) {
+        if cache.style.as_ref() != Some(&style) {
             *cache = CachedLines {
                 style: Some(style),
                 ..CachedLines::default()
@@ -390,15 +435,28 @@ async fn stream_updates(
 
 // ----- rendering -------------------------------------------------------------
 
+pub(super) struct TimelineLook {
+    pub dim: bool,
+    pub locale: Locale,
+    pub widths: Widths,
+    pub spinner: Option<super::header::Spinner>,
+    pub labels: Labels,
+}
+
 /// Paint `timeline` into `area`, pinned to the bottom unless scrolled up.
 pub(super) fn paint_timeline(
     frame: &mut Frame,
     timeline: &mut TimelineState,
     area: Rect,
-    dim: bool,
-    locale: Locale,
-    widths: Widths,
+    look: TimelineLook,
 ) {
+    let TimelineLook {
+        dim,
+        locale,
+        widths,
+        spinner,
+        labels,
+    } = look;
     if area.rows == 0 || area.cols == 0 {
         return;
     }
@@ -414,7 +472,7 @@ pub(super) fn paint_timeline(
     let viewport = usize::from(content_rows);
     timeline.last_viewport_rows = viewport;
     let scroll = timeline.scroll_from_bottom;
-    let lines = timeline.lines(area.cols, dim, locale, widths);
+    let lines = timeline.lines_for(area.cols, dim, locale, widths, labels);
     let total = lines.len();
     let max_scroll = total.saturating_sub(viewport);
     let clamped_scroll = scroll.min(max_scroll);
@@ -435,11 +493,10 @@ pub(super) fn paint_timeline(
         let out = frame.region(area.row + content_rows, area.col);
         out.push_str(reset);
         erase(out, area.cols);
-        if timeline.working {
-            let label = locale.pick("  ● 工作中…", "  ● Working…");
+        if let Some((icon, label)) = spinner {
             let style = if dim { "\x1b[0;2m" } else { "\x1b[0;36m" };
             out.push_str(&clip_ansi(
-                &format!("{style}{label}\x1b[0m"),
+                &format!("{style}  {icon} {label}\x1b[0m"),
                 usize::from(area.cols),
                 widths,
             ));
@@ -456,7 +513,7 @@ fn render_blocks(
     mut index: usize,
     tools_expanded: bool,
     cols: u16,
-    look: ItemLook,
+    look: ItemLook<'_>,
     out: &mut Vec<String>,
     blocks: &mut Vec<Block>,
 ) {
@@ -464,6 +521,7 @@ fn render_blocks(
         dim,
         locale,
         widths,
+        ..
     } = look;
     let width = usize::from(cols).max(4);
     let content_width = width.saturating_sub(3).max(2);
@@ -640,7 +698,8 @@ fn header_line(
 /// How timeline items are drawn: dimmed or not, in which language, and
 /// with which glyph widths.
 #[derive(Clone, Copy)]
-struct ItemLook {
+struct ItemLook<'a> {
+    labels: &'a Labels,
     dim: bool,
     locale: Locale,
     widths: Widths,
@@ -651,18 +710,19 @@ fn render_item(
     terminal: Terminal,
     width: usize,
     content_width: usize,
-    look: ItemLook,
+    look: ItemLook<'_>,
     out: &mut Vec<String>,
 ) {
     let ItemLook {
         dim,
         locale,
         widths,
+        ..
     } = look;
     let dim_prefix = if dim { "\x1b[0;2m" } else { "\x1b[0m" };
     match &item.kind {
         TimelineKind::UserMessage { text } => {
-            let header = locale.pick("▸ 用户", "▸ User");
+            let header = &look.labels.user;
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;36m" };
             out.push(header_line(style, header, item.ts, width, widths));
             let bar = if dim {
@@ -682,7 +742,7 @@ fn render_item(
             }
         }
         TimelineKind::AssistantMessage { text } => {
-            let header = locale.pick("◆ 助手", "◆ Assistant");
+            let header = &look.labels.assistant;
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;32m" };
             out.push(header_line(style, header, item.ts, width, widths));
             let rendered = crate::format::markdown_for(terminal, text);
@@ -1130,7 +1190,13 @@ mod tests {
     /// The lines as drawn from nothing.
     fn drawn_whole(state: &TimelineState, cols: u16) -> Vec<String> {
         let mut whole = CachedLines {
-            style: Some((cols, false, state.tools_expanded, Locale::En)),
+            style: Some((
+                cols,
+                false,
+                state.tools_expanded,
+                Locale::En,
+                Labels::new(&Default::default(), None, Locale::En),
+            )),
             ..CachedLines::default()
         };
         whole.refresh(&state.items, state.tools_expanded, Widths::WIDEST);

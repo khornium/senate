@@ -7,7 +7,7 @@ use crate::ipc::AttentionTier;
 use crate::status::{WORKING_VERB_PERIOD, working_verb};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SPINNER_STEP: Duration = Duration::from_millis(80);
+pub(super) const SPINNER_STEP: Duration = Duration::from_millis(80);
 
 const DIM: &str = "\x1b[0;2m";
 const AMBER: &str = "\x1b[0;33m";
@@ -19,38 +19,56 @@ struct Badge {
     style: &'static str,
 }
 
+pub(super) type Spinner = (&'static str, &'static str);
+
+fn working_spinner(
+    tile: &Tile,
+    timeline_working: bool,
+    locale: Locale,
+    now: Instant,
+    next_tick: &mut Option<Instant>,
+) -> Option<Spinner> {
+    let session = &tile.session;
+    if session.state.dim()
+        || session.approval.is_some()
+        || session.attention_tier == AttentionTier::NeedsYou
+        || !(session.state == State::Working || timeline_working)
+    {
+        tile.working_since.set(None);
+        return None;
+    }
+    let since = tile.working_since.get().unwrap_or(now);
+    tile.working_since.set(Some(since));
+    let elapsed = now.saturating_duration_since(since);
+    let step = SPINNER_STEP.as_millis();
+    let frame = (elapsed.as_millis() / step) % SPINNER.len() as u128;
+    let delay = step - elapsed.as_millis() % step;
+    let deadline = now + Duration::from_millis(delay as u64);
+    *next_tick = Some(next_tick.map_or(deadline, |prev| prev.min(deadline)));
+
+    let step = elapsed.as_secs() / WORKING_VERB_PERIOD.as_secs();
+    Some((
+        SPINNER[frame as usize],
+        working_verb(&session.key, step, locale),
+    ))
+}
+
 impl Badge {
-    fn for_tile(
-        tile: &Tile,
-        timeline_working: bool,
-        locale: Locale,
-        now: Instant,
-        next_tick: &mut Option<Instant>,
-    ) -> Self {
+    fn for_tile(tile: &Tile, spinner: Option<Spinner>, locale: Locale) -> Self {
         let session = &tile.session;
         let state = session.state;
         let (icon, label, style) = if state.dim() {
             ("⏸", state.label(locale), DIM)
-        } else if session.approval.is_some() {
+        } else if session
+            .approval
+            .as_ref()
+            .is_some_and(|a| !a.is_screen_only())
+        {
             ("✋", locale.pick("待批准", "approval"), AMBER)
-        } else if session.attention_tier == AttentionTier::NeedsYou {
+        } else if session.approval.is_some() || session.attention_tier == AttentionTier::NeedsYou {
             ("✋", locale.pick("待处理", "needs attention"), AMBER)
-        } else if state == State::Working || timeline_working {
-            let since = tile.working_since.get().unwrap_or(now);
-            tile.working_since.set(Some(since));
-            let elapsed = now.saturating_duration_since(since);
-            let step = SPINNER_STEP.as_millis();
-            let frame = (elapsed.as_millis() / step) % SPINNER.len() as u128;
-            let delay = step - elapsed.as_millis() % step;
-            let deadline = now + Duration::from_millis(delay as u64);
-            *next_tick = Some(next_tick.map_or(deadline, |prev| prev.min(deadline)));
-
-            let step = elapsed.as_secs() / WORKING_VERB_PERIOD.as_secs();
-            return Self {
-                icon: SPINNER[frame as usize],
-                label: working_verb(&session.key, step, locale),
-                style: "\x1b[0;36m",
-            };
+        } else if let Some((icon, label)) = spinner {
+            (icon, label, "\x1b[0;36m")
         } else if session.attention_tier == AttentionTier::DoneUnread {
             // A finished turn nobody has looked at, whether a stop hook or
             // the program itself (`OSC 7501 ; done`) said so.
@@ -60,7 +78,6 @@ impl Badge {
         } else {
             ("●", state.label(locale), DIM)
         };
-        tile.working_since.set(None);
         Self { icon, label, style }
     }
 }
@@ -82,7 +99,7 @@ pub(super) fn paint(
     locale: Locale,
     widths: Widths,
     now: Instant,
-) {
+) -> Option<Spinner> {
     let HeaderLine {
         position,
         cols,
@@ -91,13 +108,14 @@ pub(super) fn paint(
         timeline_working,
         scrolled,
     } = line;
-    let badge = Badge::for_tile(
+    let spinner = working_spinner(
         tile,
         timeline_working,
         locale,
         now,
         &mut frame.next_header_tick,
     );
+    let badge = Badge::for_tile(tile, spinner, locale);
     let mut status = format!("{} {}", badge.icon, badge.label);
     let total = usize::from(cols);
     if widths.of(&status) > total {
@@ -166,6 +184,7 @@ pub(super) fn paint(
     out.push_str(badge.style);
     out.push_str(&status);
     out.push_str("\x1b[0m");
+    spinner
 }
 
 /// The title row of a pane that is no session's: the Brief (`senate ·

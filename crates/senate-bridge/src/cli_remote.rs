@@ -866,7 +866,7 @@ pub(super) async fn watch(
                     let mut tiles = super::watch_tiles(
                         sessions.rows,
                         &roles.map(|r| r.secretaries).unwrap_or_default(),
-                        approvals.ok(),
+                        approvals.ok().as_ref(),
                         &committees,
                         verbose,
                     );

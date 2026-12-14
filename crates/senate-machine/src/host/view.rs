@@ -35,6 +35,8 @@
 //! | `n`, `N` | the next, the previous tile the last find matches |
 //! | Enter, `i` | message the focused senator in Chat |
 //! | `o`, or Enter in Terminal | attach to the focused terminal |
+//! | 1, 2, d | allow once, allow for the session, or deny a pending Chat approval |
+//! | drag, y | copy displayed text, or copy the last raw Chat reply with y |
 //! | Ctrl-K | open or collapse the Secretary composer |
 //! | `?` | the keys |
 //! | `q`, Ctrl-] | leave |
@@ -69,6 +71,7 @@ mod finder;
 mod footer;
 mod header;
 mod secretary;
+mod selection;
 mod sidebar;
 mod timeline;
 use brief::Governance;
@@ -141,6 +144,19 @@ impl State {
 pub enum Approval {
     Request { id: String, summary: String },
     Hosted(crate::ipc::HostedPrompt),
+}
+
+impl Approval {
+    pub fn is_answerable(&self) -> bool {
+        match self {
+            Self::Request { .. } => true,
+            Self::Hosted(p) => !p.screen && p.notice_id.is_some(),
+        }
+    }
+
+    pub fn is_screen_only(&self) -> bool {
+        matches!(self, Self::Hosted(p) if p.screen)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -564,6 +580,14 @@ fn top_row(screen: &vt100::Screen, rows: u16) -> u16 {
         .min(height.get().saturating_sub(rows))
 }
 
+/// Hit testing uses the exact rectangles and button columns painted on screen.
+struct TileHit {
+    key: String,
+    area: Rect,
+    body: Rect,
+    buttons: Vec<(Rect, Key)>,
+}
+
 /// A frame is made of positioned, non-overlapping row regions. Compare
 /// the rendered bytes of each region, so wide glyph clipping and styling
 /// are identical in full and incremental paints.
@@ -578,6 +602,9 @@ struct Frame {
     overlay: Option<usize>,
     /// Earliest spinner transition among the painted tiles.
     next_header_tick: Option<Instant>,
+    tiles: Vec<TileHit>,
+    modal: Option<Rect>,
+    highlight: String,
 }
 
 impl Frame {
@@ -603,6 +630,8 @@ impl Frame {
         if self.cursor.is_none() && previous.is_none_or(|prev| prev.cursor.is_some()) {
             out.push_str("\x1b[?25l");
         }
+        // A shorter or cleared highlight must restore the cells it covered.
+        let comparable = comparable.filter(|prev| prev.highlight == self.highlight);
         let mut repainted = false;
         for (index, &((row, col), ref bytes)) in self.regions.iter().enumerate() {
             let over = repainted && self.overlay.is_some_and(|first| index >= first);
@@ -612,6 +641,9 @@ impl Frame {
             repainted = true;
             at(&mut out, row, col);
             out.push_str(bytes);
+        }
+        if repainted {
+            out.push_str(&self.highlight);
         }
         if let Some((row, col)) = self.cursor
             && (!out.is_empty() || previous.is_none_or(|prev| prev.cursor != self.cursor))
@@ -758,6 +790,8 @@ fn paint_note(frame: &mut Frame, area: Rect, note: &str) {
 /// What every tile of one frame is painted with.
 #[derive(Clone, Copy)]
 struct TilePaint<'a> {
+    mode: Mode,
+    person: Option<&'a str>,
     widths: Widths,
     render_mode: RenderMode,
     locale: Locale,
@@ -776,12 +810,14 @@ fn paint_tile(
     paint: TilePaint<'_>,
 ) -> Option<(u16, u16)> {
     let TilePaint {
+        person,
         widths,
         render_mode,
         locale,
         timeline_source,
         changed,
         now,
+        ..
     } = paint;
     if area.rows == 0 || area.cols == 0 {
         return None;
@@ -810,7 +846,7 @@ fn paint_tile(
     } else {
         area.row
     };
-    header::paint(
+    let spinner = header::paint(
         frame,
         tile,
         header::HeaderLine {
@@ -825,7 +861,7 @@ fn paint_tile(
         widths,
         now,
     );
-    let body = Rect {
+    let mut body = Rect {
         row: header_row + 1,
         rows: area.rows.saturating_sub(1 + u16::from(top_rule)),
         // A blank column keeps this tile's text apart from the next one's.
@@ -839,13 +875,38 @@ fn paint_tile(
             erase(gutter, 1);
         }
     }
+    let mut hit = TileHit {
+        key: tile.session.key.clone(),
+        area,
+        body,
+        buttons: Vec::new(),
+    };
+    if chat
+        && !tile.session.state.dim()
+        && body.rows >= 3
+        && let Some(approval) = &tile.session.approval
+    {
+        body.rows -= control::paint_card(frame, &mut hit, &tile.session, approval, dim, &paint);
+    }
+    frame.tiles.push(hit);
     if chat {
         match timeline.status {
             TimelineStatus::Available if !timeline.items.is_empty() => {
                 if state.received && mark_viewed && body.rows > 0 {
                     frame.viewed.push(tile.viewed.clone());
                 }
-                paint_timeline(frame, &mut timeline, body, dim, locale, widths);
+                paint_timeline(
+                    frame,
+                    &mut timeline,
+                    body,
+                    timeline::TimelineLook {
+                        dim,
+                        locale,
+                        widths,
+                        spinner,
+                        labels: timeline::Labels::new(&tile.session, person, locale),
+                    },
+                );
             }
             TimelineStatus::Loading if timeline_source.is_some() => paint_note(
                 frame,
@@ -1007,11 +1068,14 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
     while at < before {
         let rest = &pending[at..before];
         match scroll::mouse(rest) {
+            Mouse::Button { .. } if unknown.is_some() && !detach => break,
+            Mouse::Button { len, .. } => {
+                at += len;
+                continue;
+            }
             Mouse::Report { len, scroll } => {
                 if scroll != 0 {
                     out.push(Key::Scroll(scroll));
-                } else if let Some(key) = mouse_click(&rest[..len]) {
-                    out.push(key);
                 }
                 at += len;
                 continue;
@@ -1145,17 +1209,6 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
     out
 }
 
-fn mouse_click(report: &[u8]) -> Option<Key> {
-    let params = std::str::from_utf8(report.strip_prefix(b"\x1b[<")?.strip_suffix(b"M")?).ok()?;
-    let mut parts = params.split(';');
-    if parts.next()?.parse::<u8>().ok()? & !28 != 0 {
-        return None;
-    }
-    let col = parts.next()?.parse::<u16>().ok()?.checked_sub(1)?;
-    let row = parts.next()?.parse::<u16>().ok()?.checked_sub(1)?;
-    Some(Key::Click { row, col })
-}
-
 // ----- the viewer ------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1205,6 +1258,13 @@ impl SecretaryOptions {
     }
 }
 
+fn person_handle(person: &str) -> String {
+    let bare = person
+        .trim_matches(['[', ']'])
+        .trim_start_matches("senator::");
+    format!("senator::{bare}")
+}
+
 struct Viewer {
     remote: Option<crate::remote::Client>,
     timeline_source: Option<TimelineSource>,
@@ -1218,6 +1278,10 @@ struct Viewer {
     overlay_anchor: OverlayAnchor,
     secretary_peek: bool,
     locale: Locale,
+    person: Option<String>,
+    displayed: Option<Frame>,
+    selection: Option<selection::Selection>,
+    clipboard: selection::Clipboard,
     prompt: Option<Prompt>,
     notice: Option<String>,
     tiles: Vec<Tile>,
@@ -1257,6 +1321,10 @@ impl Viewer {
             overlay_anchor: OverlayAnchor::default(),
             secretary_peek: false,
             locale: Locale::En,
+            person: None,
+            displayed: None,
+            selection: None,
+            clipboard: Default::default(),
             prompt: None,
             notice: None,
             tiles: Vec::new(),
@@ -1271,6 +1339,13 @@ impl Viewer {
             attach_failure: None,
             unknown_csi: [0; 2],
         }
+    }
+
+    fn configure_identity(&mut self, paths: &Paths) {
+        self.locale = crate::BridgeConfig::locale_at(&paths.config());
+        self.person = crate::BridgeConfig::load(&paths.config())
+            .ok()
+            .map(|config| person_handle(config.person.as_ref()));
     }
 
     fn configure_secretary(&mut self, options: impl Into<WatchOptions>) {
@@ -1417,13 +1492,48 @@ impl Viewer {
     /// screen changes, and whether the viewer is left. Every key is the
     /// viewer's own; none is sent anywhere.
     fn input(&mut self, pending: &mut Vec<u8>, rows: u16, cols: u16) -> (bool, Option<Left>) {
-        let mut dirty = false;
+        let mut dirty = self.clipboard.clear_notice();
+        if split_input(pending).1 {
+            pending.clear();
+            return (false, Some(Left::Quit));
+        }
+        if pending == b"\x1b" && self.selection.take().is_some() {
+            pending.clear();
+            return (true, None);
+        }
         if !self.secretary.expanded && self.prompt.is_some() && pending == b"\x1b" {
             self.prompt = None;
             pending.clear();
             return (true, None);
         }
         loop {
+            if let Mouse::Button {
+                len,
+                event,
+                row,
+                col,
+            } = scroll::mouse(pending)
+            {
+                pending.drain(..len);
+                if !self.secretary.pasting && !self.finder.as_ref().is_some_and(|f| f.pasting) {
+                    dirty = true;
+                    if let Some(click) = self.mouse(event, (row, col), rows, cols)
+                        && let Some(left) = self.key(click, rows, cols, &mut dirty)
+                    {
+                        return (dirty, Some(left));
+                    }
+                }
+                continue;
+            }
+            if pending.is_empty() {
+                return (dirty, None);
+            }
+            if matches!(scroll::mouse(pending), Mouse::Incomplete) && pending != b"\x1b" {
+                return (dirty, None);
+            }
+            if self.secretary.expanded || self.finder.is_some() {
+                dirty |= self.selection.take().is_some();
+            }
             if self.secretary.expanded {
                 let panel = self.overlay_panel(rows, cols);
                 let (changed, leave) =
@@ -1442,6 +1552,9 @@ impl Viewer {
                     );
                     return (true, None);
                 }
+                if leave.is_none() && matches!(scroll::mouse(pending), Mouse::Button { .. }) {
+                    continue;
+                }
                 if leave.is_some() || self.secretary.expanded {
                     return (dirty, leave);
                 }
@@ -1459,29 +1572,34 @@ impl Viewer {
                     self.open_secretary();
                     return (true, None);
                 }
-                if edits.is_empty() {
-                    return (dirty, None);
-                }
                 for edit in edits {
                     dirty = true;
                     if let Some(left) = self.edit(edit) {
                         return (dirty, Some(left));
                     }
                 }
-                if self.finder.is_some() {
+                if self.finder.is_some() && !matches!(scroll::mouse(pending), Mouse::Button { .. })
+                {
                     return (dirty, None);
                 }
                 // Closed: the rest is the grid's.
                 continue;
             }
             let keys = decode_keys(pending, Some(Key::Typing));
-            if keys.contains(&Key::Detach) {
-                return (dirty, Some(Left::Quit));
-            }
-            if keys.is_empty() {
+            if keys.is_empty() && !matches!(scroll::mouse(pending), Mouse::Button { .. }) {
                 return (dirty, None);
             }
             for key in keys {
+                if key == Key::Yes
+                    && self.render_mode == RenderMode::Chat
+                    && self.prompt.is_none()
+                    && !self.help
+                {
+                    self.copy_reply(rows, cols);
+                    dirty = true;
+                    continue;
+                }
+                dirty |= self.selection.take().is_some();
                 if key == Key::SecretaryOverlay {
                     self.open_secretary();
                     dirty = true;
@@ -1576,12 +1694,20 @@ impl Viewer {
         let selected = self
             .selected_session_index()
             .map(|index| &self.tiles[index].session);
+        if let Some(decision) = control::decision(key)
+            && count.is_none()
+            && self
+                .inline_approval(cols)
+                .is_some_and(Approval::is_answerable)
+        {
+            return Some(Left::Control(selected?.clone(), Action::Approve(decision)));
+        }
         match key {
             Key::Digit(d) if d != 0 || count.is_some() => {
                 self.count = Some((count.unwrap_or(0) * 10 + usize::from(d)).min(MOST_COUNT));
             }
             Key::Quit => return Some(Left::Quit),
-            Key::Click { row, col } => self.click_pane(row, col, rows, cols),
+            Key::Click { row, col } => return self.click_pane(row, col, rows, cols),
             Key::Message | Key::Open(Trigger::Enter | Trigger::KittyEnter)
                 if self.conferences.room.is_some() =>
             {
@@ -1634,18 +1760,14 @@ impl Viewer {
                         return Some(Left::Control(s.clone(), Action::Restore));
                     }
                     Key::Stop if !s.state.dim() => self.prompt = Some(Prompt::Stop(s.clone())),
-                    Key::Approve if matches!(&s.approval,Some(Approval::Hosted(p)) if p.notice_id.is_none()) =>
-                    {
+                    Key::Approve if s.approval.as_ref().is_some_and(|a| !a.is_answerable()) => {
                         self.notice = Some(
                             self.locale
-                                .pick(
-                                    "请连接会话处理此旧版守护进程的提示",
-                                    "Attach to answer this older daemon’s prompt",
-                                )
+                                .pick("按 o 打开终端处理", "Press o to answer in the terminal")
                                 .into(),
                         );
                     }
-                    Key::Approve if s.approval.is_some() => {
+                    Key::Approve if !s.state.dim() && s.approval.is_some() => {
                         self.prompt = Some(Prompt::Approve(s.clone()))
                     }
                     _ => {
@@ -1689,6 +1811,20 @@ impl Viewer {
             }
         }
         None
+    }
+
+    fn inline_approval(&self, cols: u16) -> Option<&Approval> {
+        if self.mode != Mode::Grid
+            || self.render_mode != RenderMode::Chat
+            || self.sidebar_focused(cols)
+            || self.conferences.room.is_some()
+            || self.pane(cols).is_some()
+            || self.count.is_some()
+        {
+            return None;
+        }
+        let session = &self.tiles[self.selected_session_index()?].session;
+        session.approval.as_ref().filter(|_| !session.state.dim())
     }
 
     fn selected_session_index(&self) -> Option<usize> {
@@ -1897,6 +2033,8 @@ impl Viewer {
                     false,
                     false,
                     TilePaint {
+                        mode: self.mode,
+                        person: self.person.as_deref(),
                         widths: self.widths,
                         render_mode: self.render_mode,
                         locale: self.locale,
@@ -1975,6 +2113,8 @@ impl Viewer {
                         self.help || self.finder.is_some(),
                         !self.sidebar.zoom,
                         TilePaint {
+                            mode: self.mode,
+                            person: self.person.as_deref(),
                             widths: self.widths,
                             render_mode: self.render_mode,
                             locale: self.locale,
@@ -2021,17 +2161,15 @@ impl Viewer {
         }
         if self.help {
             frame.overlay.get_or_insert(frame.regions.len());
-            finder::paint_help(
-                &mut frame,
-                finder::centred(rows, cols, finder::help_height(), 72),
-                self.locale,
-                self.widths,
-            );
+            let area = finder::centred(rows, cols, finder::help_height(), 72);
+            frame.modal = Some(area);
+            finder::paint_help(&mut frame, area, self.locale, self.widths);
         } else if self.mode == Mode::Grid
             && let Some(open) = &self.finder
         {
             frame.overlay.get_or_insert(frame.regions.len());
             let area = finder::centred(rows, cols, finder::height(self.titles().len()), 84);
+            frame.modal = Some(area);
             let titles = self.titles();
             let dimmed = self.finder_dimmed(titles.len());
             cursor = finder::paint(
@@ -2059,6 +2197,9 @@ impl Viewer {
         }
         self.paint_footer(&mut frame, side, &status);
         frame.cursor = cursor;
+        if let Some(selection) = &self.selection {
+            frame.highlight = selection.project(&frame).0;
+        }
         frame
     }
 
@@ -2069,27 +2210,6 @@ impl Viewer {
 
     fn focused_shown(&self) -> Option<MutexGuard<'_, Shown>> {
         self.tiles.get(self.focus).map(|tile| shown(&tile.shown))
-    }
-
-    fn captures_wheel(&self, cols: u16) -> bool {
-        if self.secretary.expanded
-            || self.conferences.visible(self.sidebar.all).next().is_some()
-            || self.pane(cols).is_some()
-        {
-            return true;
-        }
-        if self.render_mode == RenderMode::Chat {
-            return self.tiles.get(self.focus).is_some_and(|tile| {
-                timeline_state(&tile.timeline).status == TimelineStatus::Available
-            });
-        }
-        self.focused_shown().is_some_and(|state| {
-            state.note.is_none()
-                && state
-                    .mirror
-                    .as_ref()
-                    .is_some_and(|mirror| !mirror.screen().alternate_screen())
-        })
     }
 
     fn timeline_scroll_key(&self, key: Key, rows: u16, cols: u16) -> Option<bool> {
@@ -2197,22 +2317,19 @@ async fn stay(
     let mut input = [0u8; 256];
     let mut dirty = true;
     let mut stuck = false;
-    let mut captures_wheel = false;
-    let mut previous = None;
+    viewer.displayed = None;
+    viewer.selection = None;
     let mut recover = false;
     let left = loop {
         if dirty {
             let (rows, cols) = terminal.window()?;
+            if viewer.person.is_none() {
+                viewer.person = viewer.gov.inbox_person();
+            }
             let frame = viewer.compose_at(rows, cols, Instant::now());
-            let mut changes = frame.changes(previous.as_ref(), recover);
-            let capture = viewer.captures_wheel(cols);
-            if recover || capture != captures_wheel {
-                let mode = if capture {
-                    scroll::MOUSE_ON
-                } else {
-                    scroll::MOUSE_OFF
-                };
-                changes.push_str(std::str::from_utf8(mode).unwrap_or_default());
+            let mut changes = frame.changes(viewer.displayed.as_ref(), recover);
+            if recover || viewer.displayed.is_none() {
+                changes.push_str(std::str::from_utf8(scroll::MOUSE_ON).unwrap_or_default());
             }
             if !changes.is_empty() {
                 // Terminals that support synchronized output present the
@@ -2226,7 +2343,7 @@ async fn stay(
                     Err(_) => {
                         stuck = true;
                         recover = true;
-                        previous = None;
+                        viewer.displayed = None;
                     }
                 }
             }
@@ -2234,8 +2351,7 @@ async fn stay(
                 for read in &frame.viewed {
                     read.notify_one();
                 }
-                previous = Some(frame);
-                captures_wheel = capture;
+                viewer.displayed = Some(frame);
                 recover = false;
                 dirty = false;
                 if !changes.is_empty() {
@@ -2246,8 +2362,17 @@ async fn stay(
         let now = Instant::now();
         let tick = [
             viewer.sidebar.next_tick(now),
-            viewer.secretary.working().then_some(Duration::from_secs(1)),
-            previous
+            (viewer.secretary.working()
+                || (viewer.mode == Mode::One
+                    && viewer.render_mode == RenderMode::Chat
+                    && viewer
+                        .tiles
+                        .first()
+                        .is_some_and(|t| t.session.approval.is_some())))
+            .then_some(Duration::from_secs(1)),
+            viewer.clipboard.next_tick(now),
+            viewer
+                .displayed
                 .as_ref()
                 .and_then(|frame| frame.next_header_tick)
                 .map(|deadline| deadline.saturating_duration_since(now)),
@@ -2263,7 +2388,10 @@ async fn stay(
             () = viewer.secretary.receive(viewer.locale) => dirty = true,
             () = viewer.changed.notified(), if !dirty => dirty = true,
             () = tokio::time::sleep(FRAME), if std::mem::take(&mut stuck) => {}
-            () = terminal.resized() => dirty = true,
+            () = terminal.resized() => {
+                viewer.selection = None;
+                dirty = true;
+            },
             _ = listing.tick(), if relist.is_some() => {
                 if in_flight.is_none() {
                     in_flight = relist.as_mut().map(|r| (r.fetch)());
@@ -2310,6 +2438,9 @@ async fn stay(
                 let previous_csi = viewer.unknown_csi;
                 let room_before = viewer.conferences.room.as_ref().map(|room| room.id.clone());
                 let (changed, leave) = viewer.input(&mut pending, rows, cols);
+                if let Some(osc) = viewer.clipboard.take_osc() {
+                    terminal.draw(osc.as_bytes()).await?;
+                }
                 if relist.is_some() {
                     viewer.want_brief(Instant::now(), cols);
                 }
@@ -2351,7 +2482,12 @@ async fn stay(
             _ = signals.terminated() => break Left::Quit,
         }
     };
-    let cleanup = [b"\x18\x1b[?2026l".as_slice(), RESET_DISPLAY].concat();
+    let cleanup = [
+        b"\x18\x1b[?2026l".as_slice(),
+        scroll::MOUSE_OFF,
+        RESET_DISPLAY,
+    ]
+    .concat();
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&cleanup)).await;
     Ok(left)
 }
@@ -2415,7 +2551,7 @@ async fn look_at_one(
     let mut viewer = Viewer::new(Mode::One, None);
     viewer.render_mode = render_mode;
     if let Ok(paths) = Paths::from_env() {
-        viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
+        viewer.configure_identity(&paths);
         viewer.timeline_source = Some(TimelineSource::Local(paths));
     }
     viewer.list(vec![session]);
@@ -2471,7 +2607,7 @@ pub async fn watch_remote_one(
 ) -> anyhow::Result<()> {
     let mut viewer = Viewer::new(Mode::One, Some(client));
     if let Ok(paths) = Paths::from_env() {
-        viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
+        viewer.configure_identity(&paths);
     }
     viewer.list(vec![session]);
     stay(&mut viewer, None).await.map(drop)
@@ -2494,7 +2630,7 @@ async fn watch_grid(
     if viewer.timeline_source.is_none() {
         viewer.timeline_source = Some(TimelineSource::Local(paths.clone()));
     }
-    viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
+    viewer.configure_identity(paths);
     viewer.sidebar.all = all;
     viewer.list(first);
     viewer.initial(preferred.as_ref().map(|p| p.as_str()));
@@ -2565,7 +2701,11 @@ async fn open_secretary_session(viewer: &mut Viewer) {
 fn same_approval(current: &Session, selected: &Session) -> bool {
     match (&current.approval, &selected.approval) {
         (Some(Approval::Hosted(a)), Some(Approval::Hosted(b))) => {
-            a.notice_id.is_some() && a.notice_id == b.notice_id && a.tool == b.tool
+            !a.screen
+                && !b.screen
+                && a.notice_id.is_some()
+                && a.notice_id == b.notice_id
+                && a.tool == b.tool
         }
         (Some(a), Some(b)) => a == b,
         _ => false,
@@ -2618,6 +2758,7 @@ async fn perform(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod timeline_ux;
 
     fn full_grid() -> Viewer {
         let mut viewer = Viewer::new(Mode::Grid, None);
@@ -3193,6 +3334,8 @@ mod tests {
             false,
             true,
             TilePaint {
+                mode: Mode::Grid,
+                person: None,
                 widths: Widths::WIDEST,
                 render_mode: RenderMode::Terminal,
                 locale: Locale::En,
@@ -3244,6 +3387,8 @@ mod tests {
                 false,
                 true,
                 TilePaint {
+                    mode: Mode::Grid,
+                    person: None,
                     widths,
                     render_mode: RenderMode::Terminal,
                     locale: Locale::En,
@@ -3738,7 +3883,8 @@ mod tests {
             "Toggle Chat / Terminal",
             "Find a session",
             "Navigation & Control",
-            "a/y/d",
+            "a/1/2/d",
+            "Copy selection",
             "Quit",
         ] {
             assert!(text.contains(line), "{line}: {text}");
@@ -4034,10 +4180,9 @@ mod tests {
             });
         }
         assert_eq!(v.render_mode, RenderMode::Chat);
-        assert!(v.captures_wheel(80));
         let wide_screen = shows(24, 160, &v.paint(24, 160));
         let wide_text = wide_screen.screen().contents();
-        assert!(wide_text.contains("User") && wide_text.contains("Assistant"));
+        assert!(wide_text.contains("User") && wide_text.contains("◆ wide"));
         assert!(!wide_text.contains("raw-pty-only-line"));
         // Verify content actually spans beyond the 40-col PTY width.
         let longest_body_line = wide_text
@@ -4080,7 +4225,7 @@ mod tests {
             .map(|(_, s)| s.as_str())
             .unwrap_or("");
         assert!(
-            status_line.contains("Working…"),
+            status_line.contains(crate::status::working_verb("wide", 0, Locale::En)),
             "expected reserved bottom status row to show working indicator, got {status_line:?}"
         );
 

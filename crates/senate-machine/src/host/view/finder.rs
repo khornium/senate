@@ -203,7 +203,7 @@ pub(super) struct Finder {
     pub query: String,
     pub selected: usize,
     /// Inside a bracketed paste: Enter and the like are text, not keys.
-    pasting: bool,
+    pub(super) pasting: bool,
 }
 
 impl Finder {
@@ -248,7 +248,7 @@ impl Finder {
                     at += len;
                     continue;
                 }
-                Mouse::Incomplete if !detach => break,
+                Mouse::Button { .. } | Mouse::Incomplete if !detach => break,
                 _ => {}
             }
             let (edit, len) = match rest[0] {
@@ -637,14 +637,9 @@ const HELP: &[(&str, &str, &str)] = &[
     ),
     ("Ctrl+K", "打开秘书", "Open the Secretary"),
     (
-        "Tab",
-        "切换任务（输入为空时）",
-        "Cycle tasks when the composer is empty",
-    ),
-    (
         "Ctrl+P / Ctrl+←/→",
-        "在浮窗中切换任务",
-        "Cycle tasks in the overlay",
+        "切换任务（输入为空时也可按 Tab）",
+        "Cycle tasks (also Tab when input is empty)",
     ),
     ("Alt+1–9", "打开编号任务", "Open a numbered task"),
     (
@@ -671,7 +666,12 @@ const HELP: &[(&str, &str, &str)] = &[
     ("", "导航与控制", "Navigation & Control"),
     ("j/k · ↑/↓", "移动或滚动", "Move or scroll"),
     ("Tab", "切换窗格焦点", "Switch pane focus"),
-    ("a/y/d", "查看审批、批准或拒绝", "Review, approve or deny"),
+    ("a/1/2/d", "查看审批、批准或拒绝", "Review, approve or deny"),
+    (
+        "y",
+        "复制选中内容或最新回复",
+        "Copy selection or latest reply in Chat",
+    ),
     ("r/x", "恢复或停止会话", "Resume or stop a session"),
     ("q", "退出", "Quit"),
 ];

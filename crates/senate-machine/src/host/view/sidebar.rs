@@ -1082,18 +1082,36 @@ impl Viewer {
         &rows[(anchor + 1).saturating_sub(room).min(rows.len())..]
     }
 
-    pub(super) fn click_pane(&mut self, row: u16, col: u16, rows: u16, cols: u16) {
-        // Clicks arrive while the wheel is captured: a conference or a pane.
-        if (self.conferences.visible(self.sidebar.all).next().is_none()
-            && self.pane(cols).is_none())
-            || row >= rows.saturating_sub(1)
-        {
-            return;
+    pub(super) fn visible_sidebar_width(&self, cols: u16) -> u16 {
+        if self.mode == Mode::Grid && self.sidebar.peeking() {
+            Sidebar::panel_width(cols)
+        } else {
+            self.sidebar_width(cols)
         }
-        let side = self.sidebar.width(cols);
-        if col >= side {
+    }
+
+    pub(super) fn click_pane(&mut self, row: u16, col: u16, rows: u16, cols: u16) -> Option<Left> {
+        if row >= rows.saturating_sub(1) {
+            return None;
+        }
+        if col >= self.visible_sidebar_width(cols) {
             self.sidebar.focused = false;
-            return;
+            let (index, action) = self.clicked_tile((row, col), rows, cols)?;
+            self.focus = index;
+            self.sidebar.header = false;
+            let key = action?;
+            let session = &self.tiles[index].session;
+            let approval = session.approval.as_ref().filter(|_| !session.state.dim())?;
+            if let Key::Open(trigger) = key {
+                return self.attach(session.clone(), trigger);
+            }
+            if approval.is_answerable() {
+                return Some(Left::Control(
+                    session.clone(),
+                    Action::Approve(control::decision(key)?),
+                ));
+            }
+            return None;
         }
         self.sidebar.focused = true;
         let items = self.sidebar_rows();
@@ -1112,6 +1130,7 @@ impl Viewer {
             Some(item) => self.select(item),
             None => {}
         }
+        None
     }
 
     /// ` Inbox     3`: what waits on the person. The count is shown, in

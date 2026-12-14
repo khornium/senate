@@ -109,6 +109,13 @@ pub(super) struct Governance {
 }
 
 impl Governance {
+    pub(super) fn inbox_person(&self) -> Option<String> {
+        lock(&self.replies)
+            .values()
+            .next()
+            .map(|reply| person_handle(reply.person.as_ref()))
+    }
+
     pub(super) fn reset_scroll(&self) {
         self.offset.set(0);
     }
@@ -158,7 +165,7 @@ pub(super) async fn call<T: serde::de::DeserializeOwned>(
 }
 
 /// `3m`, `2h`, `5d`.
-fn age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(super) fn age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let secs = (now - ts).num_seconds().max(0);
     match secs {
         0..60 => format!("{secs}s"),
@@ -435,13 +442,16 @@ impl Viewer {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                t.session.approval.is_some()
+                t.session
+                    .approval
+                    .as_ref()
+                    .is_some_and(Approval::is_answerable)
                     && self.sidebar.includes(&t.session)
                     && !self.conferences.ephemeral(&t.session)
             })
             .map(|(i, t)| {
                 let what = match &t.session.approval {
-                    Some(Approval::Request { summary, .. }) => summary.clone(),
+                    Some(Approval::Request { summary, .. }) => summary.replace('\n', " · "),
                     Some(Approval::Hosted(p)) => p.tool.clone().unwrap_or_default(),
                     None => String::new(),
                 };

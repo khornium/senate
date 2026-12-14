@@ -29,15 +29,57 @@ pub(super) struct WatchArgs {
     local: bool,
 }
 
+fn pending_request(
+    approvals: Option<&ipc::ApprovalsReply>,
+    session: &str,
+) -> Option<crate::host::view::Approval> {
+    use crate::host_approval::tool_label;
+    let a = approvals?
+        .approvals
+        .iter()
+        .find(|a| a.session_id == session)?;
+    let mut summary = tool_label(
+        a.command
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&a.summary),
+    );
+    if let Some(cwd) = &a.cwd {
+        summary.push_str(&format!(" · cwd {}", tool_label(cwd)));
+    }
+    if !a.files.is_empty() {
+        let files = a
+            .files
+            .iter()
+            .map(|file| tool_label(file))
+            .collect::<Vec<_>>();
+        summary.push_str(&format!(" · {}", files.join(", ")));
+    }
+    if let Some(reason) = &a.reason {
+        summary.push_str(&format!(" · {}", tool_label(reason)));
+    }
+    Some(crate::host::view::Approval::Request {
+        id: a.id.clone(),
+        summary,
+    })
+}
+
+fn hosted_prompt(row: &ipc::SessionRow) -> Option<crate::host::view::Approval> {
+    row.prompt
+        .clone()
+        .filter(|_| row.is_running())
+        .map(crate::host::view::Approval::Hosted)
+}
+
 pub(super) fn watch_tiles(
     mut rows: Vec<ipc::SessionRow>,
     desk: &[SenatorName],
-    approvals: Option<ipc::ApprovalsReply>,
+    approvals: Option<&ipc::ApprovalsReply>,
     committees: &[CommitteeId],
     verbose: bool,
 ) -> Vec<crate::host::view::Session> {
     use crate::daemon::default_secretary::{ALIAS, COMMITTEE};
-    use crate::host::view::{Approval, Session, State};
+    use crate::host::view::{Session, State};
     rows.retain(|row| row.committee.is_some());
     // Pin the designated office seat, or the first locally hosted desk worker.
     let pinned = rows
@@ -77,19 +119,8 @@ pub(super) fn watch_tiles(
             } else {
                 State::Running
             };
-            let approval = approvals
-                .as_ref()
-                .and_then(|a| a.approvals.iter().find(|a| a.session_id == row.session_id))
-                .map(|a| Approval::Request {
-                    id: a.id.clone(),
-                    summary: crate::host_approval::tool_label(&a.summary),
-                })
-                .or_else(|| {
-                    row.prompt
-                        .clone()
-                        .filter(|p| !p.screen)
-                        .map(Approval::Hosted)
-                });
+            let approval =
+                pending_request(approvals, &row.session_id).or_else(|| hosted_prompt(&row));
             let label = row.label();
             let name = if !verbose && row.alias.is_some() {
                 label.clone()
@@ -134,7 +165,13 @@ pub(super) fn local_watch_tiles(
 ) -> Vec<crate::host::view::Session> {
     use crate::host::view::{Session, State};
 
-    let mut tiles = watch_tiles(inventory.rows, desk, approvals, committees, verbose);
+    let mut tiles = watch_tiles(
+        inventory.rows,
+        desk,
+        approvals.as_ref(),
+        committees,
+        verbose,
+    );
     tiles.extend(inventory.local_rows.into_iter().filter_map(|row| {
         // Only show native sessions that belong to a Senate committee; omit
         // un-senated local sessions.
@@ -165,6 +202,7 @@ pub(super) fn local_watch_tiles(
             started_at: row.started_at,
             attention_tier: row.attention_tier,
             attention_since: row.attention_since,
+            approval: pending_request(approvals.as_ref(), &row.session_id),
             key: row.session_id,
             alias,
             title: format!("{chair}{name} · {}", row.runtime.as_str()),
@@ -274,6 +312,58 @@ fn watch_tiles_group_each_committee_in_spawn_order() {
     .map(|tile| tile.alias)
     .collect();
     assert_eq!(only, ["west::builder", "west::lead"]);
+}
+
+#[test]
+fn watch_surfaces_running_screen_prompts_and_matches_requests_by_session() {
+    use crate::host::view::Approval;
+    let row = |state: &str| {
+        serde_json::json!({
+            "host_id": senate_core::EventId::new(),
+            "session_id": state, "primary": state, "alias": state,
+            "committee": "west", "chair": false, "runtime": "claude",
+            "state": state, "dir": "/fixture", "tty": "/fixture/tty",
+            "prompt": {"screen":true, "since":chrono::Utc::now()}
+        })
+    };
+    let inventory: ipc::SessionsReply = serde_json::from_value(serde_json::json!({
+        "rows":[row("running"),row("stopped")],
+        "local_rows":[{
+            "session_id":"native", "primary":"agy-native", "committee":"west",
+            "chair":false, "runtime":"agy", "dir":"/fixture", "working":true,
+            "last_activity":chrono::Utc::now()
+        }],
+        "orphans":[]
+    }))
+    .unwrap();
+    let approvals: ipc::ApprovalsReply = serde_json::from_value(serde_json::json!({
+        "approvals":[{
+            "id":"native:42", "session_id":"native", "kind":"command",
+            "method":"item/commandExecution/requestApproval", "summary":"run",
+            "command":"cargo fmt\u{1b}", "cwd":"/repo", "reason":"format\ncode",
+            "files":["src/lib.rs"], "params":{}, "received_at":chrono::Utc::now()
+        }]
+    }))
+    .unwrap();
+    let tiles = local_watch_tiles(inventory, &[], Some(approvals), &[], false);
+    let approval = |key: &str| {
+        tiles
+            .iter()
+            .find(|t| t.key == key)
+            .unwrap()
+            .approval
+            .as_ref()
+    };
+    assert!(approval("running").is_some_and(Approval::is_screen_only));
+    assert!(approval("stopped").is_none());
+    let Some(Approval::Request { id, summary }) = approval("native") else {
+        panic!("missing native request")
+    };
+    assert_eq!(id, "native:42");
+    assert!(!summary.chars().any(char::is_control));
+    for part in ["cargo fmt", "/repo", "format code", "src/lib.rs"] {
+        assert!(summary.contains(part));
+    }
 }
 
 #[test]
@@ -641,6 +731,7 @@ async fn attach_where_hosted(
                 key: info.session_id,
                 primary: info.primary.to_string(),
                 alias,
+                approval: row.as_ref().and_then(hosted_prompt),
                 chair: row.as_ref().is_some_and(|row| row.chair),
                 committee: row
                     .and_then(|row| row.committee)

@@ -73,6 +73,16 @@ impl Viewer {
                 _ => l.pick("↑↓ 滚动 · / 搜索 · ? 帮助", "↑↓ scroll · / find · ? help"),
             };
         }
+        if let Some(approval) = self.inline_approval(cols) {
+            return if approval.is_answerable() {
+                l.pick(
+                    "1 允许 · 2 会话 · d 拒绝 · o 终端",
+                    "1 allow · 2 session · d deny · o terminal",
+                )
+            } else {
+                l.pick("o 终端", "o terminal")
+            };
+        }
         let session = self
             .selected_session_index()
             .map(|index| &self.tiles[index].session);
@@ -120,6 +130,10 @@ impl Viewer {
         out.push_str("\x1b[0m");
         erase(out, cols - side);
 
+        if let Some(notice) = self.clipboard.notice() {
+            out.push_str(&fit_with(notice, width, self.widths));
+            return;
+        }
         if !self.secretary.expanded && self.finder.is_none() && !self.help {
             let message = if let Some(prompt) = &self.prompt {
                 Some(prompt.text(self.locale))

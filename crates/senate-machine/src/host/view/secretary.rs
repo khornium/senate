@@ -139,7 +139,7 @@ pub(super) struct Secretary {
     pub(super) bridge: Option<Arc<dyn SecretaryBridge>>,
     tasks: Vec<(Target, Conversation)>,
     active: usize,
-    pasting: bool,
+    pub(super) pasting: bool,
 }
 
 #[derive(Default)]
@@ -507,7 +507,7 @@ impl Secretary {
                     (!self.pasting && scroll != 0).then_some(Scroll(scroll)),
                 ));
             }
-            scroll::Mouse::Incomplete => return None,
+            scroll::Mouse::Button { .. } | scroll::Mouse::Incomplete => return None,
             _ => {}
         }
         if bytes[0] == 0x1b {
@@ -609,6 +609,7 @@ impl Secretary {
         let height = panel_height(lines.len(), area.rows);
         area.row += area.rows - height;
         area.rows = height;
+        frame.modal = Some(area);
         frame.overlay.get_or_insert(frame.regions.len());
 
         const BORDER: &str = "\x1b[0;2m";

@@ -423,7 +423,7 @@ mod tests {
         assert!(!painted.contains("Previous review"));
         assert!(painted.contains("\x1b[0;32m↳"));
 
-        input(&mut viewer, b"\x1b[<0;3;6M", 18, 120);
+        input(&mut viewer, b"\x1b[<0;3;6M\x1b[<0;3;6m", 18, 120);
         assert_eq!(viewer.conferences.selected().unwrap().id, id);
         viewer.render_mode = RenderMode::Terminal;
         input(&mut viewer, b"j", 18, 120);
@@ -439,7 +439,7 @@ mod tests {
                 "column {col}"
             );
         }
-        input(&mut viewer, b"\x1b[<0;5;8M", 18, 120);
+        input(&mut viewer, b"\x1b[<0;5;8M\x1b[<0;5;8m", 18, 120);
         assert_eq!(
             viewer.tiles[viewer.focus].session.primary,
             "commons-delegate"

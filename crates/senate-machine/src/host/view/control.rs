@@ -58,27 +58,143 @@ impl Prompt {
         );
         let height = u16::try_from(wrapped(&text, usize::from(width)).len()).unwrap_or(u16::MAX);
         frame.overlay = Some(frame.regions.len());
-        paint_note(
-            frame,
-            finder::centred(rows, cols, height.max(2), width),
-            &text,
-        );
+        let area = finder::centred(rows, cols, height.max(2), width);
+        frame.modal = Some(area);
+        paint_note(frame, area, &text);
     }
 
     pub fn answer(self, key: Key) -> Option<Left> {
         match (self, key) {
             (Self::Stop(s), Key::Yes) => Some(Left::Control(s, Action::Stop)),
-            (Self::Approve(s), Key::Digit(1)) => {
-                Some(Left::Control(s, Action::Approve(Decision::Allow)))
-            }
-            (Self::Approve(s), Key::Digit(2)) => {
-                Some(Left::Control(s, Action::Approve(Decision::AllowForSession)))
-            }
-            (Self::Approve(s), Key::Deny) => {
-                Some(Left::Control(s, Action::Approve(Decision::Deny)))
-            }
+            (Self::Approve(s), key) => decision(key).map(|d| Left::Control(s, Action::Approve(d))),
             _ => None,
         }
+    }
+}
+
+/// Dock the prompt even when the timeline has not received its first item.
+pub(super) fn paint_card(
+    frame: &mut Frame,
+    hit: &mut TileHit,
+    session: &Session,
+    approval: &Approval,
+    dim: bool,
+    paint: &TilePaint<'_>,
+) -> u16 {
+    let locale = paint.locale;
+    let widths = paint.widths;
+    let body = hit.body;
+    let prefix = "  ┃ ";
+    let width = usize::from(body.cols).saturating_sub(widths.of(prefix));
+    let answerable = approval.is_answerable();
+    let mut title = if answerable {
+        locale.pick("✋ 等待权限批准", "✋ Waiting for permission")
+    } else {
+        locale.pick("✋ 等待终端内确认", "✋ Waiting for input in terminal")
+    }
+    .to_owned();
+    let (tool, since) = match approval {
+        Approval::Hosted(p) => (p.tool.as_deref().unwrap_or_default(), Some(p.since)),
+        Approval::Request { summary, .. } => (
+            summary.as_str(),
+            session
+                .attention_since
+                .and_then(chrono::DateTime::from_timestamp_millis),
+        ),
+    };
+    if let Some(ts) = since {
+        let age = brief::age(ts, chrono::Utc::now());
+        let _ = write!(title, " · {age}");
+    }
+    let tool = crate::host_approval::tool_label(tool);
+    let text = if !tool.trim().is_empty() {
+        &tool
+    } else if approval.is_screen_only() {
+        locale.pick("终端内有待确认选项", "Prompt waiting in terminal")
+    } else {
+        locale.pick("未说明工具", "Tool unspecified")
+    };
+    let cap = usize::from(body.rows.saturating_sub(3).clamp(1, 3));
+    let mut lines = wrapped(text, width);
+    if lines.len() > cap {
+        lines.truncate(cap);
+        lines[cap - 1].push('…');
+    }
+    let height = 2 + lines.len() as u16;
+    let bottom = body.row + body.rows - 1;
+    let actions = match (paint.mode, answerable) {
+        (Mode::One, true) => format!("senate session approve {}", session.alias),
+        (Mode::One, false) => format!("senate attach {}", session.alias),
+        (Mode::Grid, false) => locale
+            .pick("[o] 打开终端处理", "[o] Open terminal to answer")
+            .into(),
+        (Mode::Grid, true) => {
+            let full = locale.pick(
+                "[1] 本次允许 · [2] 会话内允许 · [d] 拒绝 · [o] 打开终端",
+                "[1] Allow once · [2] Allow for session · [d] Deny · [o] Open terminal",
+            );
+            let short = locale.pick(
+                "[1]允许 [2]会话 [d]拒绝 [o]终端",
+                "[1]Allow [2]Session [d]Deny [o]Open",
+            );
+            [full, short, "[1] [2] [d] [o]"]
+                .into_iter()
+                .find(|s| widths.of(s) <= width)
+                .unwrap_or("[1][2][d][o]")
+                .into()
+        }
+    };
+    let actions = truncate_ellipsis(&actions, width, widths);
+    if paint.mode == Mode::Grid {
+        for (token, key) in [
+            ("[1]", Key::Digit(1)),
+            ("[2]", Key::Digit(2)),
+            ("[d]", Key::Deny),
+            ("[o]", Key::Open(Trigger::LetterO)),
+        ] {
+            if let Some((before, _)) = actions.split_once(token) {
+                let offset = widths.of(before);
+                if offset + 3 <= width {
+                    hit.buttons.push((
+                        Rect {
+                            row: bottom,
+                            col: body.col + (widths.of(prefix) + offset) as u16,
+                            rows: 1,
+                            cols: 3,
+                        },
+                        key,
+                    ));
+                }
+            }
+        }
+    }
+    let amber = if dim { "\x1b[0;2m" } else { "\x1b[0;33m" };
+    for (row, line) in
+        (bottom + 1 - height..).zip(std::iter::once(title).chain(lines).chain([actions]))
+    {
+        let out = frame.region(row, body.col);
+        out.push_str(amber);
+        erase(out, body.cols);
+        out.push_str(&fit_with(
+            prefix,
+            usize::from(body.cols).min(widths.of(prefix)),
+            widths,
+        ));
+        if !dim && row != bottom && row != bottom + 1 - height {
+            out.push_str("\x1b[0m");
+        }
+        out.push_str(&truncate_ellipsis(&line, width, widths));
+        out.push_str("\x1b[0m");
+    }
+    height
+}
+
+pub(super) fn decision(key: Key) -> Option<Decision> {
+    match key {
+        Key::Digit(1) => Some(Decision::Allow),
+        Key::Digit(2) => Some(Decision::AllowForSession),
+        Key::Deny => Some(Decision::Deny),
+        _ => None,
     }
 }
 
@@ -179,6 +295,21 @@ pub(super) async fn act(
             Ok(None)
         }
         Action::Approve(decision) => {
+            if remote.is_none()
+                && s.tty.as_os_str().is_empty()
+                && let Some(Approval::Request { id, .. }) = &s.approval
+            {
+                let _: ipc::ApproveReply = request(
+                    paths,
+                    None,
+                    &Request::Approve {
+                        id: id.clone(),
+                        decision,
+                    },
+                )
+                .await?;
+                return Ok(None);
+            }
             // Hosted Codex/ACP relay requests, like Claude terminal prompts,
             // are decided through ApproveSession so the daemon checks the host.
             let _: ipc::ApproveSessionReply = request(
