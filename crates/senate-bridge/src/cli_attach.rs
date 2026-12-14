@@ -694,6 +694,157 @@ async fn attach_elsewhere(
     remote_cli::attach(paths, &found.route.via, selector, read_only).await
 }
 
+/// What became of a session sought on another machine of this machine's
+/// cluster.
+enum Relayed {
+    /// Opened through this machine's daemon, and used to the end.
+    Done(anyhow::Result<()>),
+    /// It runs on another machine, but this machine's daemon did not open
+    /// it: one from before it relayed terminals, or one that refused.
+    NotOpened(anyhow::Error),
+    /// The daemon lists it on no single other machine.
+    NotListed,
+}
+
+/// `target` on another machine of this machine's cluster (a compute node
+/// of this control plane, or this compute node's control plane or a
+/// sibling node), opened through this machine's daemon, which relays it
+/// over the cluster's own links: no pairing of this machine with that one
+/// is needed.
+async fn attach_through_cluster(
+    paths: &Paths,
+    target: machine_route::Target<'_>,
+    read_only: bool,
+    takeover: bool,
+) -> anyhow::Result<Relayed> {
+    let locale = BridgeConfig::locale_at(&paths.config());
+    let rows = ipc::request::<ipc::SessionsReply>(
+        &paths.socket(),
+        &Request::Sessions,
+        Duration::from_secs(1),
+        Duration::from_secs(8),
+    )
+    .await
+    .map(|reply| reply.rows)
+    .unwrap_or_default();
+    let hosted: Vec<machine_route::Hosted> = rows.iter().map(machine_route::Hosted::from).collect();
+    let here = crate::remote::local_machine_name(paths);
+    let machine_route::Location::Remote {
+        machine,
+        session: Some(session_id),
+        via: None,
+    } = machine_route::locate(&hosted, &here, target)
+    else {
+        return Ok(Relayed::NotListed);
+    };
+    refuse_remote_takeover(takeover, &Name::new(&machine)?, locale)?;
+    if !read_only {
+        super::require_attach_terminal()?;
+    }
+    eprintln!(
+        "{}",
+        locale.pick(
+            format!("正在连接到 {machine}…"),
+            format!("Connecting to {machine}…")
+        )
+    );
+    let socket = paths.socket();
+    let opened = async {
+        ipc::IpcClient::connect(&socket, Duration::from_secs(1))
+            .await?
+            .session_terminal(session_id.clone(), !read_only, false)
+            .await
+    }
+    .await;
+    let stream = match opened {
+        Ok(stream) => stream,
+        Err(error) => return Ok(Relayed::NotOpened(error.into())),
+    };
+    let row = rows.iter().find(|row| row.session_id == session_id);
+    if read_only {
+        // The viewer opens its own watch: this one only proved the daemon
+        // serves it.
+        drop(stream);
+        let session = relayed_tile(row, &session_id);
+        return Ok(Relayed::Done(
+            crate::host::view::watch_through_daemon(paths, session).await,
+        ));
+    }
+    let label = row.map_or_else(
+        || format!("{machine} · {session_id}"),
+        |row| format!("{machine} · {} · {}", row.label(), row.runtime.as_str()),
+    );
+    use crate::host::diagnostics::{AttemptId, Trace};
+    let trace = Trace::new(paths, AttemptId::new(), "client");
+    Ok(Relayed::Done(
+        crate::host::attach_through_daemon(&socket, session_id, stream, &label, trace).await,
+    ))
+}
+
+/// The viewer's tile for session `session_id` on another machine, as this
+/// machine's daemon lists it (`row`).
+fn relayed_tile(row: Option<&ipc::SessionRow>, session_id: &str) -> crate::host::view::Session {
+    let alias = row.map_or_else(|| session_id.to_owned(), ipc::SessionRow::label);
+    let title = row.map_or_else(
+        || alias.clone(),
+        |row| {
+            let chair = if row.chair { "♛ " } else { "" };
+            format!(
+                "{chair}{alias} · {} · {}",
+                row.runtime.as_str(),
+                row.model.label()
+            )
+        },
+    );
+    crate::host::view::Session {
+        title,
+        key: session_id.to_owned(),
+        primary: row.map(|row| row.primary.to_string()).unwrap_or_default(),
+        alias,
+        approval: row.and_then(hosted_prompt),
+        chair: row.is_some_and(|row| row.chair),
+        committee: row
+            .and_then(|row| row.committee.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// `target` (written `written`) on another machine: through this machine's
+/// daemon when it lists it, else dialled on a paired machine. `false`:
+/// no other machine has it.
+async fn attach_on_another_machine(
+    paths: &Paths,
+    written: &str,
+    target: machine_route::Target<'_>,
+    selector: remote_cli::AttachSelector,
+    (read_only, takeover): (bool, bool),
+) -> anyhow::Result<bool> {
+    let not_opened = match attach_through_cluster(paths, target, read_only, takeover).await? {
+        Relayed::Done(result) => return result.map(|()| true),
+        Relayed::NotOpened(error) => Some(error),
+        Relayed::NotListed => None,
+    };
+    match (
+        machine_route::find(paths, written, target).await,
+        not_opened,
+    ) {
+        (Ok(Some(found)), _) => attach_elsewhere(paths, found, selector, read_only, takeover)
+            .await
+            .map(|()| true),
+        (_, Some(error)) => {
+            let locale = BridgeConfig::locale_at(&paths.config());
+            Err(error.context(locale.pick(
+                format!("本机守护进程无法打开 {written} 的终端"),
+                format!("this machine's daemon could not open {written}'s terminal"),
+            )))
+        }
+        (Err(error), None) => Err(error),
+        (Ok(None), None) => Ok(false),
+    }
+}
+
 /// [`attach_target`]; with `written` (the name as the person wrote it),
 /// a session this machine does not have is looked for on the others and
 /// opened where it runs.
@@ -725,9 +876,10 @@ async fn attach_where_hosted(
             // Not here: the machine that hosts it, if one does.
             if let Some(written) = written {
                 let target = machine_route::Target::Named(&selector);
-                if let Some(found) = machine_route::find(paths, written, target).await? {
-                    let selector = remote_cli::AttachSelector::Name(selector);
-                    return attach_elsewhere(paths, found, selector, read_only, takeover).await;
+                let named = remote_cli::AttachSelector::Name(selector.clone());
+                let modes = (read_only, takeover);
+                if attach_on_another_machine(paths, written, target, named, modes).await? {
+                    return Ok(());
                 }
             }
             if !read_only {
@@ -1303,28 +1455,21 @@ pub(super) fn run_attach(
                 Some(holder) => match holder.session_id.clone() {
                     Some(session_id) => ipc::AttachTarget::Session { session_id },
                     None => {
-                        let found = if local {
-                            None
-                        } else {
-                            runtime(false)?.block_on(machine_route::find(
+                        let attached = !local
+                            && runtime(false)?.block_on(attach_on_another_machine(
                                 &paths,
                                 &name,
                                 machine_route::Target::Role(&holder.candidates),
-                            ))?
-                        };
-                        let Some(found) = found else {
-                            anyhow::bail!(
-                                "{}",
-                                session_role::not_hosted(&name, &holder, local, locale)
-                            );
-                        };
-                        return runtime(false)?.block_on(attach_elsewhere(
-                            &paths,
-                            found,
-                            AttachSelector::Role(holder.candidates),
-                            read_only,
-                            takeover,
-                        ));
+                                AttachSelector::Role(holder.candidates.clone()),
+                                (read_only, takeover),
+                            ))?;
+                        if attached {
+                            return Ok(());
+                        }
+                        anyhow::bail!(
+                            "{}",
+                            session_role::not_hosted(&name, &holder, local, locale)
+                        );
                     }
                 },
                 None => {
@@ -1498,12 +1643,24 @@ async fn attach_looks_on_other_machines_only_without_local() {
         local.contains("look up terminal for s-agy-9") && local.contains("no local session"),
         "{local}"
     );
-    // Without it, the session is found on the control plane and dialled
-    // there (this fixture's pairing has no keys, so the dial fails).
+    // Without it, the session is found on the control plane, and the
+    // daemon asked to relay it; one from before it relayed terminals does
+    // not, and the control plane is dialled directly (this fixture's
+    // pairing has no keys, so the dial fails).
+    let not_relayed = || {
+        ipc::Reply::err(ipc::IpcError::bad_request(
+            "unknown variant `session_terminal`",
+        ))
+    };
     let (_home, paths) = node_home();
     let served = daemon(
         &paths,
-        vec![("attach_info", not_here()), ("sessions", cluster_listing())],
+        vec![
+            ("attach_info", not_here()),
+            ("sessions", cluster_listing()),
+            ("session_terminal", not_relayed()),
+            ("sessions", cluster_listing()),
+        ],
     );
     let (routed, ()) = tokio::join!(
         attach_where_hosted(&paths, target(), None, true, false, Some("s-agy-9")),
@@ -1513,6 +1670,56 @@ async fn attach_looks_on_other_machines_only_without_local() {
     assert!(
         routed.contains("paired machine studio") && !routed.contains("look up terminal"),
         "{routed}"
+    );
+    let (_home, paths) = node_home();
+    // A takeover there is refused before anything is opened.
+    let served = daemon(
+        &paths,
+        vec![("attach_info", not_here()), ("sessions", cluster_listing())],
+    );
+    let (relayed, ()) = tokio::join!(
+        attach_where_hosted(&paths, target(), None, true, true, Some("s-agy-9")),
+        served
+    );
+    let relayed = format!("{:#}", relayed.unwrap_err());
+    assert!(relayed.contains("--takeover"), "{relayed}");
+}
+
+#[tokio::test]
+async fn attach_relays_through_the_daemon_without_a_pairing() {
+    use machine_route::tests::{cluster_listing, daemon, node_home};
+    let (_home, paths) = node_home();
+    std::fs::remove_file(paths.home().join("remote/machines/studio.json")).unwrap();
+    let not_here = ipc::Reply::err(ipc::IpcError::new(
+        ipc::codes::NO_SESSION,
+        "no local session record for that ID",
+    ));
+    let refused = ipc::Reply::err(ipc::IpcError::new(
+        ipc::codes::MACHINE_OFFLINE,
+        "machine studio cannot be reached now",
+    ));
+    let served = daemon(
+        &paths,
+        vec![
+            ("attach_info", not_here),
+            ("sessions", cluster_listing()),
+            ("session_terminal", refused),
+            ("sessions", cluster_listing()),
+        ],
+    );
+    let target = ipc::AttachTarget::Session {
+        session_id: "s-agy-9".into(),
+    };
+    let (relayed, ()) = tokio::join!(
+        attach_where_hosted(&paths, target, None, true, false, Some("s-agy-9")),
+        served
+    );
+    let relayed = format!("{:#}", relayed.unwrap_err());
+    assert!(
+        relayed.contains("daemon could not open s-agy-9")
+            && relayed.contains("machine studio cannot be reached now")
+            && !relayed.contains("paired"),
+        "{relayed}"
     );
 }
 

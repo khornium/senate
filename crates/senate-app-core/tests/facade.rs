@@ -2173,3 +2173,120 @@ async fn committee_governance_reads_agendas_and_orders_and_acts_on_them() {
         "{missing:?}"
     );
 }
+
+/// What a terminal stream said.
+#[derive(Default)]
+struct Screen {
+    sizes: Mutex<Vec<(u16, u16)>>,
+    screens: Mutex<Vec<Vec<u8>>>,
+    output: Mutex<Vec<u8>>,
+    ended: Mutex<Option<Option<String>>>,
+}
+
+impl senate_app_core::TerminalListener for Screen {
+    fn on_size(&self, rows: u16, cols: u16) {
+        self.sizes.lock().unwrap().push((rows, cols));
+    }
+    fn on_screen(&self, bytes: Vec<u8>) {
+        self.screens.lock().unwrap().push(bytes);
+    }
+    fn on_output(&self, bytes: Vec<u8>) {
+        self.output.lock().unwrap().extend(bytes);
+    }
+    fn on_end(&self, error: Option<String>) {
+        *self.ended.lock().unwrap() = Some(error);
+    }
+}
+
+async fn eventually(what: &str, ok: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// On this Mac's own daemon, a session another machine of its cluster
+/// runs is watched and attached through the daemon, which relays it: the
+/// same frames as from a paired Mac, and the daemon's refusal as it said
+/// it.
+#[tokio::test]
+async fn a_cluster_sessions_terminal_opens_through_the_local_daemon() {
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, world);
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    assert!(!core.is_remote());
+
+    // Watched: the size, a whole screen, then output.
+    let watched = Arc::new(Screen::default());
+    let watch = core
+        .open_watch("node-session-1".into(), watched.clone())
+        .unwrap();
+    assert!(!watch.interactive());
+    eventually("the watch's output", || {
+        watched.output.lock().unwrap().as_slice() == b"more"
+    })
+    .await;
+    assert_eq!(watched.sizes.lock().unwrap().as_slice(), &[(24, 80)]);
+    assert_eq!(
+        watched.screens.lock().unwrap().as_slice(),
+        &[b"hello".to_vec()]
+    );
+    watch.close();
+
+    // Attached: the size first, then the keys, as the remote protocol's
+    // frames (the fake sends them back as output).
+    let attached = Arc::new(Screen::default());
+    let attach = core
+        .open_attach("node-session-1".into(), 30, 100, attached.clone(), true)
+        .unwrap();
+    assert!(attach.interactive());
+    let mut expected = vec![1];
+    expected.extend_from_slice(&30u16.to_be_bytes());
+    expected.extend_from_slice(&100u16.to_be_bytes());
+    eventually("the resize frame", || {
+        attached.output.lock().unwrap().as_slice() == expected.as_slice()
+    })
+    .await;
+    assert!(attach.send_keys(b"ls\r".to_vec()));
+    expected.extend_from_slice(&[2, 0, 3]);
+    expected.extend_from_slice(b"ls\r");
+    eventually("the keys frame", || {
+        attached.output.lock().unwrap().as_slice() == expected.as_slice()
+    })
+    .await;
+    attach.close();
+    let asked: Vec<Request> = daemon
+        .requests()
+        .into_iter()
+        .filter(|request| matches!(request, Request::SessionTerminal { .. }))
+        .collect();
+    assert_eq!(
+        asked,
+        vec![
+            Request::SessionTerminal {
+                session_id: "node-session-1".into(),
+                attach: false,
+                report_views: false,
+            },
+            Request::SessionTerminal {
+                session_id: "node-session-1".into(),
+                attach: true,
+                report_views: false,
+            },
+        ]
+    );
+
+    // Refused by the daemon: the stream ends with what it said.
+    let refused = Arc::new(Screen::default());
+    let _stream = core.open_watch("unknown".into(), refused.clone()).unwrap();
+    eventually("the refusal", || refused.ended.lock().unwrap().is_some()).await;
+    let error = refused.ended.lock().unwrap().clone().unwrap().unwrap();
+    assert!(
+        error.contains("machine macbook cannot be reached now"),
+        "{error}"
+    );
+    drop(daemon);
+}

@@ -247,6 +247,24 @@ pub fn cannot_watch(alias: &str) -> String {
     )
 }
 
+/// Where a tile's screen comes from.
+#[derive(Clone)]
+enum ScreenSource {
+    /// The host's own watch socket, on this machine.
+    Host,
+    /// A paired machine.
+    Paired(crate::remote::Client),
+    /// This machine's daemon (its socket), which relays the screen from
+    /// the machine of its cluster that runs the session.
+    Daemon(PathBuf),
+}
+
+impl ScreenSource {
+    fn is_host(&self) -> bool {
+        matches!(self, Self::Host)
+    }
+}
+
 impl Tile {
     /// Watch `session`; a tile that `fits` asks for its session to be
     /// fitted to it ([`Tile::fit_to`]).
@@ -255,11 +273,11 @@ impl Tile {
         changed: Arc<Notify>,
         fits: bool,
         locale: Locale,
-        remote: Option<crate::remote::Client>,
+        source: ScreenSource,
     ) -> Self {
         let explicit_watch = !fits;
-        let chat_only = remote.is_none() && session.tty.as_os_str().is_empty();
-        let fits = fits && remote.is_none() && !chat_only;
+        let chat_only = source.is_host() && session.tty.as_os_str().is_empty();
+        let fits = fits && source.is_host() && !chat_only;
         let session_id = session.key.clone();
         let shown_ = Arc::new(Mutex::new(Shown::default()));
         let (fit, mut wanted) = tokio::sync::watch::channel(None);
@@ -279,7 +297,7 @@ impl Tile {
                 }
                 if dim {
                     // Paused or stopped: no terminal to watch until it is resumed.
-                    shown(&state).note = Some(if remote.is_some() {
+                    shown(&state).note = Some(if !source.is_host() {
                         "not running on the target machine".into()
                     } else {
                         // Paused or stopped: one verb brings it back.
@@ -288,12 +306,23 @@ impl Tile {
                     changed.notify_one();
                     return;
                 }
-                let link = match &remote {
-                    Some(client) => match client.watch_screen(session_id).await {
+                let link = match &source {
+                    ScreenSource::Paired(client) => match client.watch_screen(session_id).await {
                         Ok((stream, receipts)) => Watch::remote_viewer(stream, receipts).await,
                         Err(error) => Err(error),
                     },
-                    None => Watch::open(&socket, explicit_watch).await,
+                    ScreenSource::Daemon(socket) => {
+                        match crate::ipc::IpcClient::connect(socket, Duration::from_secs(2)).await {
+                            Ok(client) => {
+                                match client.session_terminal(session_id, false, true).await {
+                                    Ok(stream) => Watch::stream_viewer(stream, true).await,
+                                    Err(error) => Err(error.into()),
+                                }
+                            }
+                            Err(error) => Err(error.into()),
+                        }
+                    }
+                    ScreenSource::Host => Watch::open(&socket, explicit_watch).await,
                 };
                 let note = match link {
                     Ok(mut watch) => {
@@ -363,7 +392,7 @@ impl Tile {
                         }
                     }
                     Err(_)
-                        if remote.is_none()
+                        if source.is_host()
                             && !socket.exists()
                             && socket.with_file_name("tty").exists() =>
                     {
@@ -1270,6 +1299,9 @@ fn person_handle(person: &str) -> String {
 
 struct Viewer {
     remote: Option<crate::remote::Client>,
+    /// Screens come through this machine's daemon (its socket): a session
+    /// another machine of its cluster runs.
+    daemon_screens: Option<PathBuf>,
     timeline_source: Option<TimelineSource>,
     mode: Mode,
     render_mode: RenderMode,
@@ -1314,6 +1346,7 @@ impl Viewer {
         let timeline_source = remote.clone().map(TimelineSource::Remote);
         Self {
             remote,
+            daemon_screens: None,
             timeline_source,
             mode,
             render_mode: RenderMode::Chat,
@@ -1867,6 +1900,14 @@ impl Viewer {
         })
     }
 
+    fn screen_source(&self) -> ScreenSource {
+        match (&self.remote, &self.daemon_screens) {
+            (Some(client), _) => ScreenSource::Paired(client.clone()),
+            (None, Some(socket)) => ScreenSource::Daemon(socket.clone()),
+            (None, None) => ScreenSource::Host,
+        }
+    }
+
     fn attach(&mut self, session: Session, trigger: Trigger) -> Option<Left> {
         if self.remote.is_none() && session.tty.as_os_str().is_empty() {
             self.notice = Some(chat_only(self.locale, self.render_mode == RenderMode::Chat).into());
@@ -1956,7 +1997,7 @@ impl Viewer {
                     self.changed.clone(),
                     self.mode == Mode::Grid,
                     self.locale,
-                    self.remote.clone(),
+                    self.screen_source(),
                 ),
             };
             self.tiles.push(tile);
@@ -2623,6 +2664,17 @@ pub async fn watch_remote(
         SecretaryOptions::default(),
     )
     .await
+}
+
+/// Watch one session another machine of this machine's cluster runs, its
+/// screen relayed by this machine's daemon at `paths`' socket.
+pub async fn watch_through_daemon(paths: &Paths, session: Session) -> anyhow::Result<()> {
+    let mut viewer = Viewer::new(Mode::One, None);
+    viewer.daemon_screens = Some(paths.socket());
+    viewer.timeline_source = Some(TimelineSource::Local(paths.clone()));
+    viewer.configure_identity(paths);
+    viewer.list(vec![session]);
+    stay(&mut viewer, None).await.map(drop)
 }
 
 pub async fn watch_remote_one(

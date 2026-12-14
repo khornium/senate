@@ -1358,6 +1358,7 @@ macro_rules! request_selector {
             | Request::SessionRoleNames
             | Request::Attach { .. }
             | Request::OpenViewer { .. }
+            | Request::SessionTerminal { .. }
             | Request::Waiting { .. }
             | Request::SessionEnd { .. }
             | Request::HostedSessionEnd { .. }

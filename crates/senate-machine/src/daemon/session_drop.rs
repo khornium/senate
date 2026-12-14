@@ -147,7 +147,7 @@ fn transfer_error(error: std::io::Error) -> IpcError {
     IpcError::bad_request(format!("the transfer failed: {error}"))
 }
 
-fn upstream_error(error: anyhow::Error) -> IpcError {
+pub(super) fn upstream_error(error: anyhow::Error) -> IpcError {
     match error.downcast_ref::<crate::remote::Refused>() {
         Some(refused) => IpcError::bad_request(refused.0.clone()),
         None => IpcError::new(
@@ -160,7 +160,7 @@ fn upstream_error(error: anyhow::Error) -> IpcError {
 impl Front {
     /// Where session `session_id` is served from here: this machine, a
     /// compute node, or this node's control plane.
-    fn place(&self, session_id: &str, routes: Routes) -> Result<Place, IpcError> {
+    pub(super) fn place(&self, session_id: &str, routes: Routes) -> Result<Place, IpcError> {
         if self.has_local_session(session_id) {
             return Ok(Place::Local);
         }
@@ -327,7 +327,7 @@ impl Front {
     }
 }
 
-enum Place {
+pub(super) enum Place {
     Local,
     Node(String),
     Hub(Arc<super::node_mode::HubLink>),

@@ -190,6 +190,15 @@ private struct SessionPageContent: View {
     /// What the page shows: the mode chosen, while there is a terminal.
     private var mode: SessionViewMode { terminalAvailable ? chosenMode : .chat }
 
+    /// The machine that runs this session when it is not this Mac: the
+    /// paired Mac, or another machine of this Mac's cluster (a compute
+    /// node, or a node's control plane or sibling).
+    private var remoteHostName: String? { store.app.remoteMachine(of: session) }
+
+    /// Its terminal comes as a stream from the machine that runs it (the
+    /// daemon relays it), not from `senate attach` on this Mac.
+    private var usesStreamTerminal: Bool { remoteHostName != nil }
+
     private var modeBinding: Binding<SessionViewMode> {
         Binding(get: { mode }, set: { chosenMode = $0 })
     }
@@ -204,9 +213,10 @@ private struct SessionPageContent: View {
                 .allowsHitTesting(mode != .terminal)
                 .accessibilityHidden(mode == .terminal)
 
-            if store.app.isRemote, session.hosted != nil, terminalActivated {
-                // A paired Mac's session: its terminal over the network.
-                RemoteTerminalPane(store: store, sessionId: session.sessionId, isActive: mode.showsTerminal)
+            if usesStreamTerminal, session.hosted != nil, terminalActivated {
+                // Another machine's session: its terminal over the network.
+                RemoteTerminalPane(store: store, sessionId: session.sessionId, machineName: remoteHostName,
+                                   isActive: mode.showsTerminal)
                     .opacity(mode.showsTerminal ? 1 : 0)
                     .allowsHitTesting(mode.showsTerminal)
                     .accessibilityHidden(!mode.showsTerminal)
@@ -355,7 +365,7 @@ private struct SessionPageContent: View {
     /// attached while the page is open), and give it the keyboard while it
     /// shows in the focused pane.
     private func follow(_ mode: SessionViewMode) {
-        if mode.showsTerminal, store.app.isRemote, session.hosted != nil {
+        if mode.showsTerminal, usesStreamTerminal, session.hosted != nil {
             // RemoteTerminalPane opens and focuses its own.
             terminalActivated = true
         } else if mode.showsTerminal, let hosted = session.hosted {

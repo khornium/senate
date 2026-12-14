@@ -647,7 +647,7 @@ pub async fn attach_remote(
             // A file dropped onto this terminal is on this machine: it is
             // uploaded to the session's drops and its path there typed.
             let drops = super::dnd::RemoteDrop {
-                client: client.clone(),
+                to: super::dnd::DropTo::Paired(client.clone()),
                 session_id: session.clone(),
             };
             drive(
@@ -664,6 +664,39 @@ pub async fn attach_remote(
         }
         Err(error) => Err(error).context(Failure("remote_stream_failed")),
     };
+    report_result(trace, &result);
+    result
+}
+
+/// Attach to session `session` on another machine of this machine's
+/// cluster over `stream`, which this machine's daemon at `socket` opened
+/// ([`crate::ipc::IpcClient::session_terminal`]) and relays from the
+/// compute node or control plane that runs it. A file dropped onto this
+/// terminal goes the same way.
+pub async fn attach_through_daemon(
+    socket: &Path,
+    session: String,
+    stream: crate::ipc::SessionTerminalStream,
+    label: &str,
+    trace: Trace<'_>,
+) -> anyhow::Result<()> {
+    trace.event("dispatch", json!({"transport": "daemon_relay"}));
+    trace.event("socket_connected", Value::Null);
+    let drops = super::dnd::RemoteDrop {
+        to: super::dnd::DropTo::Daemon(socket.to_path_buf()),
+        session_id: session,
+    };
+    let result = drive(
+        stream,
+        label,
+        Some(drops),
+        true,
+        false,
+        tokio::io::split,
+        trace,
+    )
+    .await
+    .map(|_| ());
     report_result(trace, &result);
     result
 }

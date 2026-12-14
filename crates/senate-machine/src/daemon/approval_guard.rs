@@ -209,6 +209,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Watch { .. }
         | Request::Attach { .. }
         | Request::OpenViewer { .. }
+        | Request::SessionTerminal { .. }
         | Request::Replace { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
@@ -545,6 +546,7 @@ pub(super) const BEHIND_SSH: &str = "From an SSH login Senate serves reads only.
 pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
     let moved = match request {
         Request::OpenViewer { writable, .. } => *writable,
+        Request::SessionTerminal { attach, .. } => *attach,
         Request::Attach { .. }
         | Request::Stop { .. }
         | Request::Restore { .. }
@@ -2495,6 +2497,25 @@ mod tests {
             assert!(person_only(&request).is_some());
             assert_eq!(request_effect(&request), RequestEffect::Operator);
             assert!(!crate::app_confirmation::required(&request));
+        }
+        // A session's terminal anywhere in the cluster: the person's own,
+        // with no prompt here; writable refused behind SSH, a watch not.
+        for attach in [false, true] {
+            let request = Request::SessionTerminal {
+                session_id: "s-1".into(),
+                attach,
+                report_views: false,
+            };
+            assert!(person_only(&request).is_some());
+            assert_eq!(request_effect(&request), RequestEffect::Operator);
+            assert!(!crate::app_confirmation::required(&request));
+            assert_eq!(refused_behind_ssh(&request), attach);
+            assert!(super::super::managed_acp::refusal(&request).is_some());
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                ipc::proof_kind(&request),
+                Some((crate::mac_scope::ProofKind::Operator, true))
+            );
         }
     }
 

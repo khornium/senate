@@ -10,7 +10,8 @@
 //! ([`node_api`]) and its packed session listings; version 9 packs the
 //! app's long lines; version 10 adds a session's drops and file reads
 //! ([`crate::transfer`]), from a paired device and between a compute node
-//! and its control plane.
+//! and its control plane; version 11 a compute node's person's terminal
+//! of a session it does not run ([`Call::NodeTerminal`]).
 //! A call is sent at its own version, so an older machine still serves the
 //! calls it has.
 mod app;
@@ -48,7 +49,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = DROP;
+const VERSION: u8 = NODE_TERMINAL;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -66,6 +67,8 @@ const POOL: u8 = 8;
 const PACK_APP: u8 = 9;
 /// A session's drops and file reads ([`crate::transfer`]).
 const DROP: u8 = 10;
+/// A compute node's person's terminal of a session another machine runs.
+const NODE_TERMINAL: u8 = 11;
 /// How long a drop's or a read's head may take to be answered: the
 /// machine may first ask a compute node for it.
 const TRANSFER_HANDSHAKE: Duration = Duration::from_secs(45);
@@ -280,6 +283,24 @@ enum Call {
         #[serde(default)]
         caller_is_agent: bool,
     },
+    /// A compute node's person's terminal of a session it does not run
+    /// (v11): its control plane's own, or a sibling node's through it. A
+    /// `stream` reply, then the stream of [`Call::Attach`] (`attach`) or
+    /// [`Call::Watch`]. Granted by `node`, for a person only.
+    /// `user_verified`: the node's person was verified there; it counts as
+    /// the hosting machine's own confirmation only for a device that also
+    /// holds `attach` and `app_speaker`, as for a paired device.
+    NodeTerminal {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        attach: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_views: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_verified: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        caller_is_agent: bool,
+    },
 }
 
 impl Envelope {
@@ -314,6 +335,7 @@ impl Call {
             | Self::SessionFileRead { .. }
             | Self::NodeSessionDrop { .. }
             | Self::NodeSessionFileRead { .. } => DROP,
+            Self::NodeTerminal { .. } => NODE_TERMINAL,
         }
     }
 }
@@ -1995,6 +2017,53 @@ impl Client {
         }
     }
 
+    /// On a compute node: the terminal of a session its control plane (or
+    /// a sibling node) runs, for the node's person: writable when
+    /// `attach`, else a watch. `user_verified`: the person was verified on
+    /// this node.
+    pub(crate) async fn node_terminal(
+        &self,
+        session_id: String,
+        attach: bool,
+        report_views: bool,
+        user_verified: bool,
+    ) -> anyhow::Result<RemoteStream> {
+        self.node_terminal_as(session_id, (attach, report_views), user_verified, false)
+            .await
+    }
+
+    pub(crate) async fn node_terminal_as(
+        &self,
+        session_id: String,
+        (attach, report_views): (bool, bool),
+        user_verified: bool,
+        caller_is_agent: bool,
+    ) -> anyhow::Result<RemoteStream> {
+        let call = Call::NodeTerminal {
+            session_id,
+            attach,
+            report_views,
+            user_verified,
+            caller_is_agent,
+        };
+        // Through the control plane to a sibling node, which may ask its
+        // own person first.
+        let timeout = if attach {
+            ATTACH_HANDSHAKE + Duration::from_secs(10)
+        } else {
+            TRANSFER_HANDSHAKE
+        };
+        match self.call(call, false, timeout).await {
+            Ok((stream, Reply::Stream)) => Ok(stream),
+            Ok(_) => bail!("unexpected remote reply"),
+            Err(error) if error.is::<Closed>() => Err(Refused(
+                "the control plane's Senate is too old to relay terminals; update it".into(),
+            )
+            .into()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// [`Self::node_session_drop_open`] as one of the node's agents, which
     /// the control plane refuses.
     #[cfg(all(test, unix))]
@@ -2439,7 +2508,8 @@ impl Service {
             | Call::NodeApiPool { .. }
             | Call::NodeRequest { .. }
             | Call::NodeSessionDrop { .. }
-            | Call::NodeSessionFileRead { .. } => limits.node_api(id.clone()),
+            | Call::NodeSessionFileRead { .. }
+            | Call::NodeTerminal { .. } => limits.node_api(id.clone()),
             _ => limits.device(id.clone()),
         }
         .context("remote request budget exhausted")?;
@@ -2654,6 +2724,24 @@ impl Service {
                 let routes = crate::daemon::session_drop::Routes::FROM_NODE;
                 return self
                     .session_file_read(wire, front, (device, peer), read, (scope, routes))
+                    .await;
+            }
+            Call::NodeTerminal {
+                session_id,
+                attach,
+                report_views,
+                user_verified,
+                caller_is_agent,
+            } => {
+                let open = (session_id, attach, report_views);
+                return self
+                    .node_terminal(
+                        wire,
+                        front,
+                        (device, peer),
+                        open,
+                        (user_verified, caller_is_agent),
+                    )
                     .await;
             }
             Call::NodeRequest {
@@ -2950,6 +3038,67 @@ impl Service {
         }
     }
 
+    /// A compute node's person's terminal of a session it does not run:
+    /// this machine's own, or a sibling node's (never back down to the
+    /// node that asked, nor up). Granted by `node`, for a person only; the
+    /// node's word that its person was verified stands for this machine's
+    /// own confirmation only as a paired device's would
+    /// ([`verified_on_device`]). Every one audited.
+    async fn node_terminal(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        (device, peer): (&Device, SocketAddr),
+        (session_id, attach, report_views): (String, bool, bool),
+        (user_verified, caller_is_agent): (bool, bool),
+    ) -> anyhow::Result<()> {
+        let kind = if attach { "node_attach" } else { "node_watch" };
+        let refusal = match (device.scopes.node, caller_is_agent) {
+            (true, false) => None,
+            (true, true) => Some("only a person may open another machine's terminal"),
+            (false, _) => Some("device has no node grant"),
+        };
+        if let Some(message) = refusal {
+            self.audit
+                .app_call(device, peer, kind, "node", user_verified, "no_grant");
+            let message = message.to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        let device_verified = verified_on_device(&device.scopes, user_verified);
+        let asker = crate::daemon::session_terminal::Asker {
+            name: &device.name,
+            verified: device_verified,
+        };
+        let opened = front
+            .open_session_terminal(
+                &session_id,
+                (attach, report_views),
+                asker,
+                crate::daemon::session_drop::Routes::FROM_NODE,
+            )
+            .await;
+        let terminal = match opened {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                self.audit
+                    .app_call(device, peer, kind, "node", device_verified, "failed");
+                let message = error.message;
+                return tokio::time::timeout(
+                    HANDSHAKE,
+                    send(&mut wire, &Reply::Refused { message }),
+                )
+                .await?;
+            }
+        };
+        self.audit
+            .app_call(device, peer, kind, "node", device_verified, "ok");
+        self.audit
+            .record(device, kind, Some(peer), Some(&session_id));
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        terminal.relay(wire).await
+    }
+
     /// A drop for a session, admitted by `scope` (its grant, or why it is
     /// refused) and sent on by `routes`: every one audited.
     async fn session_drop(
@@ -3107,7 +3256,6 @@ impl Service {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 /// A paired device's terminal stream, relayed to `host` (the input frames
 /// remote attach supports, and nothing else, reach it).
 pub(crate) async fn terminal_relay(
@@ -3244,7 +3392,8 @@ mod tests {
         assert!(parse(r#"{"version":8,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
         // A drop or a file read is a v10 call: a v9 envelope does not have it.
         let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
         assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
@@ -3366,7 +3515,51 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, DROP);
+        assert_eq!(VERSION, NODE_TERMINAL);
+        Ok(())
+    }
+
+    /// A compute node's terminal call is version 11's, and only it: the
+    /// calls of older versions are sent as they were.
+    #[test]
+    fn a_node_terminal_is_version_eleven_and_older_calls_keep_theirs() -> anyhow::Result<()> {
+        let call = Call::NodeTerminal {
+            session_id: "s-1".into(),
+            attach: true,
+            report_views: false,
+            user_verified: false,
+            caller_is_agent: false,
+        };
+        assert_eq!(call.version(), 11);
+        assert_eq!(
+            serde_json::to_value(&call)?,
+            serde_json::json!({"op": "node_terminal", "session_id": "s-1", "attach": true})
+        );
+        let parse = |text: &str| serde_json::from_str::<Envelope>(text);
+        let line = r#"{"version":11,"call":{"op":"node_terminal","session_id":"s-1"}}"#;
+        assert!(parse(line)?.supported());
+        // A machine from before v11 is not asked it.
+        let line = r#"{"version":10,"call":{"op":"node_terminal","session_id":"s-1"}}"#;
+        assert!(!parse(line)?.supported());
+        assert_eq!(
+            Call::Attach {
+                session: "s".into(),
+                user_verified: false
+            }
+            .version(),
+            PAIRING
+        );
+        assert_eq!(
+            Call::NodeSessionFileRead {
+                session_id: "s".into(),
+                path: "p".into(),
+                max_bytes: None,
+                gzip: false,
+                caller_is_agent: false,
+            }
+            .version(),
+            DROP
+        );
         Ok(())
     }
 

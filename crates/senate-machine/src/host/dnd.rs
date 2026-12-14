@@ -29,11 +29,60 @@ pub(crate) const ACCEPT: &[u8] = b"\x1b]72;t=a;text/uri-list image/png\x1b\\";
 /// Tell the terminal drops are no longer wanted.
 pub(crate) const STOP: &[u8] = b"\x1b]72;t=A\x1b\\";
 
-/// The session on a paired machine a drop is uploaded to.
+/// The session on another machine a drop is uploaded to.
 #[derive(Clone)]
 pub(crate) struct RemoteDrop {
-    pub(crate) client: crate::remote::Client,
+    pub(crate) to: DropTo,
     pub(crate) session_id: String,
+}
+
+/// The way a drop goes to the machine that runs its session.
+#[derive(Clone)]
+pub(crate) enum DropTo {
+    /// A paired machine, directly.
+    Paired(crate::remote::Client),
+    /// This machine's daemon (its socket), which sends it on to the machine
+    /// of its cluster that runs the session.
+    Daemon(PathBuf),
+}
+
+/// How long the daemon's socket may take to answer a connection.
+const DAEMON_CONNECT: Duration = Duration::from_secs(2);
+
+impl RemoteDrop {
+    /// Upload the file or folder `prepared`: its staged path there.
+    async fn upload(&self, prepared: crate::transfer::Prepared) -> anyhow::Result<String> {
+        match &self.to {
+            DropTo::Paired(client) => {
+                client
+                    .session_drop_stream(self.session_id.clone(), prepared, true, |_, _| {})
+                    .await
+            }
+            DropTo::Daemon(socket) => {
+                let head = prepared.head(self.session_id.clone());
+                let mut body = tokio::fs::File::from_std(prepared.body);
+                Ok(crate::ipc::IpcClient::connect(socket, DAEMON_CONNECT)
+                    .await?
+                    .session_upload(head, &mut body, |_| {})
+                    .await?)
+            }
+        }
+    }
+
+    /// Upload `data` as `name`: its staged path there.
+    async fn upload_bytes(&self, name: String, data: &[u8]) -> anyhow::Result<String> {
+        match &self.to {
+            DropTo::Paired(client) => {
+                client
+                    .session_drop_bytes(self.session_id.clone(), name, data, true, |_, _| {})
+                    .await
+            }
+            DropTo::Daemon(socket) => Ok(crate::ipc::IpcClient::connect(socket, DAEMON_CONNECT)
+                .await?
+                .session_drop(self.session_id.clone(), name, data)
+                .await?),
+        }
+    }
 }
 
 /// What a read from the terminal amounts to.
@@ -352,11 +401,7 @@ async fn deliver(mime: &str, data: &[u8], remote: &RemoteDrop) -> (&'static [u8]
             let Ok(Ok(prepared)) = prepared else {
                 continue;
             };
-            match remote
-                .client
-                .session_drop_stream(remote.session_id.clone(), prepared, true, |_, _| {})
-                .await
-            {
+            match remote.upload(prepared).await {
                 Ok(path) => staged.push(path),
                 Err(error) => {
                     tracing::debug!(error = %format!("{error:#}"), "a dropped item did not upload");
@@ -365,11 +410,7 @@ async fn deliver(mime: &str, data: &[u8], remote: &RemoteDrop) -> (&'static [u8]
         }
     } else if data.len() as u64 <= crate::transfer::MAX_SESSION_DROP_BYTES {
         let name = format!("drop-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        match remote
-            .client
-            .session_drop_bytes(remote.session_id.clone(), name, data, true, |_, _| {})
-            .await
-        {
+        match remote.upload_bytes(name, data).await {
             Ok(path) => staged.push(path),
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "a dropped image did not upload");

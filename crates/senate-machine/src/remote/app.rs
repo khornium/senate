@@ -283,6 +283,17 @@ mod tests {
         }
     }
 
+    /// A paired app opens a terminal with `attach` and `watch` calls,
+    /// never as an app request.
+    #[test]
+    fn a_session_terminal_is_no_app_request() {
+        let terminal = request(serde_json::json!({
+            "op": "session_terminal", "session_id": "s-1", "attach": true
+        }));
+        assert_eq!(required_scope(&terminal), None);
+        assert_eq!(admit(&terminal, &all(), true), Err(Refusal::NotRemote));
+    }
+
     #[test]
     fn each_tier_needs_its_own_grant_and_speaker_acts_need_verification() {
         let read = request(serde_json::json!({"op": "status"}));

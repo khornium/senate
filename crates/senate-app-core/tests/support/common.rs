@@ -665,6 +665,54 @@ async fn serve(
             }
             return;
         }
+        if let Request::SessionTerminal {
+            session_id, attach, ..
+        } = &request
+        {
+            world.lock().unwrap().requests.push(request.clone());
+            if session_id == "unknown" {
+                let reply = Reply::err(IpcError::new(
+                    senate_machine::ipc::codes::MACHINE_OFFLINE,
+                    "machine macbook cannot be reached now",
+                ));
+                w.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+                return;
+            }
+            w.write_all(b"{\"ok\":true}\n").await.unwrap();
+            if *attach {
+                // The host's greeting (a native attach), then whatever the
+                // viewer sends, back as output: its frames, as they came.
+                w.write_all(&[3]).await.unwrap();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match lines.get_mut().read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            if w.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            // The watch greeting, the size, a whole screen and some output.
+            let mut frames = vec![1, 1];
+            frames.extend_from_slice(&24u16.to_be_bytes());
+            frames.extend_from_slice(&80u16.to_be_bytes());
+            frames.push(3);
+            frames.extend_from_slice(&5u32.to_be_bytes());
+            frames.extend_from_slice(b"hello");
+            frames.push(2);
+            frames.extend_from_slice(&4u16.to_be_bytes());
+            frames.extend_from_slice(b"more");
+            w.write_all(&frames).await.unwrap();
+            // Until the viewer goes.
+            let mut byte = [0u8; 1];
+            let _ = lines.get_mut().read(&mut byte).await;
+            return;
+        }
         if let Request::SessionDrop {
             session_id,
             name,

@@ -63,6 +63,35 @@ import SenateCore
         #expect(app.remoteMachine(of: line("n", on: "air")) == nil)
     }
 
+    /// On the control plane (not a paired Mac), a compute node's session
+    /// opens its terminal through this Mac's daemon, attached at once: its
+    /// person is proven here, so no Touch ID is asked and no grant read.
+    /// The terminal follows the app's text zoom.
+    @Test func aComputeNodesTerminalOpensThroughThisMacsDaemon() async {
+        let app = app()
+        app.clusterMachines = [
+            machineSummary("studio", controlPlane: true, here: true),
+            machineSummary("macbook"),
+        ]
+        #expect(!app.isRemote)
+        #expect(app.remoteMachine(of: line("n", on: "macbook")) == "macbook")
+        let controller = RemoteTerminalController()
+        await controller.open(app: app, sessionId: "node-session-1", machineName: "macbook")
+        #expect(core.calls.contains("openAttach node-session-1 verified=true"))
+        #expect(!core.calls.contains { $0.hasPrefix("openWatch") })
+        // The daemon's refusal is what the pane says, with a reconnect.
+        #expect(controller.ended)
+        #expect(controller.status?.contains("machine unreachable") == true)
+        #expect(controller.drops.uploadsFiles)
+        controller.setFontScale(1.5)
+        #expect(controller.fontScale == AppModel.clampTextZoom(1.5))
+        // A session on this Mac has no stream terminal to open.
+        let here = RemoteTerminalController()
+        await here.open(app: app, sessionId: "local-1", machineName: nil)
+        #expect(here.ended)
+        #expect(!core.calls.contains("openAttach local-1 verified=true"))
+    }
+
     @Test func aSessionOnANamedMachineIsElsewhereUntilTheMachinesAreRead() {
         let app = app()
         #expect(app.hereMachineName == nil)

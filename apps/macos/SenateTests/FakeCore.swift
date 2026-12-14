@@ -153,11 +153,15 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         return endpoint != at
     }
     func restartConnection() {}
+    // A `TerminalStream` is the Rust core's own: the fake records the
+    // open and refuses it, as a daemon that cannot reach the machine would.
     func openWatch(sessionId: String, listener: TerminalListener) throws -> TerminalStream {
-        throw CoreError.Invalid(message: "local core")
+        try record("openWatch \(sessionId)")
+        throw CoreError.Failed(message: "machine unreachable")
     }
     func openAttach(sessionId: String, rows: UInt16, cols: UInt16, listener: TerminalListener, userVerified: Bool) throws -> TerminalStream {
-        throw CoreError.Invalid(message: "local core")
+        try record("openAttach \(sessionId) verified=\(userVerified)")
+        throw CoreError.Failed(message: "machine unreachable")
     }
     func deskApproveBatch(items: [DeskBatchItemInput], note: String?, userVerified: Bool) async throws -> [DeskBatchResultView] {
         try record("approve batch \(items.map { "\($0.committee)#\($0.seq)" }.joined(separator: ","))")

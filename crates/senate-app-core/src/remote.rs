@@ -12,6 +12,9 @@
 //! The terminal of a hosted session is a [`TerminalStream`]: watched
 //! (frames of the session's own screen) or attached (keys and size from
 //! the device, output to draw), its bytes for the app's terminal view.
+//! On a Mac's own daemon it is a session another machine of its cluster
+//! runs (a compute node's, or on a node its control plane's or a
+//! sibling's), which the daemon relays ([`Request::SessionTerminal`]).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -296,16 +299,17 @@ impl AppCore {
         }
     }
 
-    /// Watch a hosted session's terminal on the paired Mac.
+    /// Watch a hosted session's terminal on the paired Mac, or (on this
+    /// Mac's daemon) on another machine of its cluster.
     pub fn open_watch(
         &self,
         session_id: String,
         listener: Arc<dyn TerminalListener>,
     ) -> Result<Arc<TerminalStream>, CoreError> {
-        let client = self.remote_client()?;
+        let via = self.terminal_via();
         let task = self.handle.spawn(async move {
             let result = async {
-                let mut stream = BufReader::new(client.stream(session_id, false).await?);
+                let mut stream = BufReader::new(via.open(session_id, false, false).await?);
                 viewer::watching(&mut stream).await?;
                 while let Some(frame) = viewer::next_frame(&mut stream).await? {
                     match frame {
@@ -332,7 +336,9 @@ impl AppCore {
     /// attach and Speaker grants the Mac takes that for its own
     /// confirmation and attaches at once. Otherwise (or on an older Mac)
     /// the Mac asks its person to allow it first, which may take a minute.
-    /// Someone else attached ends it at once.
+    /// On this Mac's daemon, a session another machine of its cluster runs:
+    /// this Mac's person is proven on its socket. Someone else attached
+    /// ends it at once.
     #[uniffi::method(default(user_verified = false))]
     pub fn open_attach(
         &self,
@@ -342,11 +348,11 @@ impl AppCore {
         listener: Arc<dyn TerminalListener>,
         user_verified: bool,
     ) -> Result<Arc<TerminalStream>, CoreError> {
-        let client = self.remote_client()?;
+        let via = self.terminal_via();
         let (input, mut keys) = mpsc::unbounded_channel::<Vec<u8>>();
         let task = self.handle.spawn(async move {
             let result = async {
-                let stream = client.terminal(session_id, true, user_verified).await?;
+                let stream = via.open(session_id, true, user_verified).await?;
                 let (mut screen, mut out) = tokio::io::split(stream);
                 if viewer::attached(&mut screen).await? == viewer::Attached::Busy {
                     anyhow::bail!("someone else is attached to this terminal");
@@ -601,16 +607,52 @@ fn runtime_name(runtime: HostedRuntime) -> String {
 }
 
 impl AppCore {
-    fn remote_client(&self) -> Result<remote::Client, CoreError> {
+    /// Where a terminal stream is opened.
+    fn terminal_via(&self) -> TerminalVia {
         match &self.link {
-            Link::Remote(remote) => Ok(remote.client()),
-            Link::Local(_) => Err(CoreError::Invalid {
-                message: "this core reaches the daemon on this machine; open the terminal here"
-                    .into(),
-            }),
+            Link::Remote(remote) => TerminalVia::Paired(remote.client()),
+            Link::Local(socket) => TerminalVia::Daemon(socket.clone()),
         }
     }
 }
+
+/// Where a terminal stream is opened.
+enum TerminalVia {
+    /// A paired Mac.
+    Paired(remote::Client),
+    /// This Mac's daemon (its socket): it relays a session another machine
+    /// of its cluster runs.
+    Daemon(std::path::PathBuf),
+}
+
+/// A terminal stream, both ways.
+trait TerminalBytes: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> TerminalBytes for T {}
+
+impl TerminalVia {
+    /// Open session `session_id`'s terminal: writable when `attach`.
+    async fn open(
+        self,
+        session_id: String,
+        attach: bool,
+        user_verified: bool,
+    ) -> anyhow::Result<Box<dyn TerminalBytes>> {
+        Ok(match self {
+            Self::Paired(client) => {
+                Box::new(client.terminal(session_id, attach, user_verified).await?)
+            }
+            Self::Daemon(socket) => Box::new(
+                senate_machine::ipc::IpcClient::connect(&socket, LOCAL_CONNECT)
+                    .await?
+                    .session_terminal(session_id, attach, false)
+                    .await?,
+            ),
+        })
+    }
+}
+
+/// How long this Mac's daemon may take to take a connection.
+const LOCAL_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
