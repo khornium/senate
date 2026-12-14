@@ -1,7 +1,9 @@
 import Foundation
+import ImageIO
 import Network
 import SenateCore
 import Testing
+import UIKit
 @testable import Senate
 
 /// The keychain, in memory.
@@ -168,6 +170,10 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         state: .notRecorded, action: nil
     )
     var stateOnEnsure: AppState?
+    /// `sessionDropPath` fails.
+    var failDropPath = false
+    /// What `sessionReadFileBytes` reads, by remote path.
+    var files: [String: Data] = [:]
 
     func emitState(_ state: AppState) {
         listener?.onState(state: state)
@@ -203,7 +209,10 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func adjournConference(id _: String, summary _: String, decisions _: [String]) async throws -> ConferenceSummaryView { fatalError() }
     func approveSession(label _: String, decision _: ApprovalDecision, userVerified _: Bool) async throws {}
     func archivedCommittees() async throws -> [String] { [] }
-    func askSession(sessionId _: String, body _: String) async throws -> SentNote { fatalError() }
+    func askSession(sessionId: String, body: String) async throws -> SentNote {
+        record("ask \(sessionId):\(body)")
+        return SentNote(committee: "office", seq: 2)
+    }
     func close(committee _: String, thread _: UInt64) async throws {}
     func committeeThreads(committee _: String, includeArchived _: Bool, limit _: UInt32?, cursor _: String?) async throws -> CommitteeThreadPage { fatalError() }
     func conferenceDetail(id _: String) async throws -> ConferenceDetailView { fatalError() }
@@ -227,7 +236,36 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func restoreSession(label _: String) async throws {}
     func resumeSession(label _: String) async throws {}
     func senateHome() -> String { "" }
-    func sessionDrop(sessionId _: String, name _: String, bytes _: Data) async throws -> String { "" }
+    func sessionDrop(sessionId: String, name: String, bytes: Data) async throws -> String {
+        record("drop \(sessionId):\(name):\(bytes.count)")
+        return "/Users/m/.senate/drops/\(sessionId)/\(name)"
+    }
+    func sessionDropPath(sessionId: String, localPath: String, fromTerminal: Bool, listener: (any TransferListener)?) async throws -> String {
+        record("dropPath \(sessionId):\(localPath) terminal=\(fromTerminal)")
+        if failDropPath { throw CoreError.Failed(message: "the Mac refused it") }
+        listener?.onProgress(transferredBytes: 50, totalBytes: 100)
+        listener?.onProgress(transferredBytes: 100, totalBytes: 100)
+        return "/Users/m/.senate/drops/\(sessionId)/\((localPath as NSString).lastPathComponent)"
+    }
+    func sessionDropTerminalBytes(sessionId: String, name: String, bytes: Data, listener: (any TransferListener)?) async throws -> String {
+        record("dropTerminal \(sessionId):\(name):\(bytes.count)")
+        listener?.onProgress(transferredBytes: UInt64(bytes.count), totalBytes: UInt64(bytes.count))
+        return "/Users/m/.senate/drops/\(sessionId)/\(name)"
+    }
+    func sessionFetchFile(sessionId: String, remotePath: String, destinationDir: String, listener: (any TransferListener)?) async throws -> FetchedSessionFile {
+        record("fetch \(sessionId):\(remotePath)")
+        if (remotePath as NSString).pathExtension.isEmpty { throw CoreError.Failed(message: "a folder is not a file") }
+        let name = (remotePath as NSString).lastPathComponent
+        let local = (destinationDir as NSString).appendingPathComponent(name)
+        try Data("contents".utf8).write(to: URL(fileURLWithPath: local))
+        listener?.onProgress(transferredBytes: 8, totalBytes: 8)
+        return FetchedSessionFile(localPath: local, name: name, size: 8)
+    }
+    func sessionReadFileBytes(sessionId: String, remotePath: String, maxBytes: UInt64) async throws -> Data {
+        record("read \(sessionId):\(remotePath) max=\(maxBytes)")
+        guard let data = lock.withLock({ files[remotePath] }) else { throw CoreError.Failed(message: "no such file") }
+        return data
+    }
     func setProfileCard(document _: String) async throws {}
     func setAlias(senator: String, alias: String, committee: String?) async throws {
         record("alias \(senator)=\(alias)@\(committee ?? "-")")
@@ -601,5 +639,237 @@ struct SharedLayerTests {
         #expect(pill.label == "View thread", "the key is in the iOS string catalog")
         #expect(Theme.contentFont.contains("SF Pro"))
         #expect(ConversationTheme.vars()["light-accent"] == "rgb(47 82 192)")
+    }
+}
+
+/// A PNG of `width` by `height` pixels.
+func makePNG(width: Int, height: Int) -> Data {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    return UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).pngData { ctx in
+        UIColor.systemTeal.setFill()
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    }
+}
+
+/// What a transfer reported, from the core's threads.
+nonisolated final class Fractions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _all: [Double] = []
+    var all: [Double] { lock.withLock { _all } }
+    func add(_ f: Double) { lock.withLock { _all.append(f) } }
+}
+
+/// Attachments: the note's form, the terminal's paste, the paths a note
+/// names, `file:` links.
+@MainActor
+struct AttachmentTests {
+    @Test func theNoteNamesEachStagedFileOnALineOfItsOwnShellQuoted() {
+        let body = Attachment.noteBody("  Look at these.\n", paths: ["/h/drops/a.png", "/h/drops/my shot.png", "/h/drops/it's.txt"])
+        #expect(body == "Look at these.\n\n/h/drops/a.png\n'/h/drops/my shot.png'\n'/h/drops/it'\\''s.txt'")
+        #expect(Attachment.noteBody("", paths: ["/h/drops/a.png"]) == "/h/drops/a.png", "files alone are a note")
+        #expect(Attachment.noteBody("hi", paths: []) == "hi")
+    }
+
+    @Test func theTerminalGetsOneBracketedPasteThenASpace() {
+        let paste = Attachment.terminalPaste(["/d/a.png", "/d/my dir"])
+        #expect(paste == "\u{1b}[200~/d/a.png '/d/my dir'\u{1b}[201~ ")
+    }
+
+    @Test func dropImagesAreTheStandaloneImagePathsInADropsFolder() {
+        let text = """
+        Here:
+        /Users/m/.senate/drops/s-1/shot.PNG
+        '/Users/m/.senate/hosts/h1/drops/d/my photo.heic'
+        /Users/m/repo/logo.png
+        see /Users/m/.senate/drops/s-1/inline.png in text
+        /Users/m/.senate/drops/s-1/notes.txt
+        /drops/top.png
+        """
+        #expect(ConversationPage.dropImages(in: text) == [
+            "/Users/m/.senate/drops/s-1/shot.PNG", "/Users/m/.senate/hosts/h1/drops/d/my photo.heic",
+        ])
+        #expect(!IOSThumbnails.isDropImage("/a/drops/../../etc/x.png"))
+        #expect(!IOSThumbnails.isDropImage("/a/drops"))
+        #expect(!IOSThumbnails.isDropImage("relative/drops/x.png"))
+        let stripped = Attachment.stripImagePaths(in: "Look\n/a/drops/x.png\n/a/drops/y.png",
+                                                  stripped: ["/a/drops/x.png"])
+        #expect(stripped == "Look\n/a/drops/y.png")
+    }
+
+    @Test func aFileLinkNamesItsCleanPathOnTheSessionsMachine() {
+        #expect(RemoteFileLink.path("file:///Users/m/repo/Sources/a%20b.swift#L12-L20") == "/Users/m/repo/Sources/a b.swift")
+        #expect(RemoteFileLink.path("file:///Users/m/repo/README.md?plain=1") == "/Users/m/repo/README.md")
+        #expect(RemoteFileLink.path("FILE://localhost/tmp/x.log") == "/tmp/x.log")
+        #expect(RemoteFileLink.path("file://elsewhere/tmp/x.log") == nil, "another host's path is not one")
+        #expect(RemoteFileLink.path("https://example.com/a") == nil)
+        #expect(RemoteFileLink.path("file:///") == nil)
+        #expect(RemoteFileLink.path("file:relative.txt") == nil)
+    }
+
+    @Test func aPickedFolderIsAFolderAndAnImageHasItsPicture() throws {
+        let dir = try Attachment.stagingDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let folder = dir.appendingPathComponent("Assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let image = dir.appendingPathComponent("shot.png")
+        try makePNG(width: 40, height: 20).write(to: image)
+        let a = Attachment.file(folder, scoped: false)
+        #expect(a.isFolder && a.thumbnail == nil && a.name == "Assets")
+        let b = Attachment.file(image, scoped: false)
+        #expect(!b.isFolder && b.thumbnail != nil)
+
+        let photo = try Attachment.photo(makePNG(width: 4, height: 4), index: 2, at: Date(timeIntervalSince1970: 0))
+        #expect(photo.name.hasPrefix("photo-") && photo.name.hasSuffix("-2.png"))
+        #expect(try Attachment.photo(makePNG(width: 4, height: 4), suggested: "IMG_0042").name == "IMG_0042.png")
+        #expect(try Attachment.photo(makePNG(width: 4, height: 4), suggested: "../x").name.hasPrefix("photo-"))
+    }
+
+    @Test func aStagedCopyGoesWhenDiscarded() throws {
+        let dir = try Attachment.stagingDirectory()
+        let file = dir.appendingPathComponent("a.txt")
+        try Data("x".utf8).write(to: file)
+        Attachment.file(file, scoped: false, staged: true).discard()
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+        // A file the person picked is theirs: never removed.
+        let mine = try Attachment.stagingDirectory()
+        defer { try? FileManager.default.removeItem(at: mine) }
+        let kept = mine.appendingPathComponent("b.txt")
+        try Data("x".utf8).write(to: kept)
+        Attachment.file(kept, scoped: false).discard()
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+    }
+}
+
+/// The small pictures (a cache shared by the whole app) and the uploads
+/// that fill it: one at a time.
+@MainActor
+@Suite(.serialized)
+struct ThumbnailAndUploadTests {
+    func store(control: Bool = true) -> (CoreStore, FakeCore) {
+        let core = FakeCore()
+        let store = CoreStore(makeCore: { _ in core }, verifyUser: { _ in }, notifier: nil,
+                              defaults: UserDefaults(suiteName: "upload-tests-\(UUID())")!)
+        store.connect(machine(control: control))
+        return (store, core)
+    }
+
+    @Test func thumbnailsAreSmallBoundedAndServedByToken() throws {
+        IOSThumbnails.reset()
+        let png = makePNG(width: 2000, height: 1000)
+        let small = try #require(IOSThumbnails.small(data: png))
+        let source = try #require(CGImageSourceCreateWithData(small as CFData, nil))
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        #expect(props?[kCGImagePropertyPixelWidth] as? Int == IOSThumbnails.maxPixels)
+        #expect(props?[kCGImagePropertyPixelHeight] as? Int == IOSThumbnails.maxPixels / 2)
+        #expect(IOSThumbnails.small(data: Data("not an image".utf8)) == nil)
+
+        #expect(IOSThumbnails.remember(path: "/h/drops/s/a.png", data: png))
+        let url = try #require(IOSThumbnails.url(for: "/h/drops/s/a.png"))
+        #expect(url.hasPrefix("senate-app://thumb/"))
+        #expect(IOSThumbnails.data(token: String(url.dropFirst("senate-app://thumb/".count))) == small)
+        #expect(IOSThumbnails.data(token: "guess") == nil)
+
+        let tiny = makePNG(width: 2, height: 2)
+        for i in 0..<(IOSThumbnails.capacity + 20) {
+            IOSThumbnails.remember(path: "/bounded/\(i).png", png: tiny)
+        }
+        #expect(IOSThumbnails.count == IOSThumbnails.capacity)
+        #expect(IOSThumbnails.url(for: "/bounded/0.png") == nil, "the least recently used went")
+        #expect(IOSThumbnails.url(for: "/bounded/\(IOSThumbnails.capacity + 19).png") != nil)
+    }
+
+    @Test func aDroppedImageIsReadOnceAPath() {
+        IOSThumbnails.reset()
+        #expect(IOSThumbnails.claim("/h/drops/s/x.png"))
+        #expect(!IOSThumbnails.claim("/h/drops/s/x.png"), "already being read")
+        IOSThumbnails.finish("/h/drops/s/x.png", ok: false)
+        #expect(!IOSThumbnails.claim("/h/drops/s/x.png"), "unreadable: not read again")
+        IOSThumbnails.remember(path: "/h/drops/s/y.png", png: makePNG(width: 2, height: 2))
+        #expect(!IOSThumbnails.claim("/h/drops/s/y.png"), "already pictured")
+    }
+
+    @Test func theComposerUploadsFilesAndPhotosThenSaysTheirPaths() async throws {
+        IOSThumbnails.reset()
+        let (store, core) = store()
+        let dir = try Attachment.stagingDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let folder = dir.appendingPathComponent("My Folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let photo = try Attachment.photo(makePNG(width: 30, height: 30), suggested: "shot.png")
+        guard case let .bytes(photoBytes) = photo.content else { Issue.record("a photo is its bytes"); return }
+        let fractions = Fractions()
+        let ok = await store.sendSessionNote(sessionId: "s-1", text: "Look", asking: false,
+                                             files: [Attachment.file(folder, scoped: false), photo]) { fractions.add($0) }
+        #expect(ok)
+        #expect(core.calls == [
+            "dropPath s-1:\(folder.path) terminal=false",
+            "drop s-1:shot.png:\(photoBytes.count)",
+            "say s-1:Look\n\n'/Users/m/.senate/drops/s-1/My Folder'\n/Users/m/.senate/drops/s-1/shot.png",
+        ])
+        #expect(fractions.all.last == 1)
+        #expect(fractions.all.contains(0.25), "byte progress within the first of two")
+        #expect(IOSThumbnails.url(for: "/Users/m/.senate/drops/s-1/shot.png") != nil, "the sent photo shows at once")
+    }
+
+    @Test func attachmentsAloneAreANoteAndAskWorksToo() async {
+        let (store, core) = store()
+        let photo = try! Attachment.photo(makePNG(width: 3, height: 3), suggested: "a.png")
+        #expect(await store.sendSessionNote(sessionId: "s-2", text: "  ", asking: true, files: [photo]))
+        #expect(core.calls.last == "ask s-2:/Users/m/.senate/drops/s-2/a.png")
+
+        #expect(!(await store.sendSessionNote(sessionId: "s-2", text: " ", asking: false, files: [])))
+        #expect(core.calls.count == 2, "nothing to send: nothing sent")
+    }
+
+    @Test func aRefusedUploadSendsNoNote() async throws {
+        let (store, core) = store()
+        core.failDropPath = true
+        let dir = try Attachment.stagingDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ok = await store.sendSessionNote(sessionId: "s-3", text: "hi", asking: false,
+                                             files: [Attachment.file(dir, scoped: false)])
+        #expect(!ok)
+        #expect(!core.calls.contains { $0.hasPrefix("say") })
+        #expect(store.banner == "the Mac refused it")
+
+        let (readOnly, readOnlyCore) = self.store(control: false)
+        #expect(!(await readOnly.sendSessionNote(sessionId: "s-3", text: "hi", asking: false, files: [])))
+        #expect(readOnlyCore.calls.isEmpty)
+    }
+
+    @Test func theTerminalStagesFromTheTerminal() async throws {
+        let (store, core) = store()
+        let dir = try Attachment.stagingDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let photo = try Attachment.photo(makePNG(width: 3, height: 3), suggested: "p.png")
+        let paths = await store.dropInTerminal(sessionId: "s-4", files: [Attachment.file(dir, scoped: false), photo])
+        #expect(paths == ["/Users/m/.senate/drops/s-4/\(dir.lastPathComponent)", "/Users/m/.senate/drops/s-4/p.png"])
+        #expect(core.calls.first == "dropPath s-4:\(dir.path) terminal=true")
+        #expect(core.calls.last?.hasPrefix("dropTerminal s-4:p.png:") == true)
+    }
+
+    @Test func aFileLinkIsFetchedIntoAPreviewFolder() async throws {
+        let (store, core) = store()
+        let opener = RemoteFileOpener()
+        var shown: URL?
+        opener.presenter = { shown = $0 }
+        opener.open("/Users/m/repo/README.md", sessionId: "s-5", store: store)
+        #expect(opener.loading == "README.md")
+        for _ in 0..<200 where opener.loading != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(opener.loading == nil)
+        #expect(core.calls == ["fetch s-5:/Users/m/repo/README.md"])
+        let file = try #require(shown)
+        #expect(file.lastPathComponent == "README.md")
+        #expect(file.path.hasPrefix(RemoteFileOpener.previewRoot.path))
+        #expect(try String(contentsOf: file, encoding: .utf8) == "contents")
+
+        // Refused (a folder, outside the workspace): its path is copied.
+        let refused = RemoteFileOpener()
+        refused.presenter = { _ in Issue.record("nothing to show") }
+        refused.open("/Users/m/repo", sessionId: "s-5", store: store)
+        for _ in 0..<200 where refused.loading != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.banner?.contains("a folder is not a file") == true)
+        #expect(UIPasteboard.general.string == "/Users/m/repo")
     }
 }

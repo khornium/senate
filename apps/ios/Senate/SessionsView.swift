@@ -121,6 +121,12 @@ struct SessionDetailBody: View {
     @State private var terminal: TerminalMode?
     @State private var mentions = false
     @State private var showInfo = false
+    /// Photos, files and folders to send with the next note.
+    @State private var attachments: [Attachment] = []
+    @State private var pickingPhotos = false
+    @State private var pickingFiles = false
+    @State private var upload = UploadMeter()
+    @State private var opener = RemoteFileOpener()
 
     private var line: SessionLine? {
         store.state?.groups.lazy.flatMap(\.sessions).first { $0.sessionId == sessionId }
@@ -135,9 +141,12 @@ struct SessionDetailBody: View {
             content: follower.timeline.map { .session($0) },
             person: store.state?.person,
             openThread: { committee, root in focusedThread = Router.ThreadRef(committee: committee, root: root) },
-            loadOlder: { Task { await follower.loadOlder() } }
+            loadOlder: { Task { await follower.loadOlder() } },
+            core: store.core,
+            openFile: { [store, opener, sessionId] path in opener.open(path, sessionId: sessionId, store: store) }
         )
             .ignoresSafeArea(edges: .bottom)
+            .overlay { RemoteFileHUD(opener: opener).animation(.default, value: opener.loading) }
             .overlay {
                 if let t = follower.timeline, !t.loading, let why = t.available ? t.error : (t.unavailable ?? "") {
                     ContentUnavailableView(
@@ -163,24 +172,40 @@ struct SessionDetailBody: View {
                     .pickerStyle(.segmented)
                     .padding(.horizontal)
                     .padding(.top, 6)
+                    if !attachments.isEmpty {
+                        AttachmentStrip(attachments: $attachments, disabled: upload.running)
+                    }
+                    if upload.running {
+                        UploadProgressView(meter: upload)
+                            .padding(.horizontal)
+                            .padding(.top, 4)
+                    }
                     Composer(
                         text: $text,
                         placeholder: asking
                             ? String(localized: "Ask \(shownTitle)")
                             : String(localized: "Say to \(shownTitle)"),
-                        canSend: store.canControl
+                        canSend: store.canControl,
+                        hasAttachments: !attachments.isEmpty
                     ) {
-                        let body = text
-                        let question = asking
-                        let ok = await store.control("say") { core in
-                            _ = question ? try await core.askSession(sessionId: sessionId, body: body)
-                                : try await core.say(sessionId: sessionId, body: body)
-                        }
-                        if ok { text = "" }
+                        AttachmentMenu(
+                            disabled: !store.canControl || upload.running,
+                            photos: { pickingPhotos = true },
+                            files: { pickingFiles = true },
+                            paste: {
+                                if let image = Attachment.pasted() { attachments.append(image) }
+                                else { store.banner = String(localized: "There is no image on the clipboard.") }
+                            }
+                        )
+                        .padding(.bottom, 4)
+                    } send: {
+                        await send()
                     }
                 }
                 .background(.bar)
+                .attachmentDrop(enabled: store.canControl && !upload.running) { attachments += $0 }
             }
+            .attachmentPickers(photos: $pickingPhotos, files: $pickingFiles) { attachments += $0 }
             .navigationTitle(shownTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
@@ -207,6 +232,25 @@ struct SessionDetailBody: View {
                     mentions = false
                 }
             }
+    }
+
+    /// Say or ask what is written, with the staged attachments uploaded
+    /// first (their progress over the composer).
+    private func send() async {
+        let body = text
+        let question = asking
+        let files = attachments
+        let meter = upload
+        if !files.isEmpty { meter.start(files) }
+        let ok = await store.sendSessionNote(sessionId: sessionId, text: body, asking: question, files: files) { f in
+            Task { @MainActor in meter.update(f) }
+        }
+        meter.finish()
+        if ok {
+            if text == body { text = "" }
+            files.forEach { $0.discard() }
+            attachments.removeAll { file in files.contains(file) }
+        }
     }
 
     @ToolbarContentBuilder

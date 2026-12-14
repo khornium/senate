@@ -297,16 +297,31 @@ extension Mentions {
 }
 
 /// A text box and a clean send button without shortcut hints, kept above the keyboard.
-struct Composer: View {
+/// `leading` sits before the text box (a session's attachment menu);
+/// `hasAttachments` lets a note go with no text.
+struct Composer<Leading: View>: View {
     @Binding var text: String
     let placeholder: String
     let canSend: Bool
+    var hasAttachments = false
+    let leading: Leading
     let send: () async -> Void
     @State private var sending = false
     @FocusState private var focused: Bool
 
+    init(text: Binding<String>, placeholder: String, canSend: Bool, hasAttachments: Bool = false,
+         @ViewBuilder leading: () -> Leading, send: @escaping () async -> Void) {
+        _text = text
+        self.placeholder = placeholder
+        self.canSend = canSend
+        self.hasAttachments = hasAttachments
+        self.leading = leading()
+        self.send = send
+    }
+
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
+            leading
             TextField(placeholder, text: $text, axis: .vertical)
                 .lineLimit(1...6)
                 .focused($focused)
@@ -327,7 +342,7 @@ struct Composer: View {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                 }
             }
-            .disabled(!canSend || sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!canSend || sending || (!hasAttachments && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             .accessibilityLabel(String(localized: "Send"))
         }
         .padding(.horizontal)
@@ -338,5 +353,11 @@ struct Composer: View {
                 Text("This device may only read here.").font(.caption2).foregroundStyle(.secondary).offset(y: -16)
             }
         }
+    }
+}
+
+extension Composer where Leading == EmptyView {
+    init(text: Binding<String>, placeholder: String, canSend: Bool, send: @escaping () async -> Void) {
+        self.init(text: text, placeholder: placeholder, canSend: canSend, leading: { EmptyView() }, send: send)
     }
 }
