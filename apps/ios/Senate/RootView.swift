@@ -67,6 +67,7 @@ struct TabShell: View {
                     InboxView()
                         .navigationDestination(for: Router.ThreadRef.self) { ThreadDetailView(ref: $0) }
                         .navigationDestination(for: Router.DeskRef.self) { DeskItemDetail(ref: $0) }
+                        .navigationDestination(for: Router.ProposalRef.self) { ProposalReaderView(ref: $0) }
                         .navigationDestination(item: $router.thread) { ThreadDetailView(ref: $0) }
                         .navigationDestination(item: $router.deskItem) { DeskItemDetail(ref: $0) }
                 }
@@ -206,6 +207,7 @@ struct SplitShell: View {
                 detailRoot
                     .navigationDestination(for: Router.ThreadRef.self) { ThreadDetailView(ref: $0) }
                     .navigationDestination(for: Router.DeskRef.self) { DeskItemDetail(ref: $0) }
+                    .navigationDestination(for: Router.ProposalRef.self) { ProposalReaderView(ref: $0) }
                     .navigationDestination(for: Router.CommitteeRef.self) { CommitteeDetailView(committee: $0.name) }
                     .navigationDestination(for: String.self) { SessionDetailView(sessionId: $0) }
                     .navigationDestination(for: Router.ConferenceRef.self) { ConferenceDetail(id: $0.id) }

@@ -7,13 +7,15 @@ import SwiftUI
 /// the committee threads by how they stand.
 struct InboxSections {
     let gates: [SessionGate]
+    /// Open proposals awaiting the person's vote.
+    let proposals: [ProposalSummaryView]
     let needsAction: [UnifiedThread]
     let inProgress: [UnifiedThread]
     let done: [UnifiedThread]
     let counts: InboxCounts
 
     var isEmpty: Bool {
-        gates.isEmpty && needsAction.isEmpty && inProgress.isEmpty && done.isEmpty
+        gates.isEmpty && proposals.isEmpty && needsAction.isEmpty && inProgress.isEmpty && done.isEmpty
     }
 
     /// Every thread, in the core's order (authorization first, then what
@@ -22,6 +24,7 @@ struct InboxSections {
 
     static func build(feed: InboxFeed, filter: Router.InboxFilter) -> InboxSections {
         var gates: [SessionGate] = []
+        var proposals: [ProposalSummaryView] = []
         var needsAction: [UnifiedThread] = []
         var inProgress: [UnifiedThread] = []
         var done: [UnifiedThread] = []
@@ -29,6 +32,8 @@ struct InboxSections {
             switch item.payload {
             case let .gate(gate):
                 gates.append(gate)
+            case let .proposal(proposal):
+                proposals.append(proposal)
             case let .thread(thread):
                 switch thread.state {
                 case .needsAction: needsAction.append(thread)
@@ -37,7 +42,7 @@ struct InboxSections {
                 }
             }
         }
-        return InboxSections(gates: gates, needsAction: needsAction, inProgress: inProgress, done: done,
+        return InboxSections(gates: gates, proposals: proposals, needsAction: needsAction, inProgress: inProgress, done: done,
                              counts: feed.counts)
     }
 }
@@ -114,6 +119,16 @@ struct InboxView: View {
                     if !sections.gates.isEmpty {
                         Section(String(localized: "Approvals & Prompts")) {
                             ForEach(sections.gates, id: \.gateKey) { GateRow(gate: $0) }
+                        }
+                    }
+                    if !sections.proposals.isEmpty {
+                        Section(String(localized: "Proposals Awaiting Your Vote")) {
+                            ForEach(sections.proposals, id: \.rootSeq) { proposal in
+                                NavigationLink(value: Router.ProposalRef(committee: proposal.committee,
+                                                                         root: proposal.rootSeq)) {
+                                    ProposalInboxRow(proposal: proposal)
+                                }
+                            }
                         }
                     }
                     threadSection(String(localized: "Needs You"), sections.needsAction)

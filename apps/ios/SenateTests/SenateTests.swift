@@ -309,6 +309,114 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     }
     func watchActivity(committees _: [String]?, after _: [String: UInt64], listener _: ActivityListener) throws -> UInt64 { 0 }
     func watchTimeline(sessionId _: String, after _: UInt64, listener _: TimelineListener) throws {}
+
+    // MARK: Governance
+
+    /// Proposals by `committee:root`, as `proposalDetail` reads them.
+    private var _proposals: [String: ProposalDetailView] = [:]
+    var proposalDetails: [String: ProposalDetailView] {
+        get { lock.withLock { _proposals } }
+        set { lock.withLock { _proposals = newValue } }
+    }
+    private var _governance: CommitteeGovernanceView?
+    var governance: CommitteeGovernanceView? {
+        get { lock.withLock { _governance } }
+        set { lock.withLock { _governance = newValue } }
+    }
+    private var _matters: [String: [PendingMatterItemView]] = [:]
+    var pendingMatters: [String: [PendingMatterItemView]] {
+        get { lock.withLock { _matters } }
+        set { lock.withLock { _matters = newValue } }
+    }
+    /// The next governance call fails with this.
+    var failGovernance: CoreError?
+
+    /// Give a proposal a newer revision, as an agent revising it does.
+    func revise(_ committee: String, _ root: UInt64) {
+        guard var d = proposalDetails["\(committee):\(root)"] else { return }
+        d.revisionCount += 1
+        d.revision = "01JF3ZKQ7Y8N2B5C9XK3R\(d.revisionCount)"
+        d.revisionShort = String(d.revision.suffix(6)).lowercased()
+        proposalDetails["\(committee):\(root)"] = d
+    }
+
+    private func governanceCall(_ call: String) throws {
+        record(call)
+        if let failure = lock.withLock({ failGovernance }) { throw failure }
+    }
+
+    func proposals(committee: String, filter _: ProposalFilterView) async throws -> [ProposalSummaryView] {
+        try governanceCall("proposals \(committee)")
+        return proposalDetails.values.filter { $0.committee == committee }.map(\.summary)
+    }
+
+    func proposalDetail(committee: String, rootSeq: UInt64) async throws -> ProposalDetailView {
+        try governanceCall("proposal-detail \(committee) \(rootSeq)")
+        guard let d = proposalDetails["\(committee):\(rootSeq)"] else {
+            throw CoreError.Failed(message: "no proposal #\(rootSeq)")
+        }
+        return d
+    }
+
+    func resolveProposal(committee: String, rootSeq: UInt64, expectedRevision: String, approve: Bool,
+                         reason: String?, userVerified: Bool) async throws -> ProposalDetailView {
+        try governanceCall("resolve \(committee) \(rootSeq) \(expectedRevision) \(approve ? "approve" : "reject")"
+            + (reason.map { " \($0)" } ?? "") + " verified=\(userVerified)")
+        let key = "\(committee):\(rootSeq)"
+        guard var d = proposalDetails[key] else { throw CoreError.Failed(message: "no proposal #\(rootSeq)") }
+        guard d.state == .open, d.revision == expectedRevision else {
+            throw CoreError.Stale(message: "Proposal #\(rootSeq) has a newer revision (Rev \(d.revisionCount)).")
+        }
+        d.state = approve ? .approved : .rejected
+        d.vote = ProposalVoteView(by: "alice", approved: approve, reason: reason, revision: expectedRevision, at: .now)
+        proposalDetails[key] = d
+        return d
+    }
+
+    func committeeGovernance(committee: String) async throws -> CommitteeGovernanceView {
+        try governanceCall("governance \(committee)")
+        guard let governance else { throw CoreError.Failed(message: "no governance") }
+        return governance
+    }
+
+    func saveAgenda(committee: String, name: String, title: String, active: Bool, body: String,
+                    userVerified: Bool) async throws {
+        try governanceCall("save-agenda \(committee) \(name) \(title) \(active) verified=\(userVerified)")
+        let agenda = AgendaView(committee: committee, name: name, title: title, active: active, body: body,
+                                updatedBy: "alice", proposal: nil, seq: 900, updatedAt: .now, readOnly: false)
+        governance?.agendas.removeAll { $0.name == name }
+        governance?.agendas.insert(agenda, at: 0)
+    }
+
+    func runOrderNow(committee: String, name: String, matters: [String]) async throws -> UInt64 {
+        try governanceCall("run-order \(committee) \(name) \(matters.joined(separator: ","))")
+        return 900
+    }
+
+    func setOrderState(committee: String, name: String, action: OrderLifecycleAction, userVerified: Bool) async throws {
+        try governanceCall("order-state \(committee) \(name) \(action) verified=\(userVerified)")
+        guard let i = governance?.orders.firstIndex(where: { $0.spec.name == name }) else { return }
+        governance?.orders[i].spec.state = switch action {
+        case .pause: .paused
+        case .resume: .active
+        case .revoke: .revoked
+        }
+    }
+
+    func orderPendingMatters(committee: String, name: String) async throws -> [PendingMatterItemView] {
+        try governanceCall("matters \(committee) \(name)")
+        return pendingMatters[name] ?? []
+    }
+
+    func dismissOrderMatter(committee: String, name: String, matter: String) async throws {
+        try governanceCall("dismiss-matter \(committee) \(name) \(matter)")
+        pendingMatters[name]?.removeAll { $0.matter == matter }
+    }
+
+    func issueOrderIntakeToken(committee: String, name: String, label _: String?, userVerified: Bool) async throws -> String {
+        try governanceCall("issue-token \(committee) \(name) verified=\(userVerified)")
+        return "so1.01JF3ZKQ7Y8N2B5C9XK3QA.abababab"
+    }
 }
 
 @MainActor

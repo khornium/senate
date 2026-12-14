@@ -373,6 +373,19 @@ pub struct World {
     pub conferences: Vec<senate_core::ConferenceDetail>,
     /// The `machines` reply: this machine alone unless a world sets more.
     pub machines: senate_machine::ipc::MachinesReply,
+    /// Governance ([`governance`]): empty unless a world sets it.
+    pub governance: Governance,
+}
+
+/// Proposals, agendas and standing orders the fake serves.
+#[derive(Debug, Default)]
+pub struct Governance {
+    pub proposals: Vec<(CommitteeId, senate_core::ProposalRecord)>,
+    pub agendas: Vec<(CommitteeId, senate_core::AgendaRecord)>,
+    pub orders: Vec<(CommitteeId, senate_core::api::OrderView)>,
+    pub matters: Vec<(CommitteeId, Name, senate_core::api::PendingMatterView)>,
+    /// Committees whose governance reads are refused (403).
+    pub forbidden: Vec<CommitteeId>,
 }
 
 /// One step of a watched timeline: an item appended, or one replaced in
@@ -443,6 +456,7 @@ impl World {
                     hardware: None,
                 }],
             },
+            governance: Governance::default(),
         }
     }
 }
@@ -1599,6 +1613,17 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Reply::err(IpcError::new("not_found", format!("no conference {id}")))
             }
         }
+        Request::Proposals { .. }
+        | Request::ProposalGet { .. }
+        | Request::ProposalResolve { .. }
+        | Request::Agendas { .. }
+        | Request::AgendaPut { .. }
+        | Request::Orders { .. }
+        | Request::OrderMatters { .. }
+        | Request::OrderMatterDelete { .. }
+        | Request::OrderRunNow { .. }
+        | Request::OrderStatePut { .. }
+        | Request::OrderTokenManage { .. } => governance_reply(&mut w.governance, request),
         // The person's gavel: a decision in their name, refused as the
         // daemon refuses one when the summary says so.
         Request::RecordDecision {
@@ -3651,4 +3676,443 @@ fn sample_stats(
         },
         notes: vec!["Fixture uses recorded activity.".into()],
     }
+}
+
+/// The server's refusal, as the daemon passes it on.
+fn server_refused(status: u16, code: &str, message: &str) -> Reply {
+    Reply::err(IpcError::new(
+        senate_machine::ipc::codes::SERVER,
+        format!("the Senate server answered {status} {code}: {message}"),
+    ))
+}
+
+fn governance_reply(g: &mut Governance, request: Request) -> Reply {
+    use senate_core::api::{
+        AgendasPage, OrderStateChange, OrderTokenAdmin, OrderTokenResponse, OrdersPage,
+        PendingMattersPage, ProposalAction, ProposalStateFilter, ProposalsPage,
+        ResolveProposalResponse, RunOrderResponse,
+    };
+    use senate_core::{AgendaRecord, ProposalState, ProposalVote};
+    let target = |c: &Option<CommitteeId>| c.clone().unwrap_or_else(committee);
+    let committee_of = |r: &Request| match r {
+        Request::Proposals { committee: c, .. }
+        | Request::ProposalGet { committee: c, .. }
+        | Request::Agendas { committee: c, .. }
+        | Request::Orders { committee: c, .. }
+        | Request::OrderMatters { committee: c, .. } => target(c),
+        Request::ProposalResolve { committee: c, .. }
+        | Request::AgendaPut { committee: c, .. }
+        | Request::OrderMatterDelete { committee: c, .. }
+        | Request::OrderRunNow { committee: c, .. }
+        | Request::OrderStatePut { committee: c, .. }
+        | Request::OrderTokenManage { committee: c, .. } => c.clone(),
+        _ => committee(),
+    };
+    let c = committee_of(&request);
+    if g.forbidden.contains(&c) {
+        return server_refused(403, "forbidden", &format!("no access to {c}"));
+    }
+    match request {
+        Request::Proposals { state, .. } => {
+            let mut proposals: Vec<_> = g
+                .proposals
+                .iter()
+                .filter(|(pc, p)| {
+                    *pc == c
+                        && match state {
+                            ProposalStateFilter::Open => p.state == ProposalState::Open,
+                            ProposalStateFilter::Approved => p.state == ProposalState::Approved,
+                            ProposalStateFilter::Rejected => p.state == ProposalState::Rejected,
+                            ProposalStateFilter::All => true,
+                        }
+                })
+                .map(|(_, p)| p.summary())
+                .collect();
+            proposals.sort_by_key(|p| std::cmp::Reverse(p.root_seq));
+            Reply::ok(&ProposalsPage {
+                committee: c,
+                head: Seq(1000),
+                proposals,
+            })
+        }
+        Request::ProposalGet { root_seq, .. } => {
+            match g
+                .proposals
+                .iter()
+                .find(|(pc, p)| *pc == c && p.root_seq == root_seq)
+            {
+                Some((_, p)) => Reply::ok(p),
+                None => server_refused(404, "not_found", &format!("no proposal #{root_seq}")),
+            }
+        }
+        Request::ProposalResolve {
+            root_seq,
+            action,
+            expected_revision,
+            ..
+        } => {
+            let Some((_, p)) = g
+                .proposals
+                .iter_mut()
+                .find(|(pc, p)| *pc == c && p.root_seq == root_seq)
+            else {
+                return server_refused(404, "not_found", &format!("no proposal #{root_seq}"));
+            };
+            if p.state.is_terminal() {
+                return server_refused(
+                    409,
+                    "conflict",
+                    &format!("proposal #{root_seq} is already {:?}", p.state),
+                );
+            }
+            if p.revision != expected_revision {
+                return server_refused(
+                    409,
+                    "conflict",
+                    &format!(
+                        "proposal #{root_seq} is at revision {}, not {expected_revision}: read it again",
+                        p.revision
+                    ),
+                );
+            }
+            let by = alice();
+            match action {
+                ProposalAction::Approve => {
+                    p.state = ProposalState::Approved;
+                    p.vote = Some(ProposalVote::Approved {
+                        by,
+                        revision: expected_revision,
+                    });
+                }
+                ProposalAction::Reject { reason } => {
+                    p.state = ProposalState::Rejected;
+                    p.vote = Some(ProposalVote::Rejected {
+                        by,
+                        revision: expected_revision,
+                        reason,
+                    });
+                }
+            }
+            p.resolved_seq = Some(Seq(root_seq.0 + 50));
+            p.updated_at = Utc::now();
+            Reply::ok(&ResolveProposalResponse {
+                event_seq: Seq(root_seq.0 + 50),
+                proposal: p.clone(),
+            })
+        }
+        Request::Agendas { .. } => Reply::ok(&AgendasPage {
+            committee: c.clone(),
+            agendas: g
+                .agendas
+                .iter()
+                .filter(|(ac, _)| *ac == c)
+                .map(|(_, a)| a.clone())
+                .collect(),
+        }),
+        Request::AgendaPut {
+            name,
+            title,
+            state,
+            body,
+            ..
+        } => {
+            if title.trim().is_empty() {
+                return server_refused(400, "bad_request", "title: must not be empty");
+            }
+            let record = AgendaRecord {
+                name: name.clone(),
+                title,
+                state,
+                body,
+                updated_by: alice(),
+                proposal: None,
+                seq: Seq(700 + g.agendas.len() as u64),
+                updated_at: Utc::now(),
+            };
+            g.agendas.retain(|(ac, a)| !(*ac == c && a.name == name));
+            g.agendas.insert(0, (c, record.clone()));
+            Reply::ok(&record)
+        }
+        Request::Orders { .. } => Reply::ok(&OrdersPage {
+            committee: c.clone(),
+            orders: g
+                .orders
+                .iter()
+                .filter(|(oc, _)| *oc == c)
+                .map(|(_, o)| o.clone())
+                .collect(),
+        }),
+        Request::OrderMatters { order, .. } => Reply::ok(&PendingMattersPage {
+            committee: c.clone(),
+            order: order.clone(),
+            matters: g
+                .matters
+                .iter()
+                .filter(|(mc, mo, _)| *mc == c && *mo == order)
+                .map(|(_, _, m)| m.clone())
+                .collect(),
+        }),
+        Request::OrderMatterDelete { name, matter, .. } => {
+            let before = g.matters.len();
+            g.matters
+                .retain(|(mc, mo, m)| !(*mc == c && *mo == name && m.matter == matter));
+            if g.matters.len() == before {
+                return server_refused(404, "not_found", &format!("no pending matter {matter:?}"));
+            }
+            for (_, o) in g
+                .orders
+                .iter_mut()
+                .filter(|(oc, o)| *oc == c && o.order.spec.name == name)
+            {
+                o.pending = o.pending.saturating_sub(1);
+                o.pending_matters.retain(|m| *m != matter);
+            }
+            Reply::ok(&serde_json::json!({}))
+        }
+        Request::OrderRunNow { name, matters, .. } => {
+            if !g
+                .orders
+                .iter()
+                .any(|(oc, o)| *oc == c && o.order.spec.name == name)
+            {
+                return server_refused(404, "not_found", &format!("no standing order {name}"));
+            }
+            Reply::ok(&RunOrderResponse {
+                run_id: EventId::new(),
+                run_seq: Seq(900),
+                matters,
+            })
+        }
+        Request::OrderStatePut { name, change, .. } => {
+            let Some((_, o)) = g
+                .orders
+                .iter_mut()
+                .find(|(oc, o)| *oc == c && o.order.spec.name == name)
+            else {
+                return server_refused(404, "not_found", &format!("no standing order {name}"));
+            };
+            o.order.spec.state = match change {
+                OrderStateChange::Pause => senate_core::OrderState::Paused,
+                OrderStateChange::Resume => senate_core::OrderState::Active,
+                OrderStateChange::Revoke => senate_core::OrderState::Revoked,
+            };
+            o.order.state_changed_by = Some(alice());
+            Reply::ok(&o.order)
+        }
+        Request::OrderTokenManage { admin, .. } => match admin {
+            OrderTokenAdmin::Issue { .. } => Reply::ok(&OrderTokenResponse {
+                grants: Vec::new(),
+                token: Some(format!("so1.{}.{}", EventId::new(), "ab".repeat(16))),
+            }),
+            _ => Reply::ok(&OrderTokenResponse {
+                grants: Vec::new(),
+                token: None,
+            }),
+        },
+        other => Reply::err(IpcError::bad_request(format!("fake: {other:?}"))),
+    }
+}
+
+/// A standing order's proposal, as an order's run would open it.
+pub fn order_spec(name: &str) -> senate_core::StandingOrderSpec {
+    senate_core::StandingOrderSpec {
+        name: Name::new(name).unwrap(),
+        title: "Nightly refund audit".into(),
+        prompt: "Audit yesterday's refunds.\n\n1. Flag any above 1,000 EUR.\n2. Open a proposal for each pattern.\n".into(),
+        scope: senate_core::standing_order::OrderScope::Worktree {
+            machine: Name::new("alice-mac").unwrap(),
+            repo: "refund-service".into(),
+        },
+        schedule: Some(senate_core::standing_order::OrderSchedule {
+            cron: "0 3 * * *".into(),
+            tz: Some("Europe/Berlin".into()),
+            silent_when_green: true,
+        }),
+        intake: Some(senate_core::standing_order::OrderIntake {
+            dispatch: senate_core::standing_order::IntakeDispatch::OnSchedule,
+            batch_limit: 5,
+            max_pending: 50,
+        }),
+        state: senate_core::OrderState::Active,
+    }
+}
+
+/// An open proposal on `c` opened by `claude`.
+pub fn proposal(
+    c: &CommitteeId,
+    root: u64,
+    title: &str,
+    effect: senate_core::ProposalEffect,
+) -> (CommitteeId, senate_core::ProposalRecord) {
+    let at = Utc::now() - chrono::Duration::minutes(i64::try_from(1000 - root.min(999)).unwrap());
+    (
+        c.clone(),
+        senate_core::ProposalRecord {
+            root_seq: Seq(root),
+            root_id: EventId::new(),
+            author: Address::senator(&path("claude")),
+            legacy: false,
+            title: title.into(),
+            resolution: format!("Resolve: {title}"),
+            effect,
+            body: format!(
+                "## Why\n\n{title} needs **a person's** vote.\n\n```sh\nsenate ask\n```\n"
+            ),
+            matters: Vec::new(),
+            origin_order: None,
+            origin_order_rev: None,
+            supersedes: None,
+            revision: EventId::new(),
+            revision_count: 1,
+            state: senate_core::ProposalState::Open,
+            vote: None,
+            resolved_seq: None,
+            opened_at: at,
+            updated_at: at,
+        },
+    )
+}
+
+/// Give an open proposal a newer revision, as an agent revising it does.
+pub fn revise(w: &mut World, c: &CommitteeId, root: u64) -> EventId {
+    let (_, p) = w
+        .governance
+        .proposals
+        .iter_mut()
+        .find(|(pc, p)| pc == c && p.root_seq.0 == root)
+        .unwrap();
+    p.revision = EventId::new();
+    p.revision_count += 1;
+    p.body.push_str("\nRevised.\n");
+    p.revision.clone()
+}
+
+/// Governance on refund-v2: a standing order up for approval (#300), a
+/// decision (#310), one approved long ago (#290), two agendas, an order
+/// with a backlog of three matters, and the Senate-wide agenda on `office`.
+pub fn governance(w: &mut World) {
+    let c = committee();
+    let office = CommitteeId::new("office").unwrap();
+    let mut order = proposal(
+        &c,
+        300,
+        "Enact nightly refund audit",
+        senate_core::ProposalEffect::StandingOrder {
+            spec: order_spec("nightly-audit"),
+        },
+    );
+    order.1.origin_order = Some(Name::new("triage").unwrap());
+    order.1.matters = vec!["REF-1".into()];
+    let decision = proposal(
+        &c,
+        310,
+        "Raise the refund cap",
+        senate_core::ProposalEffect::Decision,
+    );
+    let mut approved = proposal(
+        &c,
+        290,
+        "Adopt the ledger",
+        senate_core::ProposalEffect::Decision,
+    );
+    approved.1.state = senate_core::ProposalState::Approved;
+    approved.1.vote = Some(senate_core::ProposalVote::Approved {
+        by: alice(),
+        revision: approved.1.revision.clone(),
+    });
+    w.governance.proposals = vec![order, decision, approved];
+    let agenda = |name: &str, title: &str, state, seq| senate_core::AgendaRecord {
+        name: Name::new(name).unwrap(),
+        title: title.into(),
+        state,
+        body: format!("{title}, in detail."),
+        updated_by: alice(),
+        proposal: None,
+        seq: Seq(seq),
+        updated_at: Utc::now(),
+    };
+    w.governance.agendas = vec![
+        (
+            c.clone(),
+            agenda(
+                "q4-refunds",
+                "Q4 refunds",
+                senate_core::AgendaState::Active,
+                40,
+            ),
+        ),
+        (
+            c.clone(),
+            agenda("ledger", "Ledger", senate_core::AgendaState::Closed, 30),
+        ),
+        (
+            office.clone(),
+            agenda(
+                "security",
+                "Security first",
+                senate_core::AgendaState::Active,
+                20,
+            ),
+        ),
+        (
+            office,
+            agenda("old", "Old", senate_core::AgendaState::Closed, 10),
+        ),
+    ];
+    let mut spec = order_spec("nightly-audit");
+    spec.state = senate_core::OrderState::Active;
+    w.governance.orders = vec![(
+        c.clone(),
+        senate_core::api::OrderView {
+            order: senate_core::StandingOrderRecord {
+                spec,
+                revision: 2,
+                approved_by: alice(),
+                proposal: Seq(250),
+                state_changed_by: None,
+                seq: Seq(251),
+                updated_at: Utc::now(),
+            },
+            active_run: None,
+            last_run_at: Some(Utc::now() - chrono::Duration::hours(20)),
+            last_outcome: Some(senate_core::OrderRunOutcome::Finding),
+            next_tick: Some(Utc::now() + chrono::Duration::hours(4)),
+            pending: 3,
+            pending_matters: vec!["REF-1".into(), "REF-2".into(), "REF-3".into()],
+            rejections: vec![senate_core::proposal::OrderRejectionNote {
+                proposal_seq: Seq(260),
+                title: "Refund everything".into(),
+                rejected_by: alice(),
+                reason: Some("too broad".into()),
+                at: Utc::now(),
+            }],
+        },
+    )];
+    w.governance.matters = ["REF-1", "REF-2", "REF-3"]
+        .into_iter()
+        .map(|m| {
+            (
+                c.clone(),
+                Name::new("nightly-audit").unwrap(),
+                senate_core::api::PendingMatterView {
+                    matter: m.into(),
+                    id: format!("{m}-d1"),
+                    body: format!("Refund {m} looks off."),
+                    generation: 1,
+                    received_at: Utc::now(),
+                    updated_at: Utc::now(),
+                    in_run: false,
+                },
+            )
+        })
+        .collect();
+    w.roster.push(senate_machine::ipc::RosterCommittee {
+        committee: CommitteeId::new("office").unwrap(),
+        chair: None,
+        chair_display_name: None,
+        chair_live: false,
+        members: Vec::new(),
+        pending: 0,
+        private: false,
+    });
 }

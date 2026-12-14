@@ -13,6 +13,7 @@ struct CommitteePage: View {
     @Bindable var store: CoreStore
     let name: String
     @State private var spawn: SpawnTarget?
+    @State private var governance = false
     @State private var allDecisions = false
     @State private var allQuestions = false
 
@@ -283,6 +284,14 @@ struct CommitteePage: View {
                         .accessibilityIdentifier("committee-spawn")
                     }
                     ToolbarItem(placement: .primaryAction) {
+                        Button { governance = true } label: {
+                            Label(L("governance.button"), systemImage: "building.columns")
+                        }
+                        .help(L("governance.help", committeeName))
+                        .disabled(!store.state.online)
+                        .accessibilityIdentifier("committee-governance")
+                    }
+                    ToolbarItem(placement: .primaryAction) {
                         Menu {
                             Button { spawn = SpawnTarget(committee: committeeName) } label: {
                                 Label(L("sidebar.new_session_menu"), systemImage: "plus.circle")
@@ -313,6 +322,9 @@ struct CommitteePage: View {
         }
         .sheet(item: $spawn) { target in
             SpawnSessionSheet(store: store, target: target)
+        }
+        .sheet(isPresented: $governance) {
+            if let committeeName { GovernanceSheet(store: store, committee: committeeName) }
         }
         .task(id: name) {
             allDecisions = false

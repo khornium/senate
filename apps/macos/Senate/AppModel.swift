@@ -731,7 +731,7 @@ struct WindowTarget: Codable, Hashable {
         case let .scene(id): self.init(kind: .scene, value: id)
         case let .threads(name): self.init(kind: .threads, value: name)
         case let .past(id): self.init(kind: .past, value: id)
-        case .desk, .item, .unavailable, .confirmSenate: return nil
+        case .desk, .item, .proposal, .unavailable, .confirmSenate: return nil
         }
     }
 

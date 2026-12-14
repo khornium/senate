@@ -725,3 +725,123 @@ async fn a_mac_from_before_v10_says_it_is_too_old_to_transfer_files() {
     assert!(world.lock().unwrap().dropped.is_empty());
     drop(stand);
 }
+
+/// A paired device sees open proposals and reads them with its read
+/// grant; voting is a Speaker act that needs the grant and the device's
+/// own verification; running an order is control.
+#[tokio::test]
+async fn a_paired_device_votes_on_proposals_only_when_verified() {
+    let (_dir, socket, world) = setup();
+    common::governance(&mut world.lock().unwrap());
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let (credentials, machine) = fake::listen(socket.clone(), grant(true, true, true))
+        .await
+        .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    let s = until(&listener, "open proposals", |s| s.open_proposals.len() == 2).await;
+    assert_eq!(s.counts.proposals, 2);
+
+    let detail = core.proposal_detail("refund-v2".into(), 300).await.unwrap();
+    assert!(
+        detail
+            .order_spec
+            .unwrap()
+            .prompt
+            .contains("Flag any above 1,000 EUR")
+    );
+    let unverified = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            300,
+            detail.revision.clone(),
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&unverified, CoreError::Failed { message } if message.contains("Face ID")),
+        "{unverified:?}"
+    );
+    assert!(
+        !world
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, Request::ProposalResolve { .. }))
+    );
+    let approved = core
+        .resolve_proposal("refund-v2".into(), 300, detail.revision, true, None, true)
+        .await
+        .unwrap();
+    assert_eq!(approved.state, senate_app_core::ProposalStateView::Approved);
+    until(&listener, "one open proposal", |s| {
+        s.open_proposals.len() == 1
+    })
+    .await;
+
+    // Control: no verification needed.
+    assert_eq!(
+        core.run_order_now("refund-v2".into(), "nightly-audit".into(), Vec::new())
+            .await
+            .unwrap(),
+        900
+    );
+    let g = core.committee_governance("refund-v2".into()).await.unwrap();
+    assert_eq!(g.orders.len(), 1);
+    // Speaker: pausing needs the verification too.
+    let refused = core
+        .set_order_state(
+            "refund-v2".into(),
+            "nightly-audit".into(),
+            senate_app_core::OrderLifecycleAction::Pause,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&refused, CoreError::Failed { message } if message.contains("Face ID")));
+    core.set_order_state(
+        "refund-v2".into(),
+        "nightly-audit".into(),
+        senate_app_core::OrderLifecycleAction::Pause,
+        true,
+    )
+    .await
+    .unwrap();
+    let token = core
+        .issue_order_intake_token("refund-v2".into(), "nightly-audit".into(), None, true)
+        .await
+        .unwrap();
+    assert!(token.starts_with("so1."));
+    machine.abort();
+}
+
+/// A read-only device reads governance and changes none of it.
+#[tokio::test]
+async fn a_read_only_device_reads_governance_and_runs_nothing() {
+    let (_dir, socket, world) = setup();
+    common::governance(&mut world.lock().unwrap());
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let (credentials, machine) = fake::listen(socket.clone(), grant(true, false, false))
+        .await
+        .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    until(&listener, "open proposals", |s| s.open_proposals.len() == 2).await;
+    let g = core.committee_governance("refund-v2".into()).await.unwrap();
+    assert_eq!(g.agendas.len(), 2);
+    let refused = core
+        .run_order_now("refund-v2".into(), "nightly-audit".into(), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, CoreError::Failed { message } if message.contains("no app_control grant")),
+        "{refused:?}"
+    );
+    machine.abort();
+}

@@ -43,6 +43,7 @@ pub mod app_link;
 #[cfg(feature = "desktop")]
 pub mod config_edit;
 pub mod ffi;
+pub mod governance;
 pub mod history;
 mod inbox;
 pub mod link;
@@ -71,6 +72,12 @@ pub use ffi::{
     TimelineListener, TransferListener, filter_inbox_items, is_secretary_committee,
     non_secretary_committees, project_inbox_feed, short_session_name, split_mentions,
     visible_committee_groups,
+};
+pub use governance::{
+    ActiveOrderRunView, AgendaSpecView, AgendaView, CommitteeGovernanceView, IntakeDispatchView,
+    OrderLifecycleAction, OrderOutcomeView, OrderRejectionView, OrderSpecView, OrderStateView,
+    PendingMatterItemView, ProposalDetailView, ProposalEffectKind, ProposalFilterView,
+    ProposalStateView, ProposalSummaryView, ProposalVoteView, StandingOrderView,
 };
 pub use reads::{
     ConferenceDetailView, DeskAction, DeskChoice, DeskItemView, DeskOutcomeKind, DeskOutcomeView,

@@ -40,6 +40,7 @@ import SenateCore
         return Set(items.map { item in
             switch item.payload {
             case .gate: "gate"
+            case let .proposal(proposal): "proposal:\(proposal.rootSeq)"
             case let .thread(thread): thread.docket.map { "docket:\($0.seq)" } ?? "thread:\(thread.rootSeq ?? 0)"
             }
         })

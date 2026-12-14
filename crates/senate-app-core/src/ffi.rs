@@ -58,6 +58,11 @@ pub enum CoreError {
     /// cannot start. These are diagnostics and stay in English.
     #[error("{message}")]
     Setup { message: String },
+    /// What the person acted on changed before it was done (a proposal
+    /// revised or resolved meanwhile): read it again. `message` is in the
+    /// app's language.
+    #[error("{message}")]
+    Stale { message: String },
 }
 
 /// Told how a file transfer goes, on the core's threads: the bytes moved

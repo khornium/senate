@@ -31,6 +31,13 @@ final class Router {
         let seq: UInt64
     }
 
+    /// A proposal opened from Inbox or a committee's governance, read
+    /// whole before a vote.
+    struct ProposalRef: Hashable {
+        let committee: String
+        let root: UInt64
+    }
+
     /// A committee opened from Committees or sidebar.
     struct CommitteeRef: Hashable {
         let name: String

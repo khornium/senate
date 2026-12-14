@@ -191,6 +191,8 @@ private struct InboxList: View {
             case let .toolApproval(approval):
                 ApprovalCard(store: store, approval: approval, gate: gate)
             }
+        case let .proposal(proposal):
+            ProposalRow(store: store, proposal: proposal)
         case let .thread(thread):
             let isBusy = thread.rootSeq.map { busy.contains("\(thread.committee):\($0)") } ?? false
             UnifiedThreadRow(store: store, item: thread, isBusy: isBusy, isOnline: isOnline)
@@ -235,7 +237,7 @@ extension InboxItem {
     /// Mirror of `senate_app_core::inbox::InboxItem::matches`.
     func matches(_ filter: InboxFilter) -> Bool {
         switch (filter, payload) {
-        case (.all, _), (.gates, .gate), (.needsMe, .gate):
+        case (.all, _), (.gates, .gate), (.needsMe, .gate), (.needsMe, .proposal):
             return true
         case let (.needsMe, .thread(thread)):
             return thread.needsMe
@@ -250,6 +252,8 @@ extension InboxItem {
     func itemType(escalated: Set<String>) -> InboxView.ItemType {
         switch payload {
         case .gate: return .permissions
+        // Put to the person to decide.
+        case .proposal: return .escalations
         case let .thread(thread):
             let key = thread.rootSeq.map { "\(thread.committee):\($0)" }
             if thread.docket != nil || thread.needsAuthorization || key.map(escalated.contains) == true {
@@ -264,6 +268,7 @@ private extension InboxItem {
     func committee(codexCommittees: [String: String]) -> String? {
         switch payload {
         case let .thread(thread): thread.committee
+        case let .proposal(proposal): proposal.committee
         case let .gate(gate):
             switch gate.kind {
             case let .prompt(hosted): hosted.committee

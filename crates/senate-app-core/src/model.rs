@@ -60,6 +60,9 @@ pub enum Refresh {
     Docket,
     /// Multi-party cross-committee conferences.
     Conferences,
+    /// Open proposals on one committee, or (`None`) on every committee
+    /// the app watches for them ([`Model::governance_committees`]).
+    Proposals { committee: Option<CommitteeId> },
 }
 
 /// Something the user should be told about outside the window.
@@ -203,6 +206,9 @@ pub struct Model {
     pub last_error: Option<Failure>,
     pub roster: Vec<senate_machine::ipc::RosterCommittee>,
     pub conferences: Vec<senate_core::ConferenceSummary>,
+    /// Open proposals by committee, newest first, as last read: what waits
+    /// on the person's vote.
+    pub proposals: BTreeMap<CommitteeId, Vec<senate_core::ProposalSummary>>,
     /// Approvals already notified about, so a reconnect does not repeat them.
     notified: BTreeSet<String>,
     /// Hosted prompts already notified about, by session and when it opened.
@@ -255,6 +261,7 @@ impl Model {
         self.approvals.clear();
         self.sessions = None;
         self.conferences.clear();
+        self.proposals.clear();
     }
 
     /// The daemon cannot be reached (or the stream broke).
@@ -286,6 +293,8 @@ impl Model {
                 fx.touched = true;
                 let targets: BTreeSet<_> = self.targets().into_iter().collect();
                 self.inboxes.retain(|k, _| targets.contains(k));
+                let watched: BTreeSet<_> = self.governance_committees().into_iter().collect();
+                self.proposals.retain(|c, _| watched.contains(c));
                 if !self.presiding() {
                     self.docket = None;
                 }
@@ -297,6 +306,7 @@ impl Model {
                 fx.refresh.push(Refresh::AllInboxes);
                 fx.refresh.push(Refresh::Docket);
                 fx.refresh.push(Refresh::Conferences);
+                fx.refresh.push(Refresh::Proposals { committee: None });
                 // How agents are named (the driver reads them at most every
                 // few minutes).
                 fx.refresh.push(Refresh::Aliases);
@@ -323,8 +333,19 @@ impl Model {
             WatchEvent::Sessions => fx.refresh.push(Refresh::Sessions),
             WatchEvent::ConferencesChanged => fx.refresh.push(Refresh::Conferences),
             WatchEvent::Inbox {
-                agent, committee, ..
+                agent,
+                committee,
+                kind,
+                ..
             } => {
+                // A proposal is opened, revised and resolved by notes.
+                if kind == senate_core::Kind::Note
+                    && self.governance_committees().contains(&committee)
+                {
+                    fx.refresh.push(Refresh::Proposals {
+                        committee: Some(committee.clone()),
+                    });
+                }
                 if self.targets().contains(&(agent.clone(), committee.clone())) {
                     fx.refresh.push(Refresh::Inbox { agent, committee });
                 }
@@ -362,9 +383,39 @@ impl Model {
                 fx.refresh.push(Refresh::AllInboxes);
                 fx.refresh.push(Refresh::Docket);
                 fx.refresh.push(Refresh::Conferences);
+                fx.refresh.push(Refresh::Proposals { committee: None });
             }
         }
         fx
+    }
+
+    /// The committees whose open proposals the app keeps: those of the
+    /// primary Senate the daemon holds a stream for, and `office` (the
+    /// Senate's own business) when the roster or a stream names it.
+    pub fn governance_committees(&self) -> Vec<CommitteeId> {
+        let mut set: BTreeSet<CommitteeId> = self.committees().into_iter().collect();
+        if self
+            .roster
+            .iter()
+            .any(|r| r.committee.as_str() == crate::governance::OFFICE)
+            && let Ok(office) = CommitteeId::new(crate::governance::OFFICE)
+        {
+            set.insert(office);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Fold one committee's open proposals.
+    pub fn set_proposals(
+        &mut self,
+        committee: CommitteeId,
+        open: Vec<senate_core::ProposalSummary>,
+    ) {
+        if open.is_empty() {
+            self.proposals.remove(&committee);
+        } else {
+            self.proposals.insert(committee, open);
+        }
     }
 
     pub fn set_inbox(&mut self, reply: InboxReply) {
@@ -1130,6 +1181,7 @@ mod tests {
                 Refresh::AllInboxes,
                 Refresh::Docket,
                 Refresh::Conferences,
+                Refresh::Proposals { committee: None },
                 Refresh::Aliases,
                 Refresh::Sessions
             ]
@@ -1558,6 +1610,7 @@ mod tests {
                 Refresh::AllInboxes,
                 Refresh::Docket,
                 Refresh::Conferences,
+                Refresh::Proposals { committee: None },
             ]
         );
     }

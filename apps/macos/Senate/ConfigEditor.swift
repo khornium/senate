@@ -123,7 +123,7 @@ final class ConfigEditor {
 
     static func message(_ error: Error) -> String {
         switch error as? CoreError {
-        case let .Invalid(message), let .Failed(message), let .Setup(message):
+        case let .Invalid(message), let .Failed(message), let .Setup(message), let .Stale(message):
             return message
         default:
             return error.localizedDescription
