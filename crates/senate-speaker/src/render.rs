@@ -89,12 +89,10 @@ pub(crate) fn child_label(seat: &senate_core::ChildSeat) -> Option<String> {
     if let Some(alias) = &seat.alias {
         return Some(alias.to_string());
     }
-    let label = workspace_label(seat.dir.as_deref(), seat.branch.as_deref())?;
-    Some(if seat.senator.is_session_name() {
-        label
-    } else {
-        format!("{label} · {}", seat.senator)
-    })
+    if !seat.senator.is_session_name() {
+        return None;
+    }
+    workspace_label(seat.dir.as_deref(), seat.branch.as_deref())
 }
 
 /// What the Speaker knows of how people are shown a seat: the aliases
@@ -228,16 +226,12 @@ impl<'a> SeatNames<'a> {
     fn owned(&self, committee: &CommitteeId, agent: &SenatorName) -> Option<String> {
         if self.aliases.alias_of(committee, agent).is_none()
             && !self.roster.is_person(agent)
+            && agent.is_session_name()
             && let Some((here, agents)) = self.presence
             && here == committee
             && let Some(p) = agents.iter().find(|p| p.agent == *agent)
             && let Some(label) = workspace_label(p.dir.as_deref(), p.branch.as_deref())
         {
-            // Named agents already have a human handle. Keep their mention
-            // usable alongside the workspace, never a UUID primary.
-            if !agent.is_session_name() {
-                return Some(format!("{label} · {}", senator(agent)));
-            }
             let owner = self
                 .roster
                 .owner_of(agent)
