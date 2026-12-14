@@ -226,8 +226,11 @@ impl OrderEngine {
         self.wake.notify_one();
     }
 
-    /// Run the scheduler: every [`TICK`], and whenever woken.
+    /// Run the scheduler: every [`TICK`], and whenever woken. The hub is
+    /// handed the engine (weakly) here, so its in-process governance seam
+    /// reaches the same runs and pools the endpoints do.
     pub(crate) fn start(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.hub.attach_orders(Arc::downgrade(self));
         let engine = self.clone();
         tokio::spawn(async move {
             loop {
@@ -1254,6 +1257,95 @@ impl OrderEngine {
                     token: None,
                 })
             }
+        }
+    }
+}
+
+// ---- the in-process seam (`senate_core::Hub`'s order methods) ----
+
+impl From<OrderError> for HubError {
+    fn from(error: OrderError) -> Self {
+        match error {
+            OrderError::NotFound(m) => Self::NotFound(m),
+            OrderError::Conflict(m) | OrderError::BadRequest(m) | OrderError::Forbidden(m) => {
+                Self::Rejected(m)
+            }
+            OrderError::TooMany(m, _) => Self::Rejected(m),
+            OrderError::Unauthorized => Self::Rejected("not authorized".into()),
+            OrderError::Hub(e) => e,
+        }
+    }
+}
+
+impl ServerHub {
+    /// The order engine this hub's governance seam uses (see
+    /// [`OrderEngine::start`]).
+    pub(crate) fn attach_orders(&self, engine: std::sync::Weak<OrderEngine>) {
+        *self
+            .order_engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = engine;
+    }
+
+    fn order_engine(&self) -> std::result::Result<Arc<OrderEngine>, HubError> {
+        self.order_engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .ok_or_else(|| HubError::Unavailable("the standing-order engine is not running".into()))
+    }
+
+    /// Look at the schedules again, when the engine runs.
+    pub(crate) fn wake_orders(&self) {
+        if let Ok(engine) = self.order_engine() {
+            engine.wake();
+        }
+    }
+
+    pub(crate) async fn governance_orders(
+        &self,
+        committee: &CommitteeId,
+    ) -> std::result::Result<OrdersPage, HubError> {
+        Ok(self.order_engine()?.page(committee).await?)
+    }
+
+    /// Run-Now as `actor`, a person with access to the committee.
+    pub(crate) async fn governance_run_order(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        matters: Vec<String>,
+    ) -> std::result::Result<RunOrderResponse, HubError> {
+        self.require_person_access(actor, committee).await?;
+        Ok(self
+            .order_engine()?
+            .run_now(committee, name, actor, matters)
+            .await?)
+    }
+
+    pub(crate) async fn governance_order_matters(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+    ) -> std::result::Result<PendingMattersPage, HubError> {
+        Ok(self.order_engine()?.matters(committee, name).await?)
+    }
+
+    /// Dismiss a pending matter as `actor`, a person with access to the
+    /// committee. `false` when there was no such matter.
+    pub(crate) async fn governance_dismiss_matter(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        matter: &str,
+    ) -> std::result::Result<bool, HubError> {
+        self.require_person_access(actor, committee).await?;
+        match self.order_engine()?.dismiss(committee, name, matter).await {
+            Ok(()) => Ok(true),
+            Err(OrderError::NotFound(m)) if m.starts_with("no pending matter") => Ok(false),
+            Err(error) => Err(error.into()),
         }
     }
 }

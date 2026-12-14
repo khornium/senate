@@ -9,7 +9,8 @@
 //!   the fixed syntax (`/bind <committee>`, `/unbind`, `/tell
 //!   <name> <text>`, `/status`, `/decide [--supersedes <seq>] <text>`, `/brief`,
 //!   `/agents [<committee>]`, `/invite <handle>…`, `/output
-//!   answers|status|all`, `/work`, `/reassign`), which always works and is
+//!   answers|status|all`, `/work`, `/reassign`, `/proposal`, `/agenda`,
+//!   `/order`), which always works and is
 //!   the fallback when the Brain fails. `relay` appends a `question`/`note`
 //!   to the agents meant and acknowledges in the person's thread;
 //!   state-changing actions are restated and confirmed with a yes by the
@@ -40,7 +41,11 @@
 //!   ([`senate_core::Event::byline`]), `[senator::claude]`, or
 //!   `[speaker::claude]` when the Speaker answered for that agent,
 //!   followed by the localized takeover or companion word when it applies.
-//! - **asks people to confirm** an agent's proposed decision.
+//! - **asks people to confirm** an agent's proposed decision, and posts a
+//!   v1 proposal's every revision as a card a person approves or rejects by
+//!   replying to it, pinned to that revision (`engine::governance`); runs
+//!   of a standing order that is silent while green come to chat only when
+//!   they find something, fail, recover or need a person.
 //! - **writes the brief's top** with [`Brain::brief_top`].
 //! - **answers for an agent** that has no live connection when a question
 //!   reaches it, or that has not answered within `answer_fallback_secs`.
@@ -107,11 +112,11 @@ pub use basis_brain::{
     QUICK_MEASURE, RuntimeRecipe, TierReport, basis_runtime,
 };
 pub use brain::{
-    AgentCandidate, AgentTurn, Agreement, AgreementInput, Answer, Brain, BrainError, CommitteeSeat,
-    Conversation, Crossing, CrossingInput, DigestInput, DigestOut, FollowupDecision, GroupRef,
-    Intent, MemoryDraft, Offline, OfflineInput, OrchestrationFollowup, Pick, PickInput, Question,
-    RelayKind, StageAnswer, Takeover, TriageInput, Turn, Utterance, apply_threshold, rule_crossing,
-    rule_offline, rule_pick, triage_verdict,
+    AgendaNote, AgentCandidate, AgentTurn, Agreement, AgreementInput, Answer, Brain, BrainError,
+    CommitteeSeat, Conversation, Crossing, CrossingInput, DigestInput, DigestOut, FollowupDecision,
+    GroupRef, Intent, MemoryDraft, Offline, OfflineInput, OrchestrationFollowup, Pick, PickInput,
+    Question, RelayKind, StageAnswer, Takeover, TriageInput, Turn, Utterance, apply_threshold,
+    rule_crossing, rule_offline, rule_pick, triage_verdict,
 };
 pub use config::{
     DEFAULT_BOT_NAME, ExternalBotPolicy, MemorySettings, OrchestrationSettings, SpeakerConfig,

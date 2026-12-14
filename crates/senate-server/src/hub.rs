@@ -146,6 +146,8 @@ pub struct ServerHub {
     /// state changes), so a standing order's next revision is computed and
     /// written with nothing in between.
     pub(crate) governance_gate: tokio::sync::Mutex<()>,
+    /// The standing-order engine, once it runs (`orders::OrderEngine::start`).
+    order_engine: std::sync::Mutex<std::sync::Weak<orders::OrderEngine>>,
 }
 
 /// Something folded from a committee's log, in seq order, that ignores what it
@@ -370,6 +372,7 @@ impl ServerHub {
             seat_grants: Mutex::default(),
             governance: Mutex::default(),
             governance_gate: tokio::sync::Mutex::new(()),
+            order_engine: std::sync::Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -2522,5 +2525,110 @@ impl Hub for ServerHub {
         })
         .await?
         .map_err(HubError::Rejected)
+    }
+
+    // Governance: the checks live in `hub::governance` and `hub::orders`.
+
+    async fn proposals(
+        &self,
+        committee: &CommitteeId,
+        state: senate_core::api::ProposalStateFilter,
+    ) -> Result<senate_core::api::ProposalsPage, HubError> {
+        self.governance_proposals(committee, state).await
+    }
+
+    async fn proposal(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+    ) -> Result<Option<senate_core::api::ProposalDetail>, HubError> {
+        self.governance_proposal(committee, root_seq).await
+    }
+
+    async fn resolve_proposal(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        root_seq: Seq,
+        req: senate_core::api::ResolveProposalRequest,
+    ) -> Result<senate_core::api::ResolveProposalResponse, HubError> {
+        let (resolved, enacted) = self
+            .governance_resolve(actor, committee, root_seq, req)
+            .await?;
+        if enacted {
+            self.wake_orders();
+        }
+        Ok(resolved)
+    }
+
+    async fn agendas(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::AgendasPage, HubError> {
+        self.governance_agendas(committee).await
+    }
+
+    async fn put_agenda(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        req: senate_core::api::PutAgendaRequest,
+    ) -> Result<senate_core::AgendaRecord, HubError> {
+        self.governance_put_agenda(actor, committee, name, req)
+            .await
+    }
+
+    async fn orders(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::OrdersPage, HubError> {
+        self.governance_orders(committee).await
+    }
+
+    async fn run_order(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        req: senate_core::api::RunOrderRequest,
+    ) -> Result<senate_core::api::RunOrderResponse, HubError> {
+        self.governance_run_order(actor, committee, name, req.matters)
+            .await
+    }
+
+    async fn put_order_state(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        change: senate_core::api::OrderStateChange,
+    ) -> Result<senate_core::StandingOrderRecord, HubError> {
+        let (record, changed) = self
+            .governance_put_order_state(actor, committee, name, change)
+            .await?;
+        if changed {
+            self.wake_orders();
+        }
+        Ok(record)
+    }
+
+    async fn order_matters(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+    ) -> Result<senate_core::api::PendingMattersPage, HubError> {
+        self.governance_order_matters(committee, name).await
+    }
+
+    async fn delete_order_matter(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        matter: &str,
+    ) -> Result<bool, HubError> {
+        self.governance_dismiss_matter(actor, committee, name, matter)
+            .await
     }
 }

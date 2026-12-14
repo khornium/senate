@@ -513,6 +513,7 @@ fn probe_utterance(committee: Option<&CommitteeId>) -> Utterance {
         locale: Locale::En,
         work: false,
         gone_relays: Vec::new(),
+        agendas: Vec::new(),
     }
 }
 

@@ -612,6 +612,129 @@ pub trait Hub: Send + Sync + 'static {
             "this hub cannot reassign work on {committee}; presence is the server's"
         )))
     }
+
+    // ---- governance: proposals, agendas, standing orders ----
+    //
+    // The in-process twin of the governance endpoints
+    // (`crate::api::governance`), for the Speaker. Reads need no caller: the
+    // Speaker already reads the whole log. Everything that changes state
+    // names the `actor`, the person on whose word it is done, and the hub
+    // checks that person exactly as the endpoint checks its caller: a
+    // principal of kind person (never a team, a service, an agent, a guest
+    // or a bot), with the same rights, under the same gate. The defaults
+    // refuse: only the server keeps governance.
+
+    /// The committee's proposals in `state`, newest first.
+    async fn proposals(
+        &self,
+        committee: &CommitteeId,
+        state: crate::api::ProposalStateFilter,
+    ) -> Result<crate::api::ProposalsPage, HubError> {
+        let _ = (committee, state);
+        Err(governance_unsupported())
+    }
+
+    /// One proposal as it stands, `None` when there is none at `root_seq`.
+    async fn proposal(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+    ) -> Result<Option<crate::api::ProposalDetail>, HubError> {
+        let _ = (committee, root_seq);
+        Err(governance_unsupported())
+    }
+
+    /// Approve or reject the proposal's revision `req.expected_revision` as
+    /// `actor`. Any other current revision is [`HubError::Rejected`]; the
+    /// caller reads the proposal again.
+    async fn resolve_proposal(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        root_seq: Seq,
+        req: crate::api::ResolveProposalRequest,
+    ) -> Result<crate::api::ResolveProposalResponse, HubError> {
+        let _ = (actor, committee, root_seq, req);
+        Err(governance_unsupported())
+    }
+
+    /// Every agenda of the committee, most recently set first.
+    async fn agendas(&self, committee: &CommitteeId) -> Result<crate::api::AgendasPage, HubError> {
+        let _ = committee;
+        Err(governance_unsupported())
+    }
+
+    /// Set (or close) agenda `name` as `actor`, a person who governs the
+    /// committee (on `office`, a Senate owner).
+    async fn put_agenda(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        req: crate::api::PutAgendaRequest,
+    ) -> Result<crate::AgendaRecord, HubError> {
+        let _ = (actor, committee, name, req);
+        Err(governance_unsupported())
+    }
+
+    /// Every standing order of the committee with how it runs.
+    async fn orders(&self, committee: &CommitteeId) -> Result<crate::api::OrdersPage, HubError> {
+        let _ = committee;
+        Err(governance_unsupported())
+    }
+
+    /// Run order `name` now, as `actor`.
+    async fn run_order(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        req: crate::api::RunOrderRequest,
+    ) -> Result<crate::api::RunOrderResponse, HubError> {
+        let _ = (actor, committee, name, req);
+        Err(governance_unsupported())
+    }
+
+    /// Pause, resume or revoke order `name` as `actor`, a person who
+    /// governs the committee (on `office`, a Senate owner).
+    async fn put_order_state(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        change: crate::api::OrderStateChange,
+    ) -> Result<crate::StandingOrderRecord, HubError> {
+        let _ = (actor, committee, name, change);
+        Err(governance_unsupported())
+    }
+
+    /// Order `name`'s pending intake matters, oldest first.
+    async fn order_matters(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+    ) -> Result<crate::api::PendingMattersPage, HubError> {
+        let _ = (committee, name);
+        Err(governance_unsupported())
+    }
+
+    /// Dismiss pending `matter` of order `name` as `actor`. `false` when
+    /// there was no such matter.
+    async fn delete_order_matter(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        matter: &str,
+    ) -> Result<bool, HubError> {
+        let _ = (actor, committee, name, matter);
+        Err(governance_unsupported())
+    }
+}
+
+/// What a hub that keeps no governance answers.
+fn governance_unsupported() -> HubError {
+    HubError::Unavailable("governance not supported by this hub".into())
 }
 
 /// Why [`reassign_transition`] refused.

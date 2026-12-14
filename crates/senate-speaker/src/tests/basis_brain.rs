@@ -239,6 +239,7 @@ fn utterance(fixture: &Fixture, text: &str) -> Utterance {
         locale: Locale::Zh,
         work: true,
         gone_relays: Vec::new(),
+        agendas: Vec::new(),
     }
 }
 
@@ -1413,6 +1414,7 @@ async fn live_interpret_understands_a_relay() {
             locale: Locale::Zh,
             work: false,
             gone_relays: Vec::new(),
+            agendas: Vec::new(),
         })
         .await
         .expect("the live model answers");
@@ -1808,6 +1810,7 @@ async fn relays_to_a_gone_seat_are_marked_in_the_context() {
     let gone = fixture.log[0].seq;
     let said = Utterance {
         gone_relays: vec![gone],
+        agendas: Vec::new(),
         ..utterance(&fixture, "退款服务怎么部署？")
     };
     fixture.brain.interpret(said.clone()).await.expect("intent");

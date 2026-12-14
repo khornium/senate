@@ -491,7 +491,7 @@ pub(super) fn describe_bot_seat(
 }
 
 impl Engine {
-    fn human_person(&self, from: &Address) -> Option<Name> {
+    pub(super) fn human_person(&self, from: &Address) -> Option<Name> {
         let Address::Senator(senator) = from else {
             return None;
         };

@@ -188,6 +188,7 @@ mod external_bots;
 #[cfg(test)]
 pub(crate) use direct::REGISTRY_PREFIX as DIRECT_REGISTRY_PREFIX;
 mod gone;
+mod governance;
 mod memory;
 mod offline;
 mod orchestration;
@@ -195,6 +196,7 @@ mod presence_card;
 mod reply_progress;
 mod route;
 mod seat_governance;
+pub(crate) use governance::{agenda_changes_state, order_changes_state, proposal_changes_state};
 pub(crate) use seat_governance::bot_seat_is_list;
 mod takeover;
 mod tasks;
@@ -351,6 +353,10 @@ struct Pinned {
 
 #[derive(Default)]
 struct CommitteeState {
+    /// Proposals, agendas and standing orders, folded from the log: what a
+    /// proposal's card says of its revisions, which order runs are silent
+    /// while green, and the agendas the Brain is told of.
+    governance: senate_core::GovernanceFold,
     bot_turns: external_bots::BotTurns,
     /// External bot seats ([`senate_core::ExternalBotSeat`]), folded from
     /// the log.
@@ -501,6 +507,7 @@ struct Covered {
 impl CommitteeState {
     /// Observing is idempotent: a repeated step observes its event again.
     fn observe(&mut self, platform: &str, event: &Event) {
+        self.governance.observe(event);
         self.bot_turns.observe(platform, event);
         self.bot_seats.observe(event);
         self.bot_calls.observe(event);
@@ -899,6 +906,12 @@ enum PendingAction {
         committee: CommitteeId,
         change: senate_core::ExternalBotSeatChange,
     },
+    /// Resolve a proposal, set an agenda, or act on a standing order, as
+    /// the person who confirms (`engine::governance`).
+    Governance {
+        committee: CommitteeId,
+        op: governance::GovOp,
+    },
 }
 
 impl PendingAction {
@@ -930,7 +943,8 @@ impl PendingAction {
             | Self::Memory { committee, .. }
             | Self::Unseat { committee, .. }
             | Self::SeatPolicy { committee, .. }
-            | Self::BotSeat { committee, .. } => committee,
+            | Self::BotSeat { committee, .. }
+            | Self::Governance { committee, .. } => committee,
             Self::Relay { event } => &event.committee,
         }
     }
@@ -951,7 +965,8 @@ impl PendingAction {
             | Self::Memory { committee, .. }
             | Self::Unseat { committee, .. }
             | Self::SeatPolicy { committee, .. }
-            | Self::BotSeat { committee, .. } => Some(committee),
+            | Self::BotSeat { committee, .. }
+            | Self::Governance { committee, .. } => Some(committee),
             Self::Relay { event } => Some(&event.committee),
         }
     }
@@ -1017,6 +1032,7 @@ impl PendingAction {
             Self::BotSeat { committee, change } => {
                 seat_governance::describe_bot_seat(l, committee, change)
             }
+            Self::Governance { committee, op } => op.describe(l, committee),
         }
     }
 }
@@ -2299,6 +2315,16 @@ impl Engine {
             // never chat.
             return Ok(Vec::new());
         }
+        // A v1 proposal's revision: its card, which a person's reply
+        // resolves (`engine::governance`).
+        if let Some(plans) = self.proposal_plans(event, platform).await? {
+            return Ok(plans);
+        }
+        // A standing order's run that stays silent while green, and what
+        // it ends with.
+        if let Some(plans) = self.silent_run_plans(event).await? {
+            return Ok(plans);
+        }
         if event.kind == Kind::Decision && event.from == Address::Speaker {
             // Recorded for someone who said it on the platform: the only copy
             // is the acknowledgement in their thread.
@@ -3137,6 +3163,10 @@ impl Engine {
             self.resolve_for_chat(index, chat).await?;
             return Ok(Flow::Done);
         }
+        // "approve" / 「批准」 in reply to a proposal's card: that revision.
+        if self.vote_by_reply(chat).await? {
+            return Ok(Flow::Done);
+        }
         if self.relay_chat_reply(chat, source).await? {
             return Ok(Flow::Done);
         }
@@ -3201,6 +3231,7 @@ impl Engine {
                         committee: Some(chat.committee.clone()),
                         group,
                         gone_relays: self.gone_relays(&context),
+                        agendas: self.agenda_notes(&chat.committee),
                         context,
                         roster,
                         seats,
@@ -3562,6 +3593,9 @@ impl Engine {
             Intent::Unseat { targets } => self.request_unseat(chat, &targets).await,
             Intent::SeatPolicy { args } => self.request_seat_policy(chat, &args).await,
             Intent::BotSeat { args } => self.request_bot_seat(chat, &args).await,
+            Intent::Proposal { args } => self.request_proposal(chat, &args, confirm).await,
+            Intent::Agenda { args } => self.request_agenda(chat, &args, confirm).await,
+            Intent::Order { args } => self.request_order(chat, &args, confirm).await,
             Intent::Remember { query } => {
                 let hits = self
                     .hub
@@ -4065,10 +4099,17 @@ impl Engine {
                         | PendingAction::Unseat { .. }
                         | PendingAction::SeatPolicy { .. }
                         | PendingAction::BotSeat { .. }
+                        | PendingAction::Governance { .. }
                 )
             })
         {
-            let msg = if pending.actions.iter().any(|a| {
+            let msg = if pending
+                .actions
+                .iter()
+                .any(|a| matches!(a, PendingAction::Governance { .. }))
+            {
+                governance::simulated_governance(l)
+            } else if pending.actions.iter().any(|a| {
                 matches!(
                     a,
                     PendingAction::Unseat { .. }
@@ -4407,6 +4448,9 @@ impl Engine {
                 self.execute_bot_seat(committee, change, requester, trigger)
                     .await
             }
+            PendingAction::Governance { committee, op } => {
+                self.execute_governance(committee, op, requester).await
+            }
         }
     }
 
@@ -4579,6 +4623,7 @@ impl Engine {
                     // Work needs a bound committee.
                     work: false,
                     gone_relays: Vec::new(),
+                    agendas: Vec::new(),
                 };
                 if self.mode == SpeakerMode::Agent {
                     self.start_unbound_conversation(mention, utterance);
@@ -4649,7 +4694,10 @@ impl Engine {
             | Intent::Reassign { .. }
             | Intent::Unseat { .. }
             | Intent::SeatPolicy { .. }
-            | Intent::BotSeat { .. } => Err(render::work_needs_binding(l)),
+            | Intent::BotSeat { .. }
+            | Intent::Proposal { .. }
+            | Intent::Agenda { .. }
+            | Intent::Order { .. } => Err(render::work_needs_binding(l)),
             Intent::None { reply } => Err(reply.trim().to_owned()),
         };
         let text = match action {

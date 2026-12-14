@@ -670,7 +670,10 @@ impl Engine {
                     | Intent::Reassign { .. }
                     | Intent::Unseat { .. }
                     | Intent::SeatPolicy { .. }
-                    | Intent::BotSeat { .. } => Err(render::work_needs_binding(l)),
+                    | Intent::BotSeat { .. }
+                    | Intent::Proposal { .. }
+                    | Intent::Agenda { .. }
+                    | Intent::Order { .. } => Err(render::work_needs_binding(l)),
                     Intent::None { reply } => Err(reply),
                 }
             };

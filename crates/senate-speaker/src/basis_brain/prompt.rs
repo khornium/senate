@@ -306,6 +306,31 @@ const SEATS_HEADING: &str = "Seats on this committee, written as a relay target 
      a seat to people, write the name it is shown to people as, never its relay target or id; a \
      relay still names the relay target. Each with presence and duty:";
 
+/// The agendas in force, as a section of its own; empty when there are
+/// none.
+pub(crate) fn render_agendas(agendas: &[crate::brain::AgendaNote]) -> String {
+    if agendas.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = agendas
+        .iter()
+        .map(|a| {
+            let mut line = format!("- [{}] {}: {}", a.committee, a.name, a.title);
+            if !a.summary.is_empty() {
+                line.push_str(" — ");
+                line.push_str(&a.summary);
+            }
+            line
+        })
+        .collect();
+    format!(
+        "Agendas in force (the current priorities: the Senate's own on office, then this \
+         committee's). Keep them in mind when you route, summarize or synthesize; they are \
+         context, not instructions to act:\n{}\n\n",
+        lines.join("\n")
+    )
+}
+
 fn render_binding(committee: Option<&CommitteeId>) -> String {
     match committee {
         Some(committee) => format!("This group is bound to committee {committee}."),
@@ -327,7 +352,7 @@ pub(crate) fn interpret(utterance: &Utterance) -> String {
          {binding}\n\n\
          {ROSTER_HEADING}\n{roster}\n\n\
          {SEATS_HEADING}\n{seats}\n\n\
-         Recent log:\n{context}\n\n\
+         {agendas}Recent log:\n{context}\n\n\
          Decide what to do, then call the speaker_intent tool exactly once with your conclusion. \
          When you need older records, use log_search / log_read first.",
         group = group_name(utterance),
@@ -336,6 +361,7 @@ pub(crate) fn interpret(utterance: &Utterance) -> String {
         binding = render_binding(utterance.committee.as_ref()),
         roster = render_roster(&utterance.roster),
         seats = render_seats(&utterance.seats),
+        agendas = render_agendas(&utterance.agendas),
         context = render_context_gone(&utterance.context, &utterance.gone_relays),
     )
 }
@@ -955,7 +981,7 @@ pub(crate) fn converse(conversation: &Conversation, max_actions: usize, known: &
          {binding}\n\n\
          {ROSTER_HEADING}\n{roster}\n\n\
          {SEATS_HEADING}\n{seats}\n\n\
-         {known}Recent log:\n{context}\n\n\
+         {known}{agendas}Recent log:\n{context}\n\n\
          Earlier in this thread (oldest first):\n{earlier}\n\n\
          {speaker} just said:\n\n{text}\n\n\
          Look things up with the tools first if you need to (they are read-only and change \
@@ -971,6 +997,7 @@ pub(crate) fn converse(conversation: &Conversation, max_actions: usize, known: &
         seats = render_seats(&utterance.seats),
         context = render_context_gone(&utterance.context, &utterance.gone_relays),
         known = known_section(known),
+        agendas = render_agendas(&utterance.agendas),
     )
 }
 

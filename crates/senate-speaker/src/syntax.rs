@@ -25,8 +25,8 @@ use crate::brain::{Intent, RelayKind};
 /// The one-line reminder of the fixed syntax.
 pub(crate) fn usage(locale: Locale) -> &'static str {
     locale.pick(
-        "固定写法：/tell <name> <内容>、/decide [--supersedes <seq>] <决策>、/brief、/memory [<关键词>]、/forget <seq>、/correct <seq> <内容>、/bind <committee>、/unbind、/status、/unseat <agent>…、/seat-policy [参数 | alias <模板|clear>]、/agents [<committee>]、/invite <handle>、/output answers|status|all、/work <name> <要做的事>、/reassign <from> <to>",
-        "Commands: /tell <name> <text>, /decide [--supersedes <seq>] <decision>, /brief, /memory [<words>], /forget <seq>, /correct <seq> <text>, /bind <committee>, /unbind, /status [--all], /unseat <agent>…, /seat-policy [args | alias <template|clear>], /agents [<committee>], /invite <handle>, /output answers|status|all, /work <name> <what to do>, /reassign <from> <to>",
+        "固定写法：/tell <name> <内容>、/decide [--supersedes <seq>] <决策>、/brief、/memory [<关键词>]、/forget <seq>、/correct <seq> <内容>、/bind <committee>、/unbind、/status、/unseat <agent>…、/seat-policy [参数 | alias <模板|clear>]、/proposal、/agenda、/order、/agents [<committee>]、/invite <handle>、/output answers|status|all、/work <name> <要做的事>、/reassign <from> <to>",
+        "Commands: /tell <name> <text>, /decide [--supersedes <seq>] <decision>, /brief, /memory [<words>], /forget <seq>, /correct <seq> <text>, /bind <committee>, /unbind, /status [--all], /unseat <agent>…, /seat-policy [args | alias <template|clear>], /proposal, /agenda, /order, /agents [<committee>], /invite <handle>, /output answers|status|all, /work <name> <what to do>, /reassign <from> <to>",
     )
 }
 
@@ -157,6 +157,15 @@ pub(crate) fn parse_command(text: &str, locale: Locale) -> Option<Result<Intent,
             })
         }
         "bot-seat" | "bot_seat" | "bot-seats" | "外部席位" => Ok(Intent::BotSeat {
+            args: args.trim().to_owned(),
+        }),
+        "proposal" | "proposals" | "议案" => Ok(Intent::Proposal {
+            args: args.trim().to_owned(),
+        }),
+        "agenda" | "agendas" | "议程" => Ok(Intent::Agenda {
+            args: args.trim().to_owned(),
+        }),
+        "order" | "orders" | "常设令" => Ok(Intent::Order {
             args: args.trim().to_owned(),
         }),
         "tell" => match args.find(char::is_whitespace) {

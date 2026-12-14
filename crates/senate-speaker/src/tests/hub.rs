@@ -47,6 +47,8 @@ struct State {
     /// Registry writes that still land before every later one fails
     /// (`None`: they all land).
     registry_puts_left: Option<usize>,
+    /// Standing orders' pending intake matters, by committee and order.
+    order_matters: BTreeMap<(CommitteeId, Name), Vec<String>>,
 }
 
 /// Each one is a fresh log with its own epoch, as a restarted `memory:`
@@ -330,6 +332,46 @@ impl MemoryHub {
     /// then reported as failed, once.
     pub(crate) fn halt_after_registry_state(&self, state: &str) {
         self.lock().halt_after = Some(state.to_owned());
+    }
+
+    /// Queue intake `matters` on `order`, as deliveries would.
+    pub(crate) fn queue_matters(&self, committee: &CommitteeId, order: &str, matters: &[&str]) {
+        self.lock()
+            .order_matters
+            .entry((committee.clone(), Name::new(order).expect("order name")))
+            .or_default()
+            .extend(matters.iter().map(|m| (*m).to_owned()));
+    }
+
+    /// The committee's governance, folded from its log.
+    fn governance(&self, committee: &CommitteeId) -> senate_core::GovernanceFold {
+        let mut fold = senate_core::GovernanceFold::new();
+        for event in self.events(committee) {
+            fold.observe(&event);
+        }
+        fold
+    }
+
+    /// The server's check: `actor` is a person on the roster.
+    fn require_person(&self, actor: &Name) -> Result<(), HubError> {
+        if self
+            .lock()
+            .roster
+            .principal(actor)
+            .is_some_and(|p| p.kind.is_person())
+        {
+            Ok(())
+        } else {
+            Err(HubError::Rejected(format!("{actor} is not a person")))
+        }
+    }
+
+    /// On `office`, a Senate owner alone; elsewhere whoever governs.
+    async fn may_enact(&self, actor: &Name, committee: &CommitteeId) -> Result<bool, HubError> {
+        if committee.as_str() == senate_core::api::OFFICE_COMMITTEE {
+            return Ok(self.lock().senate_owners.contains(actor));
+        }
+        self.may_govern_committee(actor, committee).await
     }
 
     pub(crate) fn forget_mirror(&self, committee: &CommitteeId, seq: Seq) {
@@ -733,6 +775,383 @@ impl Hub for MemoryHub {
             seq: appended.event.seq,
             duplicate: appended.duplicate,
         })
+    }
+
+    async fn proposals(
+        &self,
+        committee: &CommitteeId,
+        state: senate_core::api::ProposalStateFilter,
+    ) -> Result<senate_core::api::ProposalsPage, HubError> {
+        use senate_core::api::ProposalStateFilter as F;
+        let fold = self.governance(committee);
+        let proposals = fold
+            .proposals()
+            .all()
+            .rev()
+            .filter(|p| match state {
+                F::All => true,
+                F::Open => p.state == senate_core::ProposalState::Open,
+                F::Approved => p.state == senate_core::ProposalState::Approved,
+                F::Rejected => p.state == senate_core::ProposalState::Rejected,
+            })
+            .map(senate_core::ProposalRecord::summary)
+            .collect();
+        Ok(senate_core::api::ProposalsPage {
+            committee: committee.clone(),
+            head: fold.head(),
+            proposals,
+        })
+    }
+
+    async fn proposal(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+    ) -> Result<Option<senate_core::api::ProposalDetail>, HubError> {
+        Ok(self
+            .governance(committee)
+            .proposals()
+            .get(root_seq)
+            .cloned())
+    }
+
+    async fn resolve_proposal(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        root_seq: Seq,
+        req: senate_core::api::ResolveProposalRequest,
+    ) -> Result<senate_core::api::ResolveProposalResponse, HubError> {
+        use senate_core::{Address, Kind, ProposalEffect, ProposalVote, meta};
+        self.require_person(actor)?;
+        let fold = self.governance(committee);
+        let p = fold
+            .proposals()
+            .get(root_seq)
+            .cloned()
+            .ok_or_else(|| HubError::NotFound(format!("no proposal {root_seq}")))?;
+        if p.legacy || p.state.is_terminal() {
+            return Err(HubError::Rejected(format!("proposal {root_seq} is closed")));
+        }
+        if p.revision != req.expected_revision {
+            return Err(HubError::Rejected(format!(
+                "proposal #{root_seq} is at revision {}",
+                p.revision
+            )));
+        }
+        let may = match &p.effect {
+            ProposalEffect::Decision => true,
+            _ => self.may_enact(actor, committee).await?,
+        };
+        if !may {
+            return Err(HubError::Rejected(format!("{actor} may not resolve it")));
+        }
+        let by = Address::senior(actor);
+        let revision = req.expected_revision;
+        let event = match req.action {
+            senate_core::api::ProposalAction::Reject { reason } => NewEvent::new(
+                committee.clone(),
+                Kind::Note,
+                by,
+                format!("Rejected #{root_seq}"),
+            )
+            .with_meta(
+                meta::PROPOSAL_VOTE,
+                ProposalVote::Rejected {
+                    by: actor.clone(),
+                    revision,
+                    reason,
+                }
+                .value(),
+            ),
+            senate_core::api::ProposalAction::Approve => {
+                let vote = ProposalVote::Approved {
+                    by: actor.clone(),
+                    revision,
+                }
+                .value();
+                match &p.effect {
+                    ProposalEffect::Decision => {
+                        NewEvent::new(committee.clone(), Kind::Decision, by, p.resolution.clone())
+                            .with_meta(meta::PROPOSAL_VOTE, vote)
+                    }
+                    ProposalEffect::Agenda { spec } => {
+                        let record = senate_core::AgendaRecord::new(
+                            spec.clone(),
+                            actor.clone(),
+                            Some(root_seq),
+                        );
+                        NewEvent::new(committee.clone(), Kind::Note, by, "agenda")
+                            .with_meta(meta::AGENDA, record.value())
+                            .with_meta(meta::PROPOSAL_VOTE, vote)
+                    }
+                    ProposalEffect::StandingOrder { spec } => {
+                        let record = senate_core::StandingOrderRecord {
+                            spec: spec.clone(),
+                            revision: fold.orders().next_revision(&spec.name),
+                            approved_by: actor.clone(),
+                            proposal: root_seq,
+                            state_changed_by: None,
+                            seq: Seq::ZERO,
+                            updated_at: DateTime::default(),
+                        };
+                        NewEvent::new(committee.clone(), Kind::Note, by, "enacted")
+                            .with_meta(meta::STANDING_ORDER, record.value())
+                            .with_meta(meta::PROPOSAL_VOTE, vote)
+                    }
+                }
+            }
+        };
+        let appended = self.append(event.in_thread(root_seq)).await?;
+        let proposal = self
+            .governance(committee)
+            .proposals()
+            .get(root_seq)
+            .cloned()
+            .ok_or_else(|| HubError::NotFound("gone".into()))?;
+        Ok(senate_core::api::ResolveProposalResponse {
+            event_seq: appended.event.seq,
+            proposal,
+        })
+    }
+
+    async fn agendas(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::AgendasPage, HubError> {
+        Ok(senate_core::api::AgendasPage {
+            committee: committee.clone(),
+            agendas: self
+                .governance(committee)
+                .agendas()
+                .all()
+                .into_iter()
+                .cloned()
+                .collect(),
+        })
+    }
+
+    async fn put_agenda(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        req: senate_core::api::PutAgendaRequest,
+    ) -> Result<senate_core::AgendaRecord, HubError> {
+        self.require_person(actor)?;
+        if !self.may_enact(actor, committee).await? {
+            return Err(HubError::Rejected(format!(
+                "{actor} may not set agendas on {committee}"
+            )));
+        }
+        let spec = senate_core::AgendaSpec {
+            name: name.clone(),
+            title: req.title,
+            state: req.state,
+            body: req.body,
+        };
+        spec.validate().map_err(HubError::Rejected)?;
+        let record = senate_core::AgendaRecord::new(spec, actor.clone(), None);
+        let appended = self
+            .append(
+                NewEvent::new(
+                    committee.clone(),
+                    senate_core::Kind::Note,
+                    senate_core::Address::senior(actor),
+                    format!("Agenda {name}"),
+                )
+                .with_meta(senate_core::meta::AGENDA, record.value()),
+            )
+            .await?;
+        senate_core::AgendaRecord::of(&appended.event)
+            .ok_or_else(|| HubError::Rejected("unreadable".into()))
+    }
+
+    async fn orders(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::OrdersPage, HubError> {
+        let fold = self.governance(committee);
+        let state = self.lock();
+        let orders = fold
+            .orders()
+            .all()
+            .map(|order| {
+                let pending = state
+                    .order_matters
+                    .get(&(committee.clone(), order.spec.name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                senate_core::api::OrderView {
+                    order: order.clone(),
+                    active_run: None,
+                    last_run_at: None,
+                    last_outcome: None,
+                    next_tick: None,
+                    pending: pending.len(),
+                    pending_matters: pending,
+                    rejections: Vec::new(),
+                }
+            })
+            .collect();
+        Ok(senate_core::api::OrdersPage {
+            committee: committee.clone(),
+            orders,
+        })
+    }
+
+    async fn run_order(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        _req: senate_core::api::RunOrderRequest,
+    ) -> Result<senate_core::api::RunOrderResponse, HubError> {
+        use senate_core::{OrderRunDispatch, OrderRunPayload, RunTrigger};
+        self.require_person(actor)?;
+        let order = self
+            .governance(committee)
+            .orders()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| HubError::NotFound(format!("no standing order {name}")))?;
+        if order.spec.state == senate_core::OrderState::Revoked {
+            return Err(HubError::Rejected(format!(
+                "standing order {name} is revoked"
+            )));
+        }
+        let matters = self
+            .lock()
+            .order_matters
+            .get(&(committee.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let event = NewEvent::new(
+            committee.clone(),
+            senate_core::Kind::Request,
+            senate_core::standing_order::order_sender(name),
+            order.spec.prompt.clone(),
+        );
+        let payload = OrderRunPayload::Dispatched(OrderRunDispatch {
+            run_id: event.id.clone(),
+            order: name.clone(),
+            order_rev: order.revision,
+            proposal: order.proposal,
+            trigger: RunTrigger::Manual {
+                person: actor.clone(),
+            },
+            scope: order.spec.scope.clone(),
+            matters: matters.clone(),
+            rejections: Vec::new(),
+        });
+        let run_id = event.id.clone();
+        let appended = self
+            .append(event.with_meta(senate_core::meta::ORDER_RUN, payload.value()))
+            .await?;
+        Ok(senate_core::api::RunOrderResponse {
+            run_id,
+            run_seq: appended.event.seq,
+            matters,
+        })
+    }
+
+    async fn put_order_state(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        change: senate_core::api::OrderStateChange,
+    ) -> Result<senate_core::StandingOrderRecord, HubError> {
+        use senate_core::OrderState;
+        use senate_core::api::OrderStateChange;
+        self.require_person(actor)?;
+        if !self.may_enact(actor, committee).await? {
+            return Err(HubError::Rejected(format!(
+                "{actor} may not change standing orders on {committee}"
+            )));
+        }
+        let current = self
+            .governance(committee)
+            .orders()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| HubError::NotFound(format!("no standing order {name}")))?;
+        if current.spec.state == OrderState::Revoked {
+            return Err(HubError::Rejected(format!(
+                "standing order {name} is revoked"
+            )));
+        }
+        let mut record = current.clone();
+        record.spec.state = match change {
+            OrderStateChange::Pause => OrderState::Paused,
+            OrderStateChange::Resume => OrderState::Active,
+            OrderStateChange::Revoke => OrderState::Revoked,
+        };
+        record.state_changed_by = Some(actor.clone());
+        let appended = self
+            .append(
+                NewEvent::new(
+                    committee.clone(),
+                    senate_core::Kind::Note,
+                    senate_core::Address::senior(actor),
+                    format!("Standing order {name}"),
+                )
+                .in_thread(current.proposal)
+                .with_meta(senate_core::meta::STANDING_ORDER, record.value()),
+            )
+            .await?;
+        senate_core::StandingOrderRecord::of(&appended.event)
+            .ok_or_else(|| HubError::Rejected("unreadable".into()))
+    }
+
+    async fn order_matters(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+    ) -> Result<senate_core::api::PendingMattersPage, HubError> {
+        let now = Utc::now();
+        let matters = self
+            .lock()
+            .order_matters
+            .get(&(committee.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|matter| senate_core::api::PendingMatterView {
+                id: matter.clone(),
+                body: format!("about {matter}"),
+                matter,
+                generation: 1,
+                received_at: now,
+                updated_at: now,
+                in_run: false,
+            })
+            .collect();
+        Ok(senate_core::api::PendingMattersPage {
+            committee: committee.clone(),
+            order: name.clone(),
+            matters,
+        })
+    }
+
+    async fn delete_order_matter(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        matter: &str,
+    ) -> Result<bool, HubError> {
+        self.require_person(actor)?;
+        let mut state = self.lock();
+        let Some(pending) = state
+            .order_matters
+            .get_mut(&(committee.clone(), name.clone()))
+        else {
+            return Ok(false);
+        };
+        let before = pending.len();
+        pending.retain(|m| m != matter);
+        Ok(pending.len() != before)
     }
 
     async fn may_govern_committee(

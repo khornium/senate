@@ -423,6 +423,19 @@ impl Engine {
             // thread need not be a task's.
             return self.post_takeover_escalation(event, root, &status).await;
         }
+        if let (Some(person), None) = (&status.escalated_to, &status.takeover)
+            && self.surface_silent_run(&event.committee, root).await?
+            && self
+                .committees
+                .get(&event.committee)
+                .is_some_and(|s| s.board.get(root).is_none())
+        {
+            // A silent standing-order run that needs a person is no longer
+            // green: its thread came to chat above; the escalation follows
+            // in it (a task's thread says it below, as any task's does).
+            let text = render::escalated(l, &event.from, status.reason.as_deref());
+            return self.post_mention(event, root, person, &text).await;
+        }
         let Some(state) = self.committees.get(&event.committee) else {
             return Ok(());
         };
