@@ -38,6 +38,11 @@ use serde::{Deserialize, Serialize};
 /// busy_messages = 10                # what counts as busy: this many messages, from two people or more
 /// agreement_quiet_secs = 120        # a burst this quiet is checked for an agreement to record
 ///
+/// [speaker.orchestration]           # carrying a person's question across seats, hop by hop
+/// enabled = true                    # false: a relay is one hop, closed by the seat's answer
+/// max_hops = 3                      # most seats asked in turn (clamped to 1..=6)
+/// hop_timeout_secs = 900            # a hop unanswered this long closes with what is in
+///
 /// [speaker.work]                    # coding work on request; absent = no work runs
 /// allowed_repos = ["example/refund"]   # only these repos (owner/name)
 /// max_concurrent_runs = 1           # runs at once on this server (and always one per committee)
@@ -111,6 +116,62 @@ pub struct SpeakerConfig {
     /// Digests of the discussion and the committee's memory.
     #[serde(default)]
     pub memory: MemorySettings,
+    /// Multi-hop orchestration of what people ask the Speaker.
+    #[serde(default)]
+    pub orchestration: OrchestrationSettings,
+}
+
+/// `[speaker.orchestration]`: how far the Speaker carries a person's
+/// question across seats before it closes with a synthesis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchestrationSettings {
+    /// Off: a relay is one hop, as before orchestration.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The most hops (seats asked in turn); clamped to
+    /// `1..=`[`MAX_HOPS_LIMIT`](senate_core::MAX_HOPS_LIMIT).
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u32,
+    /// A hop with a seat still silent after this long closes with what is
+    /// in, naming the seat.
+    #[serde(default = "default_hop_timeout_secs")]
+    pub hop_timeout_secs: u64,
+}
+
+impl Default for OrchestrationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hops: default_max_hops(),
+            hop_timeout_secs: default_hop_timeout_secs(),
+        }
+    }
+}
+
+impl OrchestrationSettings {
+    /// [`max_hops`](Self::max_hops), clamped.
+    pub fn max_hops(&self) -> u32 {
+        senate_core::OrchestrationMeta::clamp_hops(self.max_hops)
+    }
+
+    /// [`hop_timeout_secs`](Self::hop_timeout_secs), at least a minute.
+    pub fn hop_timeout(&self) -> Duration {
+        Duration::from_secs(self.hop_timeout_secs.max(60))
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_hops() -> u32 {
+    3
+}
+
+/// 15 minutes: a question is usually answered in a minute or two (an away
+/// agent is answered for at once), a request can take longer.
+fn default_hop_timeout_secs() -> u64 {
+    900
 }
 
 /// `[speaker.memory]`: when the Speaker digests a committee's discussion,
@@ -316,6 +377,7 @@ impl SpeakerConfig {
             timezone: None,
             timezones: BTreeMap::new(),
             memory: MemorySettings::default(),
+            orchestration: OrchestrationSettings::default(),
         }
     }
 

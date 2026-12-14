@@ -132,8 +132,8 @@ use tracing::{info, warn};
 
 use crate::brain::{
     AgentTurn, Agreement, AgreementInput, Answer, Brain, BrainError, Conversation, Crossing,
-    CrossingInput, DigestInput, DigestOut, Intent, Offline, OfflineInput, Pick, PickInput,
-    Question, TriageInput, Utterance,
+    CrossingInput, DigestInput, DigestOut, FollowupDecision, Intent, Offline, OfflineInput,
+    OrchestrationFollowup, Pick, PickInput, Question, TriageInput, Utterance,
 };
 use crate::config::SpeakerConfig;
 use crate::external::{ExternalToolProvider, ExternalTools};
@@ -141,8 +141,8 @@ use crate::secretary::{Effective, ModelSettings, SecretaryConfigs, Tier};
 use agent_tools::{Checkpoint, CommitteeBrief, CommitteeStatus, Presence, Tasks};
 pub use probe::{CheckResult, ModelReport, ModelVerdict, QUICK_MEASURE, TierReport};
 use prompt::{
-    AgentTurnWire, AgreementWire, CrossingWire, DigestWire, IntentWire, OfflineWire, PickWire,
-    TriageWire,
+    AgentTurnWire, AgreementWire, CrossingWire, DigestWire, FollowupWire, IntentWire, OfflineWire,
+    PickWire, TriageWire,
 };
 use tools::{LogRead, LogSearch, MemorySearch};
 
@@ -942,6 +942,32 @@ impl BasisBrain {
         Ok(wire.into_offline())
     }
 
+    async fn followup_on(
+        &self,
+        model: &ModelSettings,
+        input: &OrchestrationFollowup,
+    ) -> Result<FollowupDecision, BrainError> {
+        let committee = Some(&input.committee);
+        let workspace = self.workspace(committee, model).await?;
+        let spec = self
+            .bounded(RunSpec::default(), "speaker-followup", committee, model)
+            .with_tool_budget(ANSWER_CALLS)
+            .with_profile(self.speaking(committee, input.locale));
+        let mut run = workspace
+            .prepare(spec)
+            .map_err(|e| BrainError::Unavailable(e.to_string()))?;
+        let checked = input.clone();
+        let wire: FollowupWire = typed(
+            &mut run,
+            "followup",
+            prompt::followup(input),
+            prompt::followup_spec(input.must_conclude),
+            move |wire: &FollowupWire| wire.validate(&checked),
+        )
+        .await?;
+        Ok(wire.into_decision())
+    }
+
     /// The triage deadline of `committee`: what a quick call's tiers share.
     fn quick_within(&self, committee: &CommitteeId) -> Option<Duration> {
         Some(self.settings(Some(committee)).speaker.triage_deadline())
@@ -1037,6 +1063,22 @@ impl Brain for BasisBrain {
         self.tiered("digest", Some(&input.committee), None, |tier| {
             let input = &input;
             async move { self.digest_on(&tier.model, input).await }
+        })
+        .await
+    }
+
+    fn orchestrates(&self, committee: &CommitteeId) -> bool {
+        let settings = self.settings(Some(committee));
+        settings.speaker.orchestration.enabled && settings.model.is_some()
+    }
+
+    async fn orchestrate_followup(
+        &self,
+        input: OrchestrationFollowup,
+    ) -> Result<FollowupDecision, BrainError> {
+        self.tiered("followup", Some(&input.committee), None, |tier| {
+            let input = &input;
+            async move { self.followup_on(&tier.model, input).await }
         })
         .await
     }

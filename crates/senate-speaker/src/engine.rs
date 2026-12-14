@@ -189,6 +189,7 @@ pub(crate) use direct::REGISTRY_PREFIX as DIRECT_REGISTRY_PREFIX;
 mod gone;
 mod memory;
 mod offline;
+mod orchestration;
 mod presence_card;
 mod reply_progress;
 mod route;
@@ -444,6 +445,9 @@ struct CommitteeState {
     /// Each group's latest burst of discussion, and the decisions proposed
     /// from discussion before ([`agreement`]).
     bursts: agreement::Bursts,
+    /// People's questions carried across seats hop by hop
+    /// ([`orchestration`]).
+    orchestrations: orchestration::Orchestrations,
 }
 
 /// The seat in a child Senate an event is about, as a relay names it
@@ -513,6 +517,7 @@ impl CommitteeState {
             .observe(event);
         self.discussion.observe(event);
         self.bursts.observe(event);
+        self.orchestrations.observe(event, self.me.as_ref());
         let simulated = event.is_simulated()
             || event
                 .thread
@@ -1112,6 +1117,15 @@ pub(crate) enum ThoughtKind {
         burst: Vec<Event>,
         agreement: Result<Option<crate::brain::Agreement>, BrainError>,
     },
+    /// What the Brain decided after hop `hop` of the orchestration of
+    /// `chat`.
+    FollowedUp {
+        committee: CommitteeId,
+        chat: Seq,
+        hop: u32,
+        must_conclude: bool,
+        decision: Result<crate::brain::FollowupDecision, BrainError>,
+    },
 }
 
 impl ThoughtKind {
@@ -1127,7 +1141,8 @@ impl ThoughtKind {
             | Self::Triaged { committee, .. }
             | Self::TopWritten { committee, .. }
             | Self::Digested { committee, .. }
-            | Self::Spotted { committee, .. } => Some(committee),
+            | Self::Spotted { committee, .. }
+            | Self::FollowedUp { committee, .. } => Some(committee),
             Self::UnboundConversed { .. } | Self::UnboundInterpreted { .. } => None,
         }
     }
@@ -1215,6 +1230,9 @@ pub(crate) struct Engine {
     /// Answers-for-agents sent to the mailbox to run as soon as it gets to
     /// them.
     due_now: HashSet<(CommitteeId, Seq, SenatorName)>,
+    /// Orchestrations (by committee and chat) sent to the mailbox to be
+    /// decided as soon as it gets to them.
+    orchestration_due: HashSet<(CommitteeId, Seq)>,
     /// What does work runs, and what opens their PRs.
     runner: Option<Arc<dyn Runner>>,
     forge: Arc<dyn Forge>,
@@ -1306,6 +1324,7 @@ impl Engine {
             thinking: JoinSet::new(),
             in_flight: 0,
             due_now: HashSet::new(),
+            orchestration_due: HashSet::new(),
             runner,
             forge: forge.unwrap_or_else(|| Arc::new(NoForge)),
             work: config.work.clone(),
@@ -1345,6 +1364,7 @@ impl Engine {
             }
             state.discussion.shutdown();
             state.bursts.shutdown();
+            state.orchestrations.shutdown();
             for timer in [state.pinned.timer.take(), state.pinned.midnight.take()]
                 .into_iter()
                 .flatten()
@@ -1368,7 +1388,10 @@ impl Engine {
     /// No Brain result, no immediate fallback and no work run is
     /// outstanding.
     pub(crate) fn idle(&self) -> bool {
-        self.in_flight == 0 && self.due_now.is_empty() && self.runs.is_empty()
+        self.in_flight == 0
+            && self.due_now.is_empty()
+            && self.orchestration_due.is_empty()
+            && self.runs.is_empty()
     }
 
     // ----- driving -------------------------------------------------------
@@ -1705,6 +1728,7 @@ impl Engine {
                 self.committees.insert(committee.clone(), state);
                 if !is_private {
                     self.rearm(committee);
+                    self.rearm_orchestrations(committee);
                     self.arm_digests(committee);
                     self.rearm_cards(committee).await;
                     self.interrupt_runs(committee).await;
@@ -2036,6 +2060,16 @@ impl Engine {
                 burst,
                 agreement,
             } => self.on_spotted(committee, burst, agreement).await,
+            ThoughtKind::FollowedUp {
+                committee,
+                chat,
+                hop,
+                must_conclude,
+                decision,
+            } => {
+                self.on_followed_up(committee, chat, hop, must_conclude, decision)
+                    .await;
+            }
         }
     }
 
@@ -2109,6 +2143,7 @@ impl Engine {
             self.close_gone_seats(&event.committee).await?;
         }
         if matches!(flow, Flow::Done) {
+            self.after_orchestration(event).await?;
             self.after(event).await;
         }
         Ok(flow)
@@ -2514,6 +2549,16 @@ impl Engine {
                 }
                 return Ok(None);
             }
+            let ack = match orchestration::handoff_of(event) {
+                // A later hop of an orchestration: the hand-off line.
+                Some(step) => render::orchestration_handoff(
+                    l,
+                    &names.recipients(l, event),
+                    event.seq,
+                    step.note.as_deref(),
+                ),
+                None => render::relay_ack_for(l, event, &self.roster, names),
+            };
             return Ok(Some(MirrorPlan {
                 to: PostTarget::Reply {
                     message_ref: mirror.message_ref.clone(),
@@ -2521,7 +2566,7 @@ impl Engine {
                 },
                 text: render::with_manual_pull(
                     l,
-                    render::relay_ack_for(l, event, &self.roster, names),
+                    ack,
                     &self.manual_pull_names(std::slice::from_ref(event)).await,
                 ),
                 target: group,
@@ -3749,6 +3794,7 @@ impl Engine {
             RelayKind::Note => Kind::Note,
             RelayKind::Request => Kind::Request,
         };
+        let orchestrated = self.orchestration_for_relay(chat, &committee, &kind);
         let seq = agent::event_key(chat);
         let mut relay = NewEvent::new(committee.clone(), kind.clone(), Address::Speaker, body)
             .with_id(derived_event_id(&["relay", committee.as_str(), &seq]));
@@ -3759,6 +3805,10 @@ impl Engine {
             // Acknowledged under the chat when processed; a relay on another
             // committee (after a Bind) is acknowledged in the plan's result.
             relay = relay.with_meta(meta::RELAYED_FROM, json!(chat.seq.0));
+        }
+        if let Some(step) = orchestrated {
+            // Hop 1 of an orchestration: its answers bring the Speaker back.
+            relay = relay.with_meta(meta::ORCHESTRATION, step.value());
         }
         if kind == Kind::Question {
             // A task: judged before it is written, and the verdict travels

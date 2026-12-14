@@ -142,6 +142,15 @@ pub enum SpeakerMsg {
         root: Seq,
         agent: SenatorName,
     },
+    /// An orchestration may have a hop in: decide what next. Only the
+    /// Speaker makes these.
+    OrchestrationDue { committee: CommitteeId, chat: Seq },
+    /// An orchestration's hop `hop` waited its time out.
+    OrchestrationTimeout {
+        committee: CommitteeId,
+        chat: Seq,
+        hop: u32,
+    },
     /// A committee's brief top is due for a rewrite (debounced after a
     /// decision).
     TopDue(CommitteeId),
@@ -284,6 +293,14 @@ impl Actor for Speaker {
                 root,
                 agent,
             } => engine.on_fallback_due(committee, root, agent).await,
+            SpeakerMsg::OrchestrationDue { committee, chat } => {
+                engine.on_orchestration_due(committee, chat).await;
+            }
+            SpeakerMsg::OrchestrationTimeout {
+                committee,
+                chat,
+                hop,
+            } => engine.on_orchestration_timeout(committee, chat, hop).await,
             SpeakerMsg::TopDue(committee) => engine.on_top_due(committee).await,
             SpeakerMsg::CardDue { committee, root } => engine.on_card_due(committee, root).await,
             SpeakerMsg::PinnedDue(committee) => engine.on_pinned_due(committee).await,

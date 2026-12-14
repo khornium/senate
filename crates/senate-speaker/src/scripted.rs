@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use senate_core::{Brief, Locale, TriagePayload, TriageVerdict};
+use senate_core::{Brief, CommitteeId, Locale, TriagePayload, TriageVerdict};
 
 use crate::brain::{
     AgentTurn, Agreement, AgreementInput, Answer, Brain, BrainError, Conversation, Crossing,
-    CrossingInput, DigestInput, DigestOut, Intent, Offline, OfflineInput, Pick, PickInput,
-    Question, TriageInput, Utterance, rule_crossing, rule_offline, rule_pick,
+    CrossingInput, DigestInput, DigestOut, FollowupDecision, Intent, Offline, OfflineInput,
+    OrchestrationFollowup, Pick, PickInput, Question, TriageInput, Utterance, rule_crossing,
+    rule_offline, rule_pick,
 };
 
 /// One scripted result, and how long the "model" takes to produce it.
@@ -47,6 +48,10 @@ struct Script {
     digest_inputs: Vec<DigestInput>,
     agreements: VecDeque<Step<Option<Agreement>>>,
     agreement_inputs: Vec<AgreementInput>,
+    /// [`Brain::orchestrates`]: off until a test turns it on.
+    orchestrating: bool,
+    followups: VecDeque<Step<FollowupDecision>>,
+    followup_inputs: Vec<OrchestrationFollowup>,
 }
 
 /// Plays queued answers in order and records every call. An unscripted call
@@ -55,6 +60,8 @@ struct Script {
 /// so a test that does not care about triage sees deliveries unchanged;
 /// [`Brain::pick_agent`], [`Brain::decide_crossing`] and
 /// [`Brain::decide_offline`]: unscripted, they are the rule-based defaults.
+/// It orchestrates only once [`ScriptedBrain::orchestrating`] is called, so
+/// a test that does not care sees relays stay one hop.
 #[derive(Default)]
 pub struct ScriptedBrain {
     script: Mutex<Script>,
@@ -280,6 +287,26 @@ impl ScriptedBrain {
         self.lock().agreement_inputs.clone()
     }
 
+    /// Orchestrate relays from now on ([`Brain::orchestrates`]).
+    pub fn orchestrating(&self) -> &Self {
+        self.lock().orchestrating = true;
+        self
+    }
+
+    /// Queue the next [`Brain::orchestrate_followup`] result.
+    pub fn follows_up(&self, result: Result<FollowupDecision, BrainError>) -> &Self {
+        self.lock().followups.push_back(Step {
+            delay: Duration::ZERO,
+            result,
+        });
+        self
+    }
+
+    /// Every follow-up asked for so far (recorded when the call starts).
+    pub fn followup_inputs(&self) -> Vec<OrchestrationFollowup> {
+        self.lock().followup_inputs.clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Script> {
         self.script
             .lock()
@@ -417,6 +444,22 @@ impl Brain for ScriptedBrain {
             script.digests.pop_front()
         };
         play(step, "no scripted digest").await
+    }
+
+    fn orchestrates(&self, _: &CommitteeId) -> bool {
+        self.lock().orchestrating
+    }
+
+    async fn orchestrate_followup(
+        &self,
+        input: OrchestrationFollowup,
+    ) -> Result<FollowupDecision, BrainError> {
+        let step = {
+            let mut script = self.lock();
+            script.followup_inputs.push(input);
+            script.followups.pop_front()
+        };
+        play(step, "no scripted follow-up").await
     }
 
     /// Unscripted, finds no agreement.

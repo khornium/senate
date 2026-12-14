@@ -937,6 +937,11 @@ pub mod meta {
     /// Identifier of a cross-committee [`ConferenceId`](crate::ConferenceId)
     /// (`conf-<ulid>`), written by the server on conference room events,
     /// committee invitations, and adjournment reports.
+    /// A step of the Speaker's multi-hop orchestration of a person's
+    /// question: an [`OrchestrationMeta`](crate::OrchestrationMeta) on a
+    /// relay it dispatches or on its closing note. Speaker only; the server
+    /// refuses the key from senators.
+    pub const ORCHESTRATION: &str = "orchestration";
     pub const CONFERENCE_ID: &str = "conference_id";
     /// Invitation payload ([`ConferenceInvitePayload`](crate::ConferenceInvitePayload))
     /// written by the server when notifying an invited committee chair.

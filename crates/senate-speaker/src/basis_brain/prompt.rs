@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 
 use crate::brain::{
     AgentCandidate, AgentTurn, Agreement, AgreementInput, Answer, CommitteeSeat, Conversation,
-    Crossing, CrossingInput, DigestInput, DigestOut, Intent, MemoryDraft, Offline, OfflineInput,
-    Pick, PickInput, Question, RelayKind, Takeover, TriageInput, Utterance, apply_threshold,
+    Crossing, CrossingInput, DigestInput, DigestOut, FollowupDecision, Intent, MemoryDraft,
+    Offline, OfflineInput, OrchestrationFollowup, Pick, PickInput, Question, RelayKind, Takeover,
+    TriageInput, Utterance, apply_threshold,
 };
 
 /// How much of one event body a prompt or tool result shows.
@@ -76,6 +77,10 @@ macro_rules! duty_rule {
          spans several duties and needs verification, relay the question to each seat whose evidence is needed \
          using the listed targets now. For example, 「群公告里显示的席位列表，是 Senate 那边生成的还是 commons 那边生成的？」 \
          asks about implementation across two products. Ask both responsible seats in the same turn. \
+         When a request runs through several duties one after another (find the cause, then \
+         fix it; check the data, then change the code), relay only its first step, to the seat \
+         whose duty starts it: each answer comes back to you, and you decide the next seat \
+         then, with what the first one found. \
          If no duty fits, answer from the log or explain what is unknown. For a change request \
          with overlapping duties, clarify who should carry it out. Never route by duty when the speaker \
          named someone (a person, an agent or a seat): the target is who they named. Route only \
@@ -279,16 +284,18 @@ pub(crate) fn render_seats(seats: &[CommitteeSeat]) -> String {
             let shown = seat.shown.as_deref().map_or_else(String::new, |shown| {
                 format!(" · shown to people as {shown}")
             });
-            format!(
-                "- {}{shown} · {} · duty: {duty}",
-                seat.target,
-                match (seat.online, seat.paused) {
-                    (true, _) => "online",
-                    (false, true) =>
-                        "paused (expected back; may be answered as paused, to answer when resumed)",
-                    (false, false) => "away",
+            let presence = match (seat.online, seat.paused, seat.presence) {
+                (true, _, _) => "online".to_owned(),
+                (false, true, _) => {
+                    "paused (expected back; may be answered as paused, to answer when resumed)"
+                        .to_owned()
                 }
-            )
+                (false, false, Some(state)) if state != senate_core::PresenceState::Online => {
+                    format!("away ({state})")
+                }
+                (false, false, _) => "away".to_owned(),
+            };
+            format!("- {}{shown} · {presence} · duty: {duty}", seat.target)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1457,6 +1464,238 @@ impl CrossingWire {
             "forward" => Crossing::Forward,
             "refuse" => Crossing::Refuse(self.reason().unwrap_or_default()),
             _ => Crossing::Leave,
+        }
+    }
+}
+
+// ---- Orchestration: the next hop, or the closing synthesis -------------------
+
+/// The follow-up answering tool's description; also how a scripted test
+/// finds it.
+pub(crate) const FOLLOWUP_DESCRIPTION: &str = "Report the next step of this orchestrated question: dispatch it to the next seat, or \
+     conclude with a short synthesis for the person who asked. Call this exactly once.";
+
+/// Characters of one stage answer shown to the model.
+const STAGE_ANSWER_CHARS: usize = 2_000;
+
+pub(crate) fn followup_spec(must_conclude: bool) -> OutputSpec {
+    OutputSpec::new(
+        "speaker_followup",
+        FOLLOWUP_DESCRIPTION,
+        followup_schema(must_conclude),
+    )
+}
+
+fn followup_schema(must_conclude: bool) -> Value {
+    let decisions: Vec<&str> = if must_conclude {
+        vec!["conclude"]
+    } else {
+        vec!["dispatch", "conclude"]
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": decisions,
+                "description": "dispatch: the answers so far do not yet settle what the person asked, and one seat's duty covers the step still missing: put it to that seat. conclude: what the person asked is answered (or cannot be taken further): close with a synthesis."
+            },
+            "targets": {
+                "type": ["array", "null"],
+                "items": { "type": "string" },
+                "description": "For dispatch: the seat(s) for the next step, each written exactly as its relay target is listed under the seats. null for conclude."
+            },
+            "kind": {
+                "type": ["string", "null"],
+                "enum": ["question", "request", null],
+                "description": "For dispatch: question when the seat is to answer something, request when it is to carry out a change. null for conclude."
+            },
+            "body": {
+                "type": ["string", "null"],
+                "description": "For dispatch: the focused sub-question or task for the next seat, self-contained: what to do, and what the earlier seats found that it needs (facts and numbers exactly). null for conclude."
+            },
+            "note": {
+                "type": ["string", "null"],
+                "description": "For dispatch: one short line people read in the thread on the hand-off (who answered, who is asked next and why), in the language the prompt names. null for conclude."
+            },
+            "summary": {
+                "type": ["string", "null"],
+                "description": "For conclude: the closing synthesis the person who asked reads, in the language the prompt names. Concise: two to five short lines with the takeaway and what (if anything) is still open; the seats' full answers are already in the thread, so never copy them out. Name seats as they are shown to people. Do not address the person by name: the system mentions them. null for dispatch."
+            }
+        },
+        "required": ["decision", "targets", "kind", "body", "note", "summary"],
+        "additionalProperties": false
+    })
+}
+
+fn render_stages(input: &OrchestrationFollowup) -> String {
+    if input.stages.is_empty() {
+        return "(none)".to_owned();
+    }
+    input
+        .stages
+        .iter()
+        .map(|stage| {
+            let answer = match &stage.answer {
+                Some(text) => cut(text, STAGE_ANSWER_CHARS).replace('\n', "\n    "),
+                None => "(no answer yet)".to_owned(),
+            };
+            format!(
+                "- hop {} · {} (shown to people as {})\n  asked: {}\n  answered:\n    {answer}",
+                stage.hop,
+                stage.seat,
+                stage.shown,
+                cut(&stage.asked, EVENT_BODY_CHARS).replace('\n', " "),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn followup(input: &OrchestrationFollowup) -> String {
+    let pending = if input.pending.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "These seats did not answer in time: {}. Say in the summary what is still missing \
+             from them.\n\n",
+            input.pending.join(", ")
+        )
+    };
+    let next = if input.must_conclude {
+        "No further hop is allowed now (the hops are used up, or the wait ran out): conclude."
+            .to_owned()
+    } else {
+        format!(
+            "Decide. Conclude when the answers settle what was asked, or when nothing more can \
+             be found out here. Dispatch only when a step is still missing and exactly the seat \
+             whose duty covers it is listed: prefer a seat that is online. Never put the same \
+             thing to a seat that was already asked it, never ask a seat to repeat or confirm \
+             what it said, and never dispatch to the seat that just answered unless it is to do \
+             a different step. Hop {hop} of at most {max} is done.",
+            hop = input.hop,
+            max = input.max_hops,
+        )
+    };
+    format!(
+        "In committee {committee}, {asker} asked you:\n\n{question}\n\n\
+         You carried it to the seats below, hop by hop; their answers are already shown in the \
+         thread.\n\n\
+         Hops so far (oldest first):\n{stages}\n\n\
+         {SEATS_HEADING}\n{seats}\n\n\
+         Recent log:\n{context}\n\n\
+         {pending}{next}\n\n\
+         Write the note or the summary in {language}. Call the speaker_followup tool exactly once.",
+        committee = input.committee,
+        asker = input.asker.in_text(),
+        question = input.question,
+        stages = render_stages(input),
+        seats = render_seats(&input.seats),
+        context = render_context(&input.context),
+        language = language(input.locale),
+    )
+}
+
+/// The follow-up tool's payload.
+#[derive(Debug, Deserialize)]
+pub(crate) struct FollowupWire {
+    decision: String,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn trimmed(field: &Option<String>) -> Option<&str> {
+    field.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
+
+impl FollowupWire {
+    /// A dispatch names listed seats, a kind, a body, and nothing a seat
+    /// was already asked; a conclusion has its summary; with `must_conclude`
+    /// only a conclusion is taken.
+    pub(crate) fn validate(&self, input: &OrchestrationFollowup) -> Result<(), String> {
+        match self.decision.trim() {
+            "conclude" => match trimmed(&self.summary) {
+                Some(_) => Ok(()),
+                None => Err("conclude needs a non-empty summary.".into()),
+            },
+            "dispatch" if input.must_conclude => {
+                Err("no further hop is allowed now: conclude, with a summary.".into())
+            }
+            "dispatch" => {
+                let targets = self.targets.as_deref().unwrap_or_default();
+                if targets.is_empty() {
+                    return Err("dispatch needs at least one target.".into());
+                }
+                for target in targets {
+                    if !input.seats.iter().any(|seat| seat.target == target.trim()) {
+                        return Err(format!(
+                            "{target:?} is not a listed seat: write a target exactly as the \
+                             seats list it, or conclude."
+                        ));
+                    }
+                }
+                match self.kind.as_deref().map(str::trim) {
+                    Some("question" | "request") => {}
+                    other => {
+                        return Err(format!(
+                            "kind {other:?} is not question or request for a dispatch."
+                        ));
+                    }
+                }
+                let Some(body) = trimmed(&self.body) else {
+                    return Err("dispatch needs a non-empty body.".into());
+                };
+                if let Some(target) = targets.iter().find(|target| {
+                    input
+                        .stages
+                        .iter()
+                        .any(|stage| stage.seat == target.trim() && stage.asked.trim() == body)
+                }) {
+                    return Err(format!(
+                        "{target} was already asked exactly this: conclude, or ask it a \
+                         different step."
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "decision {other:?} is not one of dispatch, conclude."
+            )),
+        }
+    }
+
+    /// As a [`FollowupDecision`]; only for a wire [`validate`](Self::validate)
+    /// accepted.
+    pub(crate) fn into_decision(self) -> FollowupDecision {
+        if self.decision.trim() == "dispatch" {
+            let kind = match self.kind.as_deref().map(str::trim) {
+                Some("request") => RelayKind::Request,
+                _ => RelayKind::Question,
+            };
+            let note = trimmed(&self.note).map(str::to_owned);
+            FollowupDecision::Dispatch {
+                targets: self
+                    .targets
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| t.trim().to_owned())
+                    .collect(),
+                kind,
+                body: trimmed(&self.body).unwrap_or_default().to_owned(),
+                note,
+            }
+        } else {
+            FollowupDecision::Conclude {
+                summary: trimmed(&self.summary).unwrap_or_default().to_owned(),
+            }
         }
     }
 }
