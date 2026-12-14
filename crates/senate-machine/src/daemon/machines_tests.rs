@@ -229,9 +229,16 @@ impl NodeHandler for TestNode {
         lock(&self.calls).push((request.clone(), user_verified, caller_is_agent));
         match request {
             Request::Spawn { .. } => Ok(Reply::ok(&serde_json::json!({"on": "macbook"}))),
-            Request::Timeline { session_id, .. } => Ok(Reply::ok(
-                &serde_json::json!({"session_id": session_id, "from": "macbook"}),
-            )),
+            // A page of `limit` items: a large reply when asked for one.
+            Request::Timeline {
+                session_id, limit, ..
+            } => Ok(Reply::ok(&serde_json::json!({
+                "session_id": session_id,
+                "from": "macbook",
+                "items": (0..limit.unwrap_or(0))
+                    .map(|i| format!("timeline item {i} on the node"))
+                    .collect::<Vec<_>>(),
+            }))),
             Request::Stop { .. } => Ok(Reply::ok(&serde_json::json!({"stopped": "macbook"}))),
             _ => Err("not served by this fixture".into()),
         }
@@ -248,10 +255,20 @@ impl NodeHandler for TestNode {
         };
         let (mut reader, mut writer) = tokio::io::split(stream);
         match target {
-            NodeStreamTarget::TimelineWatch { after, .. } => {
-                let lines = format!("{{\"after\":{after}}}\n{{\"line\":2}}\n");
-                let _ = writer.write_all(lines.as_bytes()).await;
-                let _ = writer.flush().await;
+            NodeStreamTarget::TimelineWatch { after, gzip, .. } => {
+                // Its catch-up, a large page in it, then a large live
+                // update: gzipped when asked, as a daemon node's is.
+                let catch_up = format!("{{\"after\":{after}}}\n{{\"line\":2}}\n{}", big_line(3));
+                let live = big_line(4);
+                for lines in [catch_up, live] {
+                    if gzip {
+                        let _ = node::pack_lines(lines.as_bytes(), &mut writer).await;
+                    } else {
+                        let _ = writer.write_all(lines.as_bytes()).await;
+                        let _ = writer.flush().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 // Until the client goes.
                 let mut byte = [0u8; 1];
                 let _ = reader.read(&mut byte).await;
@@ -263,6 +280,14 @@ impl NodeHandler for TestNode {
             }
         }
     }
+}
+
+/// A large timeline line, numbered `n`.
+fn big_line(n: u32) -> String {
+    let items: Vec<String> = (0..300)
+        .map(|i| format!("item {i} of a long timeline page"))
+        .collect();
+    format!("{}\n", serde_json::json!({"line": n, "items": items}))
 }
 
 fn spawn(machine: Option<&str>, session: SessionSelector) -> Request {
@@ -303,6 +328,20 @@ async fn piped_node(
     tokio::io::WriteHalf<DuplexStream>,
     tokio::task::JoinHandle<()>,
 ) {
+    piped_node_with(registry, device, name, (false, false)).await
+}
+
+/// [`piped_node`], its hello saying `packed` and `binary_pack`.
+async fn piped_node_with(
+    registry: &Arc<MachineRegistry>,
+    device: &str,
+    name: &str,
+    (packed, binary_pack): (bool, bool),
+) -> (
+    tokio::io::BufReader<tokio::io::ReadHalf<DuplexStream>>,
+    tokio::io::WriteHalf<DuplexStream>,
+    tokio::task::JoinHandle<()>,
+) {
     let (node, hub) = tokio::io::duplex(64 * 1024);
     let (hub_read, hub_write) = tokio::io::split(hub);
     let serving = {
@@ -329,8 +368,9 @@ async fn piped_node(
         sessions: vec![row("piped-1", "claude-piped", "writer")],
         local_sessions: Vec::new(),
         hardware: None,
-        // A node from before packed listings (protocol v7).
-        packed: false,
+        // A node from before packed listings (protocol v7) unless told.
+        packed,
+        binary_pack,
     };
     write
         .write_all(&node::frame(&hello).unwrap())
@@ -435,6 +475,7 @@ async fn machines_a_reverse_stream_is_claimed_once_by_its_own_device() {
     let target = NodeStreamTarget::TimelineWatch {
         session_id: "piped-1".into(),
         after: 3,
+        gzip: false,
     };
     let opening = {
         let (registry, target) = (registry.clone(), target.clone());
@@ -489,6 +530,181 @@ async fn machines_a_reverse_stream_is_claimed_once_by_its_own_device() {
     };
     assert!(late.await.unwrap().is_err());
     assert!(registry.claim_stream(&stream_id, "device-a").is_none());
+}
+
+/// A large reply up, as a cross-node timeline page is.
+fn big_reply() -> Reply {
+    Reply::ok(&serde_json::json!({
+        "items": (0..400)
+            .map(|i| format!("timeline item {i} relayed from the node"))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// A large call down, as a checkpoint with its files is.
+fn big_call() -> Request {
+    Request::Checkpoint {
+        session: SessionSelector::default(),
+        summary: None,
+        progress: Some("- packed node frames, done\n".repeat(300)),
+        decisions: None,
+        open: None,
+        push: false,
+        id: None,
+    }
+}
+
+/// A node that says `binary_pack` is told the control plane reads gzipped
+/// frames, first thing; then a large call goes down to it gzipped, and its
+/// large reply and listing come up gzipped, a fraction of their lines'
+/// size. A packed frame that would unpack past a frame's limit ends the
+/// tunnel.
+#[tokio::test]
+async fn machines_a_binary_packing_node_and_its_control_plane_gzip_whole_frames() {
+    let (watch, _) = broadcast::channel(16);
+    let registry = Arc::new(MachineRegistry::new("studio".into(), watch));
+    let (mut from_hub, mut write, serving) =
+        piped_node_with(&registry, "device-a", "macbook", (true, true)).await;
+    registered(&registry, "macbook").await;
+    assert!(registry.binary_pack("macbook"));
+    assert!(matches!(
+        node::read_frame::<NodeDown, _>(&mut from_hub)
+            .await
+            .unwrap(),
+        NodeDown::EnableBinaryPack {}
+    ));
+
+    let call = {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .call_node("macbook", big_call(), (true, false), WAIT)
+                .await
+        })
+    };
+    let (frame, packed) = node::read_tunnel_frame::<NodeDown, _>(&mut from_hub, true)
+        .await
+        .unwrap();
+    assert!(packed, "a large call goes gzipped");
+    let NodeDown::Call { id, request, .. } = frame else {
+        panic!("expected a call");
+    };
+    assert_eq!(*request, big_call());
+    let up = NodeUp::Reply {
+        id,
+        reply: big_reply(),
+    };
+    let (plain, gzipped) = (
+        node::frame(&up).unwrap(),
+        node::tunnel_frame(&up, true).unwrap(),
+    );
+    assert!(
+        gzipped.len() * 3 < plain.len(),
+        "{} vs {}",
+        gzipped.len(),
+        plain.len()
+    );
+    write.write_all(&gzipped).await.unwrap();
+    let reply = within(call).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(reply).unwrap(),
+        serde_json::to_value(big_reply()).unwrap()
+    );
+
+    // A large listing, gzipped whole.
+    let rows: Vec<SessionRow> = (0..40)
+        .map(|i| row(&format!("packed-{i}"), "claude-node-1", "docs"))
+        .collect();
+    let listing = NodeUp::SessionsUpdated {
+        sessions: rows,
+        local_sessions: Vec::new(),
+    };
+    write
+        .write_all(&node::tunnel_frame(&listing, true).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while registry.sessions().0.len() != 40 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(registry.binary_read.load(Ordering::Relaxed), 2);
+    assert_eq!(registry.packed_read.load(Ordering::Relaxed), 1);
+
+    // A bomb: the tunnel ends, and the node with it.
+    let _ = write.write_all(&node::bomb_for_test()).await;
+    tokio::time::timeout(WAIT, serving).await.unwrap().unwrap();
+    assert!(!registry.online("macbook"));
+}
+
+/// A v8 node (it packs listings, not whole frames) is told only
+/// `pack_sessions`, and is sent every call as a plain line, however large;
+/// its base64-packed listings still read.
+#[tokio::test]
+async fn machines_a_v8_node_gets_plain_frames_and_pack_sessions() {
+    let (watch, _) = broadcast::channel(16);
+    let registry = Arc::new(MachineRegistry::new("studio".into(), watch));
+    let (mut from_hub, mut write, _serving) =
+        piped_node_with(&registry, "device-a", "macbook", (true, false)).await;
+    registered(&registry, "macbook").await;
+    assert!(!registry.binary_pack("macbook"));
+    assert!(matches!(
+        node::read_frame::<NodeDown, _>(&mut from_hub)
+            .await
+            .unwrap(),
+        NodeDown::PackSessions {}
+    ));
+    let call = {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .call_node("macbook", big_call(), (false, false), WAIT)
+                .await
+        })
+    };
+    // Read as a v8 node reads: plain lines only.
+    let NodeDown::Call { id, request, .. } = node::read_frame::<NodeDown, _>(&mut from_hub)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a call");
+    };
+    assert_eq!(*request, big_call());
+    write
+        .write_all(
+            &node::frame(&NodeUp::Reply {
+                id,
+                reply: big_reply(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    within(call).await.unwrap().unwrap();
+    let rows: Vec<SessionRow> = (0..40)
+        .map(|i| row(&format!("v8-{i}"), "claude-node-1", "docs"))
+        .collect();
+    let packed = NodeSessions {
+        sessions: rows,
+        local_sessions: Vec::new(),
+    }
+    .packed()
+    .unwrap();
+    write
+        .write_all(&node::frame(&packed).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while registry.sessions().0.len() != 40 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(registry.packed_read.load(Ordering::Relaxed), 1);
+    assert_eq!(registry.binary_read.load(Ordering::Relaxed), 0);
 }
 
 // ---- a real control plane and its nodes --------------------------------
@@ -790,7 +1006,22 @@ async fn machines_a_nodes_timeline_and_terminals_reach_a_paired_device_over_mtls
     line.clear();
     within(timeline.read_line(&mut line)).await.unwrap();
     assert_eq!(line, "{\"line\":2}\n");
+    // A large catch-up page and a large live update, gzipped from the
+    // node, reach the phone as the plain lines they were.
+    for n in [3, 4] {
+        line.clear();
+        within(timeline.read_line(&mut line)).await.unwrap();
+        assert_eq!(line, big_line(n));
+    }
     drop(timeline);
+    assert!(lock(&node.streams).iter().any(|target| matches!(
+        target,
+        NodeStreamTarget::TimelineWatch {
+            after: 7,
+            gzip: true,
+            ..
+        }
+    )));
 
     // A session no machine has is refused on the node's word.
     let (mut missing, _) = phone
@@ -895,6 +1126,7 @@ async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_po
         NodeStreamTarget::TimelineWatch {
             session_id: "nowhere".into(),
             after: 0,
+            gzip: false,
         },
         NodeStreamConn::new(Box::new(node_end)),
     )
@@ -904,6 +1136,7 @@ async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_po
         &NodeStreamTarget::TimelineWatch {
             session_id: "nowhere".into(),
             after: 0,
+            gzip: false,
         },
     )
     .await
@@ -1609,6 +1842,100 @@ async fn machines_a_nodes_api_requests_share_one_pooled_connection_over_mtls() {
     assert_eq!(asked[4].0, "POST");
 }
 
+/// Each body a Senate server got, and whether a node-only header came
+/// with it.
+type Echoed = Arc<Mutex<Vec<(Vec<u8>, bool)>>>;
+
+/// A Senate server that answers each request with its own body, and
+/// records each body and whether a node-only header reached it.
+fn echo_server() -> (crate::client::LocalTransport, Echoed) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            let body = request
+                .body()
+                .and_then(|body| body.as_bytes())
+                .unwrap_or_default()
+                .to_vec();
+            let internal = request
+                .headers()
+                .keys()
+                .any(|name| name.as_str().starts_with("x-senate-node-req"));
+            lock(&recorded).push((body.clone(), internal));
+            let response = http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::from(body))
+                .map_err(std::io::Error::other)?;
+            Ok(response.into())
+        })
+    });
+    (transport, seen)
+}
+
+/// A node's large request bodies (a checkpoint's files) go gzipped over its
+/// pooled connection once the control plane said on it that it reads that:
+/// the first request on a connection goes plain. The server gets each body
+/// whole and plain, and never the node's own headers.
+#[tokio::test]
+async fn machines_a_nodes_large_api_bodies_go_gzipped_after_the_control_planes_word() {
+    let (server, seen) = echo_server();
+    let hub = Hub::start_with(Some(server)).await;
+    let (_, client) = hub.device(
+        "laptop",
+        Scopes {
+            node: true,
+            ..Scopes::default()
+        },
+    );
+    let (transport, pool) = crate::remote::node_api::pooled_transport(client);
+    let http = reqwest::Client::new();
+    let checkpoint = serde_json::to_vec(&serde_json::json!({
+        "progress": "## Done\n- packed node frames\n".repeat(300),
+        "decisions": "- raw gzip, not base64\n".repeat(300),
+    }))
+    .unwrap();
+    for (round, gzipped) in [(1, 0), (2, 1), (3, 2)] {
+        let post = http
+            .post("http://studio.node.invalid/v1/committees/c/checkpoints")
+            .body(checkpoint.clone())
+            .build()
+            .unwrap();
+        let response = within(transport(post)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .headers()
+                .keys()
+                .all(|name| !name.as_str().starts_with("x-senate-node-req")),
+            "the control plane's word stays between it and the node"
+        );
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            checkpoint.as_slice()
+        );
+        assert_eq!(pool.gzipped(), gzipped, "after request {round}");
+    }
+    // A small body is not worth it.
+    let small = http
+        .post("http://studio.node.invalid/v1/committees/c/messages")
+        .body("hello")
+        .build()
+        .unwrap();
+    assert_eq!(within(transport(small)).await.unwrap().status(), 200);
+    assert_eq!(pool.gzipped(), 2);
+    assert_eq!(pool.opened(), 1);
+    let seen = lock(&seen).clone();
+    assert_eq!(seen.len(), 4);
+    assert!(
+        seen[..3]
+            .iter()
+            .all(|(body, internal)| body == &checkpoint && !internal)
+    );
+    assert_eq!(seen[3], (b"hello".to_vec(), false));
+}
+
 /// A control plane from before pooled connections (protocol v7) closes on
 /// the call; its node then sends each request on a connection of its own,
 /// as before, and answers the same.
@@ -1641,6 +1968,14 @@ async fn machines_a_node_falls_back_to_one_connection_a_request_for_a_v7_control
     }
     assert_eq!(pool.opened(), 0);
     assert_eq!(lock(&asked).len(), 3);
+    // A large body goes plain to it, as ever.
+    let post = http
+        .post("http://studio.node.invalid/v1/committees/c/checkpoints")
+        .body(big.clone())
+        .build()
+        .unwrap();
+    assert_eq!(within(transport(post)).await.unwrap().status(), 200);
+    assert_eq!(pool.gzipped(), 0);
 
     // Its tunnel still comes up: a v7 control plane reads the hello's
     // `packed` as nothing it knows, and never sends `pack_sessions`.
@@ -1650,6 +1985,114 @@ async fn machines_a_node_falls_back_to_one_connection_a_request_for_a_v7_control
         hub.front.machines().online("macbook")
     })
     .await;
+}
+
+/// A node of this build with a control plane of this build and with one
+/// of v8 (`binary_pack` unread): either way its large reply, listing and
+/// timeline arrive whole; gzipped whole frames and timelines only with
+/// this build's, base64-packed listings and plain timelines with v8's.
+#[tokio::test]
+async fn machines_a_node_packs_whole_frames_only_for_a_control_plane_that_reads_them() {
+    for v8 in [false, true] {
+        let hub = Hub::start().await;
+        hub.front.machines().as_v8.store(v8, Ordering::Relaxed);
+        let node = TestNode::new();
+        let (_device, _stop) = hub.connect("macbook", node.clone());
+        hub.until("the node online", |hub| {
+            hub.front.machines().online("macbook")
+        })
+        .await;
+        let registry = hub.front.machines().clone();
+        assert_eq!(registry.binary_pack("macbook"), !v8);
+
+        // A large reply up.
+        let page: serde_json::Value = hub
+            .ask(Request::Timeline {
+                session_id: "node-session-1".into(),
+                direction: Default::default(),
+                cursor: None,
+                limit: Some(400),
+            })
+            .await;
+        assert_eq!(page["items"].as_array().unwrap().len(), 400);
+        assert_eq!(page["items"][399], "timeline item 399 on the node");
+
+        // A large listing up, packed one way or the other once the node
+        // heard the control plane's word.
+        let mut round = 0;
+        while registry.packed_read.load(Ordering::Relaxed) == 0 {
+            round += 1;
+            assert!(round < 50, "no packed listing arrived");
+            let mut rows: Vec<SessionRow> = (0..40)
+                .map(|i| {
+                    let mut row = row(&format!("s-{i}"), "claude-node-1", "docs");
+                    row.title = Some(format!("change {round}"));
+                    row
+                })
+                .collect();
+            rows.push(row("node-session-1", "claude-node-1", "docs"));
+            lock(&node.sessions).sessions = rows;
+            node.changes.notify_one();
+            let want = format!("change {round}");
+            hub.until("the change", |hub| {
+                hub.front
+                    .machines()
+                    .sessions()
+                    .0
+                    .first()
+                    .and_then(|row| row.title.as_deref())
+                    == Some(want.as_str())
+            })
+            .await;
+        }
+        assert_eq!(
+            registry.binary_read.load(Ordering::Relaxed) > 0,
+            !v8,
+            "gzipped whole frames only with this build's control plane"
+        );
+
+        // A timeline on the control plane's own socket: gzipped from the
+        // node only when it asked, plain lines to its client either way.
+        let (client, served) = tokio::io::duplex(1 << 20);
+        let (served_read, served_write) = tokio::io::split(served);
+        let (_running, shutdown) = watch::channel(false);
+        let front = hub.front.clone();
+        let relay = tokio::spawn(async move {
+            front
+                .node_timeline_watch(
+                    "node-session-1",
+                    5,
+                    tokio::io::BufReader::new(served_read),
+                    served_write,
+                    shutdown,
+                )
+                .await
+        });
+        let mut client = tokio::io::BufReader::new(client);
+        let mut lines = Vec::new();
+        for _ in 0..4 {
+            let mut line = String::new();
+            within(client.read_line(&mut line)).await.unwrap();
+            lines.push(line);
+        }
+        assert_eq!(
+            lines,
+            [
+                "{\"after\":5}\n".to_owned(),
+                "{\"line\":2}\n".to_owned(),
+                big_line(3),
+                big_line(4)
+            ]
+        );
+        drop(client);
+        assert_eq!(within(relay).await.unwrap(), Some(()));
+        let asked = lock(&node.streams).clone();
+        assert!(asked.contains(&NodeStreamTarget::TimelineWatch {
+            session_id: "node-session-1".into(),
+            after: 5,
+            gzip: !v8,
+        }));
+    }
 }
 
 /// A node with nothing going on sends no listing when only the clock in

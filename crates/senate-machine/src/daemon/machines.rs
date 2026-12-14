@@ -40,6 +40,10 @@ tokio::task_local! {
 
 type Answer = oneshot::Sender<Result<Reply, String>>;
 
+/// A node's tunnel as registered: its generation, what ends it, the
+/// frames to send it, and whether it reads and writes gzipped frames.
+type Registration = (u64, Arc<Notify>, mpsc::Receiver<Vec<u8>>, bool);
+
 struct Node {
     device_id: String,
     generation: u64,
@@ -47,6 +51,9 @@ struct Node {
     kick: Arc<Notify>,
     pending: HashMap<u64, Answer>,
     hello: NodeHello,
+    /// The node said it reads and writes gzipped frames and timeline
+    /// streams, and was told this control plane does.
+    binary_pack: bool,
     sessions: Vec<SessionRow>,
     local_sessions: Vec<LocalSessionRow>,
     /// When the node last sent its sessions: each one's `typed_secs_ago`
@@ -83,6 +90,13 @@ pub(crate) struct MachineRegistry {
     pub(super) listings_read: AtomicU64,
     #[cfg(test)]
     pub(super) packed_read: AtomicU64,
+    /// How many frames came gzipped whole ([`node::tunnel_frame`]).
+    #[cfg(test)]
+    pub(super) binary_read: AtomicU64,
+    /// Leave a hello's `binary_pack` unread, as a v8 control plane does,
+    /// for a test.
+    #[cfg(test)]
+    pub(super) as_v8: std::sync::atomic::AtomicBool,
 }
 
 fn tagged_rows(name: &str, mut sessions: Vec<SessionRow>) -> Vec<SessionRow> {
@@ -169,6 +183,10 @@ impl MachineRegistry {
             listings_read: AtomicU64::new(0),
             #[cfg(test)]
             packed_read: AtomicU64::new(0),
+            #[cfg(test)]
+            binary_read: AtomicU64::new(0),
+            #[cfg(test)]
+            as_v8: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -205,7 +223,7 @@ impl MachineRegistry {
             Ok(Ok(hello @ NodeUp::Hello { .. })) => hello,
             _ => return,
         };
-        let Some((generation, kick, lines)) = self.register(device_id, name, hello) else {
+        let Some((generation, kick, lines, binary)) = self.register(device_id, name, hello) else {
             tracing::warn!(
                 node = name,
                 "a compute node's name is held by another connected device; refused"
@@ -223,13 +241,22 @@ impl MachineRegistry {
         let keepalive = node::frame(&NodeDown::Keepalive {}).unwrap_or_default();
         let reading = async {
             loop {
-                let frame =
-                    match tokio::time::timeout(silence, node::read_frame::<NodeUp, _>(&mut reader))
-                        .await
-                    {
-                        Ok(Ok(frame)) => frame,
-                        _ => return,
-                    };
+                let next = node::read_tunnel_frame::<NodeUp, _>(&mut reader, binary);
+                let frame = match tokio::time::timeout(silence, next).await {
+                    Ok(Ok((frame, packed))) => {
+                        #[cfg(test)]
+                        if packed {
+                            self.binary_read.fetch_add(1, Ordering::Relaxed);
+                            if matches!(frame, NodeUp::SessionsUpdated { .. }) {
+                                self.packed_read.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        #[cfg(not(test))]
+                        let _ = packed;
+                        frame
+                    }
+                    _ => return,
+                };
                 self.received(name, generation, frame);
             }
         };
@@ -240,12 +267,7 @@ impl MachineRegistry {
         }
     }
 
-    fn register(
-        &self,
-        device_id: &str,
-        name: &str,
-        hello: NodeUp,
-    ) -> Option<(u64, Arc<Notify>, mpsc::Receiver<Vec<u8>>)> {
+    fn register(&self, device_id: &str, name: &str, hello: NodeUp) -> Option<Registration> {
         let NodeUp::Hello {
             os,
             arch,
@@ -256,16 +278,24 @@ impl MachineRegistry {
             local_sessions,
             hardware,
             packed,
+            binary_pack,
         } = hello
         else {
             return None;
         };
+        #[cfg(test)]
+        let binary_pack = binary_pack && !self.as_v8.load(Ordering::Relaxed);
         let (down, lines) = mpsc::channel(node::MAX_NODE_CALLS * 2);
-        if packed {
-            // The channel is new and empty: this fits.
-            if let Ok(line) = node::frame(&NodeDown::PackSessions {}) {
-                let _ = down.try_send(line);
-            }
+        // Only a node that said it reads one is told either: an older one
+        // refuses a frame it does not know. The channel is new and empty,
+        // so this goes first, before any frame sent gzipped.
+        let told = if binary_pack {
+            Some(NodeDown::EnableBinaryPack {})
+        } else {
+            packed.then_some(NodeDown::PackSessions {})
+        };
+        if let Some(line) = told.and_then(|told| node::frame(&told).ok()) {
+            let _ = down.try_send(line);
         }
         let kick = Arc::new(Notify::new());
         let mut state = lock(&self.state);
@@ -296,6 +326,7 @@ impl MachineRegistry {
                     trusted_repos,
                     hardware,
                 },
+                binary_pack,
                 sessions: tagged_rows(name, sessions),
                 local_sessions: tagged_local(name, local_sessions),
                 listed_at: Instant::now(),
@@ -308,7 +339,7 @@ impl MachineRegistry {
             .retain(|_, stream| stream.node != name || stream.generation == generation);
         drop(state);
         self.publish();
-        Some((generation, kick, lines))
+        Some((generation, kick, lines, binary_pack))
     }
 
     fn unregister(&self, name: &str, generation: u64) {
@@ -396,6 +427,15 @@ impl MachineRegistry {
     /// Whether `name` is connected now.
     pub(crate) fn online(&self, name: &str) -> bool {
         lock(&self.state).nodes.contains_key(name)
+    }
+
+    /// Whether `name` is connected now and reads and writes gzipped frames
+    /// and timeline streams.
+    pub(crate) fn binary_pack(&self, name: &str) -> bool {
+        lock(&self.state)
+            .nodes
+            .get(name)
+            .is_some_and(|node| node.binary_pack)
     }
 
     /// The node that runs session `session_id`, if one does.
@@ -495,19 +535,31 @@ impl MachineRegistry {
         timeout: Duration,
     ) -> Result<Reply, IpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let frame = node::frame(&NodeDown::Call {
+        // Gzipped only for the tunnel the node said it reads that on: one
+        // that replaced it since is not sent this frame.
+        let (binary, generation) = {
+            let state = lock(&self.state);
+            let node = state.nodes.get(name).ok_or_else(|| offline(name))?;
+            (node.binary_pack, node.generation)
+        };
+        let call = NodeDown::Call {
             id,
             request: Box::new(request),
             user_verified,
             caller_is_agent,
-        })
-        .map_err(|error| IpcError::bad_request(error.to_string()))?;
+        };
+        let frame = node::tunnel_frame(&call, binary)
+            .map_err(|error| IpcError::bad_request(error.to_string()))?;
         let (answer, answered) = oneshot::channel();
-        let (down, generation) = {
+        let down = {
             let mut state = lock(&self.state);
-            let node = state.nodes.get_mut(name).ok_or_else(|| offline(name))?;
+            let node = state
+                .nodes
+                .get_mut(name)
+                .filter(|node| node.generation == generation)
+                .ok_or_else(|| offline(name))?;
             node.pending.insert(id, answer);
-            (node.down.clone(), node.generation)
+            node.down.clone()
         };
         let _waiting = Waiting {
             registry: self,
@@ -1030,16 +1082,30 @@ impl Front {
         mut shutdown: watch::Receiver<bool>,
     ) -> Option<()> {
         let node = self.node_of_session(session_id)?;
+        // Gzipped only from a node that said it writes that: an older one
+        // would leave `gzip` unread and write its lines plain anyway.
+        let gzip = self.machines.binary_pack(&node);
         let target = NodeStreamTarget::TimelineWatch {
             session_id: session_id.to_owned(),
             after,
+            gzip,
         };
         match self.machines.open_node_stream(&node, target).await {
             Ok(stream) => {
-                let (mut from, _to) = tokio::io::split(stream);
+                let (from, _to) = tokio::io::split(stream);
+                let mut from = tokio::io::BufReader::new(from);
+                let relay = async {
+                    if gzip {
+                        if let Err(error) = node::unpack_lines(&mut from, &mut write).await {
+                            tracing::debug!(node = %node, %error, "a node's gzipped timeline did not read");
+                        }
+                    } else {
+                        let _ = tokio::io::copy_buf(&mut from, &mut write).await;
+                    }
+                };
                 let mut byte = [0u8; 1];
                 tokio::select! {
-                    _ = tokio::io::copy(&mut from, &mut write) => {}
+                    () = relay => {}
                     // A dedicated stream accepts no further input; a close
                     // ends it.
                     _ = reader.read(&mut byte) => {}

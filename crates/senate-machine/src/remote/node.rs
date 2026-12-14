@@ -32,11 +32,14 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::{
-    ATTACH_HANDSHAKE, Call, Client, HANDSHAKE, MAX_REPLY, Pipe, Reply, read_message, send, session,
+    ATTACH_HANDSHAKE, Call, Client, HANDSHAKE, MAX_REPLY, Pipe, Reply, pack, read_message, send,
+    session,
 };
 use crate::ipc::{self, LocalSessionRow, NodeProfile, Request, SessionRow};
 
@@ -85,6 +88,12 @@ pub enum NodeUp {
         /// plane leaves it unread and never says so.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         packed: bool,
+        /// The node reads and writes gzipped frames ([`tunnel_frame`]) and
+        /// gzipped timeline streams once the control plane says it does
+        /// ([`NodeDown::EnableBinaryPack`]). Sent only when true: an older
+        /// control plane leaves it unread and never says so.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary_pack: bool,
     },
     /// Its sessions now.
     SessionsUpdated {
@@ -136,6 +145,11 @@ pub enum NodeDown {
     /// The control plane reads [`NodeUp::SessionsPacked`]: sent only to a
     /// node whose hello said it sends them, as an older node refuses it.
     PackSessions {},
+    /// Either side may now send a frame gzipped ([`tunnel_frame`]), and
+    /// the control plane asks for timeline streams gzipped: sent only to a
+    /// node whose hello said `binary_pack`, as an older node refuses it,
+    /// and in place of [`NodeDown::PackSessions`].
+    EnableBinaryPack {},
     Keepalive {},
 }
 
@@ -144,8 +158,14 @@ pub enum NodeDown {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeStreamTarget {
     /// One session's timeline as it grows: the lines `timeline_watch`
-    /// writes on the local socket.
-    TimelineWatch { session_id: String, after: u64 },
+    /// writes on the local socket. `gzip`: a large line goes packed
+    /// ([`pack_lines`]); asked only of a node that said `binary_pack`.
+    TimelineWatch {
+        session_id: String,
+        after: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
     /// A writable terminal, as a paired device's `attach`.
     Attach {
         session: String,
@@ -335,11 +355,151 @@ pub(crate) fn frame<T: Serialize>(frame: &T) -> anyhow::Result<Vec<u8>> {
     session::line(frame, MAX_REPLY)
 }
 
-/// The next frame on a tunnel.
+/// What marks a packed frame or line: `:gz <N>\n`, then `N` gzipped bytes.
+/// JSON never starts with it.
+const PACKED: &[u8] = b":gz ";
+
+/// `plain` (without its newline) as `:gz <N>\n` and its `N` gzipped bytes,
+/// one buffer, when it is at least [`pack::MIN_PACKED`] and that is
+/// shorter than its line.
+fn packed_line(plain: &[u8]) -> Option<Vec<u8>> {
+    if plain.len() < pack::MIN_PACKED {
+        return None;
+    }
+    let gzip = pack::gzip(plain).ok()?;
+    let mut out = format!(":gz {}\n", gzip.len()).into_bytes();
+    if out.len() + gzip.len() > plain.len() {
+        return None;
+    }
+    out.extend_from_slice(&gzip);
+    Some(out)
+}
+
+/// `frame` as the tunnel carries it, within the node protocol's limit
+/// unpacked: one NDJSON line or, when `binary` (both sides said they read
+/// it) and it saves anything, packed. One buffer either way, so a
+/// keepalive never comes between a packed frame's head and its bytes.
+pub(crate) fn tunnel_frame<T: Serialize>(frame: &T, binary: bool) -> anyhow::Result<Vec<u8>> {
+    let mut plain = serde_json::to_vec(frame)?;
+    ensure!(plain.len() < MAX_REPLY, "remote message too large");
+    if binary && let Some(packed) = packed_line(&plain) {
+        return Ok(packed);
+    }
+    plain.push(b'\n');
+    Ok(plain)
+}
+
+/// The next frame on a tunnel, plain only.
 pub(crate) async fn read_frame<T: DeserializeOwned, S: AsyncRead + Unpin>(
     stream: &mut Pipe<S>,
 ) -> anyhow::Result<T> {
     read_message(stream, MAX_REPLY).await
+}
+
+/// The next frame on a tunnel, packed ([`tunnel_frame`]) too when
+/// `binary`, and whether it came packed. Packed, it may unpack to no more
+/// than a frame may be.
+pub(crate) async fn read_tunnel_frame<T: DeserializeOwned, S: AsyncRead + Unpin>(
+    stream: &mut Pipe<S>,
+    binary: bool,
+) -> anyhow::Result<(T, bool)> {
+    let line = read_line(stream, MAX_REPLY).await?;
+    if binary && let Some(gzip) = read_packed(stream, &line, MAX_REPLY).await? {
+        return Ok((
+            serde_json::from_slice(&pack::gunzip(&gzip, MAX_REPLY)?)?,
+            true,
+        ));
+    }
+    Ok((serde_json::from_slice(&line)?, false))
+}
+
+/// One `\n`-terminated line of at most `limit` bytes, its newline kept.
+async fn read_line<S: AsyncBufRead + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let n = (&mut *stream)
+        .take(u64::try_from(limit)? + 1)
+        .read_until(b'\n', &mut line)
+        .await?;
+    if n == 0 {
+        return Err(super::Closed.into());
+    }
+    ensure!(
+        n <= limit && line.last() == Some(&b'\n'),
+        "invalid remote message framing"
+    );
+    Ok(line)
+}
+
+/// When `line` is a packed one's head, its gzipped bytes (at most
+/// `limit`), read off `stream`.
+async fn read_packed<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    line: &[u8],
+    limit: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(len) = line.strip_prefix(PACKED) else {
+        return Ok(None);
+    };
+    let len: usize = std::str::from_utf8(len)?
+        .strip_suffix('\n')
+        .context("invalid packed framing")?
+        .parse()
+        .context("invalid packed framing")?;
+    ensure!(len <= limit, "a packed frame is too large");
+    let mut gzip = vec![0; len];
+    stream.read_exact(&mut gzip).await?;
+    Ok(Some(gzip))
+}
+
+/// On the node: copy the `\n`-terminated lines `from` gives to `to`, each
+/// one large enough and at most [`ipc::MAX_LINE`] packed ([`packed_line`])
+/// when that is shorter, until `from` ends: a gzipped timeline stream.
+pub(crate) async fn pack_lines<R, W>(mut from: R, mut to: W) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if from.read_until(b'\n', &mut line).await? == 0 {
+            break;
+        }
+        let packed = match line.strip_suffix(b"\n") {
+            Some(plain) if plain.len() <= ipc::MAX_LINE => packed_line(plain),
+            _ => None,
+        };
+        to.write_all(packed.as_deref().unwrap_or(&line)).await?;
+        to.flush().await?;
+    }
+    Ok(())
+}
+
+/// On the control plane: copy a gzipped timeline stream from `from` to
+/// `to` as the plain lines it stands for, until `from` ends: a packed line
+/// is unpacked (at most [`ipc::MAX_LINE`]), any other passed on, each at
+/// most a line's limit.
+pub(crate) async fn unpack_lines<R, W>(mut from: R, mut to: W) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let mut line = match read_line(&mut from, ipc::MAX_LINE + 1).await {
+            Ok(line) => line,
+            Err(error) if error.is::<super::Closed>() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if let Some(gzip) = read_packed(&mut from, &line, ipc::MAX_LINE).await? {
+            line = pack::gunzip(&gzip, ipc::MAX_LINE)?;
+            line.push(b'\n');
+        }
+        to.write_all(&line).await?;
+        to.flush().await?;
+    }
 }
 
 /// Write each line from `lines` whole, and `keepalive` after `every`
@@ -475,8 +635,10 @@ async fn serve_tunnel<H: NodeHandler>(
     let hello = handler.hello().await;
     let mut last = handler.sessions().await;
     let mut last_at = tokio::time::Instant::now();
-    // Whether the control plane reads packed sessions: it says so.
+    // Whether the control plane reads packed sessions, and gzipped
+    // frames: it says so. A call's reply is sent from a task of its own.
     let mut packing = false;
+    let binary = Arc::new(AtomicBool::new(false));
     up.send(frame(&NodeUp::Hello {
         os: hello.os,
         arch: hello.arch,
@@ -487,6 +649,7 @@ async fn serve_tunnel<H: NodeHandler>(
         local_sessions: last.local_sessions.clone(),
         hardware: hello.hardware,
         packed: true,
+        binary_pack: true,
     })?)
     .await
     .context("the compute node tunnel closed")?;
@@ -499,8 +662,11 @@ async fn serve_tunnel<H: NodeHandler>(
         let mut reader = Pipe::new(reader);
         loop {
             tokio::select! {
-                next = tokio::time::timeout(silence, read_frame::<NodeDown, _>(&mut reader)) => {
-                    match next {
+                next = tokio::time::timeout(
+                    silence,
+                    read_tunnel_frame::<NodeDown, _>(&mut reader, binary.load(Ordering::SeqCst)),
+                ) => {
+                    match next.map(|read| read.map(|(frame, _)| frame)) {
                         Ok(Ok(NodeDown::Call { id, request, user_verified, caller_is_agent })) => {
                             let Ok(permit) = calls.clone().try_acquire_owned() else {
                                 let busy = NodeUp::Refused {
@@ -512,17 +678,18 @@ async fn serve_tunnel<H: NodeHandler>(
                                 }
                                 continue;
                             };
-                            let (handler, up) = (handler.clone(), up.clone());
+                            let (handler, up, binary) = (handler.clone(), up.clone(), binary.clone());
                             tokio::spawn(async move {
                                 let outcome = handler.call(*request, user_verified, caller_is_agent).await;
                                 let answer = match outcome {
                                     Ok(reply) => NodeUp::Reply { id, reply },
                                     Err(message) => NodeUp::Refused { id, message },
                                 };
-                                let bytes = frame(&answer).or_else(|_| frame(&NodeUp::Refused {
-                                    id,
-                                    message: "the reply is too large for the node tunnel".into(),
-                                }));
+                                let bytes = tunnel_frame(&answer, binary.load(Ordering::SeqCst))
+                                    .or_else(|_| frame(&NodeUp::Refused {
+                                        id,
+                                        message: "the reply is too large for the node tunnel".into(),
+                                    }));
                                 if let Ok(bytes) = bytes {
                                     let _ = up.send(bytes).await;
                                 }
@@ -541,6 +708,7 @@ async fn serve_tunnel<H: NodeHandler>(
                             });
                         }
                         Ok(Ok(NodeDown::PackSessions {})) => packing = true,
+                        Ok(Ok(NodeDown::EnableBinaryPack {})) => binary.store(true, Ordering::SeqCst),
                         Ok(Ok(NodeDown::Keepalive {})) => {}
                         Ok(Err(error)) => return Err(error),
                         Err(_) => anyhow::bail!("the control plane went silent"),
@@ -551,7 +719,8 @@ async fn serve_tunnel<H: NodeHandler>(
                     // An idle node's listing differs only in how long ago
                     // someone typed: nothing to send.
                     if !now.unchanged_since(&last, last_at.elapsed()) {
-                        if up.send(sessions_frame(&now, packing)?).await.is_err() {
+                        let binary = binary.load(Ordering::SeqCst);
+                        if up.send(sessions_frame(&now, packing, binary)?).await.is_err() {
                             return Ok(());
                         }
                         last = now;
@@ -574,13 +743,18 @@ async fn serve_tunnel<H: NodeHandler>(
     }
 }
 
-/// `sessions` as the frame the control plane reads: packed when it reads
-/// that and packing saves anything.
-fn sessions_frame(sessions: &NodeSessions, packing: bool) -> anyhow::Result<Vec<u8>> {
-    let plain = frame(&NodeUp::SessionsUpdated {
+/// `sessions` as the frame the control plane reads: gzipped whole when it
+/// reads gzipped frames (`binary`), else packed when it reads that; either
+/// only when it saves anything.
+fn sessions_frame(sessions: &NodeSessions, packing: bool, binary: bool) -> anyhow::Result<Vec<u8>> {
+    let updated = NodeUp::SessionsUpdated {
         sessions: sessions.sessions.clone(),
         local_sessions: sessions.local_sessions.clone(),
-    });
+    };
+    if binary {
+        return tunnel_frame(&updated, true);
+    }
+    let plain = frame(&updated);
     if !packing
         || plain
             .as_ref()
@@ -631,6 +805,15 @@ pub(crate) async fn open_stream_for_test(client: &Client, stream_id: &str) -> an
         .await?;
     ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
     Ok(())
+}
+
+/// A packed frame that unpacks to one byte more than a frame may be.
+#[cfg(test)]
+pub(crate) fn bomb_for_test() -> Vec<u8> {
+    let bomb = pack::gzip(&vec![b' '; MAX_REPLY + 1]).unwrap();
+    let mut frame = format!(":gz {}\n", bomb.len()).into_bytes();
+    frame.extend_from_slice(&bomb);
+    frame
 }
 
 #[cfg(test)]
@@ -747,8 +930,8 @@ mod tests {
                 .map(|i| row(&format!("s{i}"), "a transcript title", Some(i)))
                 .collect(),
         );
-        let plain = sessions_frame(&big, false)?;
-        let packed = sessions_frame(&big, true)?;
+        let plain = sessions_frame(&big, false, false)?;
+        let packed = sessions_frame(&big, true, false)?;
         assert!(
             packed.len() * 4 < plain.len(),
             "{} vs {}",
@@ -766,7 +949,7 @@ mod tests {
         // Too small to be worth it.
         let small = listing(Vec::new());
         assert!(matches!(
-            serde_json::from_slice(&sessions_frame(&small, true)?)?,
+            serde_json::from_slice(&sessions_frame(&small, true, false)?)?,
             NodeUp::SessionsUpdated { .. }
         ));
         // Unpacked past a frame's limit.
@@ -785,11 +968,318 @@ mod tests {
         Ok(())
     }
 
+    /// A large timeline page, as a cross-node `Reply` carries it.
+    fn big_reply() -> ipc::Reply {
+        ipc::Reply::ok(&serde_json::json!({
+            "items": (0..400)
+                .map(|i| serde_json::json!({
+                    "seq": i,
+                    "role": "assistant",
+                    "text": format!("a line of the transcript, number {i}, much like the others"),
+                }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    /// The bytes `frames` make on a tunnel, read back with `binary`.
+    async fn read_back<T: DeserializeOwned>(
+        frames: &[Vec<u8>],
+        binary: bool,
+    ) -> Vec<anyhow::Result<(T, bool)>> {
+        let mut wire = Pipe::new(std::io::Cursor::new(frames.concat()));
+        let mut out = Vec::new();
+        loop {
+            match read_tunnel_frame::<T, _>(&mut wire, binary).await {
+                Err(error) if error.is::<super::super::Closed>() => return out,
+                Err(error) => {
+                    out.push(Err(error));
+                    return out;
+                }
+                Ok(frame) => out.push(Ok(frame)),
+            }
+        }
+    }
+
+    /// With binary packing on, a large reply, call or listing goes as
+    /// `:gz <N>` and its raw gzipped bytes: several times smaller than its
+    /// line, no base64, and read back whole between plain frames.
+    #[tokio::test]
+    async fn large_frames_go_gzipped_raw_between_plain_ones() -> anyhow::Result<()> {
+        let reply = NodeUp::Reply {
+            id: 9,
+            reply: big_reply(),
+        };
+        let plain = tunnel_frame(&reply, false)?;
+        assert_eq!(plain, frame(&reply)?);
+        let packed = tunnel_frame(&reply, true)?;
+        assert!(packed.starts_with(b":gz "));
+        assert!(
+            packed.len() * 3 < plain.len(),
+            "{} vs {}",
+            packed.len(),
+            plain.len()
+        );
+        // The head says exactly how many raw bytes follow: no base64.
+        let head_end = packed.iter().position(|b| *b == b'\n').unwrap();
+        let len: usize = std::str::from_utf8(&packed[4..head_end])?.parse()?;
+        assert_eq!(head_end + 1 + len, packed.len());
+        assert_eq!(
+            pack::gunzip(&packed[head_end + 1..], MAX_REPLY)?,
+            &plain[..plain.len() - 1]
+        );
+
+        let keepalive = tunnel_frame(&NodeUp::Keepalive {}, true)?;
+        assert_eq!(
+            keepalive, b"{\"type\":\"keepalive\"}\n",
+            "small frames stay plain"
+        );
+        let frames = [
+            keepalive.clone(),
+            packed.clone(),
+            keepalive.clone(),
+            packed.clone(),
+        ];
+        let read = read_back::<NodeUp>(&frames, true).await;
+        assert_eq!(read.len(), 4);
+        for (i, frame) in read.into_iter().enumerate() {
+            let (frame, was_packed) = frame?;
+            assert_eq!(was_packed, i % 2 == 1);
+            if was_packed {
+                let NodeUp::Reply { id: 9, reply } = frame else {
+                    panic!("not the reply");
+                };
+                assert_eq!(
+                    serde_json::to_value(reply)?,
+                    serde_json::to_value(big_reply())?
+                );
+            }
+        }
+        // A reader that did not turn packing on refuses the frame.
+        assert!(read_back::<NodeUp>(&[packed], false).await[0].is_err());
+
+        // A call down to the node.
+        let call = NodeDown::Call {
+            id: 4,
+            request: Box::new(Request::Checkpoint {
+                session: Default::default(),
+                summary: None,
+                progress: Some("progress, done and to do. ".repeat(200)),
+                decisions: None,
+                open: None,
+                push: false,
+                id: None,
+            }),
+            user_verified: true,
+            caller_is_agent: false,
+        };
+        let (plain, packed) = (tunnel_frame(&call, false)?, tunnel_frame(&call, true)?);
+        assert!(
+            packed.len() * 3 < plain.len(),
+            "{} vs {}",
+            packed.len(),
+            plain.len()
+        );
+        let read = read_back::<NodeDown>(&[packed], true).await;
+        let Ok((
+            NodeDown::Call {
+                id: 4,
+                request,
+                user_verified: true,
+                ..
+            },
+            true,
+        )) = &read[0]
+        else {
+            panic!("not the call: {:?}", read[0].as_ref().err());
+        };
+        let NodeDown::Call { request: sent, .. } = &call else {
+            unreachable!();
+        };
+        assert_eq!(request, sent);
+
+        // A listing, gzipped whole rather than base64 in JSON.
+        let big = listing(
+            (0..40)
+                .map(|i| row(&format!("s{i}"), "a transcript title", Some(i)))
+                .collect(),
+        );
+        let plain = sessions_frame(&big, false, false)?;
+        let base64 = sessions_frame(&big, true, false)?;
+        let raw = sessions_frame(&big, true, true)?;
+        assert!(
+            raw.len() * 3 < plain.len(),
+            "{} vs {}",
+            raw.len(),
+            plain.len()
+        );
+        assert!(
+            raw.len() < base64.len(),
+            "{} vs {}",
+            raw.len(),
+            base64.len()
+        );
+        let read = read_back::<NodeUp>(&[raw], true).await;
+        let Ok((
+            NodeUp::SessionsUpdated {
+                sessions,
+                local_sessions,
+            },
+            true,
+        )) = &read[0]
+        else {
+            panic!("not the listing");
+        };
+        assert_eq!(&listing(sessions.clone()), &big);
+        assert!(local_sessions.is_empty());
+        // Small, it stays a plain line.
+        let small = sessions_frame(&listing(Vec::new()), true, true)?;
+        assert!(small.starts_with(b"{"));
+        Ok(())
+    }
+
+    /// A packed frame may not stand for more than a frame may be, nor say
+    /// it is longer than that, nor be anything but gzip.
+    #[tokio::test]
+    async fn a_packed_frame_too_large_or_malformed_is_refused() -> anyhow::Result<()> {
+        // Unpacks past the limit.
+        let bomb = pack::gzip(&vec![b' '; MAX_REPLY + 1])?;
+        let mut frame = format!(":gz {}\n", bomb.len()).into_bytes();
+        frame.extend_from_slice(&bomb);
+        let error = read_back::<NodeUp>(&[frame], true)
+            .await
+            .remove(0)
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        // Says it is longer than a frame may be.
+        let huge = format!(":gz {}\n", MAX_REPLY + 1).into_bytes();
+        assert!(read_back::<NodeUp>(&[huge], true).await[0].is_err());
+        // Not a length, or not gzip.
+        assert!(read_back::<NodeUp>(&[b":gz x\n".to_vec()], true).await[0].is_err());
+        let mut junk = b":gz 8\n".to_vec();
+        junk.extend_from_slice(b"not gzip");
+        assert!(read_back::<NodeUp>(&[junk], true).await[0].is_err());
+        // Too large to send at all, packed or not.
+        let over = NodeUp::Refused {
+            id: 1,
+            message: " ".repeat(MAX_REPLY),
+        };
+        assert!(tunnel_frame(&over, true).is_err());
+        Ok(())
+    }
+
+    /// The hello says the node packs whole frames only when it does, and
+    /// one from before reads as not doing so; the control plane's word for
+    /// it is a frame of its own; a timeline asks for gzip only when true.
+    #[test]
+    fn binary_packing_is_said_only_when_true() -> anyhow::Result<()> {
+        let hello = |binary_pack| NodeUp::Hello {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            version: "1".into(),
+            profiles: Vec::new(),
+            trusted_repos: Vec::new(),
+            sessions: Vec::new(),
+            local_sessions: Vec::new(),
+            hardware: None,
+            packed: true,
+            binary_pack,
+        };
+        assert!(
+            serde_json::to_value(hello(false))?
+                .get("binary_pack")
+                .is_none()
+        );
+        assert_eq!(serde_json::to_value(hello(true))?["binary_pack"], true);
+        let v8: NodeUp = serde_json::from_value(serde_json::json!({
+            "type": "hello", "os": "macos", "arch": "aarch64", "version": "0.35.1", "packed": true
+        }))?;
+        assert!(matches!(
+            v8,
+            NodeUp::Hello {
+                packed: true,
+                binary_pack: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(NodeDown::EnableBinaryPack {})?,
+            serde_json::json!({"type": "enable_binary_pack"})
+        );
+        let plain = NodeStreamTarget::TimelineWatch {
+            session_id: "s".into(),
+            after: 3,
+            gzip: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain)?,
+            serde_json::json!({"kind": "timeline_watch", "session_id": "s", "after": 3})
+        );
+        let gzip: NodeStreamTarget = serde_json::from_value(serde_json::json!({
+            "kind": "timeline_watch", "session_id": "s", "after": 3, "gzip": true
+        }))?;
+        assert!(matches!(
+            gzip,
+            NodeStreamTarget::TimelineWatch { gzip: true, .. }
+        ));
+        Ok(())
+    }
+
+    /// A gzipped timeline stream: each large line packed, each small one
+    /// plain, and the control plane's side gives back the plain lines as
+    /// they were, one by one as they come.
+    #[tokio::test]
+    async fn a_gzipped_timeline_stream_reads_back_as_its_lines() -> anyhow::Result<()> {
+        let big = format!("{{\"items\":\"{}\"}}\n", "a timeline item. ".repeat(500));
+        let small = "{\"live\":1}\n".to_owned();
+        let lines = [big.clone(), small.clone(), big.clone(), small.clone()].concat();
+        let mut packed = Vec::new();
+        pack_lines(lines.as_bytes(), &mut packed).await?;
+        assert!(
+            packed.len() * 3 < lines.len(),
+            "{} vs {}",
+            packed.len(),
+            lines.len()
+        );
+        assert!(packed.starts_with(b":gz "));
+        let mut unpacked = Vec::new();
+        unpack_lines(packed.as_slice(), &mut unpacked).await?;
+        assert_eq!(String::from_utf8(unpacked)?, lines);
+
+        // Live: each line reaches the client as soon as it is written.
+        let (node, hub) = tokio::io::duplex(1 << 16);
+        let (mut timeline, lines_in) = tokio::io::duplex(1 << 16);
+        let packing = tokio::spawn(pack_lines(tokio::io::BufReader::new(lines_in), node));
+        let (client, mut seen) = tokio::io::duplex(1 << 16);
+        let relay = tokio::spawn(unpack_lines(tokio::io::BufReader::new(hub), client));
+        let mut seen_lines = tokio::io::BufReader::new(&mut seen);
+        for line in [&big, &small, &big] {
+            timeline.write_all(line.as_bytes()).await?;
+            let mut got = String::new();
+            tokio::time::timeout(Duration::from_secs(5), seen_lines.read_line(&mut got)).await??;
+            assert_eq!(&got, line);
+        }
+        drop(timeline);
+        packing.await??;
+        relay.await??;
+
+        // A packed line may not stand for more than a line may be.
+        let bomb = pack::gzip(&vec![b' '; ipc::MAX_LINE + 1])?;
+        let mut wire = format!(":gz {}\n", bomb.len()).into_bytes();
+        wire.extend_from_slice(&bomb);
+        assert!(
+            unpack_lines(wire.as_slice(), tokio::io::sink())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_control_plane_reads_the_nodes_word_before_the_stream() {
         let target = NodeStreamTarget::TimelineWatch {
             session_id: "s".into(),
             after: 0,
+            gzip: false,
         };
         let (mut node, hub) = tokio::io::duplex(1024);
         send(&mut node, &Reply::Stream).await.unwrap();

@@ -28,6 +28,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 const HUB_SPAWN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Any other request.
 const HUB_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// The pipe between a gzipped timeline stream and its packing.
+const TIMELINE_PIPE: usize = 64 * 1024;
 
 /// A compute node's control plane: its name here, the way to reach it,
 /// and whether the node's tunnel to it is up now.
@@ -245,7 +247,11 @@ impl NodeHandler for FrontNode {
 
     async fn stream(&self, target: NodeStreamTarget, conn: NodeStreamConn) {
         match target {
-            NodeStreamTarget::TimelineWatch { session_id, after } => {
+            NodeStreamTarget::TimelineWatch {
+                session_id,
+                after,
+                gzip,
+            } => {
                 if let Err(error) = self.front.primary().timeline_session(&session_id) {
                     conn.refuse(&error.message).await;
                     return;
@@ -254,16 +260,41 @@ impl NodeHandler for FrontNode {
                     return;
                 };
                 let (reader, writer) = tokio::io::split(stream);
+                let reader = tokio::io::BufReader::new(reader);
                 let (_running, shutdown) = watch::channel(false);
-                Box::pin(session_timeline::serve(
+                if !gzip {
+                    Box::pin(session_timeline::serve(
+                        self.front.primary(),
+                        session_id,
+                        after,
+                        reader,
+                        writer,
+                        shutdown,
+                    ))
+                    .await;
+                    return;
+                }
+                // The timeline's lines go through a pipe to be packed. Its
+                // end drops when the timeline ends, and the packing ends
+                // after the last line; a stream the packing cannot write
+                // fails the timeline's next write.
+                let (lines, packing) = tokio::io::duplex(TIMELINE_PIPE);
+                let serving = Box::pin(session_timeline::serve(
                     self.front.primary(),
                     session_id,
                     after,
-                    tokio::io::BufReader::new(reader),
-                    writer,
+                    reader,
+                    lines,
                     shutdown,
-                ))
-                .await;
+                ));
+                let packing = async move {
+                    if let Err(error) =
+                        node::pack_lines(tokio::io::BufReader::new(packing), writer).await
+                    {
+                        tracing::debug!(%error, "a gzipped timeline stream ended");
+                    }
+                };
+                tokio::join!(serving, packing);
             }
             NodeStreamTarget::Attach {
                 session,

@@ -16,7 +16,10 @@
 //! one connection (`node_api_pool`, [`serve_pooled`]): after each request
 //! it writes a [`PooledResponseHead`] that says how long the body is, then
 //! the body whole, gzipped when the node asked for that and it saves
-//! anything; then it waits for the node's next request. A node sends its
+//! anything; then it waits for the node's next request. One that also
+//! reads gzipped request bodies says so on each response
+//! ([`REQ_GZIP_SUPPORTED`]), and the node then sends a large body on that
+//! connection gzipped ([`REQ_ENCODING`]). A node sends its
 //! requests other than event streams that way, so a burst of them costs one
 //! handshake, not one each. An event stream keeps a connection of its own,
 //! and a control plane from before v8 gets one connection per request, as
@@ -70,6 +73,14 @@ const POOL_IDLE: Duration = Duration::from_secs(50);
 const MAX_POOL_IDLE: usize = 4;
 /// The encoding a gzipped body is named by.
 const GZIP: &str = "gzip";
+/// A pooled request's header, between a node and its control plane only:
+/// its body is gzipped (`gzip`). Sent only on a connection whose control
+/// plane said it reads that; never passed on to the server.
+const REQ_ENCODING: &str = "x-senate-node-req-enc";
+/// A pooled response's header, between a control plane and its node only:
+/// the control plane reads gzipped request bodies ([`REQ_ENCODING`]). A
+/// node from before it leaves an unknown `x-` header be.
+const REQ_GZIP_SUPPORTED: &str = "x-senate-node-req-gzip";
 
 /// A request's head, as the node writes it; `body` bytes follow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,7 +276,10 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(
 /// (after its `stream` reply) one after another, each answered by
 /// `forward`, until the node closes it or sends nothing for
 /// [`POOL_IDLE_SERVED`]. Each response's body is read whole, at most
-/// [`MAX_POOLED_BODY`], and gzipped when `gzip` and that saves anything.
+/// [`MAX_POOLED_BODY`], and gzipped when `gzip` and that saves anything;
+/// with `gzip`, each response also says gzipped request bodies are read
+/// ([`REQ_GZIP_SUPPORTED`]). A request body gzipped ([`REQ_ENCODING`]) is
+/// unpacked, at most [`MAX_BODY`], before it is forwarded.
 pub(crate) async fn serve_pooled<S, F, Fut>(
     stream: &mut Pipe<S>,
     gzip: bool,
@@ -296,9 +310,11 @@ where
         tokio::time::timeout(REQUEST_READ, stream.read_exact(&mut body))
             .await
             .context("the node's request did not arrive in time")??;
-        let (status, headers, body) = match method {
-            Err(message) => refusal(403, &message)?,
-            Ok(method) => {
+        let (head, body) = unpacked_request(head, body);
+        let (status, mut headers, body) = match (method, body) {
+            (Err(message), _) => refusal(403, &message)?,
+            (Ok(_), Err(message)) => refusal(400, &message)?,
+            (Ok(method), Ok(body)) => {
                 let request = ApiRequest {
                     method,
                     headers: request_headers(&head),
@@ -318,6 +334,9 @@ where
                 }
             }
         };
+        if gzip {
+            headers.push((REQ_GZIP_SUPPORTED.to_owned(), "1".to_owned()));
+        }
         let (body, encoding) = match gzip && body.len() >= pack::MIN_PACKED {
             true => match pack::gzip(&body) {
                 Ok(packed) if packed.len() < body.len() => (packed, Some(GZIP.to_owned())),
@@ -335,6 +354,50 @@ where
         stream.write_all(&body).await?;
         stream.flush().await?;
     }
+}
+
+/// A pooled request's head and body as the node meant them: a body it
+/// gzipped ([`REQ_ENCODING`]) unpacked, at most [`MAX_BODY`], and that
+/// header taken out. `Err`: the body does not unpack.
+fn unpacked_request(mut head: ApiHead, body: Vec<u8>) -> (ApiHead, Result<Vec<u8>, String>) {
+    let mut gzipped = false;
+    let mut unknown = None;
+    head.headers.retain(|(name, value)| {
+        if !name.eq_ignore_ascii_case(REQ_ENCODING) {
+            return true;
+        }
+        match value.as_str() {
+            GZIP => gzipped = true,
+            other => unknown = Some(other.to_owned()),
+        }
+        false
+    });
+    let body = match (unknown, gzipped) {
+        (Some(other), _) => Err(format!("unknown request body encoding ({other})")),
+        (None, true) => pack::gunzip(&body, MAX_BODY)
+            .map_err(|error| format!("the gzipped request body did not read: {error}")),
+        (None, false) => Ok(body),
+    };
+    if let Ok(body) = &body {
+        head.body = body.len();
+    }
+    (head, body)
+}
+
+/// `body` gzipped for a control plane that reads that, with the head that
+/// says so, when it is large enough and that saves anything.
+fn packed_request(head: &ApiHead, body: &[u8]) -> Option<(ApiHead, Vec<u8>)> {
+    if body.len() < pack::MIN_PACKED {
+        return None;
+    }
+    let packed = pack::gzip(body)
+        .ok()
+        .filter(|packed| packed.len() < body.len())?;
+    let mut head = head.clone();
+    head.headers
+        .push((REQ_ENCODING.to_owned(), GZIP.to_owned()));
+    head.body = packed.len();
+    Some((head, packed))
 }
 
 /// A response's headers, but for the connection's own.
@@ -375,12 +438,13 @@ async fn whole_body(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> 
 
 /// On the node: send one request (`head`, `body`) on pooled connection
 /// `stream` and read its response whole; the connection is then ready for
-/// the next.
+/// the next. Returns the response, and whether it says the control plane
+/// reads gzipped request bodies ([`REQ_GZIP_SUPPORTED`]).
 pub(crate) async fn exchange_pooled<S>(
     stream: &mut Pipe<S>,
     head: &ApiHead,
     body: &[u8],
-) -> anyhow::Result<reqwest::Response>
+) -> anyhow::Result<(reqwest::Response, bool)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -402,13 +466,19 @@ where
         Some(other) => bail!("the control plane's response is in an unknown encoding ({other})"),
     };
     let mut response = http::Response::builder().status(reply.status);
+    let mut req_gzip = false;
     for (name, value) in &reply.headers {
+        if name.eq_ignore_ascii_case(REQ_GZIP_SUPPORTED) {
+            req_gzip = true;
+            continue;
+        }
         response = response.header(name.as_str(), value.as_str());
     }
-    Ok(response
+    let response = response
         .body(reqwest::Body::from(bytes))
         .context("the control plane's response head")?
-        .into())
+        .into();
+    Ok((response, req_gzip))
 }
 
 /// `request`'s head and its buffered body, as a node sends them; any
@@ -498,33 +568,60 @@ fn is_stream(request: &reqwest::Request) -> bool {
         || request.url().path().ends_with("/stream")
 }
 
+/// An idle pooled connection: since when, and whether its control plane
+/// said it reads gzipped request bodies.
+type Idle = (Instant, RemoteStream, bool);
+
 /// A node's idle pooled connections to its control plane, and whether
-/// that control plane is taken for one from before them.
+/// that control plane is taken for one from before them. Whether a
+/// control plane reads gzipped request bodies is learned on each
+/// connection, from its first response: a connection made after the
+/// control plane was replaced by an older one sends them plain.
 #[derive(Default)]
 pub(crate) struct Pool {
-    idle: Mutex<Vec<(Instant, RemoteStream)>>,
+    idle: Mutex<Vec<Idle>>,
     before_pool: Mutex<Option<Instant>>,
     opened: AtomicUsize,
+    #[cfg(test)]
+    gzipped: AtomicUsize,
 }
 
 impl Pool {
-    /// An idle connection still open, the most recent first.
-    fn take(&self) -> Option<RemoteStream> {
+    /// An idle connection still open, the most recent first, and whether
+    /// it takes gzipped request bodies.
+    fn take(&self) -> Option<(RemoteStream, bool)> {
         let mut idle = super::locked(&self.idle);
-        while let Some((since, mut stream)) = idle.pop() {
+        while let Some((since, mut stream, req_gzip)) = idle.pop() {
             if since.elapsed() < POOL_IDLE && still_open(&mut stream) {
-                return Some(stream);
+                return Some((stream, req_gzip));
             }
         }
         None
     }
 
     /// Keep `stream` for the next request, if there is room.
-    fn put(&self, stream: RemoteStream) {
+    fn put(&self, stream: RemoteStream, req_gzip: bool) {
         let mut idle = super::locked(&self.idle);
         if idle.len() < MAX_POOL_IDLE {
-            idle.push((Instant::now(), stream));
+            idle.push((Instant::now(), stream, req_gzip));
         }
+    }
+
+    /// `head` and `body` as they go on a connection: gzipped when its
+    /// control plane reads that (`req_gzip`) and that saves anything.
+    fn outgoing(&self, head: &ApiHead, body: &[u8], req_gzip: bool) -> Option<(ApiHead, Vec<u8>)> {
+        let packed = req_gzip.then(|| packed_request(head, body)).flatten();
+        #[cfg(test)]
+        if packed.is_some() {
+            self.gzipped.fetch_add(1, Ordering::Relaxed);
+        }
+        packed
+    }
+
+    /// How many request bodies went gzipped.
+    #[cfg(test)]
+    pub(crate) fn gzipped(&self) -> usize {
+        self.gzipped.load(Ordering::Relaxed)
     }
 
     fn before_pool(&self) -> bool {
@@ -608,10 +705,15 @@ impl Client {
             return self.node_api(request, permit, connecting).await;
         }
         let (head, body) = head_of(&request)?;
-        if let Some(mut stream) = pool.take() {
-            match exchange_pooled(&mut stream, &head, &body).await {
-                Ok(response) => {
-                    pool.put(stream);
+        if let Some((mut stream, req_gzip)) = pool.take() {
+            let packed = pool.outgoing(&head, &body, req_gzip);
+            let (sent_head, sent_body) = match &packed {
+                Some((head, body)) => (head, body.as_slice()),
+                None => (&head, body.as_slice()),
+            };
+            match exchange_pooled(&mut stream, sent_head, sent_body).await {
+                Ok((response, req_gzip)) => {
+                    pool.put(stream, req_gzip);
                     return Ok(response);
                 }
                 // Lost while idle: a request that may be sent again is,
@@ -630,8 +732,10 @@ impl Client {
         match opened {
             Ok((mut stream, Reply::Stream)) => {
                 pool.opened.fetch_add(1, Ordering::Relaxed);
-                let response = exchange_pooled(&mut stream, &head, &body).await?;
-                pool.put(stream);
+                // Its first request goes plain: the control plane has not
+                // said yet whether it reads gzipped bodies.
+                let (response, req_gzip) = exchange_pooled(&mut stream, &head, &body).await?;
+                pool.put(stream, req_gzip);
                 drop(permit);
                 Ok(response)
             }
@@ -848,14 +952,14 @@ mod tests {
             assert_eq!(pack::gunzip(&packed, MAX_POOLED_BODY)?, big);
         }
         let (head, body) = head_of(&http.post("http://hub/v1/small").body("x").build()?)?;
-        let small = exchange_pooled(&mut node, &head, &body).await?;
+        let (small, _) = exchange_pooled(&mut node, &head, &body).await?;
         assert_eq!(small.status(), 200);
         assert_eq!(small.text().await?, r#"{"small":true}"#);
         let (head, body) = head_of(&http.get("http://hub/admin").build()?)?;
-        let refused = exchange_pooled(&mut node, &head, &body).await?;
+        let (refused, _) = exchange_pooled(&mut node, &head, &body).await?;
         assert_eq!(refused.status(), 403);
         let (head, body) = head_of(&http.get("http://hub/v1/big").build()?)?;
-        let again = exchange_pooled(&mut node, &head, &body).await?;
+        let (again, _) = exchange_pooled(&mut node, &head, &body).await?;
         assert_eq!(again.bytes().await?.as_ref(), big.as_slice());
         drop(node);
         server.await??;
@@ -863,6 +967,125 @@ mod tests {
             *super::super::locked(&asked),
             ["/v1/big", "/v1/big", "/v1/small", "/v1/big"]
         );
+        Ok(())
+    }
+
+    /// A control plane that gzips its responses says on each that it reads
+    /// gzipped request bodies; the node takes that word out of the
+    /// response. A large body then goes gzipped and reaches the server
+    /// whole and plain, the word for it left out; one that does not unpack,
+    /// or unpacks too large, is refused without ending the connection.
+    #[tokio::test]
+    async fn a_large_request_body_goes_gzipped_once_the_control_plane_reads_it()
+    -> anyhow::Result<()> {
+        let (node, hub) = tokio::io::duplex(1 << 20);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let server = tokio::spawn(async move {
+            let mut hub = Pipe::new(hub);
+            serve_pooled(&mut hub, true, |request| {
+                let seen = seen.clone();
+                async move {
+                    let enc = request
+                        .headers
+                        .keys()
+                        .any(|name| name.as_str().starts_with("x-senate-node-req"));
+                    super::super::locked(&seen).push((request.body.clone(), enc));
+                    let response = http::Response::builder()
+                        .status(200)
+                        .body(reqwest::Body::from("ok"))
+                        .map_err(|e| e.to_string())?;
+                    Ok(response.into())
+                }
+            })
+            .await
+        });
+        let mut node = Pipe::new(node);
+        let http = reqwest::Client::new();
+        // The first request: plain, and the control plane's word.
+        let (head, body) = head_of(&http.post("http://hub/v1/me").body("first").build()?)?;
+        let (first, req_gzip) = exchange_pooled(&mut node, &head, &body).await?;
+        assert!(req_gzip);
+        assert!(first.headers().get(REQ_GZIP_SUPPORTED).is_none());
+        assert_eq!(first.text().await?, "ok");
+
+        let checkpoint = serde_json::to_vec(&serde_json::json!({
+            "progress": "## Done\n- the node tunnel packs its frames\n".repeat(200),
+            "decisions": "- gzip, not base64\n".repeat(200),
+        }))?;
+        let (head, body) = head_of(
+            &http
+                .post("http://hub/v1/committees/c/checkpoints")
+                .body(checkpoint.clone())
+                .build()?,
+        )?;
+        let (packed_head, packed) = packed_request(&head, &body).expect("packs");
+        assert!(
+            packed.len() * 3 < checkpoint.len(),
+            "{} vs {}",
+            packed.len(),
+            checkpoint.len()
+        );
+        assert_eq!(packed_head.body, packed.len());
+        let (response, _) = exchange_pooled(&mut node, &packed_head, &packed).await?;
+        assert_eq!(response.status(), 200);
+        // Small: not worth it.
+        assert!(packed_request(&head, b"{}").is_none());
+
+        // Not gzip, and gzip past a body's limit: refused, the connection
+        // still good.
+        let mut junk = packed_head.clone();
+        junk.body = 8;
+        let (refused, _) = exchange_pooled(&mut node, &junk, b"not gzip").await?;
+        assert_eq!(refused.status(), 400);
+        let bomb = pack::gzip(&vec![b' '; MAX_BODY + 1])?;
+        let mut over = packed_head.clone();
+        over.body = bomb.len();
+        let (refused, _) = exchange_pooled(&mut node, &over, &bomb).await?;
+        assert_eq!(refused.status(), 400);
+        let mut unknown = head.clone();
+        unknown.headers.push((REQ_ENCODING.into(), "br".into()));
+        let (refused, _) = exchange_pooled(&mut node, &unknown, &body).await?;
+        assert_eq!(refused.status(), 400);
+        let (head, body) = head_of(&http.get("http://hub/v1/me").build()?)?;
+        let (last, _) = exchange_pooled(&mut node, &head, &body).await?;
+        assert_eq!(last.status(), 200);
+        drop(node);
+        server.await??;
+        let asked = super::super::locked(&asked).clone();
+        assert_eq!(asked.len(), 3, "only the good requests reached the server");
+        assert_eq!(asked[0], (b"first".to_vec(), false));
+        assert_eq!(asked[1], (checkpoint, false));
+        assert_eq!(asked[2], (Vec::new(), false));
+        Ok(())
+    }
+
+    /// A control plane that does not gzip (a node that did not ask) says
+    /// nothing of request bodies; a node then sends them plain.
+    #[tokio::test]
+    async fn no_word_of_gzipped_request_bodies_without_gzip() -> anyhow::Result<()> {
+        let (node, hub) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut hub = Pipe::new(hub);
+            serve_pooled(&mut hub, false, |_| async {
+                let response = http::Response::builder()
+                    .status(200)
+                    .body(reqwest::Body::from("ok"))
+                    .map_err(|e| e.to_string())?;
+                Ok(response.into())
+            })
+            .await
+        });
+        let mut node = Pipe::new(node);
+        let (head, body) = head_of(&reqwest::Client::new().get("http://hub/v1/me").build()?)?;
+        let (_, req_gzip) = exchange_pooled(&mut node, &head, &body).await?;
+        assert!(!req_gzip);
+        let pool = Pool::default();
+        assert!(pool.outgoing(&head, &vec![b'a'; 4096], false).is_none());
+        assert!(pool.outgoing(&head, &vec![b'a'; 4096], true).is_some());
+        assert_eq!(pool.gzipped(), 1);
+        drop(node);
+        server.await??;
         Ok(())
     }
 
