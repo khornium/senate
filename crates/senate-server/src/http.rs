@@ -7,7 +7,9 @@ mod compression;
 mod conference;
 mod discovery;
 mod error;
+mod governance;
 mod joint;
+mod orders;
 mod roles;
 mod seat_duty;
 mod secretary_work;
@@ -49,6 +51,7 @@ pub(crate) struct AppState {
     pub managed: senate_core::managed::Health,
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
     pub(crate) triggers: Arc<crate::hub::triggers::Triggers>,
+    pub(crate) orders: Arc<crate::hub::orders::OrderEngine>,
     pub(crate) machine: bool,
     pub(crate) bound: std::net::SocketAddr,
     pub(crate) workers: Option<std::sync::Arc<worker::Book>>,
@@ -119,6 +122,56 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/committees/{committee}/bot-seats",
             get(committee_seat::get_bot_seats).put(committee_seat::put_bot_seat),
         )
+        .route(
+            "/v1/committees/{committee}/proposals",
+            get(governance::list),
+        )
+        .route(
+            "/v1/committees/{committee}/proposals/{root_seq}",
+            get(governance::get),
+        )
+        .route(
+            "/v1/committees/{committee}/proposals/{root_seq}/resolve",
+            post(governance::resolve),
+        )
+        .route(
+            "/v1/committees/{committee}/agendas",
+            get(governance::agendas),
+        )
+        .route(
+            "/v1/committees/{committee}/agendas/{name}",
+            put(governance::put_agenda),
+        )
+        .route("/v1/committees/{committee}/orders", get(orders::list))
+        .route(
+            "/v1/committees/{committee}/orders/{name}/run",
+            post(orders::run),
+        )
+        .route(
+            "/v1/committees/{committee}/orders/{name}/state",
+            put(orders::put_state),
+        )
+        .route(
+            "/v1/committees/{committee}/orders/{name}/matters",
+            get(orders::matters),
+        )
+        .route(
+            "/v1/committees/{committee}/orders/{name}/matters/{matter}",
+            delete(orders::dismiss),
+        )
+        .route(
+            "/v1/committees/{committee}/orders/{name}/tokens",
+            post(orders::tokens),
+        )
+        .route(
+            "/v1/committees/{committee}/orders/{name}/intake",
+            post(orders::intake),
+        )
+        .route(
+            "/v1/committees/{committee}/orders/{name}/runs/{run_id}/complete",
+            post(orders::complete),
+        )
+        .route("/v1/orders/runs/claim", post(orders::claim))
         .route("/v1/committees/{committee}/search", get(search))
         .route("/v1/committees/{committee}/brief", get(brief))
         .route("/v1/committees/{committee}/memory", get(memory))
@@ -243,6 +296,8 @@ impl FromRequestParts<AppState> for Person {
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(bearer_token)
+            // An order intake capability is good for its intake alone.
+            .filter(|token| !token.starts_with(senate_core::standing_order::ORDER_TOKEN_PREFIX))
             .ok_or_else(refused)?;
         state
             .auth
@@ -876,6 +931,27 @@ async fn append(
             "mailbox provenance is issued by the server",
         ));
     }
+    if let Some(key) = crate::rules::GOVERNANCE_KEYS
+        .iter()
+        .find(|key| event.meta.contains_key(**key))
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{key} is written by the server's governance endpoints"
+        )));
+    }
+    // A service principal runs automation: it may not hand anyone work.
+    if event.kind == Kind::Request
+        && state
+            .hub
+            .roster_now()
+            .principal(&person.0)
+            .is_some_and(|p| p.kind == senate_core::roster::PrincipalKind::Service)
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "{} is a service: it may not write requests",
+            person.0
+        )));
+    }
     let mut event = event;
     let sender = match &event.from {
         Address::Senator(from) => {
@@ -936,11 +1012,72 @@ async fn append(
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)?;
     check_status(&state, &roster, &event).await?;
+    check_proposal(&state, &person, &event).await?;
     let appended = roles::append_routed(&state, &roster, sender, event).await?;
     Ok(Json(AppendResponse {
         event: appended.event,
         duplicate: appended.duplicate,
     }))
+}
+
+/// A v1 proposal ([`senate_core::ProposalPayload`], an object in
+/// [`meta::PROPOSAL`]) is a `note` whose payload and body pass their
+/// checks (the body at most
+/// [`MAX_PROPOSAL_BODY_BYTES`](senate_core::MAX_PROPOSAL_BODY_BYTES)). In a
+/// thread it revises the proposal at the thread's root: only while that is
+/// open (409 once resolved), and only by its opener, the committee's chair,
+/// or a person writing as themselves. The committee's writer checks the
+/// thread again as it commits.
+async fn check_proposal(
+    state: &AppState,
+    person: &Person,
+    event: &NewEvent,
+) -> Result<(), ApiFailure> {
+    let Some(payload) = senate_core::ProposalPayload::of_new(event) else {
+        return Ok(());
+    };
+    payload.map_err(ApiFailure::bad_request)?;
+    if event.kind != Kind::Note {
+        return Err(ApiFailure::bad_request(format!(
+            "a proposal (meta.{}) is a note",
+            meta::PROPOSAL
+        )));
+    }
+    let Some(root) = event.thread else {
+        return Ok(());
+    };
+    let proposal = state
+        .hub
+        .with_governance(&event.committee, |g| g.proposals().get(root).cloned())
+        .await?
+        .filter(|p| !p.legacy)
+        .ok_or_else(|| {
+            ApiFailure::bad_request(format!(
+                "a revision belongs in the thread of a v1 proposal; seq {root} is not one"
+            ))
+        })?;
+    if proposal.state.is_terminal() {
+        return Err(ApiFailure::conflict(format!(
+            "proposal #{root} is already {:?}; it takes no more revisions",
+            proposal.state
+        )));
+    }
+    let roster = state.hub.roster_now();
+    let as_person = event
+        .from
+        .as_senator()
+        .is_some_and(|s| s.name() == &person.0)
+        && roster
+            .principal(&person.0)
+            .is_some_and(|p| p.kind.is_person());
+    let chair = state.hub.chair(&event.committee).await?.chair;
+    let as_chair = chair.is_some_and(|c| event.from.as_senator() == Some(&c));
+    if event.from != proposal.author && !as_chair && !as_person {
+        return Err(ApiFailure::forbidden(format!(
+            "proposal #{root} is revised by its opener, the chair, or a person"
+        )));
+    }
+    Ok(())
 }
 
 /// A follow-up execution grant ([`senate_core::ExecutionAuthPayload::grant_of`])

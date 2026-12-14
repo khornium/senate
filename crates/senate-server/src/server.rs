@@ -333,12 +333,16 @@ impl ServerBuilder {
                 .inspect_err(|_| supervisor.stop(None))?,
         );
         let scheduler = triggers.start().await;
+        let orders = Arc::new(crate::hub::orders::OrderEngine::new(hub.clone()));
+        let order_scheduler = orders.start();
         let watchdog = crate::watchdog::Watchdog::new(hub.clone(), config.watchdog.clone()).start();
         let managed = senate_core::managed::Health::default();
+        let app_orders = orders.clone();
         let mut app = http::router(AppState {
             managed: managed.clone(),
             cards: observe.clone(),
             triggers,
+            orders: app_orders,
             machine: local_person.is_some(),
             bound: local_addr,
             workers,
@@ -396,6 +400,8 @@ impl ServerBuilder {
             managed,
             seat_transports,
             scheduler,
+            order_scheduler: Some(order_scheduler),
+            orders,
             watchdog,
             local_bridge,
             hub,
@@ -555,6 +561,9 @@ pub struct Running {
     pub managed: senate_core::managed::Health,
     pub seat_transports: std::collections::BTreeMap<senate_core::Name, LocalBridge>,
     scheduler: Option<JoinHandle<()>>,
+    /// The standing-order engine's scheduler ([`crate::hub::orders`]).
+    order_scheduler: Option<JoinHandle<()>>,
+    orders: Arc<crate::hub::orders::OrderEngine>,
     /// The obligation watchdog ([`crate::watchdog`]), when enabled.
     watchdog: Option<JoinHandle<()>>,
     pub local_bridge: Option<LocalBridge>,
@@ -615,6 +624,14 @@ impl LocalBridge {
 }
 
 impl Running {
+    /// Evaluate every standing order's schedule as of `now`, at once. The
+    /// server does this by itself every few seconds; tests call it to
+    /// pass a tick without waiting for the clock.
+    #[doc(hidden)]
+    pub async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
+        self.orders.tick(now).await;
+    }
+
     /// `http://<local_addr>`.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.local_addr)
@@ -623,9 +640,13 @@ impl Running {
     /// Stop accepting connections, stop the supervision tree (which ends
     /// every open SSE stream), then wait for in-flight requests to finish.
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
-        for task in [self.scheduler.take(), self.watchdog.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.scheduler.take(),
+            self.order_scheduler.take(),
+            self.watchdog.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
             let _ = task.await;
@@ -655,9 +676,13 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        for task in [self.scheduler.take(), self.watchdog.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.scheduler.take(),
+            self.order_scheduler.take(),
+            self.watchdog.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
         }

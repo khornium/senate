@@ -64,7 +64,7 @@ const STATE_KINDS: [Kind; 6] = [
 /// the Speaker writes (triage, level, work runs, provisional answers,
 /// takeover), and an external bot seat change. [`meta::BOT_CALL_ID`] is
 /// not one: it only correlates a solicited bot reply with its call.
-pub(crate) const STATE_KEYS: [&str; 19] = [
+pub(crate) const STATE_KEYS: [&str; 23] = [
     meta::DIGEST,
     meta::MEMORY,
     meta::BINDING,
@@ -84,6 +84,21 @@ pub(crate) const STATE_KEYS: [&str; 19] = [
     meta::SEAT_GRANT,
     meta::SEAT_GRANT_REVOKE,
     meta::EXTERNAL_BOT_SEAT,
+    meta::PROPOSAL_VOTE,
+    meta::AGENDA,
+    meta::STANDING_ORDER,
+    meta::ORDER_RUN,
+];
+
+/// Keys only the server's governance endpoints and order engine write: a
+/// person's vote on a proposal, an enacted agenda or standing order, and a
+/// standing order's run (its execution provenance). Refused on every
+/// append over HTTP, whoever writes it.
+pub(crate) const GOVERNANCE_KEYS: [&str; 4] = [
+    meta::PROPOSAL_VOTE,
+    meta::AGENDA,
+    meta::STANDING_ORDER,
+    meta::ORDER_RUN,
 ];
 
 /// A sender that [may not change state](senate_core::Address::may_change_state)

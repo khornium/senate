@@ -166,6 +166,8 @@
 
 mod discovery;
 pub use discovery::*;
+mod governance;
+pub use governance::*;
 
 use serde::{Deserialize, Serialize};
 
@@ -960,6 +962,9 @@ pub mod code {
     /// Senate above.
     pub const ELSEWHERE: &str = "elsewhere";
     pub const INTERNAL: &str = "internal";
+    /// Too many requests (an order intake grant over its rate, or a full
+    /// pending pool); `Retry-After` says when to try again.
+    pub const RATE_LIMITED: &str = "rate_limited";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -69,6 +69,10 @@ pub(crate) struct SeatPolicySnapshot {
     pub initial_binder: Option<Name>,
 }
 
+/// How the writer's refusal of a stale proposal write starts: the HTTP
+/// API answers it 409.
+pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
+
 pub(crate) enum CommitteeMsg {
     Append(Box<NewEvent>, RpcReplyPort<Result<Appended, LogError>>),
     SetChair {
@@ -306,6 +310,56 @@ impl CommitteeState {
             }
         }
         result
+    }
+
+    /// A v1 proposal's revision, or a vote on it, is refused unless the
+    /// proposal is still open; a vote also unless it names the current
+    /// revision. Refusals start with [`PROPOSAL_CONFLICT`]. A retry of an
+    /// event already in the thread passes (the store answers it as a
+    /// duplicate).
+    async fn check_proposal_thread(&self, event: &NewEvent) -> Result<(), LogError> {
+        let Some(root) = event.thread else {
+            return Ok(());
+        };
+        let revises = event.kind == Kind::Note
+            && matches!(senate_core::ProposalPayload::of_new(event), Some(Ok(_)));
+        let vote = senate_core::ProposalVote::of_new(event);
+        if !revises && vote.is_none() {
+            return Ok(());
+        }
+        let thread = self.args.store.thread(&self.args.committee, root).await?;
+        if thread.iter().any(|e| e.id == event.id) {
+            return Ok(());
+        }
+        let mut fold = senate_core::ProposalFold::new();
+        for e in &thread {
+            fold.observe(e);
+        }
+        let Some(proposal) = fold.get(root).filter(|p| !p.legacy) else {
+            return Err(LogError::Invalid(format!(
+                "seq {root} is not a v1 proposal"
+            )));
+        };
+        if proposal.state.is_terminal() {
+            return Err(LogError::Invalid(format!(
+                "{PROPOSAL_CONFLICT}proposal #{root} is already {:?}; it takes no more revisions or votes",
+                proposal.state
+            )));
+        }
+        match vote {
+            Some(Err(error)) => Err(LogError::Invalid(format!(
+                "meta.{} is not a proposal vote: {error}",
+                senate_core::meta::PROPOSAL_VOTE
+            ))),
+            Some(Ok(vote)) if vote.revision() != &proposal.revision => {
+                Err(LogError::Invalid(format!(
+                    "{PROPOSAL_CONFLICT}proposal #{root} is at revision {}, not {}",
+                    proposal.revision,
+                    vote.revision()
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// What an archived committee says to what it refuses.
@@ -1088,6 +1142,13 @@ impl Actor for CommitteeActor {
                             return Ok(());
                         }
                     }
+                }
+                // A proposal's revision or vote is checked against the
+                // thread as stored, here where no other write can come
+                // between the check and the commit.
+                if let Err(error) = state.check_proposal_thread(&event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
                 }
                 // An event written as an agent is its seat too: the first
                 // one needs no `presence` beside it.

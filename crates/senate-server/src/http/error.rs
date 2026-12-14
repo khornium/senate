@@ -98,6 +98,11 @@ impl ApiFailure {
 impl From<HubError> for ApiFailure {
     fn from(error: HubError) -> Self {
         match error {
+            HubError::Rejected(message)
+                if message.starts_with(crate::actors::committee::PROPOSAL_CONFLICT) =>
+            {
+                Self::conflict(message)
+            }
             HubError::Rejected(message) => Self::bad_request(message),
             // Several agents: 409 with the candidates, so the sender names
             // one. No agent and nobody to take it instead: 400.

@@ -22,17 +22,20 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
+use crate::agenda::MAX_BRIEF_AGENDAS;
 use crate::continuity::{
     AgentPresence, CheckpointPayload, CheckpointTrigger, PresenceBoard, PresenceState, lag_words,
     short_commit,
 };
 use crate::duty::DutyFold;
 use crate::event::{BindingAction, Event, Kind, Refs, StatusState, meta};
+use crate::governance::GovernanceFold;
 use crate::ids::{CommitteeId, EventId, Seq};
 use crate::locale::Locale;
 use crate::locator::{Locator, intended};
 use crate::memory::{Digest, MAX_BRIEF_POINTS, MemoryFold, MemoryPoint};
 use crate::senator::SenatorName;
+use crate::standing_order::OrderScope;
 use crate::task::StatusPayload;
 
 /// Most recent decisions kept (in seq order).
@@ -65,6 +68,14 @@ pub const MAX_DECISION_NOTES: usize = 3;
 pub const DECISION_NOTE_CHARS: usize = 800;
 /// Default bound of [`Brief::to_markdown`].
 pub const DEFAULT_MARKDOWN_CHARS: usize = 8_000;
+/// Open v1 proposals the brief lists by title.
+pub const MAX_BRIEF_PROPOSALS: usize = 10;
+/// Characters of an agenda's first body line kept in the brief.
+pub const AGENDA_SUMMARY_CHARS: usize = 200;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Brief {
@@ -110,6 +121,57 @@ pub struct Brief {
     /// The Speaker's latest digest of the discussion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<Digest>,
+    /// Active agendas, most recently set first, at most
+    /// [`MAX_BRIEF_AGENDAS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agendas: Vec<BriefAgenda>,
+    /// Open v1 proposals, newest first, at most [`MAX_BRIEF_PROPOSALS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<BriefProposal>,
+    /// How many v1 proposals are open ([`Brief::proposals`] may list fewer).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub open_proposals: usize,
+    /// Active standing orders, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<BriefOrder>,
+}
+
+/// An active agenda in the brief.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BriefAgenda {
+    pub name: crate::ids::Name,
+    pub title: String,
+    pub seq: Seq,
+    pub updated_at: DateTime<Utc>,
+    /// The body's first line, cut to [`AGENDA_SUMMARY_CHARS`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+/// An open proposal in the brief.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BriefProposal {
+    pub seq: Seq,
+    pub title: String,
+    /// `decision`, `agenda` or `standing_order`.
+    pub effect: String,
+    pub author: Address,
+    pub revision_count: u32,
+}
+
+/// An active standing order in the brief.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BriefOrder {
+    pub name: crate::ids::Name,
+    pub title: String,
+    pub revision: u64,
+    pub scope: OrderScope,
+    /// `cron` and time zone, when it runs on a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// Whether outside systems deliver it items.
+    #[serde(default)]
+    pub intake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,6 +282,7 @@ pub struct BriefBuilder {
     duties: DutyFold,
     participants: HashMap<Address, (Seq, DateTime<Utc>)>,
     memory: MemoryFold,
+    governance: GovernanceFold,
 }
 
 impl BriefBuilder {
@@ -238,7 +301,13 @@ impl BriefBuilder {
             duties: DutyFold::new(),
             participants: HashMap::new(),
             memory: MemoryFold::new(),
+            governance: GovernanceFold::new(),
         }
+    }
+
+    /// Proposals, agendas and standing orders folded so far.
+    pub fn governance(&self) -> &GovernanceFold {
+        &self.governance
     }
 
     pub fn committee(&self) -> &CommitteeId {
@@ -259,6 +328,7 @@ impl BriefBuilder {
         self.head = event.seq;
         self.presence.observe(event);
         self.duties.observe(event);
+        self.governance.observe(event);
         // Simulated traffic (`senate chat send`) is a test of the Speaker,
         // never work: no decision, question or participant of it is kept.
         // A group it bound is bound all the same.
@@ -558,6 +628,63 @@ impl BriefBuilder {
             participants,
             memory: last_n(self.memory.facts(), MAX_BRIEF_POINTS),
             digest: self.memory.latest_digest().cloned(),
+            agendas: self
+                .governance
+                .agendas()
+                .active()
+                .into_iter()
+                .take(MAX_BRIEF_AGENDAS)
+                .map(|a| BriefAgenda {
+                    name: a.name.clone(),
+                    title: a.title.clone(),
+                    seq: a.seq,
+                    updated_at: a.updated_at,
+                    summary: a
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(|l| cut(l, AGENDA_SUMMARY_CHARS))
+                        .unwrap_or_default(),
+                })
+                .collect(),
+            proposals: self
+                .governance
+                .proposals()
+                .open()
+                .rev()
+                .filter(|p| !p.legacy)
+                .take(MAX_BRIEF_PROPOSALS)
+                .map(|p| BriefProposal {
+                    seq: p.root_seq,
+                    title: p.title.clone(),
+                    effect: p.effect.kind().to_owned(),
+                    author: p.author.clone(),
+                    revision_count: p.revision_count,
+                })
+                .collect(),
+            open_proposals: self
+                .governance
+                .proposals()
+                .open()
+                .filter(|p| !p.legacy)
+                .count(),
+            orders: self
+                .governance
+                .orders()
+                .active()
+                .map(|o| BriefOrder {
+                    name: o.spec.name.clone(),
+                    title: o.spec.title.clone(),
+                    revision: o.revision,
+                    scope: o.spec.scope.clone(),
+                    schedule: o.spec.schedule.as_ref().map(|s| match &s.tz {
+                        Some(tz) => format!("{} {tz}", s.cron),
+                        None => format!("{} UTC", s.cron),
+                    }),
+                    intake: o.spec.intake.is_some(),
+                })
+                .collect(),
         }
     }
 }
@@ -585,7 +712,8 @@ impl Brief {
 
     /// [`Brief::to_markdown`] with ages relative to `now`.
     pub fn to_markdown_at(&self, locale: Locale, max_chars: usize, now: DateTime<Utc>) -> String {
-        let header = self.header_markdown(locale);
+        let mut header = self.header_markdown(locale);
+        header.push_str(&self.governance_markdown(locale));
         let mut decisions = self.decisions.as_slice();
         let tails = [
             self.decision_notes_markdown(locale, now),
@@ -637,6 +765,84 @@ impl Brief {
                     Locale::Zh => writeln!(out, "- {name}（{}:{}）", g.platform, g.group_id),
                     Locale::En => writeln!(out, "- {name} ({}:{})", g.platform, g.group_id),
                 };
+            }
+        }
+        out
+    }
+
+    /// Active agendas, open proposals and active standing orders; nothing
+    /// when there are none.
+    fn governance_markdown(&self, locale: Locale) -> String {
+        let mut out = String::new();
+        if !self.agendas.is_empty() {
+            let _ = write!(out, "\n## {}\n\n", locale.pick("议程", "Agendas"));
+            for a in &self.agendas {
+                let title = one_line(&a.title);
+                let _ = match locale {
+                    Locale::Zh => write!(out, "- {title}（{}，seq {}）", a.name, a.seq),
+                    Locale::En => write!(out, "- {title} ({}, seq {})", a.name, a.seq),
+                };
+                if !a.summary.is_empty() {
+                    let _ = write!(out, "{}{}", colon(locale), one_line(&a.summary));
+                }
+                out.push('\n');
+            }
+        }
+        if self.open_proposals > 0 {
+            let heading = match locale {
+                Locale::Zh => format!("待表决的议案（{} 项）", self.open_proposals),
+                Locale::En => format!("Open proposals ({})", self.open_proposals),
+            };
+            let _ = write!(out, "\n## {heading}\n\n");
+            for p in &self.proposals {
+                let effect = match (p.effect.as_str(), locale) {
+                    ("agenda", Locale::Zh) => "议程",
+                    ("standing_order", Locale::Zh) => "常设令",
+                    (_, Locale::Zh) => "决定",
+                    ("agenda", Locale::En) => "agenda",
+                    ("standing_order", Locale::En) => "standing order",
+                    (_, Locale::En) => "decision",
+                };
+                let _ = writeln!(
+                    out,
+                    "- seq {} · {} · {}{}{}",
+                    p.seq,
+                    effect,
+                    p.author.in_text(),
+                    colon(locale),
+                    one_line(&p.title)
+                );
+            }
+        }
+        if !self.orders.is_empty() {
+            let _ = write!(
+                out,
+                "\n## {}\n\n",
+                locale.pick("生效中的常设令", "Standing orders in force")
+            );
+            for o in &self.orders {
+                let mut how = Vec::new();
+                if let Some(schedule) = &o.schedule {
+                    how.push(format!("cron {schedule}"));
+                }
+                if o.intake {
+                    how.push(locale.pick("接收外部事项", "takes intake").to_owned());
+                }
+                if let OrderScope::Worktree { machine, repo } = &o.scope {
+                    how.push(match locale {
+                        Locale::Zh => format!("在 {machine} 的 {repo} 工作树中运行"),
+                        Locale::En => format!("runs in a worktree of {repo} on {machine}"),
+                    });
+                }
+                let _ = writeln!(
+                    out,
+                    "- {} · rev {}{}{} ({})",
+                    o.name,
+                    o.revision,
+                    colon(locale),
+                    one_line(&o.title),
+                    how.join(", ")
+                );
             }
         }
         out

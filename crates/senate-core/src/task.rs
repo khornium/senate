@@ -430,12 +430,17 @@ impl TriagePayload {
 /// [`is_trigger_address`]) to the committee's `chair` is held too: a
 /// trigger is never a person, so its request carries no human authority and
 /// must not reach the chair as an order without a verdict. A trigger's
-/// `question` or `note` to the chair is not held.
+/// `question` or `note` to the chair is not held, and neither is a standing
+/// order's run ([`meta::ORDER_RUN`], written only by the server): a person
+/// approved the order it runs.
 pub fn needs_triage(event: &Event, people: &People) -> bool {
     matches!(event.kind, Kind::Question | Kind::Request)
         && event.thread.is_none()
         && event.from != Address::Speaker
         && crate::ExecutionAuthPayload::of(event).is_none()
+        // A standing order's run carries the person's approval that
+        // enacted the order: it is not judged again.
+        && crate::standing_order::OrderRunPayload::of(event).is_none()
         && !event.is_chair_discussion()
         && (event.to.iter().any(|a| people.is_agent_address(a))
             || is_trigger_request_to_chair(event))
