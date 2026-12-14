@@ -336,6 +336,19 @@ impl Engine {
                 });
             }
         }
+        // External bot seats: reachable by alias, query-only. A relay to
+        // one is always a question, whatever was asked for.
+        for bot in self.bot_seats_here(committee) {
+            seats.push(CommitteeSeat {
+                target: bot.alias.to_string(),
+                shown: (bot.shown() != bot.alias.as_str()).then(|| bot.shown().to_owned()),
+                duty: Some(render::bot_seat_duty(l, &bot.duty)),
+                online: true,
+                presence: None,
+                paused: false,
+                hosted: None,
+            });
+        }
         seats
     }
 

@@ -195,6 +195,7 @@ mod presence_card;
 mod reply_progress;
 mod route;
 mod seat_governance;
+pub(crate) use seat_governance::bot_seat_is_list;
 mod takeover;
 mod tasks;
 mod work;
@@ -351,6 +352,11 @@ struct Pinned {
 #[derive(Default)]
 struct CommitteeState {
     bot_turns: external_bots::BotTurns,
+    /// External bot seats ([`senate_core::ExternalBotSeat`]), folded from
+    /// the log.
+    bot_seats: senate_core::ExternalBotSeatFold,
+    /// Solicited calls to external bot seats, folded from the log.
+    bot_calls: external_bots::BotCalls,
     /// The language this committee's people read.
     locale: Locale,
     cursor: Seq,
@@ -496,6 +502,8 @@ impl CommitteeState {
     /// Observing is idempotent: a repeated step observes its event again.
     fn observe(&mut self, platform: &str, event: &Event) {
         self.bot_turns.observe(platform, event);
+        self.bot_seats.observe(event);
+        self.bot_calls.observe(event);
         self.visibility.observe(event);
         self.board.observe(event);
         if let Some(chat) = relayed_from(event)
@@ -885,6 +893,12 @@ enum PendingAction {
         committee: CommitteeId,
         policy: Option<senate_core::CommitteeSeatPolicy>,
     },
+    /// Register or unseat an external bot seat on `committee`; the person
+    /// who confirms answers for it.
+    BotSeat {
+        committee: CommitteeId,
+        change: senate_core::ExternalBotSeatChange,
+    },
 }
 
 impl PendingAction {
@@ -915,7 +929,8 @@ impl PendingAction {
             | Self::Reassign { committee, .. }
             | Self::Memory { committee, .. }
             | Self::Unseat { committee, .. }
-            | Self::SeatPolicy { committee, .. } => committee,
+            | Self::SeatPolicy { committee, .. }
+            | Self::BotSeat { committee, .. } => committee,
             Self::Relay { event } => &event.committee,
         }
     }
@@ -935,7 +950,8 @@ impl PendingAction {
             | Self::Reassign { committee, .. }
             | Self::Memory { committee, .. }
             | Self::Unseat { committee, .. }
-            | Self::SeatPolicy { committee, .. } => Some(committee),
+            | Self::SeatPolicy { committee, .. }
+            | Self::BotSeat { committee, .. } => Some(committee),
             Self::Relay { event } => Some(&event.committee),
         }
     }
@@ -997,6 +1013,9 @@ impl PendingAction {
             } => seat_governance::describe_unseat(l, committee, labels, skipped),
             Self::SeatPolicy { committee, policy } => {
                 seat_governance::describe_seat_policy(l, committee, policy.as_ref())
+            }
+            Self::BotSeat { committee, change } => {
+                seat_governance::describe_bot_seat(l, committee, change)
             }
         }
     }
@@ -2102,6 +2121,11 @@ impl Engine {
             let Some(source) = &event.source else {
                 return Ok(Flow::Done);
             };
+            // A reply to a call the Speaker made is that bot's answer,
+            // matched before any rule for unsolicited bots.
+            if let Some(flow) = self.answer_bot_call(event, source).await? {
+                return Ok(flow);
+            }
             if !self.admit_bot(event, source) {
                 return Ok(Flow::Done);
             }
@@ -2114,6 +2138,20 @@ impl Engine {
             return self.on_crossing(event).await;
         }
         let flow = match event.kind {
+            // The Speaker's call to an external bot seat: posted to the bot
+            // where the person asked. Never a task, never mirrored as one.
+            Kind::Question if external_bots::call_of(event).is_some() => {
+                self.on_bot_call(event).await?
+            }
+            // A bot's reply to such a call: the bot already said it in the
+            // group, so nothing is posted again.
+            Kind::Answer
+                if event.from == Address::Speaker
+                    && senate_core::bot_call_id_of(event).is_some()
+                    && event.source.as_ref().is_some_and(|s| s.sender_is_bot) =>
+            {
+                Flow::Done
+            }
             Kind::Chat => self.on_chat(event).await?,
             Kind::Binding => {
                 self.on_binding(event).await?;
@@ -3523,6 +3561,7 @@ impl Engine {
             Intent::Reassign { from, to } => self.request_reassign(chat, &from, &to).await,
             Intent::Unseat { targets } => self.request_unseat(chat, &targets).await,
             Intent::SeatPolicy { args } => self.request_seat_policy(chat, &args).await,
+            Intent::BotSeat { args } => self.request_bot_seat(chat, &args).await,
             Intent::Remember { query } => {
                 let hits = self
                     .hub
@@ -3783,7 +3822,21 @@ impl Engine {
         }
         let mut recipients = Vec::new();
         let mut unknown = Vec::new();
+        // External bot seats named outright: each gets its own query-only
+        // call (on this committee only: a call is answered where it was
+        // asked).
+        let mut bots: Vec<senate_core::ExternalBotSeat> = Vec::new();
         for target in targets {
+            // A bot never calls another bot through the Speaker.
+            if !chat.is_bot_chat()
+                && self.acting_committee(chat) == chat.committee
+                && let Some(bot) = self.bot_seat_named(&chat.committee, target)
+            {
+                if !bots.iter().any(|b| b.bot_id == bot.bot_id) {
+                    bots.push(bot);
+                }
+                continue;
+            }
             let waiting = Waiting::Intent {
                 intent: Intent::Relay {
                     targets: targets.to_vec(),
@@ -3812,11 +3865,17 @@ impl Engine {
                 recipients.push(recipient);
             }
         }
-        if recipients.is_empty() || !unknown.is_empty() {
+        if (recipients.is_empty() && bots.is_empty()) || !unknown.is_empty() {
             let text = render::unknown_targets(l, &unknown, &self.roster);
             return self.say(chat, &text).await;
         }
         let committee = self.acting_committee(chat);
+        // The taint ceiling: a relay that reaches an external bot only asks.
+        let kind = if bots.is_empty() {
+            kind
+        } else {
+            RelayKind::Question
+        };
         // The roster is the whole Senate's: an agent it knows may have no
         // seat on this committee (unseated, or never seated here), and
         // nothing written for it would be delivered or answered.
@@ -3841,11 +3900,11 @@ impl Engine {
             // committee (after a Bind) is acknowledged in the plan's result.
             relay = relay.with_meta(meta::RELAYED_FROM, json!(chat.seq.0));
         }
-        if let Some(step) = orchestrated {
+        if let Some(step) = &orchestrated {
             // Hop 1 of an orchestration: its answers bring the Speaker back.
             relay = relay.with_meta(meta::ORCHESTRATION, step.value());
         }
-        if kind == Kind::Question {
+        if kind == Kind::Question && !recipients.is_empty() {
             // A task: judged before it is written, and the verdict travels
             // on the relay, so the bridge pushes it at once.
             let cached = self
@@ -3880,6 +3939,10 @@ impl Engine {
         let mut ordinary = Vec::new();
         let split = recipients.len() > 1;
         let mut relays = Vec::new();
+        let hop = orchestrated.as_ref().map_or(1, |step| step.hop);
+        for bot in &bots {
+            relays.extend(self.bot_call(&relay, bot, chat.seq, hop));
+        }
         for (address, seat) in recipients {
             if let Some(seat) = seat {
                 let mut directed = relay
@@ -3928,6 +3991,8 @@ impl Engine {
             let label = render::progress_routed(l, self.seat_names(), &stored);
             self.route_reply_progress(chat, label);
         }
+        // A bot call is posted to the bot itself when processed.
+        stored.retain(|event| external_bots::call_of(event).is_none());
         if stored.len() > 1
             && let Some(mirror) = chat
                 .mirror
@@ -3999,13 +4064,16 @@ impl Engine {
                     PendingAction::Memory { .. }
                         | PendingAction::Unseat { .. }
                         | PendingAction::SeatPolicy { .. }
+                        | PendingAction::BotSeat { .. }
                 )
             })
         {
             let msg = if pending.actions.iter().any(|a| {
                 matches!(
                     a,
-                    PendingAction::Unseat { .. } | PendingAction::SeatPolicy { .. }
+                    PendingAction::Unseat { .. }
+                        | PendingAction::SeatPolicy { .. }
+                        | PendingAction::BotSeat { .. }
                 )
             }) {
                 seat_governance::simulated_seat_governance(l)
@@ -4335,6 +4403,10 @@ impl Engine {
                 self.execute_seat_policy(committee, policy.as_ref(), requester, trigger)
                     .await
             }
+            PendingAction::BotSeat { committee, change } => {
+                self.execute_bot_seat(committee, change, requester, trigger)
+                    .await
+            }
         }
     }
 
@@ -4576,7 +4648,8 @@ impl Engine {
             Intent::Work { .. }
             | Intent::Reassign { .. }
             | Intent::Unseat { .. }
-            | Intent::SeatPolicy { .. } => Err(render::work_needs_binding(l)),
+            | Intent::SeatPolicy { .. }
+            | Intent::BotSeat { .. } => Err(render::work_needs_binding(l)),
             Intent::None { reply } => Err(reply.trim().to_owned()),
         };
         let text = match action {

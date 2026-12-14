@@ -63,11 +63,15 @@ pub(super) struct HopRoot {
     pending: Vec<Address>,
     /// `(answer seq, who answered, body)`.
     answers: Vec<(Seq, Address, String)>,
+    /// In memory: external bot seats whose reply deadline passed with no
+    /// reply. The hop stops waiting for them; they stay pending, so the
+    /// follow-up and the close name them.
+    expired: Vec<Address>,
 }
 
 impl HopRoot {
     fn done(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.iter().all(|a| self.expired.contains(a))
     }
 }
 
@@ -78,6 +82,11 @@ pub(super) struct Orchestration {
     max_hops: u32,
     hops: BTreeMap<u32, Vec<HopRoot>>,
     concluded: bool,
+    /// What a later hop is built from came, in part, from outside the
+    /// Senate: an answer written by or for an external bot, a guest, or a
+    /// hop put to one. Such a chain never asks anyone to *do* anything: a
+    /// request in it goes out as a question.
+    tainted_by_external: bool,
     /// In memory: the latest hop's wait.
     timer: Option<Timer>,
     /// In memory: a follow-up is with the Brain.
@@ -130,6 +139,9 @@ impl Orchestrations {
                     if event.thread.is_none()
                         && matches!(event.kind, Kind::Question | Kind::Request) =>
                 {
+                    if event.to.iter().any(|a| a.as_guest().is_some()) {
+                        orchestration.tainted_by_external = true;
+                    }
                     let roots = orchestration.hops.entry(step.hop).or_default();
                     if !roots.iter().any(|r| r.seq == event.seq) {
                         roots.push(HopRoot {
@@ -140,6 +152,7 @@ impl Orchestrations {
                             child_seat: super::child_seat_of(event),
                             pending: event.to.clone(),
                             answers: Vec::new(),
+                            expired: Vec::new(),
                         });
                     }
                     // A new hop: the previous one's wait is over.
@@ -178,6 +191,9 @@ impl Orchestrations {
             return;
         }
         let who = responder(event, me);
+        if event.source.as_ref().is_some_and(|s| s.sender_is_bot) || who.as_guest().is_some() {
+            orchestration.tainted_by_external = true;
+        }
         if let Some(at) = root.pending.iter().position(|a| *a == who) {
             root.pending.remove(at);
         } else if root.to.len() == 1 {
@@ -204,6 +220,8 @@ struct Reach {
     to: Address,
     /// The seat in a child Senate, for [`meta::INTENDED`].
     intended: Option<senate_core::Locator>,
+    /// An external bot seat: called with a query-only question of its own.
+    bot: Option<senate_core::ExternalBotSeat>,
 }
 
 impl Engine {
@@ -240,6 +258,9 @@ impl Engine {
             match step.stage {
                 OrchestrationStage::Dispatch if event.thread.is_none() => {
                     self.arm_orchestration(&event.committee, step.chat_seq, step.hop, event.ts);
+                    if super::external_bots::call_of(event).is_some() {
+                        self.watch_bot_call(&event.committee, step.chat_seq, event.seq);
+                    }
                 }
                 OrchestrationStage::Conclude => self.post_conclusion(event, &step).await?,
                 OrchestrationStage::Dispatch => {}
@@ -267,6 +288,7 @@ impl Engine {
         };
         let mut due = Vec::new();
         let mut waits = Vec::new();
+        let mut calls = Vec::new();
         for (chat, orchestration) in &state.orchestrations.by_chat {
             if orchestration.concluded {
                 continue;
@@ -274,6 +296,11 @@ impl Engine {
             let Some((hop, roots)) = orchestration.latest() else {
                 continue;
             };
+            for root in roots {
+                if root.pending.iter().any(|a| a.as_guest().is_some()) {
+                    calls.push((*chat, root.seq));
+                }
+            }
             if roots.iter().all(HopRoot::done) {
                 due.push(*chat);
             } else if let Some(ts) = roots.iter().map(|r| r.ts).min() {
@@ -286,6 +313,50 @@ impl Engine {
         for (chat, hop, ts) in waits {
             self.arm_orchestration(committee, chat, hop, ts);
         }
+        for (chat, root) in calls {
+            self.watch_bot_call(committee, chat, root);
+        }
+    }
+
+    /// The reply deadline of the call to `bot` at `root` (hop root of
+    /// `chat`) passed: the hop stops waiting for it. True when the latest
+    /// hop is complete now.
+    pub(super) fn expire_bot_call(
+        &mut self,
+        committee: &CommitteeId,
+        chat: Seq,
+        root: Seq,
+        bot: &Address,
+    ) -> bool {
+        let Some(orchestration) = self
+            .committees
+            .get_mut(committee)
+            .and_then(|s| s.orchestrations.by_chat.get_mut(&chat))
+        else {
+            return false;
+        };
+        if orchestration.concluded {
+            return false;
+        }
+        let Some((hop, hop_root)) = orchestration
+            .hops
+            .iter_mut()
+            .find_map(|(hop, roots)| roots.iter_mut().find(|r| r.seq == root).map(|r| (*hop, r)))
+        else {
+            return false;
+        };
+        if !hop_root.pending.contains(bot) || hop_root.expired.contains(bot) {
+            return false;
+        }
+        hop_root.expired.push(bot.clone());
+        orchestration
+            .latest()
+            .is_some_and(|(latest, roots)| latest == hop && roots.iter().all(HopRoot::done))
+    }
+
+    /// Decide `chat`'s orchestration from the mailbox.
+    pub(super) fn queue_bot_hop(&mut self, committee: &CommitteeId, chat: Seq) {
+        self.queue_orchestration(committee, chat);
     }
 
     fn arm_orchestration(
@@ -460,7 +531,6 @@ impl Engine {
             .await?
             .map(|e| e.body)
             .unwrap_or_default();
-        let names = self.seat_names();
         let stages = hops
             .iter()
             .flat_map(|(hop, root)| {
@@ -474,11 +544,12 @@ impl Engine {
                     let seat = match (to, &root.child_seat) {
                         (Address::Child { .. }, Some(seat)) => seat.clone(),
                         (Address::Senator(agent), _) => agent.to_string(),
+                        (Address::Guest(_), _) => self.shown_seat(committee, to),
                         (other, _) => other.to_string(),
                     };
                     StageAnswer {
                         hop: *hop,
-                        shown: names.local(committee, to),
+                        shown: self.shown_seat(committee, to),
                         seat,
                         asked: root.asked.clone(),
                         answer: (!said.is_empty()).then(|| said.join("\n\n")),
@@ -500,7 +571,10 @@ impl Engine {
             seats: self.committee_seats(committee).await,
             hop,
             max_hops,
-            pending: pending.iter().map(|a| names.local(committee, a)).collect(),
+            pending: pending
+                .iter()
+                .map(|a| self.shown_seat(committee, a))
+                .collect(),
             must_conclude: timed_out || hop >= max_hops,
             context: self.context(committee, head.next()).await?,
         })
@@ -578,6 +652,19 @@ impl Engine {
         let mut reach: Vec<Reach> = Vec::new();
         for target in targets {
             let target = target.trim();
+            if let Some(bot) = self.bot_seat_named(committee, target) {
+                let Some(to) = bot.address() else {
+                    continue;
+                };
+                if !reach.iter().any(|r| r.to == to) {
+                    reach.push(Reach {
+                        to,
+                        intended: None,
+                        bot: Some(bot),
+                    });
+                }
+                continue;
+            }
             let Some(seat) = seats
                 .iter()
                 .find(|s| s.target == target || s.shown.as_deref() == Some(target))
@@ -601,6 +688,7 @@ impl Engine {
                     Reach {
                         intended: self.seat_locator(&target, &seat),
                         to: Address::child(senate, committee.clone()),
+                        bot: None,
                     }
                 }
                 None => {
@@ -610,6 +698,7 @@ impl Engine {
                     Reach {
                         to: Address::Senator(agent),
                         intended: None,
+                        bot: None,
                     }
                 }
             };
@@ -666,9 +755,13 @@ impl Engine {
             note,
             pending: Vec::new(),
         };
+        // The taint ceiling: a chain that read anything from outside the
+        // Senate, or that puts this hop to an external bot, only asks.
+        let tainted =
+            orchestration.tainted_by_external || reach.iter().any(|seat| seat.bot.is_some());
         let kind = match kind {
-            RelayKind::Request => Kind::Request,
-            RelayKind::Question | RelayKind::Note => Kind::Question,
+            RelayKind::Request if !tainted => Kind::Request,
+            RelayKind::Request | RelayKind::Question | RelayKind::Note => Kind::Question,
         };
         let key = [
             "orchestration-hop",
@@ -688,6 +781,10 @@ impl Engine {
         let mut ordinary = Vec::new();
         let mut relays = Vec::new();
         for seat in reach {
+            if let Some(bot) = &seat.bot {
+                relays.extend(self.bot_call(&relay, bot, chat_seq, hop));
+                continue;
+            }
             match seat.intended {
                 Some(intended) => {
                     let mut directed = relay
@@ -708,15 +805,19 @@ impl Engine {
         if !ordinary.is_empty() {
             let mut ordinary_relay = relay.with_to(ordinary);
             if kind == Kind::Request
-                && self.judges(committee)
                 && ordinary_relay
                     .to
                     .iter()
                     .any(|a| self.roster.is_agent_address(a))
             {
-                let triage = self
-                    .relay_request_verdict(committee, &chat, &ordinary_relay.to)
-                    .await?;
+                // A later hop's request is the Brain's own words, never
+                // the person's: neither their own agent nor a seat grant
+                // releases it. A person approves it first.
+                let triage = super::tasks::ruled(
+                    senate_core::TriageVerdict::NeedsHuman,
+                    super::tasks::RULE_REQUEST,
+                    render::request_rule_reason(self.locale(committee)),
+                );
                 ordinary_relay = ordinary_relay.with_meta(meta::TRIAGE, triage.value());
             }
             relays.push(ordinary_relay);
@@ -749,8 +850,10 @@ impl Engine {
             return Ok(());
         };
         let l = self.locale(committee);
-        let names = self.seat_names();
-        let pending: Vec<String> = pending.iter().map(|a| names.local(committee, a)).collect();
+        let pending: Vec<String> = pending
+            .iter()
+            .map(|a| self.shown_seat(committee, a))
+            .collect();
         let body = match summary {
             Some(summary) => summary,
             None => {
@@ -759,7 +862,7 @@ impl Engine {
                     .values()
                     .flatten()
                     .flat_map(|root| root.answers.iter())
-                    .map(|(_, who, body)| (names.local(committee, who), render::excerpt(body)))
+                    .map(|(_, who, body)| (self.shown_seat(committee, who), render::excerpt(body)))
                     .collect();
                 render::orchestration_fallback(l, &answered)
             }

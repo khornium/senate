@@ -62,8 +62,9 @@ const STATE_KINDS: [Kind; 6] = [
 /// proposals and what they supersede, checkpoints, presence, duties, the
 /// committee's memory and digests, and everything
 /// the Speaker writes (triage, level, work runs, provisional answers,
-/// takeover).
-const STATE_KEYS: [&str; 18] = [
+/// takeover), and an external bot seat change. [`meta::BOT_CALL_ID`] is
+/// not one: it only correlates a solicited bot reply with its call.
+pub(crate) const STATE_KEYS: [&str; 19] = [
     meta::DIGEST,
     meta::MEMORY,
     meta::BINDING,
@@ -82,6 +83,7 @@ const STATE_KEYS: [&str; 18] = [
     meta::TAKEOVER,
     meta::SEAT_GRANT,
     meta::SEAT_GRANT_REVOKE,
+    meta::EXTERNAL_BOT_SEAT,
 ];
 
 /// A sender that [may not change state](senate_core::Address::may_change_state)
@@ -111,6 +113,12 @@ pub(crate) fn check_may_change_state(event: &NewEvent) -> Result<(), String> {
                         .iter()
                         .any(|key| *key != meta::TRIAGE && event.meta.contains_key(*key))
             }
+            // The Speaker records a bot's reply to a call it made: in the
+            // call's thread, correlated by its call id, carrying nothing
+            // that changes state. That the call exists, went to this bot and
+            // carries this id is the committee writer's to check
+            // (`unsolicited external bot answers are refused`).
+            Kind::Answer => is_solicited_bot_answer_shape(event),
             _ => false,
         };
         if !permitted {
@@ -135,6 +143,30 @@ pub(crate) fn check_may_change_state(event: &NewEvent) -> Result<(), String> {
     Ok(())
 }
 
+/// The one `answer` a bot-sourced event may be: the Speaker's record of a
+/// solicited bot's reply, on behalf of that same bot, in a thread, with a
+/// call id and no state key.
+pub(crate) fn is_solicited_bot_answer_shape(event: &NewEvent) -> bool {
+    let Some(source) = event.source.as_ref().filter(|s| s.sender_is_bot) else {
+        return false;
+    };
+    event.kind == Kind::Answer
+        && event.from == Address::Speaker
+        && event.on_behalf_of.as_ref().is_some_and(|address| {
+            address.as_guest().is_some_and(|guest| {
+                guest.platform() == source.platform
+                    && source.sender_bot_id.as_deref() == Some(guest.id())
+            })
+        })
+        && event.thread.is_some()
+        && event
+            .meta
+            .get(meta::BOT_CALL_ID)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        && !STATE_KEYS.iter().any(|key| event.meta.contains_key(*key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +188,72 @@ mod tests {
                 .unwrap_err()
                 .contains("meta.verified_origin is reserved")
         );
+    }
+
+    fn bot_source(id: &str) -> senate_core::Source {
+        senate_core::Source {
+            platform: "feishu".into(),
+            group_id: "g".into(),
+            group_name: None,
+            simulated: false,
+            sender_is_bot: true,
+            sender_bot_id: Some(id.into()),
+            simulated_by: None,
+        }
+    }
+
+    fn solicited() -> NewEvent {
+        NewEvent::new(
+            "design".parse().unwrap(),
+            Kind::Answer,
+            Address::Speaker,
+            "好的",
+        )
+        .on_behalf_of("guest::feishu/ou_bot".parse().unwrap())
+        .in_thread(senate_core::Seq(4))
+        .with_source(bot_source("ou_bot"))
+        .with_meta(meta::BOT_CALL_ID, serde_json::json!("bc0123456789ab"))
+    }
+
+    #[test]
+    fn a_solicited_bot_answer_is_the_one_bot_answer_shape() {
+        assert!(check_may_change_state(&solicited()).is_ok());
+        assert!(is_solicited_bot_answer_shape(&solicited()));
+
+        let refused = |event: NewEvent, why: &str| {
+            assert!(check_may_change_state(&event).is_err(), "{why}");
+        };
+        let mut root = solicited();
+        root.thread = None;
+        refused(root, "a root");
+        let mut no_call = solicited();
+        no_call.meta.remove(meta::BOT_CALL_ID);
+        refused(no_call, "no call id");
+        refused(
+            solicited().with_meta(meta::BOT_CALL_ID, serde_json::json!("  ")),
+            "a blank call id",
+        );
+        for key in STATE_KEYS {
+            refused(
+                solicited().with_meta(key, serde_json::json!({})),
+                "a state key",
+            );
+        }
+        let mut other_bot = solicited();
+        other_bot.on_behalf_of = Some("guest::feishu/ou_other".parse().unwrap());
+        refused(other_bot, "another bot");
+        let mut nobody = solicited();
+        nobody.on_behalf_of = None;
+        refused(nobody, "no bot named");
+        let mut as_bot = solicited();
+        as_bot.from = "guest::feishu/ou_bot".parse().unwrap();
+        refused(as_bot, "the bot itself");
+        let mut as_committee = solicited();
+        as_committee.from = Address::Committee;
+        refused(as_committee, "not the Speaker");
+        // The call id is no state key: a bot's question may carry none of
+        // them, and the solicited answer carries it.
+        assert!(!STATE_KEYS.contains(&meta::BOT_CALL_ID));
+        assert!(STATE_KEYS.contains(&meta::EXTERNAL_BOT_SEAT));
     }
 }

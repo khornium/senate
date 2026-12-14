@@ -151,6 +151,15 @@ pub enum SpeakerMsg {
         chat: Seq,
         hop: u32,
     },
+    /// A solicited call to an external bot seat (the root `root` of
+    /// orchestration `chat`) may have passed its reply deadline.
+    BotCallDue {
+        committee: CommitteeId,
+        chat: Seq,
+        root: Seq,
+        /// Sent by the deadline's own timer: it has passed.
+        due: bool,
+    },
     /// A committee's brief top is due for a rewrite (debounced after a
     /// decision).
     TopDue(CommitteeId),
@@ -301,6 +310,12 @@ impl Actor for Speaker {
                 chat,
                 hop,
             } => engine.on_orchestration_timeout(committee, chat, hop).await,
+            SpeakerMsg::BotCallDue {
+                committee,
+                chat,
+                root,
+                due,
+            } => engine.on_bot_call_due(committee, chat, root, due).await,
             SpeakerMsg::TopDue(committee) => engine.on_top_due(committee).await,
             SpeakerMsg::CardDue { committee, root } => engine.on_card_due(committee, root).await,
             SpeakerMsg::PinnedDue(committee) => engine.on_pinned_due(committee).await,

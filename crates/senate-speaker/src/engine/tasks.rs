@@ -32,7 +32,7 @@ pub(super) const RULE_SEAT_GRANT: &str = senate_core::RULE_SEAT_GRANT;
 /// The rule on the verdict a person's approval carries.
 pub(super) const RULE_APPROVED: &str = "approved";
 
-fn ruled(verdict: TriageVerdict, rule: &str, reason: String) -> TriagePayload {
+pub(super) fn ruled(verdict: TriageVerdict, rule: &str, reason: String) -> TriagePayload {
     TriagePayload {
         verdict,
         p_needs_human: 0.0,
@@ -460,24 +460,47 @@ impl Engine {
         if level != OutputLevel::All {
             return Ok(());
         }
-        let Some(agents) = agents else {
-            return Ok(());
-        };
-        let Some(copy) = self
-            .plain_copies(&event.committee, root)
-            .await?
-            .into_iter()
-            .find(|c| c.target == agents)
-        else {
-            return Ok(());
+        let private = state.visibility.is_private();
+        let (message_ref, target) = match agents {
+            Some(agents) => {
+                let Some(copy) = self
+                    .plain_copies(&event.committee, root)
+                    .await?
+                    .into_iter()
+                    .find(|c| c.target == agents)
+                else {
+                    return Ok(());
+                };
+                (copy.message_ref, agents)
+            }
+            // No Agent group: the thread's own copy in the group it was
+            // asked in is where its steps go. Never on a private committee,
+            // and never a thread parked on a person: what a person is asked
+            // to approve is theirs alone.
+            None => {
+                if private
+                    || status.state == StatusState::Suspended
+                    || status.escalated_to.is_some()
+                {
+                    return Ok(());
+                }
+                let platform = self.surface.platform().to_owned();
+                let Some((message_ref, group)) = self
+                    .thread_target(&event.committee, root, &platform)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                (message_ref, group)
+            }
         };
         let plan = super::MirrorPlan {
             to: PostTarget::Reply {
-                message_ref: copy.message_ref,
+                message_ref,
                 in_thread: true,
             },
             text: render::status_reply(l, self.seat_names(), event, &status),
-            target: agents,
+            target,
             record_as: None,
             card: None,
         };

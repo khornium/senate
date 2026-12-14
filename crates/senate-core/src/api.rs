@@ -296,6 +296,12 @@ pub fn committee_seat_policy_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/seat-policy")
 }
 
+/// `GET`/`PUT /v1/committees/{committee}/bot-seats`: a committee's external
+/// bot seats ([`crate::ExternalBotSeat`]).
+pub fn external_bot_seats_path(committee: &CommitteeId) -> String {
+    format!("/v1/committees/{committee}/bot-seats")
+}
+
 pub fn secretaries_of_path(senator: &SenatorName) -> String {
     format!("{SECRETARIES_PATH}/{senator}")
 }
@@ -433,6 +439,36 @@ pub struct SetCommitteeSeatPolicy {
     pub policy: Option<crate::CommitteeSeatPolicy>,
     /// Reuse the id when retrying the operation.
     pub id: crate::EventId,
+}
+
+/// `PUT /v1/committees/{committee}/bot-seats`: register (or re-register) an
+/// external bot seat, or unseat one. The server stamps the authenticated
+/// person as `registered_by` / `by`, and sets the generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetExternalBotSeat {
+    pub change: crate::ExternalBotSeatChange,
+    /// Reuse the id when retrying the operation.
+    pub id: crate::EventId,
+}
+
+/// What a [`SetExternalBotSeat`] recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalBotSeatInfo {
+    pub committee: CommitteeId,
+    /// The change as recorded (a registration with its generation).
+    pub change: crate::ExternalBotSeatChange,
+    pub seq: Seq,
+    #[serde(default)]
+    pub duplicate: bool,
+}
+
+/// `GET /v1/committees/{committee}/bot-seats`: the seated external bots,
+/// expired ones included (each says when it expires).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalBotSeatsPage {
+    pub committee: CommitteeId,
+    #[serde(default)]
+    pub seats: Vec<crate::ExternalBotSeat>,
 }
 
 /// Effective seat policy for one committee, alongside its runtime override and

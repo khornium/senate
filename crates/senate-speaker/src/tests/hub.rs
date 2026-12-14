@@ -704,6 +704,37 @@ impl Hub for MemoryHub {
         self.committee_seat_policy(committee).await
     }
 
+    async fn set_external_bot_seat(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::ExternalBotSeatChange,
+        id: EventId,
+    ) -> Result<senate_core::api::ExternalBotSeatInfo, HubError> {
+        if !self.may_govern_committee(change.by(), committee).await? {
+            return Err(HubError::Rejected("not a committee owner".into()));
+        }
+        let change = match change {
+            senate_core::ExternalBotSeatChange::Register(seat) => {
+                let mut seat = seat
+                    .normalized()
+                    .map_err(|e| HubError::Rejected(e.to_string()))?;
+                let fold = self.external_bot_seats(committee).await?;
+                seat.generation = fold.next_generation(&seat.platform, &seat.bot_id);
+                senate_core::ExternalBotSeatChange::Register(seat)
+            }
+            unseat => unseat,
+        };
+        let appended = self
+            .append(change.event(committee.clone(), id, String::new()))
+            .await?;
+        Ok(senate_core::api::ExternalBotSeatInfo {
+            committee: committee.clone(),
+            change: senate_core::ExternalBotSeatChange::of(&appended.event).unwrap_or(change),
+            seq: appended.event.seq,
+            duplicate: appended.duplicate,
+        })
+    }
+
     async fn may_govern_committee(
         &self,
         person: &Name,

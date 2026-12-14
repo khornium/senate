@@ -1860,6 +1860,92 @@ impl ServerHub {
             .is_owner(person))
     }
 
+    /// A committee's external bot seats, folded by its writer.
+    pub async fn external_bot_seats(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::ExternalBotSeatFold, HubError> {
+        if !self.committee_exists(committee).await? {
+            return Ok(senate_core::ExternalBotSeatFold::default());
+        }
+        self.ask_writer(committee, CommitteeMsg::ExternalBotSeats)
+            .await
+    }
+
+    /// Register or unseat an external bot seat as the person the change
+    /// names. Only a person who may govern the committee; a registration's
+    /// alias must name nobody else here (no senator, no alias, no other
+    /// bot seat), and its person stays within the committee's
+    /// `max_seats_per_owner` of active bot seats.
+    pub async fn set_external_bot_seat(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::ExternalBotSeatChange,
+        id: EventId,
+    ) -> Result<senate_core::api::ExternalBotSeatInfo, HubError> {
+        let by = change.by().clone();
+        if !self.may_govern_committee(&by, committee).await? {
+            return Err(HubError::Rejected(format!(
+                "only a Senate owner (or Speaker in person) or a committee owner may change the external bot seats of `{committee}`; {by} is not"
+            )));
+        }
+        if let senate_core::ExternalBotSeatChange::Register(seat) = &change {
+            let seat = seat
+                .clone()
+                .normalized()
+                .map_err(|e| HubError::Rejected(e.to_string()))?;
+            let fold = self.external_bot_seats(committee).await?;
+            let now = chrono::Utc::now();
+            let alias = SenatorName::new(seat.alias.clone()).ok();
+            let roster = self.seats.snapshot();
+            let senator_named = alias.as_ref().is_some_and(|alias| roster.knows(alias));
+            let alias_taken = match &alias {
+                Some(alias) => {
+                    self.aliases
+                        .read()
+                        .await
+                        .resolve_bare(alias, Some(committee))
+                        != AliasMatch::NotAlias
+                }
+                None => false,
+            };
+            let other_bot = fold.active(now).any(|other| {
+                (other.platform != seat.platform || other.bot_id != seat.bot_id)
+                    && (other.alias == seat.alias || other.bot_id == seat.alias.as_str())
+            });
+            if senator_named || alias_taken || other_bot {
+                return Err(HubError::Rejected(format!(
+                    "alias `{}` already names someone on `{committee}`",
+                    seat.alias
+                )));
+            }
+            let policy = self.committee_seat_policy(committee).await?.effective;
+            if let Some(limit) = policy.max_seats_per_owner {
+                let held = fold
+                    .active(now)
+                    .filter(|other| {
+                        other.registered_by == seat.registered_by
+                            && (other.platform != seat.platform || other.bot_id != seat.bot_id)
+                    })
+                    .count();
+                if held >= limit as usize {
+                    return Err(HubError::Rejected(format!(
+                        "{} already answers for {held} external bot seat(s) on `{committee}` (max_seats_per_owner = {limit})",
+                        seat.registered_by
+                    )));
+                }
+            }
+        }
+        self.ask_writer(committee, |reply| CommitteeMsg::SetExternalBotSeat {
+            change: change.clone(),
+            id: id.clone(),
+            locale: self.locale,
+            reply,
+        })
+        .await?
+        .map_err(log_error)
+    }
+
     pub(crate) async fn set_committee_seat(
         &self,
         committee: &CommitteeId,
@@ -2348,6 +2434,22 @@ impl Hub for ServerHub {
         committee: &CommitteeId,
     ) -> Result<bool, HubError> {
         ServerHub::may_govern_committee(self, person, committee).await
+    }
+
+    async fn external_bot_seats(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::ExternalBotSeatFold, HubError> {
+        ServerHub::external_bot_seats(self, committee).await
+    }
+
+    async fn set_external_bot_seat(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::ExternalBotSeatChange,
+        id: EventId,
+    ) -> Result<senate_core::api::ExternalBotSeatInfo, HubError> {
+        ServerHub::set_external_bot_seat(self, committee, change, id).await
     }
 
     async fn committee_chair(
