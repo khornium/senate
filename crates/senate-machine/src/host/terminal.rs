@@ -23,13 +23,10 @@ use tokio::io::{Interest, unix::AsyncFd};
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-#[cfg(windows)]
-use self::win_paste::WinPastes as Pastes;
+use self::bracketed::Pastes;
 use super::diagnostics::{AttemptId, Failure, Trace, category};
 use super::emulation::{Colors, Scheme};
 use super::keyboard;
-#[cfg(unix)]
-use super::paste::Pastes;
 use super::{
     ATTACHED, ATTACHED_NATIVE, ATTACHED_PLAIN, ATTACHED_SHARED, BUSY, COLORS, FOCUS, IO_CHUNK,
     KEYS, RESIZE,
@@ -103,17 +100,19 @@ pub(super) fn split_input(bytes: &[u8]) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-// Foreground, background, light-or-dark and input modes, then DA.
-// Every terminal answers the last one, so its answer ends the wait whether
-// or not the terminal knew the others.
+// Foreground, background, light-or-dark and input modes, drag and drop
+// (OSC 72), then DA. Every terminal answers the last one, so its answer
+// ends the wait whether or not the terminal knew the others.
 const ASK_COLORS: &[u8] =
-    b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?u\x1b[?1$p\x1b[?66$p\x1b[c";
+    b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?u\x1b[?1$p\x1b[?66$p\x1b]72;t=q\x1b\\\x1b[c";
 
 #[derive(Default)]
 struct TerminalProbe {
     colors: Colors,
     application_cursor: bool,
     application_keypad: bool,
+    /// The terminal speaks the drag and drop protocol (Kitty, Ghostty).
+    osc72_dnd: bool,
 }
 
 /// The length of the control sequence at the start of `bytes` (an ESC) if
@@ -122,12 +121,12 @@ fn report(bytes: &[u8], terminal: &mut TerminalProbe) -> Option<usize> {
     let colors = &mut terminal.colors;
     match *bytes.get(1)? {
         b']' => {
-            // A colour answer is short. Without a nearby end this is a key
-            // the person pressed (Alt+]), not the start of an answer.
+            // An answer is short. Without a nearby end this is a key the
+            // person pressed (Alt+]), not the start of an answer.
             let (len, end) = bytes[2..]
                 .iter()
                 .enumerate()
-                .take(48)
+                .take(128)
                 .find_map(|(i, b)| match b {
                     0x07 => Some((i, i + 1)),
                     0x1b if bytes.get(2 + i + 1) == Some(&b'\\') => Some((i, i + 2)),
@@ -139,6 +138,7 @@ fn report(bytes: &[u8], terminal: &mut TerminalProbe) -> Option<usize> {
             match body.and_then(|body| body.split_once(';')) {
                 Some(("10", spec)) => colors.foreground = Some(spec.to_owned()),
                 Some(("11", spec)) => colors.background = Some(spec.to_owned()),
+                Some(("72", reply)) if reply.starts_with("t=q") => terminal.osc72_dnd = true,
                 _ => {}
             }
             Some(2 + end)
@@ -249,6 +249,9 @@ pub(super) struct RawTerminal {
     output: AsyncFd<NonblockingFile>,
     original: Termios,
     winch: tokio::sync::Mutex<Signal>,
+    /// One writer at a time, so that the screen and the answers to the
+    /// terminal never interleave their escape sequences.
+    drawing: tokio::sync::Mutex<()>,
 }
 
 #[cfg(unix)]
@@ -313,6 +316,7 @@ impl RawTerminal {
             output,
             original,
             winch,
+            drawing: tokio::sync::Mutex::new(()),
         };
         if alternate_screen {
             terminal.draw(b"\x1b[?1049h\x1b[2J\x1b[H").await?;
@@ -338,6 +342,7 @@ impl RawTerminal {
     }
 
     pub(super) async fn draw(&self, mut bytes: &[u8]) -> io::Result<()> {
+        let _drawing = self.drawing.lock().await;
         while !bytes.is_empty() {
             let written = self
                 .output
@@ -529,9 +534,6 @@ async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Re
         crate::testenv::confined(path),
         "terminal socket is outside the test directory"
     );
-    let drops = super::paste::drop_directory(trace.paths(), path)
-        .ok()
-        .map(super::paste::DropDestination::Local);
     for attempt in 0..=1u8 {
         let stream = super::open_viewer(path, true, Some(trace))
             .await
@@ -539,7 +541,9 @@ async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Re
         let detach = drive(
             stream,
             label,
-            drops.clone(),
+            // A local session reads this machine's files where they are: the
+            // terminal types a dropped item's own path.
+            None,
             attempt == 0,
             LocalStream::into_split,
             trace,
@@ -584,9 +588,9 @@ pub async fn attach_remote(
     let result = match client.stream(session.clone(), true).await {
         Ok(stream) => {
             trace.event("socket_connected", Value::Null);
-            // A path dragged into this terminal names a file on this
-            // machine: it is uploaded to the session's and pasted as that.
-            let drops = super::paste::DropDestination::Remote {
+            // A file dropped onto this terminal is on this machine: it is
+            // uploaded to the session's drops and its path there typed.
+            let drops = super::dnd::RemoteDrop {
                 client: client.clone(),
                 session_id: session.clone(),
             };
@@ -598,6 +602,11 @@ pub async fn attach_remote(
     };
     report_result(trace, &result);
     result
+}
+
+#[cfg(test)]
+pub(super) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
+    Pastes::default().feed(bytes).0
 }
 
 fn report_result(trace: Trace<'_>, result: &anyhow::Result<()>) {
@@ -614,7 +623,7 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 async fn drive<S, R, W>(
     mut stream: S,
     label: &str,
-    drops: Option<super::paste::DropDestination>,
+    drops: Option<super::dnd::RemoteDrop>,
     show_separator: bool,
     split: impl FnOnce(S) -> (R, W),
     trace: Trace<'_>,
@@ -682,6 +691,16 @@ where
         }),
     );
     probe.colors.tty = own_tty();
+    // Only a remote session needs drops uploaded; elsewhere the terminal
+    // types a dropped file's path itself.
+    let dnd_remote = drops.as_ref().filter(|_| probe.osc72_dnd);
+    if dnd_remote.is_some() {
+        let _ = terminal.draw(super::dnd::ACCEPT).await;
+    }
+    trace.event(
+        "drop_protocol",
+        json!({"supported": probe.osc72_dnd, "enabled": dnd_remote.is_some()}),
+    );
     // The terminal's title names the session while it is attached.
     let _ = terminal.draw(&super::title::set(label)).await;
     let (mut screen, mut keys) = split(stream);
@@ -716,6 +735,7 @@ where
         }
         let mut input = [0u8; IO_CHUNK];
         let mut pastes = Pastes::default();
+        let mut dnd = super::dnd::Dnd::default();
         let mut focus = FocusFilter::default();
         let mut pending_resize: Option<tokio::time::Instant> = None;
         let (typed_clean, focus_events) = if focus_handoff {
@@ -726,7 +746,7 @@ where
         for focused in focus_events {
             send_focus(&mut keys, focused).await?;
         }
-        let (bytes, detaching) = pastes.feed(&typed_clean, drops.as_ref()).await;
+        let (bytes, detaching) = pastes.feed(&typed_clean);
         send_keys(&mut keys, &bytes).await?;
         if detaching {
             return Ok("detach_key");
@@ -734,10 +754,24 @@ where
         loop {
             let n = tokio::select! {
                 n = terminal.read(&mut input) => n?,
-                _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() => {
+                () = tokio::time::sleep(super::dnd::FRAME_TIMEOUT), if dnd.in_frame() => {
+                    dnd.abandon();
+                    continue;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() || dnd.holding() => {
+                    let mut flushed = dnd.flush();
+                    if focus_handoff {
+                        let (clean, events) = focus.feed(&flushed);
+                        for focused in events {
+                            send_focus(&mut keys, focused).await?;
+                        }
+                        flushed = clean;
+                    }
                     if focus.has_pending() {
-                        let flushed = focus.flush();
-                        let (bytes, detaching) = pastes.feed(&flushed, drops.as_ref()).await;
+                        flushed.extend(focus.flush());
+                    }
+                    if !flushed.is_empty() {
+                        let (bytes, detaching) = pastes.feed(&flushed);
                         send_keys(&mut keys, &bytes).await?;
                         if detaching {
                             return Ok("detach_key");
@@ -765,8 +799,20 @@ where
             if n == 0 {
                 return Ok("tty_closed");
             }
+            let mut typed_drop = Vec::new();
+            let read = match dnd_remote {
+                Some(remote) => {
+                    let fed = dnd.feed(&input[..n], remote).await;
+                    if !fed.replies.is_empty() {
+                        terminal.draw(&fed.replies).await?;
+                    }
+                    typed_drop = fed.typed;
+                    fed.keys
+                }
+                None => input[..n].to_vec(),
+            };
             let raw = if focus_handoff {
-                let (clean, events) = focus.feed(&input[..n]);
+                let (clean, events) = focus.feed(&read);
                 for focused in events {
                     send_focus(&mut keys, focused).await?;
                     if focused {
@@ -779,13 +825,14 @@ where
                 }
                 clean
             } else {
-                input[..n].to_vec()
+                read
             };
-            let (bytes, detaching) = pastes.feed(&raw, drops.as_ref()).await;
+            let (bytes, detaching) = pastes.feed(&raw);
             send_keys(&mut keys, &bytes).await?;
             if detaching {
                 return Ok("detach_key");
             }
+            send_keys(&mut keys, &typed_drop).await?;
         }
     };
     let to_screen = async {
@@ -842,6 +889,9 @@ where
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
     let mut reset = reset_display(native, &probe);
+    if dnd_remote.is_some() {
+        reset.extend_from_slice(super::dnd::STOP);
+    }
     reset.extend_from_slice(super::title::RESTORE);
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
     let elapsed = started.elapsed();
@@ -925,19 +975,22 @@ impl FocusFilter {
     }
 }
 
-#[cfg(any(windows, test))]
-mod win_paste {
+/// Where a bracketed paste starts and ends, so that Ctrl-] inside a paste
+/// never detaches and only keys typed outside one are translated. The
+/// paste itself passes through byte for byte: nothing in it is read as a
+/// path, copied or uploaded.
+mod bracketed {
 
     const START: &[u8] = b"\x1b[200~";
     const END: &[u8] = b"\x1b[201~";
 
     #[derive(Default)]
-    pub(super) struct WinPastes {
+    pub(super) struct Pastes {
         pending: Vec<u8>,
         in_paste: bool,
     }
 
-    impl WinPastes {
+    impl Pastes {
         pub(super) fn waiting_for_key(&self) -> bool {
             !self.in_paste && (1..=2).contains(&self.pending.len())
         }
@@ -950,11 +1003,8 @@ mod win_paste {
             }
         }
 
-        pub(super) async fn feed(
-            &mut self,
-            bytes: &[u8],
-            _drops: Option<&super::super::paste::DropDestination>,
-        ) -> (Vec<u8>, bool) {
+        /// Forward the input in order. Only a key outside a paste may detach.
+        pub(super) fn feed(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
             self.pending.extend_from_slice(bytes);
             let mut output = Vec::new();
             loop {
@@ -1015,26 +1065,115 @@ mod win_paste {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn win_pastes_protects_detach_inside_paste_and_maps_shift_enter() {
-        let mut pastes = win_paste::WinPastes::default();
-        let (out, detach) = pastes.feed(b"\x1b[27;2;13~hi\x1b[20", None).await;
+    #[test]
+    fn pastes_protect_detach_inside_paste_and_map_shift_enter() {
+        let mut pastes = Pastes::default();
+        let (out, detach) = pastes.feed(b"\x1b[27;2;13~hi\x1b[20");
         assert_eq!(out, b"\x1b[13;2uhi");
         assert!(!detach);
-        let (out, detach) = pastes.feed(b"0~ctrl-]\x1dtext\x1b[201", None).await;
+        let (out, detach) = pastes.feed(b"0~ctrl-]\x1dtext\x1b[201");
         assert_eq!(out, b"\x1b[200~ctrl-]\x1dtext");
         assert!(!detach);
         assert!(!pastes.waiting_for_key());
-        let (out, detach) = pastes.feed(b"~bye\x1d", None).await;
+        let (out, detach) = pastes.feed(b"~bye\x1d");
         assert_eq!(out, b"\x1b[201~bye");
         assert!(detach);
 
-        let mut bare_esc = win_paste::WinPastes::default();
-        let (out, detach) = bare_esc.feed(b"\x1b", None).await;
+        let mut bare_esc = Pastes::default();
+        let (out, detach) = bare_esc.feed(b"\x1b");
         assert!(out.is_empty() && !detach);
         assert!(bare_esc.waiting_for_key());
         assert_eq!(bare_esc.flush_key(), b"\x1b");
         assert!(!bare_esc.waiting_for_key());
+    }
+
+    #[test]
+    fn navigation_keys_are_forwarded_whole_at_every_read_boundary() {
+        let mut keys = Vec::new();
+        for direction in ['A', 'B', 'C', 'D', 'H', 'F'] {
+            keys.push(format!("\x1b[{direction}"));
+            keys.push(format!("\x1bO{direction}"));
+            for modifier in [1, 2, 3, 5] {
+                keys.push(format!("\x1b[1;{modifier}{direction}"));
+                keys.push(format!("\x1b[1;{modifier}:2{direction}"));
+            }
+        }
+        for key in [5, 6] {
+            keys.push(format!("\x1b[{key}~"));
+            for modifier in [1, 2, 3, 5] {
+                keys.push(format!("\x1b[{key};{modifier}~"));
+                keys.push(format!("\x1b[{key};{modifier}:3~"));
+            }
+        }
+        for code in [57348, 57349, 57350, 57351, 57352, 57353, 57354, 57355] {
+            keys.push(format!("\x1b[{code};5:2u"));
+        }
+        for key in keys {
+            let key = key.as_bytes();
+            for split in 1..key.len() {
+                let mut pastes = Pastes::default();
+                assert_eq!(pastes.feed(&key[..split]), (vec![], false));
+                assert_eq!(pastes.waiting_for_key(), split <= 2);
+                assert_eq!(pastes.feed(&key[split..]), (key.to_vec(), false));
+            }
+        }
+    }
+
+    #[test]
+    fn modified_enter_survives_split_reads_and_only_keys_are_translated() {
+        use super::keyboard::{SHIFT_ENTER, XTERM_SHIFT_ENTER};
+        for input in [SHIFT_ENTER, b"\x1b[13;2:1u", XTERM_SHIFT_ENTER] {
+            let expected = if input == XTERM_SHIFT_ENTER {
+                SHIFT_ENTER
+            } else {
+                input
+            };
+            for split in 1..input.len() {
+                let mut paste = Pastes::default();
+                assert_eq!(paste.feed(&input[..split]), (Vec::new(), false));
+                if split > 2 {
+                    assert!(!paste.waiting_for_key());
+                }
+                assert_eq!(paste.feed(&input[split..]), (expected.to_vec(), false));
+            }
+        }
+        let framed = [&b"\x1b[200~"[..], XTERM_SHIFT_ENTER, b"\x1b[201~"].concat();
+        assert_eq!(Pastes::default().feed(&framed), (framed, false));
+    }
+
+    #[test]
+    fn a_pasted_path_passes_through_verbatim_split_anywhere() {
+        let existing = std::env::temp_dir();
+        let paste = format!("\x1b[200~{}\x1d text\x1b[201~bye\x1d", existing.display());
+        let paste = paste.as_bytes();
+        for split in 0..paste.len() {
+            let mut pastes = Pastes::default();
+            let (mut out, first_detach) = pastes.feed(&paste[..split]);
+            assert!(!first_detach);
+            let (rest, detach) = pastes.feed(&paste[split..]);
+            out.extend(rest);
+            assert!(detach);
+            assert_eq!(out, &paste[..paste.len() - 1], "split at {split}");
+        }
+    }
+
+    #[test]
+    fn the_drop_protocol_is_detected_only_from_its_own_answer() {
+        assert!(ASK_COLORS.ends_with(b"\x1b]72;t=q\x1b\\\x1b[c"));
+        // Kitty or Ghostty: an answer with an empty payload, then DA.
+        for answer in [
+            &b"\x1b]72;t=q\x1b\\\x1b[?62;22c"[..],
+            b"\x1b]72;t=q:i=7;\x07\x1b[?62c",
+        ] {
+            let (probe, typed, complete) = read_colors(answer);
+            assert!(probe.osc72_dnd && complete && typed.is_empty());
+        }
+        // Terminal.app, iTerm2, SwiftTerm: DA only.
+        let (probe, _, complete) = read_colors(b"\x1b]11;rgb:0/0/0\x1b\\\x1b[?1;2c");
+        assert!(!probe.osc72_dnd && complete);
+        // A future capability list still fits.
+        let long = format!("\x1b]72;t=q;{}\x1b\\\x1b[?62c", "k=v:".repeat(20));
+        assert!(read_colors(long.as_bytes()).0.osc72_dnd);
     }
 
     #[test]

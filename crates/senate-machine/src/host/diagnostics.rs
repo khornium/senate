@@ -46,10 +46,6 @@ impl<'a> Trace<'a> {
         }
     }
 
-    pub(crate) fn paths(self) -> &'a Paths {
-        self.path
-    }
-
     // Pass only fixed vocabulary and identifiers from the attach protocol.
     // In particular, never record a request, error message, ticket or frame.
     pub fn event(self, phase: &'static str, fields: Value) {

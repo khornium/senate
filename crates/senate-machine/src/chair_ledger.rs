@@ -21,8 +21,9 @@
 //!
 //! The `[chair] ledger_chars` setting ([`crate::config::ChairConfig`])
 //! decides whether a chair's session start carries it and whether a
-//! worker's answer carries a one-line hint. At 0, its default, neither runs
-//! and no git is asked.
+//! worker's answer carries a one-line hint. At 1,200, its default, a chair's
+//! session start carries up to that many characters of it; at 0, neither
+//! runs and no git is asked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

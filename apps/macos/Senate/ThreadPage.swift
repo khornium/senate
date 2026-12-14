@@ -901,16 +901,14 @@ final class ComposerNSTextView: NSTextView {
         hadMarkedTextAtKeyDown = false
     }
 
+    /// ⌘V attaches only a screenshot in memory (no file, no text with it).
+    /// Text, a copied path and Finder's ⌘C of a file paste as text: files
+    /// and folders are attached by a drop or the + picker.
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general
-        if let onPasteFiles,
-           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            onPasteFiles(urls)
-            return
-        }
         if let onPasteImages,
            pb.string(forType: .string) == nil,
+           !pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]),
            let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
            !images.isEmpty {
             onPasteImages(images)

@@ -5,6 +5,7 @@ pub(crate) mod activity;
 pub(crate) mod conpty;
 pub(crate) mod control;
 pub mod diagnostics;
+pub(crate) mod dnd;
 mod emulation;
 pub(crate) mod evidence;
 mod input;
@@ -25,33 +26,13 @@ pub(crate) mod paste {
         io::Error::new(io::ErrorKind::Unsupported, super::HOSTED_UNSUPPORTED)
     }
 
-    /// Where a terminal's pasted files go (none on Windows yet).
-    #[allow(dead_code)]
-    #[derive(Clone)]
-    pub(crate) enum DropDestination {
-        Local(PathBuf),
-        Remote {
-            client: crate::remote::Client,
-            session_id: String,
-        },
-    }
-
     #[allow(dead_code)]
     pub(crate) enum Incoming<'a> {
         File(&'a mut dyn io::Read),
         Archive(&'a mut dyn io::Read),
-        Tree(&'a crate::transfer::SourceTree),
-    }
-
-    pub(crate) fn store(_: &Path, _: &OsStr, _: &mut impl io::Read) -> io::Result<PathBuf> {
-        Err(unsupported())
     }
 
     pub(crate) fn store_drop(_: &Path, _: &OsStr, _: Incoming<'_>) -> io::Result<PathBuf> {
-        Err(unsupported())
-    }
-
-    pub(crate) fn drop_directory(_: &crate::Paths, _: &Path) -> io::Result<PathBuf> {
         Err(unsupported())
     }
 
@@ -77,6 +58,13 @@ pub mod prompt;
 pub mod scratch;
 mod scroll;
 mod terminal;
+
+/// What a terminal sends on for `bytes` typed or pasted into it, for a
+/// test elsewhere.
+#[cfg(test)]
+pub(crate) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
+    terminal::paste_for_test(bytes)
+}
 pub(crate) mod title;
 pub mod view;
 mod vt;

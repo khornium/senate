@@ -106,9 +106,14 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
 
     private(set) var state: State = .idle
     private(set) var viewGeneration = 0
-    /// Files and pictures dropped or pasted on the terminal, sent to the
-    /// session's drops.
-    let drops = TerminalDrops()
+    /// Files and pictures dropped on the terminal, and screenshots pasted:
+    /// a session on this Mac gets a dropped file's own path, one elsewhere
+    /// the path it was uploaded to.
+    let drops: TerminalDrops = {
+        let drops = TerminalDrops()
+        drops.uploadsFiles = false
+        return drops
+    }()
     @ObservationIgnored private var terminalView: LocalProcessTerminalView?
     @ObservationIgnored private var activeLabel: String?
     @ObservationIgnored private var paneActive = false
@@ -171,10 +176,14 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         return view
     }
 
-    func ensureStarted(core: (any AppCoreProtocol)?, label: String, sessionId: String? = nil) {
+    /// `uploadsFiles`: the session runs on another machine, so dropped
+    /// files go to its drops there rather than typed as this Mac's paths.
+    func ensureStarted(core: (any AppCoreProtocol)?, label: String, sessionId: String? = nil,
+                       uploadsFiles: Bool = false) {
         if let sessionId {
             drops.sessionId = sessionId
             drops.core = { core }
+            drops.uploadsFiles = uploadsFiles
         }
         if activeLabel == label, state == .running {
             return
@@ -220,9 +229,10 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
-    func reconnect(core: (any AppCoreProtocol)?, label: String, sessionId: String? = nil) {
+    func reconnect(core: (any AppCoreProtocol)?, label: String, sessionId: String? = nil,
+                   uploadsFiles: Bool = false) {
         terminate()
-        ensureStarted(core: core, label: label, sessionId: sessionId)
+        ensureStarted(core: core, label: label, sessionId: sessionId, uploadsFiles: uploadsFiles)
         setFocused(true)
     }
 

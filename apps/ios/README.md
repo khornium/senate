@@ -31,7 +31,8 @@ What a device may do is its grant, set at pairing:
 | `watch`, `attach` | `--ios`, `--attach` | the terminal sheet; with `app_speaker` too, an attach confirmed with Face ID or Touch ID on the device is served at once, otherwise it is allowed on the Mac each time |
 
 Pairing and revoking devices stay on the Mac (`senate setup remote devices`,
-`senate setup remote revoke`), and so do attachments (`session_drop`). Every
+`senate setup remote revoke`). Attachments and folders (`session_drop`)
+stream across paired Macs and compute nodes over protocol v10. Every
 write and Speaker act from a device is in `~/.senate/remote/audit-app.jsonl`,
 and every attach confirmed on the device in `audit-attach.jsonl`.
 

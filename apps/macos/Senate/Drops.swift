@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 
 // Files and folders sent to a session's drops, on whichever machine runs
 // it: from the editor (`CoreStore.stage`) and from its terminal
-// (`TerminalDrops`, dropped or pasted on it), with their progress.
+// (`TerminalDrops`, dropped on it, or a screenshot pasted), with their
+// progress.
 
 /// The core's progress for one transfer, told on its threads: handed on
 /// as it comes.
@@ -88,10 +89,18 @@ extension CoreStore {
 
 // MARK: - The terminal
 
-/// Files, folders and pictures dropped or pasted on a session's terminal:
-/// sent to the session's drops on the machine that runs it (never this
-/// Mac's paths), then their paths typed into the terminal as one paste.
-/// Plain text pastes as it always did.
+/// What a session's terminal does with a drop or a paste.
+///
+/// ⌘V never uploads a file or rewrites a path: text, a copied path and
+/// Finder's ⌘C of a file all paste as the terminal's own paste. Only a
+/// picture that is in memory alone (a screenshot to the clipboard, with no
+/// file and no text) has no path to paste, so it is staged in the
+/// session's drops and its path typed.
+///
+/// A drop of files and folders types their own paths when the session runs
+/// on this Mac (`uploadsFiles` false: it reads them where they are), and
+/// uploads them to the session's drops first when it runs elsewhere. A
+/// dropped picture with no file is always staged.
 @Observable
 @MainActor
 final class TerminalDrops {
@@ -108,6 +117,9 @@ final class TerminalDrops {
     @ObservationIgnored var core: () -> (any AppCoreProtocol)? = { nil }
     /// Keys reach the session now (a watched terminal takes none).
     @ObservationIgnored var accepting: () -> Bool = { true }
+    /// The session runs on another machine, which cannot read this Mac's
+    /// files: dropped files are uploaded, not typed as they are.
+    @ObservationIgnored var uploadsFiles = true
     /// The terminal the paths are typed into.
     @ObservationIgnored weak var view: TerminalView?
     @ObservationIgnored private var running: Task<Void, Never>?
@@ -122,19 +134,31 @@ final class TerminalDrops {
         case picture(name: String, png: Data)
     }
 
-    /// What a paste (or a drop) holds for the session: files by their URL;
-    /// else a picture alone (no text with it, as a screenshot is); else
-    /// nothing of ours (the terminal pastes its text).
-    nonisolated static func items(on pasteboard: NSPasteboard, at date: Date = Date()) -> [Item] {
+    /// What a drop holds for the session: files by their URL; else a
+    /// picture alone (no text with it); else nothing of ours.
+    nonisolated static func dropped(on pasteboard: NSPasteboard, at date: Date = Date()) -> [Item] {
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
             return urls.map(Item.file)
         }
+        return picture(on: pasteboard, at: date).map { [$0] } ?? []
+    }
+
+    /// What ⌘V holds for the session: only a picture in memory alone (no
+    /// file and no text with it, as a screenshot to the clipboard is).
+    /// Files, paths and text are never ours: the terminal pastes them.
+    nonisolated static func pasted(on pasteboard: NSPasteboard, at date: Date = Date()) -> Item? {
+        guard !pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        else { return nil }
+        return picture(on: pasteboard, at: date)
+    }
+
+    private nonisolated static func picture(on pasteboard: NSPasteboard, at date: Date) -> Item? {
         guard pasteboard.string(forType: .string) == nil,
               let images = pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
               let image = images.first, let png = Attachment.pngData(image)
-        else { return [] }
-        return [.picture(name: Attachment.pastedName(at: date), png: png)]
+        else { return nil }
+        return .picture(name: Attachment.pastedName(at: date), png: png)
     }
 
     var busy: Bool { running != nil }
@@ -146,13 +170,37 @@ final class TerminalDrops {
             || pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
     }
 
-    /// ⌘V or a drop: true when it was ours to send (files or a picture),
-    /// false to leave it to the terminal's own paste.
+    /// ⌘V: true when it was a screenshot, staged; false (anything else)
+    /// to leave it to the terminal's own paste, nothing uploaded.
     @discardableResult
-    func take(_ pasteboard: NSPasteboard) -> Bool {
+    func takePaste(_ pasteboard: NSPasteboard) -> Bool {
+        guard sessionId != nil, accepting(), let picture = Self.pasted(on: pasteboard) else { return false }
+        return take([picture])
+    }
+
+    /// A drop: files typed as their own paths on this Mac, uploaded and
+    /// typed as their staged paths for another machine; a picture staged.
+    @discardableResult
+    func takeDrop(_ pasteboard: NSPasteboard) -> Bool {
         guard sessionId != nil, accepting() else { return false }
-        let items = Self.items(on: pasteboard)
+        let items = Self.dropped(on: pasteboard)
         guard !items.isEmpty else { return false }
+        if !uploadsFiles {
+            let paths = items.compactMap { item -> String? in
+                guard case let .file(url) = item else { return nil }
+                return url.path
+            }
+            if !paths.isEmpty {
+                let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
+                guard !existing.isEmpty else { return false }
+                type(existing)
+                return true
+            }
+        }
+        return take(items)
+    }
+
+    private func take(_ items: [Item]) -> Bool {
         if busy {
             NSSound.beep()
             return true
@@ -250,8 +298,9 @@ final class TerminalDrops {
     }
 }
 
-/// `LocalProcessTerminalView` (this Mac's sessions) that sends files and
-/// pictures dropped or pasted on it to the session's drops.
+/// `LocalProcessTerminalView` (`senate attach` run on this Mac, for a
+/// session here or on another machine) that takes drops and screenshot
+/// pastes through `TerminalDrops`.
 final class DropLocalTerminalView: LocalProcessTerminalView {
     var drops: TerminalDrops?
 
@@ -266,7 +315,7 @@ final class DropLocalTerminalView: LocalProcessTerminalView {
     }
 
     override func paste(_ sender: Any) {
-        if drops?.take(NSPasteboard.general) != true { super.paste(sender) }
+        if drops?.takePaste(NSPasteboard.general) != true { super.paste(sender) }
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -278,12 +327,13 @@ final class DropLocalTerminalView: LocalProcessTerminalView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        drops?.take(sender.draggingPasteboard) ?? false
+        drops?.takeDrop(sender.draggingPasteboard) ?? false
     }
 }
 
 /// `TerminalView` (a paired Mac's sessions) that sends files and pictures
-/// dropped or pasted on it to the session's drops, while attached.
+/// dropped on it, and screenshots pasted, to the session's drops, while
+/// attached.
 final class DropTerminalView: TerminalView {
     var drops: TerminalDrops?
 
@@ -298,7 +348,7 @@ final class DropTerminalView: TerminalView {
     }
 
     override func paste(_ sender: Any) {
-        if drops?.take(NSPasteboard.general) != true { super.paste(sender) }
+        if drops?.takePaste(NSPasteboard.general) != true { super.paste(sender) }
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -310,7 +360,7 @@ final class DropTerminalView: TerminalView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        drops?.take(sender.draggingPasteboard) ?? false
+        drops?.takeDrop(sender.draggingPasteboard) ?? false
     }
 }
 

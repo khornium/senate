@@ -150,17 +150,17 @@ import SenateCore
         return pb
     }
 
-    /// Files are ours, a picture alone is ours; text (with or without a
-    /// picture) is the terminal's own paste.
-    @Test func whatAPasteHoldsForTheSession() throws {
+    /// A drop's files are ours, a picture alone is ours; text (with or
+    /// without a picture) is the terminal's own.
+    @Test func whatADropHoldsForTheSession() throws {
         let files = pasteboard()
         let a = URL(fileURLWithPath: "/tmp/a.txt"), b = URL(fileURLWithPath: "/tmp/b dir")
         files.writeObjects([a as NSURL, b as NSURL])
-        #expect(TerminalDrops.items(on: files) == [.file(a), .file(b)])
+        #expect(TerminalDrops.dropped(on: files) == [.file(a), .file(b)])
 
         let picture = pasteboard()
         picture.writeObjects([NSImage(data: png(8, 8))!])
-        let items = TerminalDrops.items(on: picture, at: Date(timeIntervalSince1970: 0))
+        let items = TerminalDrops.dropped(on: picture, at: Date(timeIntervalSince1970: 0))
         guard case let .picture(name, data)? = items.first, items.count == 1 else {
             Issue.record("a picture: \(items)")
             return
@@ -170,25 +170,16 @@ import SenateCore
 
         let text = pasteboard()
         text.setString("echo hi", forType: .string)
-        #expect(TerminalDrops.items(on: text).isEmpty)
+        #expect(TerminalDrops.dropped(on: text).isEmpty)
         let both = pasteboard()
         both.declareTypes([.string, .tiff], owner: nil)
         both.setString("caption", forType: .string)
         both.setData(NSImage(data: png(8, 8))!.tiffRepresentation, forType: .tiff)
-        #expect(TerminalDrops.items(on: both).isEmpty)
+        #expect(TerminalDrops.dropped(on: both).isEmpty)
     }
 
-    /// Dropped files go to the session's drops as from its terminal, then
-    /// their paths are typed in as one bracketed paste; a picture goes as
-    /// terminal bytes.
-    @Test func terminalDropsUploadThenTypeTheRemotePaths() async throws {
-        let dir = try folder()
-        let file = dir.appendingPathComponent("my log.txt")
-        try Data("hello".utf8).write(to: file)
-        let sub = dir.appendingPathComponent("Results")
-        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: sub.appendingPathComponent("a"))
-
+    /// A terminal, its drops and what it typed, for `session`.
+    private func terminal(uploadsFiles: Bool) -> (DropTerminalView, TerminalDrops, Typed) {
         let typed = Typed()
         let view = DropTerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
         view.terminalDelegate = typed
@@ -197,10 +188,113 @@ import SenateCore
         let drops = TerminalDrops()
         drops.sessionId = "s-claude"
         drops.core = { [core] in core }
+        drops.uploadsFiles = uploadsFiles
         drops.view = view
         view.drops = drops
+        return (view, drops, typed)
+    }
 
-        drops.send([.file(file), .file(sub)])
+    /// ⌘V never uploads or rewrites: files (Finder ⌘C), a copied path, and
+    /// text all go to the terminal's own paste. Only a screenshot alone in
+    /// memory (no file, no text) is staged, as PNG, and its path typed.
+    @Test func aPasteUploadsOnlyAScreenshotInMemory() async throws {
+        let dir = try folder()
+        let file = dir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: file)
+        for uploadsFiles in [false, true] {
+            let (_, drops, typed) = terminal(uploadsFiles: uploadsFiles)
+            let start = core.calls.count
+            var calls: [String] { Array(core.calls.dropFirst(start)) }
+
+            // Finder's ⌘C: the file's URL, its name as text, its icon.
+            let finder = pasteboard()
+            finder.writeObjects([file as NSURL, NSImage(data: png(8, 8))!])
+            finder.setString(file.lastPathComponent, forType: .string)
+            #expect(TerminalDrops.pasted(on: finder) == nil)
+            #expect(!drops.takePaste(finder))
+            // A file URL alone, a picture with it: still not ours.
+            let urlOnly = pasteboard()
+            urlOnly.writeObjects([file as NSURL])
+            #expect(!drops.takePaste(urlOnly))
+            let urlAndPicture = pasteboard()
+            urlAndPicture.writeObjects([file as NSURL, NSImage(data: png(8, 8))!])
+            #expect(TerminalDrops.pasted(on: urlAndPicture) == nil)
+            #expect(!drops.takePaste(urlAndPicture))
+            // ⌥⌘C's path, and plain text.
+            let path = pasteboard()
+            path.setString(file.path, forType: .string)
+            #expect(!drops.takePaste(path))
+            let text = pasteboard()
+            text.setString("echo hi", forType: .string)
+            #expect(!drops.takePaste(text))
+            #expect(calls.filter { $0.hasPrefix("drop") }.isEmpty)
+            #expect(typed.text.isEmpty && !drops.busy)
+
+            // ⌃⇧⌘4 to the clipboard: a picture alone.
+            let shot = pasteboard()
+            shot.writeObjects([NSImage(data: png(8, 8))!])
+            guard case let .picture(name, data)? = TerminalDrops.pasted(on: shot) else {
+                Issue.record("a screenshot")
+                return
+            }
+            #expect(name.hasPrefix("paste-") && name.hasSuffix(".png"))
+            #expect(CGImageSourceCreateWithData(data as CFData, nil) != nil)
+            #expect(drops.takePaste(shot))
+            for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
+            let staged = calls.filter { $0.hasPrefix("dropTerminal s-claude paste-") }
+            #expect(staged.count == 1)
+            #expect(calls.filter { $0.hasPrefix("dropPath ") }.isEmpty)
+            #expect(typed.text.hasPrefix("\u{1b}[200~/tmp/senate-fake/drops/s-claude/") && typed.text.hasSuffix(".png\u{1b}[201~ "))
+        }
+    }
+
+    /// A drop on a terminal of a session on this Mac types the files' own
+    /// paths, quoted: nothing is copied or uploaded. A missing file is not
+    /// typed. A picture with no file is still staged.
+    @Test func aDropOnThisMacsSessionTypesTheOwnPaths() async throws {
+        let dir = try folder()
+        let file = dir.appendingPathComponent("my log.txt")
+        try Data("hello".utf8).write(to: file)
+        let sub = dir.appendingPathComponent("Results")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let (_, drops, typed) = terminal(uploadsFiles: false)
+
+        let files = pasteboard()
+        files.writeObjects([file as NSURL, sub as NSURL])
+        #expect(drops.takeDrop(files))
+        #expect(!drops.busy)
+        #expect(typed.text == "\u{1b}[200~\(Attachment.shellQuoted(file.path)) \(Attachment.shellQuoted(sub.path))\u{1b}[201~ ")
+        #expect(core.calls.filter { $0.hasPrefix("drop") }.isEmpty, "nothing uploaded")
+
+        typed.text = ""
+        let gone = pasteboard()
+        gone.writeObjects([dir.appendingPathComponent("no such file") as NSURL])
+        #expect(!drops.takeDrop(gone))
+        #expect(typed.text.isEmpty)
+
+        let shot = pasteboard()
+        shot.writeObjects([NSImage(data: png(6, 6))!])
+        #expect(drops.takeDrop(shot))
+        for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(core.calls.filter { $0.hasPrefix("dropTerminal s-claude paste-") }.count == 1)
+        #expect(core.calls.filter { $0.hasPrefix("dropPath ") }.isEmpty)
+    }
+
+    /// A drop on a terminal of a session on another machine: the files go
+    /// to the session's drops as from its terminal, then their paths there
+    /// are typed in as one bracketed paste; a picture goes as terminal bytes.
+    @Test func terminalDropsUploadThenTypeTheRemotePaths() async throws {
+        let dir = try folder()
+        let file = dir.appendingPathComponent("my log.txt")
+        try Data("hello".utf8).write(to: file)
+        let sub = dir.appendingPathComponent("Results")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: sub.appendingPathComponent("a"))
+
+        let (_, drops, typed) = terminal(uploadsFiles: true)
+        let dropped = pasteboard()
+        dropped.writeObjects([file as NSURL, sub as NSURL])
+        #expect(drops.takeDrop(dropped))
         #expect(drops.busy)
         for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
         #expect(core.calls.filter { $0.hasPrefix("dropPath ") } == [
@@ -228,7 +322,8 @@ import SenateCore
         drops.accepting = { false }
         let files = pasteboard()
         files.writeObjects([file as NSURL])
-        #expect(!drops.take(files))
+        #expect(!drops.takeDrop(files))
+        #expect(!drops.takePaste(files))
         #expect(!drops.accepts(files))
     }
 

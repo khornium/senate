@@ -216,7 +216,8 @@ private struct SessionPageContent: View {
                     isActive: mode.showsTerminal,
                     onShowConversation: { chosenMode = .chat },
                     onReconnect: {
-                        terminalController.reconnect(core: store.core, label: hosted.label, sessionId: session.sessionId)
+                        terminalController.reconnect(core: store.core, label: hosted.label, sessionId: session.sessionId,
+                                                     uploadsFiles: store.app.remoteMachine(of: session) != nil)
                     }
                 )
                 .opacity(mode.showsTerminal ? 1 : 0)
@@ -359,7 +360,8 @@ private struct SessionPageContent: View {
             terminalActivated = true
         } else if mode.showsTerminal, let hosted = session.hosted {
             terminalActivated = true
-            terminalController.ensureStarted(core: store.core, label: hosted.label, sessionId: session.sessionId)
+            terminalController.ensureStarted(core: store.core, label: hosted.label, sessionId: session.sessionId,
+                                             uploadsFiles: store.app.remoteMachine(of: session) != nil)
             terminalController.setFocused(paneFocused)
         } else {
             terminalController.setFocused(false)

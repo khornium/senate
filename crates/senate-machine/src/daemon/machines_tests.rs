@@ -2739,12 +2739,14 @@ async fn machines_a_stopped_sessions_drops_stay_until_it_is_forgotten() {
     assert!(drop_through(&front, "s-1", "b.txt", b"x").await.is_err());
 }
 
-/// `senate attach` to another machine: files and folders dragged into the
-/// terminal are uploaded to the session there and pasted as their paths
-/// there, quoting kept; anything else is pasted as it was.
+/// `senate attach` to another machine: files, folders and images dropped
+/// onto the terminal (OSC 72) are uploaded to the session there and typed
+/// as their paths there. A paste (⌘V) is never read for paths: even an
+/// existing path passes as it was, nothing uploaded.
 #[tokio::test]
-async fn machines_a_remote_terminals_dragged_paths_are_uploaded_and_rewritten() {
-    use crate::host::paste::{DropDestination, feed_for_test};
+async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
+    use crate::host::dnd::{Dnd, RemoteDrop};
+    use base64::Engine as _;
     const START: &str = "\x1b[200~";
     const END: &str = "\x1b[201~";
     let hub = Hub::start().await;
@@ -2757,7 +2759,7 @@ async fn machines_a_remote_terminals_dragged_paths_are_uploaded_and_rewritten() 
             ..Scopes::default()
         },
     );
-    let destination = DropDestination::Remote {
+    let remote = RemoteDrop {
         client: terminal,
         session_id: "studio-1".into(),
     };
@@ -2767,43 +2769,84 @@ async fn machines_a_remote_terminals_dragged_paths_are_uploaded_and_rewritten() 
     let folder = here.path().join("Logs");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("a.log"), b"log").unwrap();
+    let staged = hub.dir.path().join("home/drops/studio-1");
+
+    // ⌘V of existing paths: byte for byte, nothing staged.
     let paste = format!(
         "{START}{} '{}'{END}",
         shot.display().to_string().replace(' ', "\\ "),
         folder.display()
     );
-    let output = within(feed_for_test(paste.as_bytes(), &destination)).await;
-    let output = String::from_utf8(output).unwrap();
-    let body = output
+    assert_eq!(
+        crate::host::paste_for_test(paste.as_bytes()),
+        paste.as_bytes()
+    );
+    assert!(!staged.exists());
+
+    // A Finder drop: hover, drop, the URI list in chunks, typed keys around.
+    let mut dnd = Dnd::default();
+    let fed = within(dnd.feed(
+        b"a\x1b]72;t=m:x=2:y=3;text/plain text/uri-list\x1b\\b",
+        &remote,
+    ))
+    .await;
+    assert_eq!(fed.keys, b"ab");
+    assert_eq!(fed.replies, b"\x1b]72;t=m:o=1;text/uri-list\x1b\\");
+    let fed = within(dnd.feed(
+        b"\x1b]72;t=M:x=2:y=3;text/plain text/uri-list\x1b\\",
+        &remote,
+    ))
+    .await;
+    assert_eq!(fed.replies, b"\x1b]72;t=r:x=2\x1b\\");
+    let list = format!(
+        "file://{}\r\nfile://{}\r\n",
+        shot.display().to_string().replace(' ', "%20"),
+        folder.display()
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(list);
+    let (head, tail) = encoded.split_at(8);
+    let frames = format!(
+        "\x1b]72;t=r:x=2:m=1;{head}\x1b\\\x1b]72;t=r:x=2:m=1;{tail}\x1b\\\x1b]72;t=r:x=2:m=0;\x1b\\"
+    );
+    let (first, second) = frames.as_bytes().split_at(13);
+    assert_eq!(within(dnd.feed(first, &remote)).await, Default::default());
+    let fed = within(dnd.feed(second, &remote)).await;
+    assert!(fed.keys.is_empty());
+    assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+    let typed = String::from_utf8(fed.typed).unwrap();
+    let body = typed
         .strip_prefix(START)
-        .and_then(|rest| rest.strip_suffix(END))
+        .and_then(|rest| rest.strip_suffix(&format!("{END} ")))
         .unwrap();
-    let (first, second) = body.split_once(" '").unwrap();
-    assert!(first.ends_with("/Screen\\ Shot.png"), "{first}");
-    assert!(second.ends_with("/Logs'"), "{second}");
-    let staged = hub.dir.path().join("home/drops/studio-1");
-    let first = first.replace("\\ ", " ");
-    assert!(first.contains("/drops/studio-1/"), "{first}");
-    assert_eq!(std::fs::read(&first).unwrap(), [7u8; 4000]);
-    let second = second.trim_matches('\'');
+    let (first, second) = body.split_once("' ").unwrap();
+    let first = first.trim_start_matches('\'');
+    assert!(
+        first.contains("/drops/studio-1/") && first.ends_with("/Screen Shot.png"),
+        "{first}"
+    );
+    assert_eq!(std::fs::read(first).unwrap(), [7u8; 4000]);
+    assert!(second.ends_with("/Logs"), "{second}");
     assert_eq!(std::fs::read(format!("{second}/a.log")).unwrap(), b"log");
-    assert!(staged.is_dir());
 
-    // Prose, a command, or a path that is not there: as it was, nothing sent.
-    let before = std::fs::read_dir(&staged).unwrap().count();
-    for text in [
-        format!("cat {}", shot.display()),
-        "see the attached file".to_owned(),
-        "/no/such/file.png".to_owned(),
-    ] {
-        let paste = format!("{START}{text}{END}");
-        let output = within(feed_for_test(paste.as_bytes(), &destination)).await;
-        assert_eq!(output, paste.as_bytes());
-    }
-    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), before);
+    // A raw image (no file on disk) is staged from its bytes.
+    let fed = within(dnd.feed(b"\x1b]72;t=M;image/png\x1b\\", &remote)).await;
+    assert_eq!(fed.replies, b"\x1b]72;t=r:x=1\x1b\\");
+    let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nimage");
+    let fed = within(dnd.feed(format!("\x1b]72;t=r:x=1;{png}\x1b\\").as_bytes(), &remote)).await;
+    assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+    let typed = String::from_utf8(fed.typed).unwrap();
+    let path = typed
+        .strip_prefix(START)
+        .and_then(|rest| rest.strip_suffix(&format!("{END} ")))
+        .unwrap();
+    assert!(
+        path.contains("/drops/studio-1/") && path.ends_with(".png"),
+        "{path}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\nimage");
 
-    // A machine that refuses leaves the paste as it was.
-    let refusing = DropDestination::Remote {
+    // A machine that refuses: the drop is reported not done, nothing typed.
+    let refusing = RemoteDrop {
         client: hub
             .device(
                 "reader",
@@ -2815,7 +2858,17 @@ async fn machines_a_remote_terminals_dragged_paths_are_uploaded_and_rewritten() 
             .1,
         session_id: "studio-1".into(),
     };
-    let paste = format!("{START}{}{END}", folder.display());
-    let output = within(feed_for_test(paste.as_bytes(), &refusing)).await;
-    assert_eq!(output, paste.as_bytes());
+    let before = std::fs::read_dir(&staged).unwrap().count();
+    let mut dnd = Dnd::default();
+    within(dnd.feed(b"\x1b]72;t=M;text/uri-list\x1b\\", &refusing)).await;
+    let list =
+        base64::engine::general_purpose::STANDARD.encode(format!("file://{}\n", folder.display()));
+    let fed = within(dnd.feed(
+        format!("\x1b]72;t=r:x=1;{list}\x1b\\").as_bytes(),
+        &refusing,
+    ))
+    .await;
+    assert_eq!(fed.replies, b"\x1b]72;t=r:o=0\x1b\\");
+    assert!(fed.typed.is_empty());
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), before);
 }
