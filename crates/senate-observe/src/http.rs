@@ -99,26 +99,18 @@ async fn observe(State(registry): State<Arc<Registry>>, request: Request) -> Res
         _ => return cors(bad_request(), origin, false),
     };
     let id = grant.info.id.clone();
+    let gzip = accepts_gzip(headers);
     let result = if stream {
         registry
             .projections
             .events(grant, cursor, registry.audit.clone())
             .await
     } else {
-        registry
-            .projections
-            .snapshot(&grant)
-            .await
-            .and_then(|json| {
-                if !grant.is_live() {
-                    return Err(ProjectionError::Unauthorized);
-                }
-                Ok((
-                    [(header::CONTENT_TYPE, "application/json")],
-                    json.to_string(),
-                )
-                    .into_response())
-            })
+        match registry.projections.snapshot(&grant).await {
+            Ok(_) if !grant.is_live() => Err(ProjectionError::Unauthorized),
+            Ok(json) => Ok(state_response(json.to_string(), gzip).await),
+            Err(error) => Err(error),
+        }
     };
     let response = match result {
         Ok(response) => {
@@ -136,7 +128,110 @@ async fn observe(State(registry): State<Arc<Registry>>, request: Request) -> Res
             projection_failure(error)
         }
     };
-    cors(response, origin, false)
+    let mut response = cors(response, origin, false);
+    if !stream {
+        // The state may come gzipped; the event stream never does.
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    response
+}
+
+/// Smaller states go plain: gzip's framing would eat the saving.
+const MIN_GZIP_BYTES: usize = 512;
+/// Compressed off the async workers above this size.
+const INLINE_GZIP_BYTES: usize = 1024 * 1024;
+
+/// The snapshot, gzipped when the client takes it and that makes it smaller.
+async fn state_response(json: String, gzip: bool) -> Response {
+    let plain = json.into_bytes();
+    let packed = if !gzip || plain.len() < MIN_GZIP_BYTES {
+        None
+    } else if plain.len() > INLINE_GZIP_BYTES {
+        let copy = plain.clone();
+        tokio::task::spawn_blocking(move || gzip_bytes(&copy))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        gzip_bytes(&plain)
+    };
+    match packed.filter(|packed| packed.len() < plain.len()) {
+        Some(packed) => (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+            ],
+            packed,
+        )
+            .into_response(),
+        None => ([(header::CONTENT_TYPE, "application/json")], plain).into_response(),
+    }
+}
+
+fn gzip_bytes(plain: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(plain.len() / 4),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(plain).ok()?;
+    encoder.finish().ok()
+}
+
+/// Whether `Accept-Encoding` takes `gzip` (RFC 9110 §12.5.3): an explicit
+/// `gzip` (or `x-gzip`) decides by its own weight; otherwise `*` does.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut gzip: Option<u16> = None;
+    let mut any: Option<u16> = None;
+    let items = headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','));
+    for item in items {
+        let mut params = item.split(';');
+        let coding = params.next().unwrap_or_default().trim();
+        let mut weight = Some(1000);
+        for param in params {
+            if let Some((name, value)) = param.split_once('=')
+                && name.trim().eq_ignore_ascii_case("q")
+            {
+                weight = qvalue(value.trim());
+            }
+        }
+        let Some(weight) = weight else {
+            continue;
+        };
+        let slot = if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            &mut gzip
+        } else if coding == "*" {
+            &mut any
+        } else {
+            continue;
+        };
+        *slot = Some(slot.map_or(weight, |seen| seen.max(weight)));
+    }
+    gzip.or(any).is_some_and(|weight| weight > 0)
+}
+
+/// An RFC 9110 `qvalue` in thousandths: `0[.ddd]` or `1[.000]`.
+fn qvalue(text: &str) -> Option<u16> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let thousandths = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0u16, |n, digit| n * 10 + u16::from(digit - b'0'));
+    match whole {
+        "0" => Some(thousandths),
+        "1" if thousandths == 0 => Some(1000),
+        _ => None,
+    }
 }
 
 fn preflight(
@@ -471,6 +566,112 @@ mod tests {
             remote.oneshot(base().body(Body::empty())?).await?.status(),
             403
         );
+        Ok(())
+    }
+
+    fn gunzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut plain)
+            .unwrap();
+        plain
+    }
+
+    async fn body(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn accept_encoding_follows_rfc_9110() {
+        for (value, expected) in [
+            (None, false),
+            (Some("gzip, deflate, br, zstd"), true),
+            (Some("GZIP;q=0.5"), true),
+            (Some("gzip;q=0"), false),
+            (Some("*"), true),
+            (Some("*;q=0"), false),
+            (Some("gzip;q=0, *"), false),
+            (Some("*;q=0, x-gzip"), true),
+            (Some("br"), false),
+            (Some("gzip;q=2"), false),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            }
+            assert_eq!(accepts_gzip(&headers), expected, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_state_is_gzipped_only_when_taken() -> TestResult {
+        let state = serde_json::json!({
+            "threads": (0..200).map(|n| format!("thread {n}")).collect::<Vec<_>>()
+        })
+        .to_string();
+        assert!(state.len() > MIN_GZIP_BYTES);
+        let packed = state_response(state.clone(), true).await;
+        assert_eq!(packed.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(packed.headers()[header::CONTENT_TYPE], "application/json");
+        // Hyper writes Content-Length from the exact size.
+        let length = packed.body().size_hint().exact();
+        let bytes = body(packed).await;
+        assert_eq!(Some(bytes.len() as u64), length);
+        assert!(bytes.len() < state.len());
+        assert_eq!(gunzip(&bytes), state.as_bytes());
+
+        let plain = state_response(state.clone(), false).await;
+        assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(body(plain).await, state.as_bytes());
+
+        let small = state_response("{}".into(), true).await;
+        assert!(!small.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(body(small).await, b"{}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_state_varies_on_accept_encoding() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let address = "127.0.0.1:42567".parse()?;
+        let registry = Registry::open(home.path(), address)?;
+        let grant = issue(&registry, "https://scene.example")?;
+        let app = router(registry).layer(axum::Extension(ConnectInfo(address)));
+        for (path, varies) in [(STATE_PATH, true), (EVENTS_PATH, false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    request(path)
+                        .header(header::ORIGIN, "https://scene.example")
+                        .header(header::AUTHORIZATION, format!("Bearer {}", grant.token))
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let vary: Vec<_> = response
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .map(|v| v.to_str().unwrap_or_default().to_owned())
+                .collect();
+            assert!(vary.iter().any(|v| v == "Origin"), "{path} {vary:?}");
+            assert_eq!(
+                vary.iter()
+                    .any(|v| v.eq_ignore_ascii_case("accept-encoding")),
+                varies,
+                "{path} {vary:?}"
+            );
+            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(
+                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                "https://scene.example"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
         Ok(())
     }
 

@@ -3,6 +3,7 @@
 mod chair_discussion;
 mod chat_sim;
 mod committee_seat;
+mod compression;
 mod conference;
 mod discovery;
 mod error;
@@ -189,6 +190,9 @@ pub(crate) fn router(state: AppState) -> Router {
         .method_not_allowed_fallback(|| async { ApiFailure::method_not_allowed() })
         // Outermost, so errors and fallbacks carry it too.
         .layer(map_response_with_state(epoch, stamp_epoch))
+        // Outside even that: the epoch header is set before the body is
+        // encoded, and a gzip request body is decoded before any handler.
+        .layer(axum::middleware::from_fn(compression::gzip))
         .with_state(state)
 }
 

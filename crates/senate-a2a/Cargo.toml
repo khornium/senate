@@ -12,7 +12,10 @@ senate-core = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 eventsource-stream = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
+# Rebuilds a response around its decoded body (`client::gunzip_response`).
+http = "1"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

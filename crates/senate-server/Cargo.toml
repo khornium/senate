@@ -17,6 +17,7 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 getrandom = "0.4"
 subtle = { workspace = true }

@@ -108,6 +108,8 @@ pub struct HttpSenate {
     http: reqwest::Client,
     /// No overall timeout: the stream never finishes.
     streaming: reqwest::Client,
+    /// Ask for gzip on short requests: false for a server on this machine.
+    gzip: bool,
 }
 
 impl std::fmt::Debug for HttpSenate {
@@ -130,6 +132,7 @@ impl HttpSenate {
             streaming: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()?,
+            gzip: !crate::client::is_loopback_url(server_url),
         })
     }
 
@@ -137,13 +140,28 @@ impl HttpSenate {
         format!("{}{path}", self.base)
     }
 
+    /// A short request: authenticated, and asking for gzip off this machine.
     fn authed(&self, request: RequestBuilder) -> RequestBuilder {
-        request.bearer_auth(&self.token)
+        let request = request.bearer_auth(&self.token);
+        if self.gzip {
+            request.header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        } else {
+            request
+        }
     }
 }
 
-/// The response, or the server's [`ApiError`] as an error.
+/// The response with its body decoded, or the server's [`ApiError`] as an
+/// error. A gzip body is decoded whether or not it was asked for.
 async fn checked(response: Response, what: &str) -> anyhow::Result<Response> {
+    let response = crate::client::gunzip_response(response, crate::client::MAX_GZIP_BODY_BYTES)
+        .await
+        .with_context(|| format!("{what}: the Senate server's response"))?;
+    status_checked(response, what).await
+}
+
+/// The response, or the server's [`ApiError`] as an error; its body untouched.
+async fn status_checked(response: Response, what: &str) -> anyhow::Result<Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -312,8 +330,11 @@ impl SenateApi for HttpSenate {
         after: Seq,
         senator: &SenatorName,
     ) -> anyhow::Result<SenateStream> {
+        // Never gzip: an event stream is read as it arrives.
         let response = self
-            .authed(self.streaming.get(self.url(&api::stream_path(committee))))
+            .streaming
+            .get(self.url(&api::stream_path(committee)))
+            .bearer_auth(&self.token)
             .query(&StreamQuery {
                 after,
                 senator: Some(senator.clone()),
@@ -323,6 +344,90 @@ impl SenateApi for HttpSenate {
             .send()
             .await
             .context("opening the committee stream")?;
-        Ok(sse_stream(checked(response, "stream").await?))
+        Ok(sse_stream(status_checked(response, "stream").await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::fixture;
+
+    fn committee() -> CommitteeId {
+        "refund-v2".parse().unwrap()
+    }
+
+    fn senator() -> SenatorName {
+        "claude".parse().unwrap()
+    }
+
+    #[test]
+    fn gzip_is_asked_for_only_off_this_machine() {
+        for (url, gzip) in [
+            ("http://127.0.0.1:8765", false),
+            ("http://localhost:8765/", false),
+            ("http://[::1]:8765", false),
+            ("https://senate.example", true),
+        ] {
+            assert_eq!(HttpSenate::new(url, "t").unwrap().gzip, gzip, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_requests_ask_for_and_decode_gzip() {
+        let cursor = serde_json::to_vec(&Cursor { seq: Seq(42) }).unwrap();
+        let (url, seen) =
+            fixture::serve("application/json", fixture::gzip(&cursor), Some("gzip")).await;
+        let mut senate = HttpSenate::new(&url, "t").unwrap();
+        // As a server elsewhere would be.
+        senate.gzip = true;
+        let seq = senate
+            .cursor(&committee(), "read", &senator())
+            .await
+            .unwrap();
+        assert_eq!(seq, Seq(42));
+        assert_eq!(seen.lock().unwrap()[0].1.as_deref(), Some("gzip"));
+
+        // On loopback nothing is asked for, but gzip is still read.
+        let local = HttpSenate::new(&url, "t").unwrap();
+        let seq = local
+            .cursor(&committee(), "read", &senator())
+            .await
+            .unwrap();
+        assert_eq!(seq, Seq(42));
+        assert_eq!(seen.lock().unwrap()[1].1, None);
+    }
+
+    #[tokio::test]
+    async fn a_gzip_bomb_is_refused() {
+        let bomb = fixture::gzip(&vec![b' '; crate::client::MAX_GZIP_BODY_BYTES + 1]);
+        let (url, _) = fixture::serve("application/json", bomb, Some("gzip")).await;
+        let error = HttpSenate::new(&url, "t")
+            .unwrap()
+            .cursor(&committee(), "read", &senator())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("decompression bomb"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_stream_never_asks_for_gzip() {
+        let (url, seen) = fixture::serve(
+            "text/event-stream",
+            b"event: ping\ndata: \n\n".to_vec(),
+            None,
+        )
+        .await;
+        let mut senate = HttpSenate::new(&url, "t").unwrap();
+        senate.gzip = true;
+        let mut stream = senate
+            .stream(&committee(), Seq::ZERO, &senator())
+            .await
+            .unwrap();
+        assert!(matches!(stream.next().await, Some(Ok(StreamItem::Ping))));
+        assert_eq!(seen.lock().unwrap()[0].1, None);
     }
 }
