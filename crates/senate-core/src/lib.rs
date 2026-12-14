@@ -80,6 +80,7 @@
 //! [`Address::Other`].
 
 pub mod address;
+pub mod agenda;
 pub mod alias;
 pub mod api;
 pub mod batch_plan;
@@ -94,6 +95,7 @@ pub mod duty;
 pub mod event;
 pub mod external_bot_seat;
 pub mod flatten;
+pub mod governance;
 pub mod hub;
 pub mod ids;
 pub mod joint;
@@ -102,17 +104,20 @@ pub mod locator;
 pub mod memory;
 pub mod mention;
 pub mod orchestration;
+pub mod proposal;
 pub mod roster;
 pub mod seat_grant;
 pub mod secretary_work;
 pub mod senate;
 pub mod senator;
 pub mod senator_id;
+pub mod standing_order;
 pub mod surface;
 pub mod task;
 pub mod work;
 
 pub use address::{Address, AddressParseError, Guest, GuestError, MAX_GUEST_ID_LEN};
+pub use agenda::{AgendaFold, AgendaRecord, AgendaSpec, AgendaState, MAX_BRIEF_AGENDAS};
 pub use api::{ChildSeat, ChildSeats, ChildSenate};
 pub use batch_plan::{
     BatchAction, BatchContext, BatchContextQuery, BatchDelivery, BatchDispatch, BatchGrant,
@@ -161,6 +166,7 @@ pub use external_bot_seat::{
     DEFAULT_BOT_REPLY_TIMEOUT_SECS, ExternalBotSeat, ExternalBotSeatChange, ExternalBotSeatError,
     ExternalBotSeatFold, bot_call_id, bot_call_id_of,
 };
+pub use governance::GovernanceFold;
 pub use hub::{
     Appended, Hub, HubError, MirrorRef, ReassignRefused, reassign_event, reassign_transition,
 };
@@ -173,6 +179,10 @@ pub use memory::{
 };
 pub use mention::{Found, Mention, MentionParseError};
 pub use orchestration::{MAX_HOPS_LIMIT, OrchestrationMeta, OrchestrationStage};
+pub use proposal::{
+    MAX_PROPOSAL_BODY_BYTES, OrderRejectionNote, ProposalEffect, ProposalFold, ProposalPayload,
+    ProposalRecord, ProposalState, ProposalSummary, ProposalVote,
+};
 pub use roster::{
     Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, ExecutionProxyGrant, Office, People,
     PersonNames, Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError,
@@ -188,6 +198,11 @@ pub use seat_grant::{
 pub use senate::{KEYWORDS, KeywordError, SenatePath, SenatePathError, check_not_keyword};
 pub use senator::{SenatorName, SenatorNameError};
 pub use senator_id::{SenatorId, SenatorIdParseError};
+pub use standing_order::{
+    IntakeDispatch, OrderIntake, OrderRunCompletion, OrderRunDispatch, OrderRunOutcome,
+    OrderRunPayload, OrderSchedule, OrderScope, OrderState, RunTrigger, StandingOrderFold,
+    StandingOrderRecord, StandingOrderSpec, is_automation_sender,
+};
 pub use surface::{
     AdoptedGroup, AnnouncementSection, Card, ChatSurface, CreatedGroup, DirectReply, NewGroup,
     PostTarget, Posted, SurfaceError, UnboundMention,

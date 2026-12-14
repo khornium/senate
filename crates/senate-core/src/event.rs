@@ -780,6 +780,11 @@ pub mod meta {
     /// ([`PROPOSAL_DECISION`](super::PROPOSAL_DECISION)) makes it a proposal
     /// the Speaker asks people to confirm: agents propose, people decide.
     /// The resulting `decision` has `thread` = the proposal's seq.
+    ///
+    /// A JSON object here is a v1 proposal
+    /// ([`ProposalPayload`](crate::proposal::ProposalPayload)): readers of
+    /// the string form pass it by, and it is resolved through the server's
+    /// governance endpoint instead.
     pub const PROPOSAL: &str = "proposal";
     /// `decision` confirming a proposal: the proposing agent's address.
     pub const PROPOSED_BY: &str = "proposed_by";
@@ -979,6 +984,22 @@ pub mod meta {
     /// on the `answer` the Speaker records for that bot's reply. Carries no
     /// state, so a bot-sourced answer may hold it.
     pub const BOT_CALL_ID: &str = "bot_call_id";
+    /// In a proposal's thread: a person's resolution of one exact revision
+    /// ([`ProposalVote`](crate::proposal::ProposalVote)). Written only by
+    /// the server's governance endpoint.
+    pub const PROPOSAL_VOTE: &str = "proposal_vote";
+    /// `note`: an agenda as enacted
+    /// ([`AgendaRecord`](crate::agenda::AgendaRecord)). Written only by the
+    /// server's governance endpoints.
+    pub const AGENDA: &str = "agenda";
+    /// `note`: a standing order as enacted or changed
+    /// ([`StandingOrderRecord`](crate::standing_order::StandingOrderRecord)).
+    /// Written only by the server's governance endpoints.
+    pub const STANDING_ORDER: &str = "standing_order";
+    /// A standing order's run: its dispatch or its completion
+    /// ([`OrderRunPayload`](crate::standing_order::OrderRunPayload)).
+    /// Written only by the server's order engine.
+    pub const ORDER_RUN: &str = "order_run";
 }
 
 fn flag(event: &Event, key: &str) -> bool {

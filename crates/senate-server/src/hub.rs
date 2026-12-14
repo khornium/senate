@@ -55,8 +55,10 @@ use crate::rules::check_may_change_state;
 use crate::seats::Seats;
 
 mod conference;
+mod governance;
 mod joint;
 mod naming;
+pub(crate) mod orders;
 pub(crate) mod secretary;
 mod secretary_work;
 pub(crate) mod triggers;
@@ -139,6 +141,11 @@ pub struct ServerHub {
     chair_dockets: Caches<ChairDocket>,
     duties: Caches<DutyFold>,
     seat_grants: Caches<SeatGrantFold>,
+    governance: Caches<senate_core::GovernanceFold>,
+    /// Serializes the governance endpoints (resolutions, agendas, order
+    /// state changes), so a standing order's next revision is computed and
+    /// written with nothing in between.
+    pub(crate) governance_gate: tokio::sync::Mutex<()>,
 }
 
 /// Something folded from a committee's log, in seq order, that ignores what it
@@ -247,6 +254,18 @@ impl Fold for Checkpoints {
     }
 }
 
+impl Fold for senate_core::GovernanceFold {
+    fn fresh(_: &CommitteeId, _: &People) -> Self {
+        senate_core::GovernanceFold::new()
+    }
+    fn head(&self) -> Seq {
+        senate_core::GovernanceFold::head(self)
+    }
+    fn observe(&mut self, event: &Event) {
+        senate_core::GovernanceFold::observe(self, event);
+    }
+}
+
 impl Fold for SeatGrantFold {
     fn fresh(_: &CommitteeId, people: &People) -> Self {
         SeatGrantFold::new(people.clone())
@@ -349,6 +368,8 @@ impl ServerHub {
             chair_dockets: Mutex::default(),
             duties: Mutex::default(),
             seat_grants: Mutex::default(),
+            governance: Mutex::default(),
+            governance_gate: tokio::sync::Mutex::new(()),
         }
     }
 
