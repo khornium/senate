@@ -1,0 +1,3 @@
+DEVELOPMENT_TEAM = C9389K29F8
+SENATE_IOS_BUNDLE_ID = ai.elata.senate.ios
+#include? "Local.xcconfig"

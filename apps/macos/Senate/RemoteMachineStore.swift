@@ -132,9 +132,10 @@ nonisolated struct SystemRemoteMachineKeychain: RemoteMachineKeychain {
         }
     }
 
-    var service = "dev.senate.macos.machines"
+    var service = "ai.elata.senate.macos.machines"
+    var legacyService = "dev.senate.macos.machines"
 
-    private func query(_ id: String? = nil) -> [String: Any] {
+    private func query(_ id: String? = nil, service: String) -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -145,9 +146,16 @@ nonisolated struct SystemRemoteMachineKeychain: RemoteMachineKeychain {
     }
 
     func all() -> [RemoteMachine] {
+        // Avoid a Keychain permission prompt for a legacy private key when
+        // we already have the current pairing for that Mac.
+        let current = machines(in: service)
+        return current + machines(in: legacyService, excluding: Set(current.map(\.id)))
+    }
+
+    private func machines(in service: String, excluding known: Set<String> = []) -> [RemoteMachine] {
         // The accounts first, then each item's data: a file-based keychain
         // returns no data for more than one item at a time.
-        var q = query()
+        var q = query(service: service)
         q[kSecMatchLimit as String] = kSecMatchLimitAll
         q[kSecReturnAttributes as String] = true
         var result: CFTypeRef?
@@ -155,8 +163,8 @@ nonisolated struct SystemRemoteMachineKeychain: RemoteMachineKeychain {
               let items = result as? [[String: Any]] else { return [] }
         let decoder = JSONDecoder()
         return items.compactMap { item in
-            guard let account = item[kSecAttrAccount as String] as? String else { return nil }
-            var one = query(account)
+            guard let account = item[kSecAttrAccount as String] as? String, !known.contains(account) else { return nil }
+            var one = query(account, service: service)
             one[kSecMatchLimit as String] = kSecMatchLimitOne
             one[kSecReturnData as String] = true
             var data: CFTypeRef?
@@ -172,15 +180,17 @@ nonisolated struct SystemRemoteMachineKeychain: RemoteMachineKeychain {
             kSecValueData as String: data,
             kSecAttrLabel as String: "Senate · \(machine.name)",
         ]
-        var status = SecItemUpdate(query(machine.id) as CFDictionary, attributes as CFDictionary)
+        var status = SecItemUpdate(query(machine.id, service: service) as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query(machine.id).merging(attributes) { $1 } as CFDictionary, nil)
+            status = SecItemAdd(query(machine.id, service: service).merging(attributes) { $1 } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw Failure(status: status) }
     }
 
     func delete(_ id: String) {
-        SecItemDelete(query(id) as CFDictionary)
+        for source in [service, legacyService] {
+            SecItemDelete(query(id, service: source) as CFDictionary)
+        }
     }
 }
 

@@ -1,8 +1,8 @@
 {
   "default-configuration": "Release",
   "configurations": [
-    "Debug",
-    "Release",
+    { "name": "Debug", "file": "Base.xcconfig" },
+    { "name": "Release", "file": "Base.xcconfig" },
   ],
   "localizations": {
     "development": "en",
@@ -20,6 +20,7 @@
     },
   ],
   "files": [
+    { "path": "Base.xcconfig" },
     {
       "kind": "group",
       "name": "Products",
@@ -125,7 +126,7 @@
           "-framework",
           "CoreFoundation",
         ],
-        "PRODUCT_BUNDLE_IDENTIFIER": "dev.senate.ios.core",
+        "PRODUCT_BUNDLE_IDENTIFIER": "$(SENATE_IOS_BUNDLE_ID).core",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SKIP_INSTALL": "YES",
       },
@@ -156,6 +157,7 @@
       ],
       "build-settings": {
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
+        "CODE_SIGN_ENTITLEMENTS": "Senate.entitlements",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "Senate/Info.plist",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation": "YES",
@@ -167,7 +169,7 @@
           "$(inherited)",
           "@executable_path/Frameworks",
         ],
-        "PRODUCT_BUNDLE_IDENTIFIER": "dev.senate.ios",
+        "PRODUCT_BUNDLE_IDENTIFIER": "$(SENATE_IOS_BUNDLE_ID)",
         "PRODUCT_NAME": "Senate",
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
         "SWIFT_DEFAULT_ACTOR_ISOLATION": "MainActor",
@@ -188,7 +190,7 @@
       "build-settings": {
         "BUNDLE_LOADER": "$(TEST_HOST)",
         "GENERATE_INFOPLIST_FILE": "YES",
-        "PRODUCT_BUNDLE_IDENTIFIER": "dev.senate.ios.tests",
+        "PRODUCT_BUNDLE_IDENTIFIER": "$(SENATE_IOS_BUNDLE_ID).tests",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
         "SWIFT_DEFAULT_ACTOR_ISOLATION": "MainActor",
@@ -210,7 +212,7 @@
     "GCC_OPTIMIZATION_LEVEL[config=Debug]": "0",
     "IPHONEOS_DEPLOYMENT_TARGET": "27.2",
     "LOCALIZATION_PREFERS_STRING_CATALOGS": "YES",
-    "MARKETING_VERSION": "0.31.1",
+    "MARKETING_VERSION": "0.36.0",
     "ONLY_ACTIVE_ARCH[config=Debug]": "YES",
     "SDKROOT": "iphoneos",
     "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",

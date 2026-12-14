@@ -16,10 +16,25 @@ Senate server. When the daemon is down the window says why, keeps retrying
 installs the daemon as a service. A release build carries its own `senate`
 and `senated` (`Contents/Helpers`): when nobody has set Senate up in
 `~/.senate`, the window offers *Install & Start*, which installs them in
-`~/Library/Application Support/dev.senate.app/bin` and runs `senate setup
+`~/Library/Application Support/ai.elata.senate.macos/bin` and runs `senate setup
 --local --yes`; the app then keeps them on its own version after each update
 (`ManagedDaemon.swift`). It updates itself from GitHub releases
 (`AppUpdater.swift`).
+
+### Upgrading from `dev.senate.app`
+
+The old updater checks for its own bundle ID. Install the first
+`ai.elata.senate.macos` build from the release disk image. For a separately
+managed service, upgrade the CLI and daemon first, then
+[pin the replacement app](../../docs/person-guard.md) during service installation.
+The new daemon accepts either ID with the usual signing and pin checks.
+
+On first launch the app copies missing preferences from the old domain.
+Existing `dev.senate.app/bin` and `dev.senate.app/Scenes` directories under
+Application Support stay in use when their new counterparts are absent.
+This keeps existing links and installed scenes intact. The app also checks
+the old Keychain services for pairings and scene grants. macOS may ask for
+permission to read those entries.
 
 ## Build, run, test
 
@@ -386,9 +401,9 @@ lacks either language.
 
 ## Logs, crashes, performance
 
-The app and the core log under the subsystem `dev.senate.app` (categories
+The app and the core log under the subsystem `ai.elata.senate.macos` (categories
 `app`, `notifications`, `diagnostics`, `core`): Console.app, or
-`/usr/bin/log stream --info --predicate 'subsystem == "dev.senate.app"'`
+`/usr/bin/log stream --info --predicate 'subsystem == "ai.elata.senate.macos"'`
 (Settings › General opens it; in zsh a bare `log` is a builtin). MetricKit's crash and hang reports are written there
 when they arrive; the system's own stay in `~/Library/Logs/DiagnosticReports`.
 Nothing leaves the machine.

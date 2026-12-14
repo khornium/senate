@@ -43,6 +43,26 @@ per request. That connection and the app's streams carry a keepalive every
 
 ## Building
 
+Install both Rust targets with `rustup target add aarch64-apple-ios
+aarch64-apple-ios-sim`. For a device build, automatic signing uses team
+`C9389K29F8` and bundle ID `ai.elata.senate.ios`. To sign with another team,
+create a gitignored `apps/ios/Local.xcconfig` alongside `Base.xcconfig`.
+Set your own team and a unique bundle ID there, for example
+
+```xcconfig
+DEVELOPMENT_TEAM = ABCDE12345
+SENATE_IOS_BUNDLE_ID = com.example.senate.ios
+```
+
+The framework and tests inherit these settings. Xcode reads the overrides
+directly, so changing them requires no project regeneration.
+
+iOS installs the new bundle as a separate app. To keep pairings, sign with
+the same App ID prefix and a profile allowing both Keychain groups in
+`Senate.entitlements`. The new group comes first for writes. The app also
+reads and forgets machines in the old `dev.senate.ios` group. A different
+team needs to pair again. The old app's preferences remain in its container.
+
 ```sh
 scripts/build-core.sh            # SenateCore.xcframework + bindings, into Generated/
 scripts/make-project.sh          # rewrites Senate.xcodeproj (Xcode 27 JSON project)
@@ -78,7 +98,7 @@ SENATE_IOS_FIXTURE_DIR=/tmp/fixture cargo test -p senate --test suite \
   remote_machines::ios_fixture -- --ignored --exact &
 # when /tmp/fixture/code exists:
 SIMCTL_CHILD_SENATE_PAIR_CODE="$(cat /tmp/fixture/code)" SIMCTL_CHILD_SENATE_PAIR_AUTO=1 \
-  xcrun simctl launch <device> dev.senate.ios
+  xcrun simctl launch <device> ai.elata.senate.ios
 # a Debug build also opens SIMCTL_CHILD_SENATE_OPEN, e.g.
 # senate://session/<id>?terminal=watch
 ```

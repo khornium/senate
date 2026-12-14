@@ -63,7 +63,7 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
 
     /// The capture session starts and stops off the main thread, one at a
     /// time; it is only ever touched there after setup.
-    private let queue = DispatchQueue(label: "dev.senate.ios.scanner")
+    private let queue = DispatchQueue(label: "ai.elata.senate.ios.scanner")
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)

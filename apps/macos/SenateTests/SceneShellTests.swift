@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import Senate
 import SenateCore
@@ -92,6 +93,32 @@ import SenateCore
     }
 
     // MARK: Grants, per scene
+
+    @Test func legacyGrantsAreFoundAndRemovedForOneOrAllSenates() throws {
+        let scene = UUID().uuidString
+        let grant = SceneAccess.Grant(token: "test", id: "old", installation: "fixture",
+                                      expiresAt: "2099-01-01T00:00:00Z", name: "test", topology: false)
+        defer { SceneAccess.forgetEverywhere(scene: scene) }
+        for senate in ["first", "second"] {
+            let item: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "dev.senate.app.scene.observe",
+                kSecAttrAccount as String: "\(scene):\(senate)",
+                kSecValueData as String: try JSONEncoder().encode(grant),
+            ]
+            try #require(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+            #expect(SceneAccess.load(senate, scene: scene) == grant)
+        }
+        var renewed = grant
+        renewed.id = "new"
+        SceneAccess.save(renewed, "first", scene: scene)
+        #expect(SceneAccess.load("first", scene: scene) == renewed)
+        SceneAccess.forget("first", scene: scene)
+        #expect(SceneAccess.load("first", scene: scene) == nil)
+        #expect(SceneAccess.load("second", scene: scene) == grant)
+        SceneAccess.forgetEverywhere(scene: scene)
+        #expect(SceneAccess.load("second", scene: scene) == nil)
+    }
 
     // L5: allowing a scene issues one grant of exactly its scope; allowing it
     // again revokes its earlier ones and no one else's.

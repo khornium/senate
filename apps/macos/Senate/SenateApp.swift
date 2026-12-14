@@ -12,9 +12,13 @@ import SenateCore
 @main
 struct SenateApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var app = AppModel.forApp()
+    @State private var app: AppModel
 
     init() {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            AppStorageMigration.migrateDefaults()
+        }
+        _app = State(initialValue: AppModel.forApp())
         Diagnostics.shared.start()
         Perf.watchMainThread()
         // Toolbar actions are icons with their titles in tooltips: show

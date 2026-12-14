@@ -9,7 +9,7 @@
 #
 # Usage: scripts/build-core.sh [--release]
 # Xcode runs it as a pre-build phase; there CONFIGURATION picks the profile
-# and PLATFORM_NAME the one slice it needs (both when run by hand).
+# and PLATFORM_NAME selects the initial slice (both when run by hand).
 set -euo pipefail
 
 app_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,11 +44,14 @@ if [[ $profile == release ]]; then
   cargo_profile=(--release)
 fi
 
-case "${PLATFORM_NAME:-}" in
-  iphoneos) triples=(aarch64-apple-ios) ;;
-  iphonesimulator) triples=(aarch64-apple-ios-sim) ;;
-  *) triples=(aarch64-apple-ios aarch64-apple-ios-sim) ;;
-esac
+# Xcode checks available slices before running this phase. Once set up for
+# both destinations, keep both so switching devices never fails at planning.
+triples=(aarch64-apple-ios aarch64-apple-ios-sim)
+if [[ "${PLATFORM_NAME:-}" == iphoneos && ! -d "$out/SenateCore.xcframework/ios-arm64-simulator" ]]; then
+  triples=(aarch64-apple-ios)
+elif [[ "${PLATFORM_NAME:-}" == iphonesimulator && ! -d "$out/SenateCore.xcframework/ios-arm64" ]]; then
+  triples=(aarch64-apple-ios-sim)
+fi
 
 for triple in "${triples[@]}"; do
   echo "build-core.sh: cargo build -p $crate ($profile, $triple)"

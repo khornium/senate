@@ -23,7 +23,7 @@ struct ManagedDaemonTests {
         }
         let managed = ManagedDaemon(
             helpers: helpersDir,
-            root: dir.appendingPathComponent("Application Support/dev.senate.app", isDirectory: true),
+            root: dir.appendingPathComponent("Application Support/ai.elata.senate.macos", isDirectory: true),
             home: dir.appendingPathComponent("home/.senate", isDirectory: true),
             links: dir.appendingPathComponent("home/.local/bin", isDirectory: true),
             appVersion: version,

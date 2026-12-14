@@ -829,7 +829,7 @@ pub(crate) fn service_name(home: &std::path::Path) -> String {
 /// building `Senate.app` itself from source without Senate's Developer ID
 /// certificate (a plain `cargo install senate senated` needs no feature and
 /// pairs with the official app). Code identity is then the signing
-/// identifier alone (`dev.senate.app`, `dev.senate.daemon`; ad-hoc
+/// identifier alone (either app ID or `dev.senate.daemon`; ad-hoc
 /// signatures qualify) and no CDHash pin is compared. Never enabled in
 /// official releases.
 pub const SELF_BUILT: bool = cfg!(feature = "self-built");
@@ -876,8 +876,8 @@ pub fn unsafe_mixed_app_status(paths: &Paths) -> Option<String> {
 /// What a person reads while `unsafe_allow_mixed_app` is on.
 pub fn unsafe_mixed_app_notice(locale: Locale) -> &'static str {
     locale.pick(
-        "[UNSAFE] 已启用 unsafe_allow_mixed_app：官方与自行构建（self-built）的 senate、senated 与 Senate.app 互相接受，Senate 代码仅以签名标识识别，不再校验 Developer ID 与 CDHash 固定。以你的用户身份运行的任何程序都可签名为 dev.senate.app 充当应用；托管会话中的进程仍被拒绝，Touch ID 与仅限本人的守卫不变。仅用于开发 Senate，完成后请在 senate.toml 中移除并重启 senated 与 Senate.app。",
-        "[UNSAFE] unsafe_allow_mixed_app is enabled: official and self-built senate, senated and Senate.app accept each other, and Senate code is recognized by its signing identifier alone, without Developer ID or CDHash pinning. Any program running as your user can sign itself dev.senate.app and act as the app; processes in hosted sessions are still refused, and Touch ID and the person-only guards are unchanged. Use it only to develop Senate: remove it from senate.toml and restart senated and Senate.app when done.",
+        "[UNSAFE] 已启用 unsafe_allow_mixed_app：官方与自行构建（self-built）的 senate、senated 与 Senate.app 互相接受，Senate 代码仅以签名标识识别，不再校验 Developer ID 与 CDHash 固定。以你的用户身份运行的任何程序都可签名为 ai.elata.senate.macos 或 dev.senate.app 充当应用；托管会话中的进程仍被拒绝，Touch ID 与仅限本人的守卫不变。仅用于开发 Senate，完成后请在 senate.toml 中移除并重启 senated 与 Senate.app。",
+        "[UNSAFE] unsafe_allow_mixed_app is enabled: official and self-built senate, senated and Senate.app accept each other, and Senate code is recognized by its signing identifier alone, without Developer ID or CDHash pinning. Any program running as your user can sign itself ai.elata.senate.macos or dev.senate.app and act as the app; processes in hosted sessions are still refused, and Touch ID and the person-only guards are unchanged. Use it only to develop Senate: remove it from senate.toml and restart senated and Senate.app when done.",
     )
 }
 
@@ -957,10 +957,14 @@ pub fn daemon_identity_notice(locale: Locale) -> &'static str {
 }
 
 /// Senate's public Apple Developer Team ID: the team an official
-/// `Senate.app` (`dev.senate.app`) is signed by. Every build that checks
+/// `Senate.app` is signed by. Every build that checks
 /// code identity requires it of the app unless `SENATE_PERSON_TEAM_ID`
 /// names another at compile time (a fork signing its own `Senate.app`).
 pub const OFFICIAL_APP_TEAM_ID: &str = "C9389K29F8";
+
+/// Current and pre-migration Senate.app signing identifiers.
+pub const APP_IDENTIFIER: &str = "ai.elata.senate.macos";
+pub const LEGACY_APP_IDENTIFIER: &str = "dev.senate.app";
 
 /// The signing identifier of `senated`.
 pub const DAEMON_IDENTIFIER: &str = "dev.senate.daemon";
@@ -1199,10 +1203,9 @@ pub mod macos {
 
     /// The code requirement for `identifier`.
     ///
-    /// `Senate.app` (`dev.senate.app`) is held to Developer ID: Apple's
-    /// anchor, its identifier and `app_team`, and (outside `self_built`
-    /// and `mixed`) its pinned CDHash, so no program of the user's can sign
-    /// itself `dev.senate.app` and stand in for it.
+    /// Both signing identifiers of `Senate.app` require Apple's anchor and
+    /// `app_team` outside `self_built` and `mixed`. The separate CDHash
+    /// check still limits approval to the exact app pinned at install.
     ///
     /// `senated` (`dev.senate.daemon`) is its identifier, whoever signed it:
     /// Developer ID or ad hoc (`senate setup service install` signs a
@@ -1216,19 +1219,25 @@ pub mod macos {
         mixed: bool,
         app_team: &str,
     ) -> String {
+        let identity = match identifier {
+            APP_IDENTIFIER | LEGACY_APP_IDENTIFIER => format!(
+                "(identifier \"{APP_IDENTIFIER}\" or identifier \"{LEGACY_APP_IDENTIFIER}\")"
+            ),
+            _ => format!("identifier \"{identifier}\""),
+        };
         if mixed || identifier == DAEMON_IDENTIFIER {
             // `unsafe_allow_mixed_app`, or the daemon: any valid signature
             // with the identifier, Developer ID or ad hoc.
-            return format!("identifier \"{identifier}\"");
+            return identity;
         }
         if self_built {
             // Any valid signature (ad hoc included) with the identifier, but
             // never Apple-anchored code: an official Developer ID app and a
             // self-built one refuse each other.
-            return format!("identifier \"{identifier}\" and !anchor apple generic");
+            return format!("{identity} and !anchor apple generic");
         }
         format!(
-            "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{app_team}\""
+            "anchor apple generic and {identity} and certificate leaf[subject.OU] = \"{app_team}\""
         )
     }
 
@@ -1395,7 +1404,7 @@ pub mod macos {
         );
         if let Some((path, hash)) = &code.app {
             let app_rule =
-                requirement("dev.senate.app").context("missing app signing requirement")?;
+                requirement(APP_IDENTIFIER).context("missing app signing requirement")?;
             anyhow::ensure!(
                 pin_matches(hash_path(path, &app_rule), *hash),
                 "The app does not match the new code pin"
@@ -1440,7 +1449,7 @@ pub mod macos {
         let Some((_, expected)) = trusted_code(home).and_then(|pins| pins.app) else {
             return false;
         };
-        requirement("dev.senate.app").is_some_and(|requirement| {
+        requirement(APP_IDENTIFIER).is_some_and(|requirement| {
             guest_hash(Some(audit), audit[5], &requirement) == Some(expected)
         })
     }
@@ -1448,13 +1457,13 @@ pub mod macos {
     /// The `self-built` (and `unsafe_allow_mixed_app`) app check. Without a
     /// Developer ID or a CDHash pin, the app is any live process of this
     /// user, outside every hosted session, whose valid signature carries
-    /// the identifier `dev.senate.app`. No pin record is needed, so a
-    /// rebuilt app is accepted.
+    /// either app identifier. No pin record is needed, so a rebuilt app
+    /// is accepted.
     fn self_built_app(home: &Path, audit: &[u32; 8]) -> bool {
         audit[1] == rustix::process::geteuid().as_raw()
             && audit[5] > 1
             && !crate::mac_scope::hosted_peer(home, audit)
-            && requirement("dev.senate.app")
+            && requirement(APP_IDENTIFIER)
                 .is_some_and(|rule| guest_hash(Some(audit), audit[5], &rule).is_some())
     }
 
@@ -1469,7 +1478,7 @@ pub mod macos {
     }
 
     pub(crate) fn signed_app(pid: u32) -> bool {
-        requirement("dev.senate.app").is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
+        requirement(APP_IDENTIFIER).is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
     }
 
     pub(crate) fn signed_daemon(pid: u32) -> bool {
@@ -1498,8 +1507,8 @@ pub mod macos {
             return Check::info(
                 ID,
                 l.pick(
-                    "self-built 构建：已绕过 Developer ID 与 CDHash 代码固定；应用以签名标识 dev.senate.app 识别，托管会话中的进程仍被拒绝",
-                    "Self-built: Developer ID and CDHash pinning are bypassed; the app is recognized by its signing identifier dev.senate.app, and processes in hosted sessions are still refused",
+                    "self-built 构建：已绕过 Developer ID 与 CDHash 代码固定；应用以签名标识 ai.elata.senate.macos 或 dev.senate.app 识别，托管会话中的进程仍被拒绝",
+                    "Self-built: Developer ID and CDHash pinning are bypassed; the app is recognized by its signing identifier ai.elata.senate.macos or dev.senate.app, and processes in hosted sessions are still refused",
                 ),
             );
         }
@@ -1513,7 +1522,7 @@ pub mod macos {
                 Some(fix),
             );
         };
-        let Some(requirement) = requirement("dev.senate.app") else {
+        let Some(requirement) = requirement(APP_IDENTIFIER) else {
             return Check::warn(
                 ID,
                 l.pick(
@@ -1594,15 +1603,21 @@ pub mod macos {
             return None;
         }
         let (pinned, expected) = trusted_code(home)?.app?;
-        let rule = requirement("dev.senate.app")?;
+        let rule = requirement(APP_IDENTIFIER)?;
         let result = std::process::Command::new("/usr/bin/mdfind")
-            .args(["-0", "kMDItemCFBundleIdentifier == 'dev.senate.app'"])
+            .arg("-0")
+            .arg(format!(
+                "(kMDItemCFBundleIdentifier == '{APP_IDENTIFIER}' || kMDItemCFBundleIdentifier == '{LEGACY_APP_IDENTIFIER}')"
+            ))
             .output()
             .ok()?;
         if !result.status.success() {
             return None;
         }
-        let others: Vec<_> = result
+        // Prefer current copies before truncating the diagnostic. Spotlight
+        // metadata is only a hint; verify every candidate against the team rule.
+        let current = CString::new(format!("identifier \"{APP_IDENTIFIER}\"")).ok()?;
+        let mut others: Vec<_> = result
             .stdout
             .split(|byte| *byte == 0)
             .filter(|bytes| !bytes.is_empty())
@@ -1610,6 +1625,10 @@ pub mod macos {
             .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
             .filter(|path| path != &pinned)
             .filter(|path| hash_path(path, &rule).is_some_and(|hash| hash != expected))
+            .collect();
+        others.sort_by_cached_key(|path| hash_path(path, &current).is_none());
+        let others: Vec<_> = others
+            .into_iter()
             .take(8)
             .map(|path| format!("{path:?}"))
             .collect();
@@ -1733,13 +1752,13 @@ pub mod macos {
                     .canonicalize()
                     .context("locating the installed Senate app")?;
                 let app_rule =
-                    requirement("dev.senate.app").context("Invalid app signing requirement")?;
+                    requirement(APP_IDENTIFIER).context("Invalid app signing requirement")?;
                 let hash = hash_path(&path, &app_rule).with_context(|| {
                     if SELF_BUILT {
-                        "The Senate app does not have the required code identity. A self-built Senate.app must be signed (ad hoc is enough) with the identifier dev.senate.app".to_owned()
+                        format!("A self-built Senate.app must be signed (ad hoc is enough) with the identifier {APP_IDENTIFIER} or {LEGACY_APP_IDENTIFIER}")
                     } else {
                         format!(
-                            "The installed Senate app is not signed by Senate's Developer ID (team {}). Install the official Senate.app, or build senate and senated with --features self-built to pair with a Senate.app built from source",
+                            "Senate.app must be signed by team {} with identifier {APP_IDENTIFIER} or {LEGACY_APP_IDENTIFIER}. Install the official Senate.app, or build senate and senated with --features self-built to pair with a Senate.app built from source",
                             app_team()
                         )
                     }
@@ -1883,7 +1902,7 @@ pub mod macos {
     pub(crate) fn listen(paths: &Paths, queue: Arc<Queue>) -> Option<Listener> {
         unsafe_mixed_app_at(paths.home());
         let name = CString::new(service_name(paths.home())).ok()?;
-        let requirement = requirement("dev.senate.app")?;
+        let requirement = requirement(APP_IDENTIFIER)?;
         let context = Box::new(Context {
             slots: VerificationSlots::default(),
             home: paths.home().canonicalize().ok()?,
@@ -2114,23 +2133,23 @@ pub mod macos {
     #[cfg(test)]
     #[test]
     fn the_app_requires_developer_id_and_the_daemon_its_identifier() {
-        let official = requirement_text("dev.senate.app", false, false, OFFICIAL_APP_TEAM_ID);
+        let official = requirement_text(APP_IDENTIFIER, false, false, OFFICIAL_APP_TEAM_ID);
         assert_eq!(
             official,
-            "anchor apple generic and identifier \"dev.senate.app\" and certificate leaf[subject.OU] = \"C9389K29F8\""
+            "anchor apple generic and (identifier \"ai.elata.senate.macos\" or identifier \"dev.senate.app\") and certificate leaf[subject.OU] = \"C9389K29F8\""
         );
         assert!(
-            requirement_text("dev.senate.app", false, false, "ABCDE12345")
+            requirement_text(APP_IDENTIFIER, false, false, "ABCDE12345")
                 .ends_with("subject.OU] = \"ABCDE12345\""),
             "SENATE_PERSON_TEAM_ID overrides the app's team"
         );
         assert_eq!(
-            requirement_text("dev.senate.app", true, false, OFFICIAL_APP_TEAM_ID),
-            "identifier \"dev.senate.app\" and !anchor apple generic"
+            requirement_text(APP_IDENTIFIER, true, false, OFFICIAL_APP_TEAM_ID),
+            "(identifier \"ai.elata.senate.macos\" or identifier \"dev.senate.app\") and !anchor apple generic"
         );
         assert_eq!(
-            requirement_text("dev.senate.app", false, true, OFFICIAL_APP_TEAM_ID),
-            "identifier \"dev.senate.app\""
+            requirement_text(APP_IDENTIFIER, false, true, OFFICIAL_APP_TEAM_ID),
+            "(identifier \"ai.elata.senate.macos\" or identifier \"dev.senate.app\")"
         );
         for (self_built, mixed) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(
@@ -2205,7 +2224,7 @@ pub mod macos {
             "strict self-built refuses it"
         );
         let app = rule(requirement_text(
-            "dev.senate.app",
+            APP_IDENTIFIER,
             false,
             true,
             OFFICIAL_APP_TEAM_ID,
@@ -2283,8 +2302,8 @@ pub mod macos {
     }
 
     /// An ad hoc `dev.senate.daemon` is accepted by its pinned CDHash and
-    /// refused under any other, while an ad hoc `dev.senate.app` is refused
-    /// by the Developer ID app requirement unless `self_built` or `mixed`.
+    /// refused under any other. Both ad hoc app IDs are refused by the
+    /// Developer ID app requirement unless `self_built` or `mixed`.
     #[cfg(test)]
     #[test]
     fn an_ad_hoc_daemon_is_known_by_its_pinned_cdhash_and_an_ad_hoc_app_is_refused() {
@@ -2320,36 +2339,47 @@ pub mod macos {
             "an ad hoc daemon is never trusted without its pin"
         );
 
-        let app = dir.path().join("app");
-        std::fs::copy("/usr/bin/true", &app).unwrap();
-        assert!(
-            std::process::Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-", "--identifier", "dev.senate.app"])
-                .arg(&app)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
         let app_rule = |self_built, mixed| {
             CString::new(requirement_text(
-                "dev.senate.app",
+                APP_IDENTIFIER,
                 self_built,
                 mixed,
                 OFFICIAL_APP_TEAM_ID,
             ))
             .unwrap()
         };
-        assert_eq!(
-            hash_path(&app, &app_rule(false, false)),
-            None,
-            "official refuses ad hoc"
-        );
-        assert!(
-            hash_path(&app, &app_rule(true, false)).is_some(),
-            "self-built"
-        );
-        assert!(hash_path(&app, &app_rule(false, true)).is_some(), "mixed");
+        for (id, accepted) in [
+            (APP_IDENTIFIER, true),
+            (LEGACY_APP_IDENTIFIER, true),
+            ("ai.elata.senate.macos.other", false),
+        ] {
+            let app = dir.path().join(id);
+            std::fs::copy("/usr/bin/true", &app).unwrap();
+            assert!(
+                std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--identifier", id])
+                    .arg(&app)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                hash_path(&app, &app_rule(false, false)),
+                None,
+                "official refuses ad hoc {id}"
+            );
+            assert_eq!(
+                hash_path(&app, &app_rule(true, false)).is_some(),
+                accepted,
+                "self-built {id}"
+            );
+            assert_eq!(
+                hash_path(&app, &app_rule(false, true)).is_some(),
+                accepted,
+                "mixed {id}"
+            );
+        }
     }
 
     /// A self-built build knows code by its signing identifier alone, ad hoc
@@ -2378,7 +2408,7 @@ pub mod macos {
                     hash_path(&exe, &own).is_some(),
                     "ad hoc code with its identifier"
                 );
-                let app = requirement("dev.senate.app").unwrap();
+                let app = requirement(APP_IDENTIFIER).unwrap();
                 assert_eq!(hash_path(&exe, &app), None, "another identifier is refused");
             }
             assert!(
@@ -2389,7 +2419,7 @@ pub mod macos {
             assert!(!pin_matches(Some([1; 20]), [2; 20]));
             assert!(pin_matches(Some([2; 20]), [2; 20]));
             if !code_identity() {
-                assert!(requirement("dev.senate.app").is_none());
+                assert!(requirement(APP_IDENTIFIER).is_none());
             }
         }
         assert!(

@@ -178,7 +178,7 @@ enum Answer {
 }
 
 const TERMINALS: &std::ffi::CStr = c"(\
-(anchor apple generic and identifier \"dev.senate.app\" and certificate leaf[subject.OU] = \"C9389K29F8\") or \
+(anchor apple generic and (identifier \"ai.elata.senate.macos\" or identifier \"dev.senate.app\") and certificate leaf[subject.OU] = \"C9389K29F8\") or \
 (anchor apple and identifier \"com.apple.Terminal\") or \
 (anchor apple generic and identifier \"com.mitchellh.ghostty\" and certificate leaf[subject.OU] = \"24VZTF6M5V\") or \
 (anchor apple generic and identifier \"com.googlecode.iterm2\" and certificate leaf[subject.OU] = \"H7V7XYVQ7D\") or \

@@ -247,8 +247,9 @@ pub const APP_MANAGED_MARKER: &str = ".managed-by-app";
 
 /// Whether `exe` (canonical) is a `senate` Senate.app manages: in an app
 /// bundle's `Contents/Helpers`, under the app's
-/// `Application Support/dev.senate.app`, or beside its marker; or whether
-/// the Senate home `home` is one the app set up. Senate.app updates those
+/// `Application Support/ai.elata.senate.macos` (or legacy `dev.senate.app`),
+/// or beside its marker; or whether the Senate home `home` is one the
+/// app set up. Senate.app updates those
 /// binaries itself, so `senate update` leaves them alone. A binary someone
 /// installed by hand elsewhere, for a home they set up, is not.
 pub fn app_managed(exe: &Path, home: Option<&Path>) -> bool {
@@ -260,9 +261,10 @@ pub fn app_managed(exe: &Path, home: Option<&Path>) -> bool {
                 .and_then(Path::extension)
                 .is_some_and(|ext| ext == "app")
     });
-    let in_support = exe
-        .ancestors()
-        .any(|dir| dir.ends_with("Library/Application Support/dev.senate.app"));
+    let in_support = exe.ancestors().any(|dir| {
+        dir.ends_with("Library/Application Support/ai.elata.senate.macos")
+            || dir.ends_with("Library/Application Support/dev.senate.app")
+    });
     let marked = |dir: Option<&Path>| dir.is_some_and(|d| d.join(APP_MANAGED_MARKER).exists());
     in_bundle || in_support || marked(exe.parent()) || marked(home)
 }
@@ -1411,6 +1413,12 @@ mod tests {
         ));
         assert!(none(
             "/Users/me/Library/Application Support/dev.senate.app/bin/senate"
+        ));
+        assert!(none(
+            "/Users/me/Library/Application Support/ai.elata.senate.macos/bin/senate"
+        ));
+        assert!(!none(
+            "/Users/me/Library/Application Support/ai.elata.senate.macos.old/bin/senate"
         ));
         assert!(!none("/Users/me/.local/bin/senate"));
         assert!(!none("/opt/homebrew/Cellar/senate/0.25.0/bin/senate"));

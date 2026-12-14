@@ -1,5 +1,5 @@
 //! The core's `tracing` events in the macOS unified log, under the app's
-//! subsystem (`dev.senate.app`, category `core`), beside the Swift side's
+//! subsystem (`ai.elata.senate.macos`, category `core`), beside the Swift side's
 //! own `os.Logger` lines: one place to read both (Console.app, `log
 //! stream`). Levels map to log types: error is an error, warn the default
 //! type, info info, debug and trace debug.
@@ -18,7 +18,7 @@ unsafe extern "C" {
 }
 
 /// The app's subsystem, the one the Swift side logs under too.
-pub const SUBSYSTEM: &str = "dev.senate.app";
+pub const SUBSYSTEM: &str = "ai.elata.senate.macos";
 
 /// An `os_log_t`, made once and kept for the process's life.
 struct Handle(*mut c_void);

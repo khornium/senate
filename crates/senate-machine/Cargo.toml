@@ -11,8 +11,8 @@ description = "The developer-machine side of Senate: sessions, delivery, hosted 
 # Only for building Senate.app itself from source without Senate's Developer
 # ID certificate (a plain `cargo install senate senated` needs no feature and
 # pairs with the official Senate.app): code identity becomes the signing
-# identifier alone
-# (`dev.senate.app`, `dev.senate.daemon`, ad hoc signatures qualify) and no
+# identifier alone (`ai.elata.senate.macos` or legacy `dev.senate.app` for
+# the app, `dev.senate.daemon` for the daemon). Ad hoc signatures qualify. No
 # CDHash pin is compared. Touch ID, app confirmation, hosted-session
 # isolation and the person-only guards are unchanged. Never enabled by
 # default or in official releases.

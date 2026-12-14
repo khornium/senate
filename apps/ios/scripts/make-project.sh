@@ -39,8 +39,15 @@ version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "
 # The bindings and the library: the project lists them, the build writes them.
 [[ -f Generated/senate_app_core.swift ]] || scripts/build-core.sh
 
-rm -rf Senate.xcodeproj
-xcrun xcodeproj init Senate.xcodeproj >/dev/null
+# Replace only the generated project file. Keep Package.resolved and xcuserdata.
+staged="$(mktemp -d)"
+trap 'rm -rf "$staged"' EXIT
+xcrun xcodeproj init "$staged/Senate.xcodeproj" >/dev/null
+mkdir -p Senate.xcodeproj
+cp "$staged/Senate.xcodeproj/project.xcproj" Senate.xcodeproj/
+
+x group add-file Base.xcconfig --group /
+x config set Base.xcconfig --group /
 
 # The project's settings, shared by every target.
 set_settings <<SETTINGS
@@ -100,7 +107,7 @@ x target phase add --target SenateCore frameworks
 x group include senate_app_core.swift --group Generated --target SenateCore --phase 1
 x group include SenateCore.xcframework --group Generated --target SenateCore --phase 2
 set_settings --target SenateCore <<SETTINGS
-PRODUCT_BUNDLE_IDENTIFIER dev.senate.ios.core
+PRODUCT_BUNDLE_IDENTIFIER \$(SENATE_IOS_BUNDLE_ID).core
 SKIP_INSTALL YES
 DYLIB_INSTALL_NAME_BASE @rpath
 LD_RUNPATH_SEARCH_PATHS \$(inherited) @executable_path/Frameworks @loader_path/Frameworks
@@ -134,8 +141,9 @@ x group include SenateCore.framework --group Products --target Senate --phase 4
 xcrun xcodeproj pkg add https://github.com/migueldeicaza/SwiftTerm --exact 1.20.0 \
   --product SwiftTerm --target Senate >/dev/null
 set_settings --target Senate <<SETTINGS
-PRODUCT_BUNDLE_IDENTIFIER dev.senate.ios
+PRODUCT_BUNDLE_IDENTIFIER \$(SENATE_IOS_BUNDLE_ID)
 PRODUCT_NAME Senate
+CODE_SIGN_ENTITLEMENTS Senate.entitlements
 INFOPLIST_FILE Senate/Info.plist
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation YES
 INFOPLIST_KEY_UILaunchScreen_Generation YES
@@ -157,7 +165,7 @@ x group add SenateTests --filesystem-path SenateTests
 x group include --group SenateTests --target SenateTests
 x target add-dependency SenateTests Senate
 set_settings --target SenateTests <<SETTINGS
-PRODUCT_BUNDLE_IDENTIFIER dev.senate.ios.tests
+PRODUCT_BUNDLE_IDENTIFIER \$(SENATE_IOS_BUNDLE_ID).tests
 TEST_HOST \$(BUILT_PRODUCTS_DIR)/Senate.app/Senate
 BUNDLE_LOADER \$(TEST_HOST)
 SWIFT_DEFAULT_ACTOR_ISOLATION MainActor
@@ -166,6 +174,21 @@ SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT YES
 SETTINGS
 
 xcrun xcprojformatter --update Senate.xcodeproj
+# xcodeproj generates fresh target and product IDs on every run. Keep the
+# original IDs stable for schemes and user data across regenerations.
+perl -0777 -pi -e '
+  my %ids = (
+    "RustCore" => "B7E9E58830CD4E2C009CB54F",
+    "SenateCore" => "B7ECADC730CD4E2D006B856F",
+    "Senate" => "B70A034030CD4E3500DEBF52",
+    "SenateTests" => "B785F7E130CD4E4B00BA3B6F",
+    "<PRODUCTS>/SenateCore.framework" => "B7ECADC830CD4E2D006B856F",
+    "<PRODUCTS>/Senate.app" => "B70A034130CD4E3500DEBF52",
+    "<PRODUCTS>/SenateTests.xctest" => "B785F7E230CD4E4B00BA3B6F",
+  );
+  s/("(?:name|path)": "([^"]+)",\s*"id": ")([0-9A-F]+)"/$1 . ($ids{$2} \/\/ $3) . q{"}/ge;
+' Senate.xcodeproj/project.xcproj
+grep -q '"build-phase": "Senate/copy/Embed Frameworks", "code-sign-on-copy": true' Senate.xcodeproj/project.xcproj
 
 # The shared scheme: build the app, test SenateTests on it. Schemes are
 # not the tool's; it names the targets by their ids in the project.

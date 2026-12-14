@@ -53,6 +53,24 @@ import SenateCore
         )
     }
 
+    @Test func legacyPairingIsVisibleUntilForgottenAndCurrentPairingWins() throws {
+        let prefix = UUID().uuidString
+        let old = SystemRemoteMachineKeychain(service: prefix + ".old", legacyService: prefix + ".unused")
+        let current = SystemRemoteMachineKeychain(service: prefix + ".new", legacyService: old.service)
+        let studio = machine("Studio")
+        defer { current.delete(studio.id) }
+        try old.save(studio)
+        #expect(current.all() == [studio])
+        var renewed = studio
+        renewed.key = "renewed"
+        try current.save(renewed)
+        #expect(current.all() == [renewed])
+        #expect(old.all() == [studio])
+        current.delete(studio.id)
+        #expect(current.all().isEmpty)
+        #expect(old.all().isEmpty)
+    }
+
     @Test func addressesAreAddressAndPort() {
         #expect(RemoteMachine.validAddress("192.168.1.20:9443"))
         #expect(RemoteMachine.validAddress("[fd00::2]:9443"))

@@ -2,7 +2,7 @@
 # (Senate.xcodeproj is generated, not checked in). See README.md.
 name: Senate
 options:
-  bundleIdPrefix: dev.senate
+  bundleIdPrefix: ai.elata.senate
   developmentLanguage: en
   deploymentTarget:
     macOS: "26.0"
@@ -60,7 +60,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: SenateCore
-        PRODUCT_BUNDLE_IDENTIFIER: dev.senate.core
+        PRODUCT_BUNDLE_IDENTIFIER: ai.elata.senate.macos.core
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES
         # The C side, as the clang module the bindings import.
@@ -115,7 +115,7 @@ targets:
         # so building or running one never takes `senate://` from the
         # installed app; its UI test opens `senate-debug://` links.
         CFBundleURLTypes:
-          - CFBundleURLName: dev.senate.app.link
+          - CFBundleURLName: ai.elata.senate.macos.link
             CFBundleTypeRole: Viewer
             CFBundleURLSchemes:
               - $(SENATE_URL_SCHEME)
@@ -123,7 +123,7 @@ targets:
         # A session dragged from the sidebar onto the window's content opens
         # in a split pane (SplitPane.swift). Only Senate reads it.
         UTExportedTypeDeclarations:
-          - UTTypeIdentifier: dev.senate.app.session
+          - UTTypeIdentifier: ai.elata.senate.macos.session
             UTTypeDescription: Senate Session
             UTTypeConformsTo:
               - public.data
@@ -141,7 +141,7 @@ targets:
         basedOnDependencyAnalysis: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.senate.app
+        PRODUCT_BUNDLE_IDENTIFIER: ai.elata.senate.macos
         PRODUCT_NAME: Senate
         SENATE_URL_SCHEME: senate
         # Set by scripts/release.sh only: the staged built-in scenes.
@@ -180,7 +180,7 @@ targets:
       - target: Senate
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.senate.app.tests
+        PRODUCT_BUNDLE_IDENTIFIER: ai.elata.senate.macos.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Senate.app/Contents/MacOS/Senate
         BUNDLE_LOADER: $(TEST_HOST)
@@ -198,7 +198,7 @@ targets:
       - target: Senate
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.senate.app.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: ai.elata.senate.macos.uitests
         GENERATE_INFOPLIST_FILE: YES
         TEST_TARGET_NAME: Senate
         # XCTestCase's overrides are nonisolated while XCUIApplication is

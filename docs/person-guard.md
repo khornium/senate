@@ -305,7 +305,7 @@ Install or upgrade from the operator's terminal with
 records the app and daemon code-directory hashes under the trusted Senate
 home. The daemon binary doubles as the signed helper. Every app reply checks
 its audit token against the recorded app hash and the requirement
-`anchor apple generic and identifier "dev.senate.app" and certificate leaf[subject.OU] = "TEAM_ID"`.
+`anchor apple generic and (identifier "ai.elata.senate.macos" or identifier "dev.senate.app") and certificate leaf[subject.OU] = "TEAM_ID"`.
 The helper uses `dev.senate.daemon` and the same Apple-issued team requirement.
 The installation pin controls which binary can act when development and
 release builds share a signing key. Apple Development and Developer ID both

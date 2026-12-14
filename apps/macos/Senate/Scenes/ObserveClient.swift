@@ -221,13 +221,18 @@ enum SceneAccess {
         }
     }
 
-    private static let service = "dev.senate.app.scene.observe"
+    private static let service = "ai.elata.senate.macos.scene.observe"
+    private static let legacyService = "dev.senate.app.scene.observe"
 
     /// The Keychain account: the Senate, then the scene.
     private static func account(_ senate: String, _ scene: String) -> String { "\(scene):\(senate)" }
 
     /// The grant kept for this scene and Senate, if any and still in date.
     static func load(_ senate: String, scene: String) -> Grant? {
+        load(senate, scene: scene, service: service) ?? load(senate, scene: scene, service: legacyService)
+    }
+
+    private static func load(_ senate: String, scene: String, service: String) -> Grant? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
             kSecAttrAccount as String: account(senate, scene), kSecReturnData as String: true,
@@ -243,21 +248,35 @@ enum SceneAccess {
         guard let data = try? JSONEncoder().encode(grant) else { return }
         let match: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                     kSecAttrAccount as String: account(senate, scene)]
-        SecItemDelete(match as CFDictionary)
-        var add = match
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        if SecItemUpdate(match as CFDictionary, attributes as CFDictionary) == errSecItemNotFound {
+            SecItemAdd(match.merging(attributes) { $1 } as CFDictionary, nil)
+        }
     }
 
     static func forget(_ senate: String, scene: String) {
+        for source in [service, legacyService] {
+            forget(account: account(senate, scene), service: source)
+        }
+    }
+
+    private static func forget(account: String, service: String) {
         let match: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                    kSecAttrAccount as String: account(senate, scene)]
+                                    kSecAttrAccount as String: account]
         SecItemDelete(match as CFDictionary)
     }
 
     /// Every Keychain item this scene has, for any Senate (a removed scene leaves none).
     static func forgetEverywhere(scene: String) {
+        for source in [service, legacyService] {
+            forgetEverywhere(scene: scene, service: source)
+        }
+    }
+
+    private static func forgetEverywhere(scene: String, service: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
             kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll,
@@ -266,9 +285,7 @@ enum SceneAccess {
         guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let items = out as? [[String: Any]] else { return }
         for item in items {
             guard let account = item[kSecAttrAccount as String] as? String, account.hasPrefix("\(scene):") else { continue }
-            let match: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                        kSecAttrAccount as String: account]
-            SecItemDelete(match as CFDictionary)
+            forget(account: account, service: service)
         }
     }
 

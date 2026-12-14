@@ -16,7 +16,9 @@ this Senate's links, and which cards it reads and writes. Nothing in the
 bundle runs before the person confirms.
 
 When the person confirms, the app copies only the checked files into
-`~/Library/Application Support/dev.senate.app/Scenes/<id>/bundle/`. The
+`~/Library/Application Support/ai.elata.senate.macos/Scenes/<id>/bundle/`.
+If only the legacy `dev.senate.app/Scenes` library exists under Application
+Support, the app keeps using it in place, preserving scene IDs and grants. The
 Senate home belongs to the daemon, so scenes are not stored there. `<id>` is
 a random 128-bit identity created at installation. The scene's origin,
 storage and Observe grant are named by this identity, never by the manifest's

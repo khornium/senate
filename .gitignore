@@ -17,3 +17,5 @@ __pycache__/
 # The iOS app: scripts/build-core.sh and xcodebuild write these.
 /apps/ios/Generated/
 /apps/ios/build/
+**/xcuserdata/
+/apps/ios/Local.xcconfig

@@ -6,11 +6,10 @@ A plain release build of `senate` and `senated`, from `cargo install senate
 senated` or `cargo build --release`, needs no feature flag, environment
 variable or manual `codesign`. It works with the official `Senate.app`.
 
-- **`Senate.app` (`dev.senate.app`) stays strictly verified.** Every release
-  build requires the app to carry Senate's Developer ID (team
-  `C9389K29F8`) and the identifier `dev.senate.app`, and pins its exact code
-  hash (CDHash) at `senate setup service install`. No other program running
-  as your user can sign itself `dev.senate.app` and act as the app. A fork
+- **`Senate.app` stays strictly verified.** Every release build requires
+  Senate's Developer ID (team `C9389K29F8`) for both `ai.elata.senate.macos`
+  and the legacy `dev.senate.app`. The service installer pins the app's exact
+  code hash (CDHash) at `senate setup service install`. A fork
   that signs its own `Senate.app` sets its team at compile time with
   `SENATE_PERSON_TEAM_ID`.
 - **`senated` (`dev.senate.daemon`) is known by its pinned CDHash.**
@@ -45,7 +44,8 @@ certificate. An ad hoc `Senate.app` cannot pass the Developer ID check
 above. In a `self-built` build:
 
 - Senate code is recognized by its **signing identifier** alone:
-  `dev.senate.app` for the app, `dev.senate.daemon` for the daemon. Any valid
+  `ai.elata.senate.macos` or `dev.senate.app` for the app,
+  `dev.senate.daemon` for the daemon. Any valid
   signature qualifies, ad hoc included. No CDHash is pinned or compared, so
   a rebuilt binary is accepted without re-pinning.
 - **An Apple-anchored app is refused.** A self-built daemon does not trust
@@ -62,7 +62,7 @@ above. In a `self-built` build:
   `senate setup doctor` reports it under `person_presence.app`.
 
 What you give up: without a Developer ID, any program running as your user
-can sign itself `dev.senate.app` and act as the app. Agents inside hosted
+can sign itself with either app ID and act as the app. Agents inside hosted
 sessions are still refused. Native (unhosted) sessions and other programs
 running as your user are not. Use the official `Senate.app` when that
 matters.
@@ -77,7 +77,7 @@ to run when `SENATE_SELF_BUILT` is set.
 # CLI and daemon
 cargo build --release -p senate -p senated --features self-built
 
-# Senate.app: Xcode signs it ad hoc ("-") as dev.senate.app
+# Senate.app: Xcode signs it ad hoc ("-") as ai.elata.senate.macos
 cd apps/macos
 xcodegen generate
 SENATE_SELF_BUILT=1 xcodebuild -project Senate.xcodeproj -scheme Senate \
@@ -115,7 +115,7 @@ editor neither shows it nor changes it.
 
 With the setting on, a build that checks code identity (official or
 `self-built`) recognizes Senate code by its signing identifier alone:
-`dev.senate.app` or `dev.senate.daemon`, with any valid signature,
+`ai.elata.senate.macos`, `dev.senate.app` or `dev.senate.daemon`, with any valid signature,
 Developer ID or ad hoc. It compares no CDHash pin. The other boundaries
 stay the same:
 
@@ -135,6 +135,6 @@ and the app shows the same notice. If only one side has restarted with the
 setting, `daemon.build` still fails and says to restart.
 
 What you give up: on an official install, any program running as your
-user can sign itself `dev.senate.app` and act as the app, as in a
+user can sign itself with either app ID and act as the app, as in a
 `self-built` install. Agents in hosted sessions are still refused. Turn the
 setting off when you are done.

@@ -133,7 +133,7 @@ final class SceneLibrary {
         }
         #endif
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return support.appendingPathComponent(Bundle.main.bundleIdentifier ?? "dev.senate.app", isDirectory: true)
+        return AppStorageMigration.supportRoot(for: "Scenes", in: support)
             .appendingPathComponent("Scenes", isDirectory: true)
     }
 

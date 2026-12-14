@@ -89,7 +89,7 @@ extension CoreStore {
 extension UTType {
     /// A session dragged from the sidebar onto the window's content.
     /// Declared in the app's Info.plist (project.yml).
-    nonisolated static let senateSession = UTType(exportedAs: "dev.senate.app.session")
+    nonisolated static let senateSession = UTType(exportedAs: "ai.elata.senate.macos.session")
 }
 
 /// What a sidebar row carries when dragged: the session, and its name for

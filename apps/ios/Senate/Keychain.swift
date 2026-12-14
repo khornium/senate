@@ -20,9 +20,10 @@ nonisolated struct Keychain: MachineKeychain {
         }
     }
 
-    var service = "dev.senate.ios.machines"
+    var service = "ai.elata.senate.ios.machines"
+    var legacyService = "dev.senate.ios.machines"
 
-    private func query(_ id: String? = nil) -> [String: Any] {
+    private func query(_ id: String? = nil, service: String) -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -32,7 +33,14 @@ nonisolated struct Keychain: MachineKeychain {
     }
 
     func all() -> [Machine] {
-        var q = query()
+        // A renamed or re-paired machine takes precedence over its old record.
+        var seen = Set<String>()
+        return [service, legacyService].flatMap { machines(in: $0) }
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    private func machines(in service: String) -> [Machine] {
+        var q = query(service: service)
         q[kSecMatchLimit as String] = kSecMatchLimitAll
         q[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -48,14 +56,16 @@ nonisolated struct Keychain: MachineKeychain {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        var status = SecItemUpdate(query(machine.id) as CFDictionary, attributes as CFDictionary)
+        var status = SecItemUpdate(query(machine.id, service: service) as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query(machine.id).merging(attributes) { $1 } as CFDictionary, nil)
+            status = SecItemAdd(query(machine.id, service: service).merging(attributes) { $1 } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw Failure(status: status) }
     }
 
     func delete(_ id: String) {
-        SecItemDelete(query(id) as CFDictionary)
+        for source in [service, legacyService] {
+            SecItemDelete(query(id, service: source) as CFDictionary)
+        }
     }
 }

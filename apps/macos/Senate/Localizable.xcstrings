@@ -5572,13 +5572,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The daemon's log (senated.log in the Senate home), live in its own window. The app and its core also log to the unified log under dev.senate.app (Console.app)."
+            "value": "The daemon's log (senated.log in the Senate home), live in its own window. The app and its core also log to the unified log under ai.elata.senate.macos (Console.app)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "守护进程日志（Senate 主目录中的 senated.log），在独立窗口中实时显示。应用及其核心也写入统一日志，子系统为 dev.senate.app（控制台 App）。"
+            "value": "守护进程日志（Senate 主目录中的 senated.log），在独立窗口中实时显示。应用及其核心也写入统一日志，子系统为 ai.elata.senate.macos（控制台 App）。"
           }
         }
       }

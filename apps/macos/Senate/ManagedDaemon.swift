@@ -4,7 +4,7 @@ import Foundation
 /// the daemon it installs and keeps current from them, for someone who has
 /// no Senate yet.
 ///
-/// The binaries are copied to `~/Library/Application Support/dev.senate.app/bin`
+/// The binaries are copied to `~/Library/Application Support/ai.elata.senate.macos/bin`
 /// (a path that outlives app updates, which the service points at). The
 /// Senate home is the default `~/.senate`, the one place every client
 /// already looks: the CLI, and the MCP server and hooks `senate setup`
@@ -21,7 +21,7 @@ nonisolated struct ManagedDaemon: Sendable {
 
     /// `Senate.app/Contents/Helpers`.
     let helpers: URL
-    /// `~/Library/Application Support/dev.senate.app`.
+    /// `~/Library/Application Support/ai.elata.senate.macos`.
     let root: URL
     /// The Senate home it sets up: `~/.senate`.
     let home: URL
@@ -43,7 +43,7 @@ nonisolated struct ManagedDaemon: Sendable {
             ?? user.appendingPathComponent("Library/Application Support", isDirectory: true)
         return ManagedDaemon(
             helpers: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true),
-            root: support.appendingPathComponent("dev.senate.app", isDirectory: true),
+            root: AppStorageMigration.supportRoot(for: "bin", in: support),
             home: user.appendingPathComponent(".senate", isDirectory: true),
             links: user.appendingPathComponent(".local/bin", isDirectory: true),
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",

@@ -492,8 +492,9 @@ pub struct SecurityConfig {
     /// and `self-built` binaries talk to each other, so a locally built
     /// `senated` or `senate` can be tried with the installed `Senate.app`
     /// (or the reverse). Senate code is then recognized by its signing
-    /// identifier alone (`dev.senate.app`, `dev.senate.daemon`), signed by
-    /// anyone, with no CDHash pin. The other checks stay: same user, never a
+    /// identifier alone (`ai.elata.senate.macos` or legacy `dev.senate.app`
+    /// for the app, `dev.senate.daemon` for the daemon), signed by anyone,
+    /// with no CDHash pin. The other checks stay: same user, never a
     /// process inside a hosted session, Touch ID, the SSH refusals and the
     /// person-only guards. Read once when each process starts; never
     /// changed over agent IPC. Off unless set.
