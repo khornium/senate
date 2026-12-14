@@ -14,6 +14,9 @@ enum TerminalMode: String, Identifiable {
 /// key bar, its size following this view's (rotation, a Duo folding or
 /// unfolding). With the Speaker grant the person confirms an attach here
 /// with Face ID or Touch ID; otherwise the Mac asks its person first.
+/// Attached, photos, files and folders (the paperclip, or dropped on the
+/// terminal in iPad Split View) are staged on the session's machine and
+/// their paths pasted at the prompt.
 struct TerminalSheet: View {
     @Environment(CoreStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -21,6 +24,14 @@ struct TerminalSheet: View {
     let title: String
     @State var mode: TerminalMode
     @State private var controller = TerminalController()
+    @State private var pickingPhotos = false
+    @State private var pickingFiles = false
+    @State private var upload = UploadMeter()
+
+    /// Whether files can be put into the terminal now.
+    private var canDrop: Bool {
+        mode == .attach && (store.canAttach || store.canControl) && !upload.running
+    }
 
     var body: some View {
         NavigationStack {
@@ -36,6 +47,19 @@ struct TerminalSheet: View {
                                 .padding()
                         }
                     }
+                    .overlay(alignment: .top) {
+                        if upload.running {
+                            UploadProgressView(meter: upload)
+                                .frame(maxWidth: 280)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(.regularMaterial, in: Capsule())
+                                .padding(.top, 10)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.default, value: upload.running)
+                    .attachmentDrop(enabled: canDrop) { put($0) }
                 if mode == .attach {
                     KeyBar { controller.send($0) }
                 }
@@ -54,7 +78,21 @@ struct TerminalSheet: View {
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 220)
                 }
+                if mode == .attach && (store.canAttach || store.canControl) {
+                    ToolbarItem(placement: .primaryAction) {
+                        AttachmentMenu(
+                            symbol: "paperclip", disabled: upload.running,
+                            photos: { pickingPhotos = true },
+                            files: { pickingFiles = true },
+                            paste: {
+                                if let image = Attachment.pasted() { put([image]) }
+                                else { store.banner = String(localized: "There is no image on the clipboard.") }
+                            }
+                        )
+                    }
+                }
             }
+            .attachmentPickers(photos: $pickingPhotos, files: $pickingFiles) { put($0) }
         }
         .task(id: mode) {
             guard let core = store.core else { return }
@@ -64,6 +102,27 @@ struct TerminalSheet: View {
             controller.open(core: core, sessionId: sessionId, mode: mode, userVerified: verified)
         }
         .onDisappear { controller.close() }
+    }
+
+    /// Stage `files` for the session and paste their paths at its prompt.
+    private func put(_ files: [Attachment]) {
+        guard !files.isEmpty else { return }
+        guard canDrop else {
+            files.forEach { $0.discard() }
+            return
+        }
+        let meter = upload
+        meter.start(files)
+        Task {
+            let paths = await store.dropInTerminal(sessionId: sessionId, files: files) { f in
+                Task { @MainActor in meter.update(f) }
+            }
+            meter.finish()
+            files.forEach { $0.discard() }
+            if let paths, !paths.isEmpty {
+                controller.paste(Attachment.terminalPaste(paths))
+            }
+        }
     }
 }
 
@@ -139,6 +198,11 @@ final class TerminalController {
     func send(_ bytes: [UInt8]) {
         guard mode == .attach else { return }
         _ = stream?.sendKeys(bytes: Data(bytes))
+    }
+
+    /// Text pasted at the prompt as typed (attached only).
+    func paste(_ text: String) {
+        send(Array(text.utf8))
     }
 
     /// The view's size changed: the attached session follows it.

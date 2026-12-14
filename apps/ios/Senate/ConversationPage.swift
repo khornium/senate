@@ -85,16 +85,25 @@ struct ConversationView: UIViewRepresentable {
     let person: String?
     var openThread: (String, UInt64) -> Void = { _, _ in }
     var loadOlder: () -> Void = {}
+    /// The core a session's dropped images are read through, for their
+    /// pictures.
+    var core: (any AppCoreProtocol)?
+    /// Opens a `file:` link's path on the session's machine (Quick Look);
+    /// without it the path is copied.
+    var openFile: ((String) -> Void)?
     /// What the page shows, read here so a change updates the view.
     private let rows: [ConversationRow]
     private let state: [String: Bool]
 
     init(content: ConversationContent?, person: String?,
-         openThread: @escaping (String, UInt64) -> Void = { _, _ in }, loadOlder: @escaping () -> Void = {}) {
+         openThread: @escaping (String, UInt64) -> Void = { _, _ in }, loadOlder: @escaping () -> Void = {},
+         core: (any AppCoreProtocol)? = nil, openFile: ((String) -> Void)? = nil) {
         self.content = content
         self.person = person
         self.openThread = openThread
         self.loadOlder = loadOlder
+        self.core = core
+        self.openFile = openFile
         if case let .session(t) = content {
             rows = t.loading ? [] : t.rows
             state = ["hasOlder": t.hasOlder, "loadingOlder": t.loadingOlder, "working": t.working]
@@ -123,8 +132,17 @@ struct ConversationView: UIViewRepresentable {
         page.person = person
         page.openThread = openThread
         page.loadOlder = loadOlder
+        page.core = core
+        page.openFile = openFile
         page.show(content)
     }
+}
+
+/// A session's row with the pictures known of the images it names: a
+/// picture read since is a change to send.
+struct PicturedRow: Equatable {
+    let row: PilledRow
+    let pictures: [String]
 }
 
 /// One page in one web view: what it shows, sent through the shared
@@ -135,6 +153,8 @@ final class ConversationPage: NSObject, WKNavigationDelegate, ConversationMessag
     var person: String?
     var openThread: (String, UInt64) -> Void = { _, _ in }
     var loadOlder: () -> Void = {}
+    var core: (any AppCoreProtocol)?
+    var openFile: ((String) -> Void)?
 
     private let bridge = ConversationWeb.bridge
     private var content: ConversationContent?
@@ -152,6 +172,7 @@ final class ConversationPage: NSObject, WKNavigationDelegate, ConversationMessag
     private var crashes: [ContinuousClock.Instant] = []
 
     override init() {
+        BundleScheme.thumbnail = { IOSThumbnails.data(token: $0) }
         let config = ConversationWeb.configuration()
         config.dataDetectorTypes = []
         web = WKWebView(frame: .zero, configuration: config)
@@ -185,15 +206,79 @@ final class ConversationPage: NSObject, WKNavigationDelegate, ConversationMessag
 
     private typealias Row = ConversationDiff.Row
 
-    private func encoder(committee: String?) -> ConversationEncoder {
+    private func encoder(committee: String?, session: String? = nil) -> ConversationEncoder {
         ConversationEncoder(
             committee: committee, person: person,
             markdown: { [unowned self] key, text in
                 keys.insert(key)
                 return ConversationMarkdown.encode(key: key, ConversationMarkdown.store.update(key: key, text: text))
             },
-            card: { [unowned self] in cards.insert("\($0)#\($1)") }
+            card: { [unowned self] in cards.insert("\($0)#\($1)") },
+            images: { [unowned self] in extractImages(from: $0, session: session) },
+            thumbnails: { [unowned self] in thumbnails($0, session: session) }
         )
+    }
+
+    // MARK: Dropped images' pictures
+
+    /// The small pictures of the dropped images a note names, as the page's
+    /// URLs; those not pictured yet are read from the session's machine.
+    private func thumbnails(_ text: String, session: String?) -> [String] {
+        Self.dropImages(in: text).compactMap { path in
+            if let url = IOSThumbnails.url(for: path) { return url }
+            fetchThumbnail(path, session: session)
+            return nil
+        }
+    }
+
+    /// A user bubble: the pictures of the dropped images it names, and its
+    /// text without their paths.
+    private func extractImages(from text: String, session: String?) -> (text: String, images: [String]) {
+        var urls: [String] = []
+        var stripped: Set<String> = []
+        for path in Self.dropImages(in: text) {
+            if let url = IOSThumbnails.url(for: path) {
+                urls.append(url)
+                stripped.insert(path)
+            } else {
+                fetchThumbnail(path, session: session)
+            }
+        }
+        return (Attachment.stripImagePaths(in: text, stripped: stripped), urls)
+    }
+
+    /// The images in a session's drops a note names, each on a line of its
+    /// own.
+    static func dropImages(in text: String) -> [String] {
+        guard text.contains("/drops/") else { return [] }
+        return Attachment.imagePaths(in: text).filter(IOSThumbnails.isDropImage)
+    }
+
+    /// The pictures known now of the images `row` names: when one arrives,
+    /// the row is a change the page hears.
+    private static func knownThumbnails(_ row: ConversationRow) -> [String] {
+        let text: String
+        switch row.kind {
+        case let .user(t): text = t
+        case let .senate(m): text = m.text
+        default: return []
+        }
+        return dropImages(in: text).compactMap(IOSThumbnails.url(for:))
+    }
+
+    /// Read a dropped image from the session's machine (once a path, at
+    /// most 20 MiB), make it small, and show the rows again.
+    private func fetchThumbnail(_ path: String, session: String?) {
+        guard let core, let session, IOSThumbnails.claim(path) else { return }
+        Task { [weak self] in
+            let data = try? await core.sessionReadFileBytes(sessionId: session, remotePath: path,
+                                                            maxBytes: UInt64(IOSThumbnails.maxSourceBytes))
+            let ok = await Task.detached(priority: .utility) {
+                data.map { IOSThumbnails.remember(path: path, data: $0) } ?? false
+            }.value
+            IOSThumbnails.finish(path, ok: ok)
+            if ok { self?.push() }
+        }
     }
 
     /// The rows to show, the state line, and the keys a reset renders first.
@@ -203,11 +288,12 @@ final class ConversationPage: NSObject, WKNavigationDelegate, ConversationMessag
             return nil
         case let .session(t):
             let rows = t.loading ? [] : t.rows
-            let encoder = encoder(committee: t.committee)
             let session = t.sessionId
+            let encoder = encoder(committee: t.committee, session: session)
             let out = rows.map { row in
                 let pill = Self.pill(row)
-                return Row(id: row.id, value: PilledRow(row: row, pill: pill)) {
+                let value = PicturedRow(row: PilledRow(row: row, pill: pill), pictures: Self.knownThumbnails(row))
+                return Row(id: row.id, value: value) {
                     encoder.encode(row, session: session, pill: pill)
                 }
             }
@@ -304,8 +390,19 @@ final class ConversationPage: NSObject, WKNavigationDelegate, ConversationMessag
             guard let id = (body["id"] as? NSNumber)?.uint64Value, diff.shows(id) else { return }
         case "link":
             guard let href = body["href"] as? String, href.utf8.count < 4096, let url = URL(string: href),
-                  let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return }
-            UIApplication.shared.open(url)
+                  let scheme = url.scheme?.lowercased() else { return }
+            if scheme == "file" {
+                // A path on the session's machine, never this device's:
+                // fetched and shown in Quick Look, else its path copied.
+                guard let path = RemoteFileLink.path(href) else { return }
+                if case .session = content, let openFile {
+                    openFile(path)
+                } else {
+                    UIPasteboard.general.string = path
+                }
+            } else if ["http", "https", "mailto"].contains(scheme) {
+                UIApplication.shared.open(url)
+            }
         case "copy":
             guard let text = body["text"] as? String, text.utf8.count < 4_000_000 else { return }
             UIPasteboard.general.string = text
