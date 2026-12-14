@@ -130,6 +130,8 @@ pub(crate) fn source() -> Source {
         group_id: GROUP.into(),
         group_name: Some(GROUP_NAME.into()),
         simulated: false,
+        sender_is_bot: false,
+        sender_bot_id: None,
         simulated_by: None,
     }
 }
@@ -227,6 +229,8 @@ pub(crate) fn unbound(from: &str, text: &str, message_ref: &str) -> UnboundMenti
         reply_to_message_ref: None,
         thread_root_message_ref: None,
         addressing: "mention".into(),
+        sender_is_bot: false,
+        sender_bot_id: None,
         sender: sender(from),
         text: text.into(),
     }

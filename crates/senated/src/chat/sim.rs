@@ -492,6 +492,8 @@ impl ChatGateway {
                 Addressing::Mention
             },
             mentions: Vec::new(),
+            sender_is_bot: false,
+            sender_bot_id: None,
             is_direct: false,
             text: request.text,
         };

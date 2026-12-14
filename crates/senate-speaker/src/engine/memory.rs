@@ -120,7 +120,7 @@ pub(super) fn is_discussion(event: &Event) -> bool {
         return false;
     }
     match event.kind {
-        Kind::Chat => event.source.is_some(),
+        Kind::Chat => event.source.is_some() && !event.is_bot_chat(),
         // What crossed in: from another committee or Senate, or a child
         // Senate's answer coming up.
         Kind::Question | Kind::Answer | Kind::Note | Kind::Request => {
@@ -617,6 +617,8 @@ mod tests {
             group_id: "g".into(),
             group_name: None,
             simulated: false,
+            sender_is_bot: false,
+            sender_bot_id: None,
             simulated_by: None,
         });
         assert!(is_discussion(&chat));

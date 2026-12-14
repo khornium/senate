@@ -505,6 +505,14 @@ impl Shared {
         event: &Event,
         dirty: &Notify,
     ) -> Result<(), Intake> {
+        // Raw external chat is for the built-in Speaker policy alone. In
+        // particular, an alternate desk worker must not receive it directly.
+        if event.is_bot_chat() {
+            if self.store.advance(agent, &event.committee, event.seq)? {
+                dirty.notify_one();
+            }
+            return Ok(());
+        }
         if senate_core::is_conference_stream(&event.committee) {
             let state = event.meta.get(meta::CONFERENCE_STATE);
             let adjourned = state.and_then(|v| v.as_str()) == Some("adjourned");
@@ -2062,6 +2070,41 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(rec.posted().len(), 2, "{:?}", rec.posted());
         assert!(rec.posted().iter().all(|(_, line)| line.starts_with('⏳')));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_bot_raw_chat_advances_without_waking_a_worker() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let shared = conference_fixture(home.path());
+        let agent: SenatorName = "worker".parse()?;
+        let project: CommitteeId = "project".parse()?;
+        shared
+            .store
+            .seed_cursor(&agent, &project, Seq::ZERO, Seq::ZERO)?;
+        let chat = NewEvent::new(
+            project.clone(),
+            Kind::Chat,
+            "guest::chat/ou_bot".parse()?,
+            "do it",
+        )
+        .to(Address::senator(&agent))
+        .with_source(senate_core::Source {
+            platform: "chat".into(),
+            group_id: "g".into(),
+            group_name: None,
+            sender_is_bot: true,
+            sender_bot_id: Some("ou_bot".into()),
+            simulated: false,
+            simulated_by: None,
+        })
+        .into_event(Seq(1), chrono::Utc::now());
+        shared
+            .ingest_one(&agent, &chat, &Notify::new())
+            .await
+            .map_err(intake_error)?;
+        assert!(shared.store.item(&agent, &project, Seq(1))?.is_none());
+        assert_eq!(shared.store.delivered_cursor(&agent, &project)?, Seq(1));
         Ok(())
     }
 

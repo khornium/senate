@@ -507,7 +507,7 @@ pub fn human_request_caller<'a>(
     source: Option<&Source>,
     roster: &Roster,
 ) -> Option<&'a Name> {
-    if source.is_some_and(|s| s.simulated) {
+    if source.is_some_and(|s| s.simulated || s.sender_is_bot) {
         return None;
     }
     if let Some(senator) = from.as_senator()
@@ -541,7 +541,7 @@ fn classify_caller<'a>(
         return Some(RequestCaller::Person(person));
     }
     if on_behalf_of.is_none()
-        && !source.is_some_and(|s| s.simulated)
+        && !source.is_some_and(|s| s.simulated || s.sender_is_bot)
         && roster.is_agent_address(from)
         && let Some(agent) = from.as_senator()
         && let Some(owner) = roster.owner_of(agent)
@@ -745,6 +745,8 @@ mod tests {
             group_id: "oc_123".into(),
             group_name: Some("dev".into()),
             simulated: false,
+            sender_is_bot: false,
+            sender_bot_id: None,
             simulated_by: None,
         }
     }
@@ -980,6 +982,14 @@ mod tests {
             .to(addr("senator::claude"))
             .into_event(Seq(3), now);
         assert!(authorize_event(&chat_relay, &fold, &roster, &seated, now).is_some());
+
+        let mut bot_relay = chat_relay.clone();
+        bot_relay.source = Some(Source {
+            sender_is_bot: true,
+            sender_bot_id: Some("ou_bot".into()),
+            ..real_source()
+        });
+        assert!(authorize_event(&bot_relay, &fold, &roster, &seated, now).is_none());
 
         // 3. Simulated chat relay rejected!
         let sim_relay = NewEvent::new(committee("senate"), Kind::Request, Address::Speaker, "fix")

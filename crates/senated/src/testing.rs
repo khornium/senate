@@ -153,6 +153,8 @@ impl Message {
             reply_to: None,
             addressing: Addressing::Mention,
             mentions: Vec::new(),
+            sender_is_bot: false,
+            sender_bot_id: None,
             is_direct: false,
             text: text.to_owned(),
         })

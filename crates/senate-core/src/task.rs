@@ -1099,6 +1099,11 @@ impl TaskBoard {
             return;
         }
         self.head = event.seq;
+        // Raw bot messages must never reopen a task or change who owes a
+        // reply. Only an admitted Speaker question enters the task board.
+        if event.is_bot_chat() {
+            return;
+        }
         if let Some(level) = OutputLevel::of(event) {
             self.output_level = level;
         }

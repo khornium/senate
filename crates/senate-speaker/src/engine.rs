@@ -184,6 +184,7 @@ pub(crate) mod announcement;
 mod cards;
 mod desk;
 mod direct;
+mod external_bots;
 #[cfg(test)]
 pub(crate) use direct::REGISTRY_PREFIX as DIRECT_REGISTRY_PREFIX;
 mod gone;
@@ -348,6 +349,7 @@ struct Pinned {
 
 #[derive(Default)]
 struct CommitteeState {
+    bot_turns: external_bots::BotTurns,
     /// The language this committee's people read.
     locale: Locale,
     cursor: Seq,
@@ -489,6 +491,7 @@ struct Covered {
 impl CommitteeState {
     /// Observing is idempotent: a repeated step observes its event again.
     fn observe(&mut self, platform: &str, event: &Event) {
+        self.bot_turns.observe(platform, event);
         self.visibility.observe(event);
         self.board.observe(event);
         if let Some(chat) = relayed_from(event)
@@ -1168,6 +1171,7 @@ impl<T> Drop for Delivery<T> {
 }
 
 pub(crate) struct Engine {
+    bot_cooldowns: external_bots::Cooldowns,
     hub: Arc<dyn Hub>,
     surface: Arc<dyn ChatSurface>,
     brain: Arc<dyn Brain>,
@@ -1280,6 +1284,7 @@ impl Engine {
             brain,
             roster,
             config: owned,
+            bot_cooldowns: external_bots::Cooldowns::default(),
             choices: Vec::new(),
             fallback_after: config.answer_fallback(),
             confirmation_ttl: config.confirmation_ttl(),
@@ -2057,6 +2062,16 @@ impl Engine {
     // ----- acting on one event --------------------------------------------
 
     async fn act(&mut self, event: &Event) -> Result<Flow, Stall> {
+        if event.is_bot_chat() {
+            // Bypass human reply/approval handlers and task follow-ups entirely.
+            let Some(source) = &event.source else {
+                return Ok(Flow::Done);
+            };
+            if !self.admit_bot(event, source) {
+                return Ok(Flow::Done);
+            }
+            return self.respond_to_mention(event, group_ref(source)).await;
+        }
         if event.is_chair_discussion() {
             return Ok(Flow::Done);
         }
@@ -3009,7 +3024,9 @@ impl Engine {
         let Some(source) = chat.source.as_ref() else {
             return Ok(Flow::Done);
         };
-        let group = group_ref(source);
+        if source.sender_bot_id.is_some() {
+            return Ok(Flow::Done);
+        }
         if let Some(index) = self.choice_for_chat(chat) {
             return self.answer_choice(index, chat).await;
         }
@@ -3034,6 +3051,10 @@ impl Engine {
         if !chat.is_directed_to(&Address::Speaker) && !continuing && !decided {
             return Ok(Flow::Done);
         }
+        self.respond_to_mention(chat, group_ref(source)).await
+    }
+
+    async fn respond_to_mention(&mut self, chat: &Event, group: GroupRef) -> Result<Flow, Stall> {
         if self
             .has_copy(&chat.committee, chat.seq, &group.group_id)
             .await?
@@ -3049,6 +3070,13 @@ impl Engine {
         let decision = match cached {
             Some(decision) => decision,
             None => match parse_command(&chat.body, l) {
+                // /tell guesses from openers such as "do" (including
+                // "do it"). External bots must mark questions explicitly.
+                Some(Ok(Intent::Relay { ref body, .. }))
+                    if chat.is_bot_chat() && !body.trim_end().ends_with(['?', '？', '吗']) =>
+                {
+                    return Ok(Flow::Done);
+                }
                 Some(parsed) => command_decision(parsed),
                 None => {
                     let context = self.context(&chat.committee, chat.seq).await?;
@@ -3074,12 +3102,16 @@ impl Engine {
                         roster,
                         seats,
                         locale: l,
-                        work: self.does_work(),
+                        work: !chat.is_bot_chat() && self.does_work(),
                     };
-                    self.start_reply_progress(chat, render::progress_working(l));
-                    if self.mode == SpeakerMode::Agent {
-                        self.start_conversation(chat, utterance);
-                        return Ok(Flow::Await);
+                    // Bots get one interpreted intent, never an agent plan,
+                    // external tools or intermediate progress messages.
+                    if !chat.is_bot_chat() {
+                        self.start_reply_progress(chat, render::progress_working(l));
+                        if self.mode == SpeakerMode::Agent {
+                            self.start_conversation(chat, utterance);
+                            return Ok(Flow::Await);
+                        }
                     }
                     let brain = Arc::clone(&self.brain);
                     let (committee, seq) = (chat.committee.clone(), chat.seq);
@@ -3280,6 +3312,9 @@ impl Engine {
     async fn run_bound(&mut self, chat: &Event, decision: Decision) -> Result<Flow, Stall> {
         let committee = self.acting_committee(chat);
         let l = self.locale(&chat.committee);
+        if chat.is_bot_chat() && !external_bots::read_only(&decision) {
+            return Ok(Flow::Done);
+        }
         let (intent, confirm) = match decision {
             Decision::Say(text) => return self.say(chat, &text).await,
             Decision::ModelDown(error) => {
@@ -4110,6 +4145,8 @@ impl Engine {
                             group_id: group.group_id.clone(),
                             group_name: group.group_name.clone(),
                             simulated: group.simulated,
+                            sender_is_bot: false,
+                            sender_bot_id: None,
                             simulated_by: group.simulated_by.clone(),
                         });
                 if let Some(chat) = chat {
@@ -4157,6 +4194,8 @@ impl Engine {
                         group_id: group.group_id.clone(),
                         group_name: group.group_name.clone(),
                         simulated: group.simulated,
+                        sender_is_bot: false,
+                        sender_bot_id: None,
                         simulated_by: group.simulated_by.clone(),
                     });
                 let recorded = self.append_action(edit, strict).await?;
@@ -4309,6 +4348,9 @@ impl Engine {
     // ----- unbound groups ---------------------------------------------------
 
     pub(crate) async fn on_unbound(&mut self, mention: UnboundMention) {
+        if mention.sender_is_bot || mention.sender_bot_id.is_some() {
+            return;
+        }
         if let Err(stall) = self.handle_unbound(mention).await {
             warn!(error = %stall, "could not answer a mention in an unbound group");
         }
@@ -4607,7 +4649,10 @@ impl Engine {
             .hub
             .read(committee, after, CONTEXT_EVENTS as usize)
             .await?;
-        Ok(events.into_iter().filter(|e| e.seq < before).collect())
+        Ok(events
+            .into_iter()
+            .filter(|e| e.seq < before && !e.is_bot_chat())
+            .collect())
     }
 }
 
@@ -4846,6 +4891,8 @@ fn group_binding(
         group_id: group.group_id.clone(),
         group_name: group.group_name.clone(),
         simulated: group.simulated,
+        sender_is_bot: false,
+        sender_bot_id: None,
         simulated_by: group.simulated_by.clone(),
     })
     .with_binding(&BindingPayload {

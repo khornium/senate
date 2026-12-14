@@ -81,6 +81,8 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
                 group_id: "child-private".into(),
                 group_name: None,
                 simulated: false,
+                sender_is_bot: false,
+                sender_bot_id: None,
                 simulated_by: None,
             },
         )

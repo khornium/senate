@@ -355,6 +355,8 @@ async fn senators_cannot_state_server_provenance() {
                 group_id: "g".into(),
                 group_name: None,
                 simulated: false,
+                sender_is_bot: false,
+                sender_bot_id: None,
                 simulated_by: None,
             },
         ),

@@ -15,17 +15,12 @@
 //! (tables such as `[work]` or `[locales]` merge the same way, inside):
 //!
 //! 1. the built-in defaults ([`SpeakerConfig`]'s);
-//! 2. the main configuration: its `[model]`, the deployment's `data_dir`
-//!    and `locale`, and, read for compatibility, an old `[speaker]` (or a
-//!    `[secretary]`) table as if it were `secretary.toml` ([`BaseLayer`]);
+//! 2. the main configuration: its `[model]`, the deployment's `data_dir`,
+//!    `locale`, and `[speaker.external_bots]` ([`BaseLayer`]);
 //! 3. `secretary.toml`;
 //! 4. `<committee>.secretary.toml`, for that committee only. It may not set
 //!    `name` (one Senate, one built-in session): such a file is refused as
 //!    a whole, with a message saying why.
-//!
-//! When `secretary.toml` exists, the compatibility table's behaviour is not
-//! read (a one-time note says so); model keys found inside it still are,
-//! as the layer just below `[model]`, with a note pointing at `[model]`.
 //!
 //! The model ([`ModelSettings`]) is layered the same way. A layer whose
 //! resulting model is incomplete or invalid (an unknown provider, a key
@@ -483,21 +478,34 @@ impl BaseLayer {
     }
 
     /// The layer a main configuration file's table makes (`senate.toml` on
-    /// a machine, `senated.toml`): its `[model]` table. Refuses removed
-    /// `[speaker]` and `[secretary]` tables so they are never silently ignored.
+    /// a machine, `senated.toml`): its `[model]` and `[speaker.external_bots]` tables.
+    /// Continue to reject legacy behaviour settings in the main file.
     pub fn of_main_table(
         table: &toml::Table,
         data_dir: impl Into<PathBuf>,
         locale: Locale,
     ) -> Result<Self, String> {
+        let mut base = Self::new(data_dir, locale);
         for removed in ["speaker", "secretary"] {
-            if table.contains_key(removed) {
+            if let Some(value) = table.get(removed) {
+                if removed == "speaker"
+                    && let Some(section) = value.as_table()
+                    && section.len() == 1
+                    && let Some(policy) = section.get("external_bots")
+                {
+                    policy
+                        .clone()
+                        .try_into::<crate::ExternalBotPolicy>()
+                        .map_err(|e| format!("[speaker.external_bots]: {e}"))?;
+                    base.deployment
+                        .insert("external_bots".into(), policy.clone());
+                    continue;
+                }
                 return Err(format!(
                     "[{removed}] is no longer supported; configure the model under [model] and behaviour in {SECRETARY_FILE}"
                 ));
             }
         }
-        let mut base = Self::new(data_dir, locale);
         if let Some(model) = table.get("model") {
             let model: ModelSettings = model
                 .clone()

@@ -111,6 +111,44 @@ pub struct SpeakerConfig {
     /// Digests of the discussion and the committee's memory.
     #[serde(default)]
     pub memory: MemorySettings,
+    #[serde(default)]
+    pub external_bots: ExternalBotPolicy,
+}
+
+/// External chat bots may ask the Speaker questions only when explicitly
+/// enabled and listed globally or on the receiving committee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExternalBotPolicy {
+    pub enabled: bool,
+    pub allowed_bot_ids: Vec<String>,
+    pub committees: BTreeMap<CommitteeId, Vec<String>>,
+    pub max_bot_hops: u32,
+    pub cooldown_secs: u64,
+}
+
+impl Default for ExternalBotPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_bot_ids: Vec::new(),
+            committees: BTreeMap::new(),
+            max_bot_hops: 2,
+            cooldown_secs: 15,
+        }
+    }
+}
+
+impl ExternalBotPolicy {
+    pub fn allows(&self, committee: &CommitteeId, bot_id: &str) -> bool {
+        self.enabled
+            && !bot_id.trim().is_empty()
+            && self
+                .allowed_bot_ids
+                .iter()
+                .chain(self.committees.get(committee).into_iter().flatten())
+                .any(|id| id == bot_id)
+    }
 }
 
 /// `[speaker.memory]`: when the Speaker digests a committee's discussion,
@@ -316,6 +354,7 @@ impl SpeakerConfig {
             timezone: None,
             timezones: BTreeMap::new(),
             memory: MemorySettings::default(),
+            external_bots: ExternalBotPolicy::default(),
         }
     }
 

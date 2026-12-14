@@ -135,7 +135,7 @@ impl Bursts {
 /// The group a message of discussion was said in, and whether it was
 /// simulated: a `chat` with a platform source.
 fn burst_group(event: &Event) -> Option<(&str, bool)> {
-    if event.kind != Kind::Chat {
+    if event.kind != Kind::Chat || event.is_bot_chat() {
         return None;
     }
     event

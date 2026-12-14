@@ -320,6 +320,9 @@ pub trait ChatSurface: Send + Sync + 'static {
 /// reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnboundMention {
+    /// External bots cannot participate in unbound flows, even as guests.
+    pub sender_is_bot: bool,
+    pub sender_bot_id: Option<String>,
     pub platform: String,
     pub group_id: String,
     pub group_name: Option<String>,
@@ -455,6 +458,8 @@ mod tests {
             reply_to_message_ref: None,
             thread_root_message_ref: None,
             addressing: "mention".into(),
+            sender_is_bot: false,
+            sender_bot_id: None,
             sender: sender.parse().unwrap(),
             text: "bind refund-v2".into(),
         };

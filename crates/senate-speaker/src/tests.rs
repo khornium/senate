@@ -13,6 +13,7 @@ mod continuity;
 mod decisions;
 mod desk;
 mod direct;
+mod external_bots;
 mod flows;
 mod gone;
 pub(crate) mod hub;

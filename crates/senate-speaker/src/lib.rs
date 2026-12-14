@@ -112,7 +112,9 @@ pub use brain::{
     Offline, OfflineInput, Pick, PickInput, Question, RelayKind, Takeover, TriageInput, Turn,
     Utterance, apply_threshold, rule_crossing, rule_offline, rule_pick, triage_verdict,
 };
-pub use config::{DEFAULT_BOT_NAME, MemorySettings, SpeakerConfig, SpeakerMode, WorkConfig};
+pub use config::{
+    DEFAULT_BOT_NAME, ExternalBotPolicy, MemorySettings, SpeakerConfig, SpeakerMode, WorkConfig,
+};
 pub use engine::{CURSOR, TAKEOVER_META};
 pub use external::{
     ExternalToolCall, ExternalToolContext, ExternalToolDef, ExternalToolError, ExternalToolOutcome,

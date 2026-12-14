@@ -170,6 +170,10 @@ impl InboundHandler {
             return Ok(());
         }
 
+        // This first-bind shortcut runs before the built-in Speaker.
+        if message.sender_is_bot || message.sender_bot_id.is_some() {
+            return Ok(());
+        }
         let Some(raw) = bind_argument(&message) else {
             // Explicit first binds use the durable path even with a built-in
             // Speaker. Other unbound messages can still reach its inbox.
@@ -225,6 +229,8 @@ impl InboundHandler {
                 group_id: message.group_id.clone(),
                 group_name: message.group_name.clone(),
                 simulated: false,
+                sender_is_bot: false,
+                sender_bot_id: None,
                 simulated_by: None,
             };
             let label = source.group_name.as_deref().unwrap_or(&source.group_id);
@@ -371,6 +377,13 @@ accounts = [{{platform = "chat", id = "u_alice"}}]
             Locale::Zh,
             false,
         );
+        // The same roster account acting as a bot cannot take the IPC
+        // first-bind shortcut, even without a built-in Speaker.
+        let mut bot = inbound.clone();
+        bot.sender_is_bot = true;
+        handler.deliver(bot).await?;
+        assert!(daemon.hub().bindings().await?.is_empty());
+        assert!(surface.posts().is_empty());
         surface.fail_next_posts(1);
         let retry = handler
             .deliver(inbound.clone())

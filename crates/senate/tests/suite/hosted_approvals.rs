@@ -1691,6 +1691,8 @@ async fn a_codex_approval_on_a_relay_reports_the_task_even_at_an_attended_termin
         group_id: "team".into(),
         group_name: None,
         simulated: false,
+        sender_is_bot: false,
+        sender_bot_id: None,
         simulated_by: None,
     })
     .with_meta(
