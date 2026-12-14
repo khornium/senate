@@ -14563,6 +14563,108 @@
         }
       }
     },
+    "config.chair": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Committee Chair"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "委员会主席"
+          }
+        }
+      }
+    },
+    "config.chair_orchestrator": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chair Acts as Orchestrator by Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主席默认担任编排者"
+          }
+        }
+      }
+    },
+    "config.chair_orchestrator_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When you give a chair a multi-part task, it splits the work among agents in separate worktrees, checks their work and merges it. It never does this because another agent asked."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你交给主席多部分任务时，它会把工作分给各自独立 worktree 里的 agent，检查后合并。它绝不会因为别的 agent 要求而这样做。"
+          }
+        }
+      }
+    },
+    "config.chair_ledger": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chair ledger: %lld characters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主席台账：%lld 个字符"
+          }
+        }
+      }
+    },
+    "config.chair_ledger_off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chair ledger: off"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主席台账：关闭"
+          }
+        }
+      }
+    },
+    "config.chair_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chair's ledger lists the agents it started, their unmerged branches and the work waiting for its approval. It is shown when the chair starts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主席台账列出主席启动的 agent、尚未合并的分支以及等待其验收的工作，在主席启动时显示。"
+          }
+        }
+      }
+    },
     "config.free_after": {
       "extractionState": "manual",
       "localizations": {

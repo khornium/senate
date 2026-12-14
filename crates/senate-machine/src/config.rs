@@ -12,10 +12,14 @@
 //! committees = ["refund-v2"]
 //! # Optional: characters of the committee brief a session start injects.
 //! brief_chars = 6000
-//! # Optional: characters of the chair ledger (workers, unmerged branches,
-//! # owed threads) a chair's session start carries; 0 (default) is off.
+//! # Optional: how a committee's chair works. `orchestrator` (default true)
+//! # has the chair break a multi-part task its user gives into isolated
+//! # worktree senators; `ledger_chars` (default 1200; 0 is off) is the
+//! # characters of the chair ledger (workers, unmerged branches, owed
+//! # threads) a chair's session start carries.
 //! # [chair]
-//! # ledger_chars = 1200
+//! # orchestrator = false
+//! # ledger_chars = 0
 //! # Optional: also bind a session to the committee a branch is named for,
 //! # `<prefix>/<committee>/<person>`. Off by default; `branch_prefix` alone
 //! # does not turn it on. When on, it is read before `.senate/committee`.
@@ -277,20 +281,45 @@ impl ConferenceConfig {
     }
 }
 
-/// `[chair]` in `senate.toml`: the chair ledger ([`crate::chair_ledger`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Default of [`ChairConfig::ledger_chars`].
+pub const DEFAULT_CHAIR_LEDGER_CHARS: usize = 1_200;
+
+fn default_chair_ledger_chars() -> usize {
+    DEFAULT_CHAIR_LEDGER_CHARS
+}
+
+/// `[chair]` in `senate.toml`: how a committee's chair works: as the
+/// committee's orchestrator, and with its ledger ([`crate::chair_ledger`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChairConfig {
+    /// Whether a chair's session start tells it to act as the committee's
+    /// orchestrator: to break a multi-part engineering task its user (or
+    /// the Speaker's office) gives into isolated worktree senators, verify,
+    /// merge locally and clean up. On by default; `false` keeps the plain
+    /// routing chair.
+    #[serde(default = "default_true")]
+    pub orchestrator: bool,
     /// Most characters of the chair ledger a chair's session start carries
     /// (in place of the brief's checkpoint excerpts), and whether a worker's
-    /// answer to the chair carries a one-line ledger hint. 0 (the default)
-    /// turns both off: no ledger is folded and no git is run for them.
-    #[serde(default)]
+    /// answer to the chair carries a one-line ledger hint. Defaults to
+    /// [`DEFAULT_CHAIR_LEDGER_CHARS`]; 0 turns both off: no ledger is folded
+    /// and no git is run for them.
+    #[serde(default = "default_chair_ledger_chars")]
     pub ledger_chars: usize,
+}
+
+impl Default for ChairConfig {
+    fn default() -> Self {
+        Self {
+            orchestrator: true,
+            ledger_chars: DEFAULT_CHAIR_LEDGER_CHARS,
+        }
+    }
 }
 
 impl ChairConfig {
     fn is_empty(&self) -> bool {
-        self.ledger_chars == 0
+        *self == Self::default()
     }
 }
 
@@ -1856,17 +1885,32 @@ note = "Use for diagnosis."
         )
         .unwrap();
         assert_eq!(c.brief_chars, 0);
-        // The chair ledger is off unless `[chair] ledger_chars` says.
-        assert_eq!(c.chair.ledger_chars, 0);
+        // The chair orchestrates and carries its ledger unless `[chair` says.
+        assert_eq!(c.chair, ChairConfig::default());
+        assert!(c.chair.orchestrator);
+        assert_eq!(c.chair.ledger_chars, DEFAULT_CHAIR_LEDGER_CHARS);
         let c: BridgeConfig = toml::from_str(
-            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[chair]\nledger_chars = 1200\n",
+            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[chair]\nledger_chars = 0\n",
         )
         .unwrap();
-        assert_eq!(c.chair.ledger_chars, 1_200);
-        // Off, it is not written back.
-        let text =
-            toml::to_string(&BridgeConfig::new("http://x", "t", "a".parse().unwrap())).unwrap();
+        assert_eq!(c.chair.ledger_chars, 0);
+        assert!(c.chair.orchestrator, "an absent key keeps its default");
+        let c: BridgeConfig = toml::from_str(
+            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[chair]\norchestrator = false\n",
+        )
+        .unwrap();
+        assert!(!c.chair.orchestrator);
+        assert_eq!(c.chair.ledger_chars, DEFAULT_CHAIR_LEDGER_CHARS);
+        // At its defaults, it is not written back; an explicit off is.
+        let mut config = BridgeConfig::new("http://x", "t", "a".parse().unwrap());
+        let text = toml::to_string(&config).unwrap();
         assert!(!text.contains("[chair]"), "{text}");
+        config.chair.ledger_chars = 0;
+        config.chair.orchestrator = false;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("[chair]"), "{text}");
+        let back: BridgeConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.chair, config.chair);
     }
 
     #[test]

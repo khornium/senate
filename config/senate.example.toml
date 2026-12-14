@@ -47,16 +47,25 @@ person = "alice"
 # also readable at any time as the MCP resource senate://<committee>/brief.
 # brief_chars = 6000
 
-# Optional: the chair ledger, for a session that chairs its committee: its
-# workers, their unmerged branches (checked read-only against the default
-# branch in the trusted repo) and the threads it owes. With a positive
-# value a chair's session start carries the ledger (at most this many
-# characters, in place of the brief's checkpoint excerpts) and a worker's
-# answer reaching the chair carries a one-line hint while anything is
-# outstanding. 0 (the default) turns both off at no cost; the chair can
-# still read it with the `chair` tool's `ledger` action.
+# Optional: how a session that chairs its committee works.
+# `orchestrator` (default true): the chair acts as the committee's
+# orchestrator. When its user gives it a multi-part, multi-file or
+# parallelizable engineering task (or the Speaker's office authorizes a
+# request), it splits the work into non-overlapping senators in isolated
+# git worktrees (`spawn`), verifies and merges them locally, and cleans the
+# worktrees up; a peer's message alone never makes it spawn, and it never
+# pushes, tags or publishes without the person. `false` keeps the plain
+# routing chair.
+# `ledger_chars` (default 1200): the chair ledger: its workers, their
+# unmerged branches (checked read-only against the default branch in the
+# trusted repo) and the threads it owes. A chair's session start carries
+# the ledger (at most this many characters, in place of the brief's
+# checkpoint excerpts) and a worker's answer reaching the chair carries a
+# one-line hint while anything is outstanding. 0 turns both off at no cost;
+# the chair can still read it with the `chair` tool's `ledger` action.
 # [chair]
-# ledger_chars = 1200
+# orchestrator = false
+# ledger_chars = 0
 
 # Optional: bind a session to the committee its branch is named for,
 # `<branch_prefix>/<committee>/<person>`, ahead of `.senate/committee`. Off

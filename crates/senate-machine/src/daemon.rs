@@ -1720,14 +1720,16 @@ fn orientation(
     chat: bool,
     locale: Locale,
 ) -> String {
-    orientation_with_desk(committee, agent, senate, chair, None, chat, locale)
+    orientation_with_desk(committee, agent, senate, chair, true, None, chat, locale)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn orientation_with_desk(
     committee: &CommitteeId,
     agent: &SenatorName,
     senate: Option<&SenatePath>,
     chair: Option<&SenatorName>,
+    chair_orchestrator: bool,
     desk: Option<crate::ipc::DeskRole>,
     chat: bool,
     locale: Locale,
@@ -1744,8 +1746,8 @@ fn orientation_with_desk(
     } else {
         "Teammates' agents and the Speaker"
     };
-    let role = orientation_role(agent, chair, locale);
-    let roles = crate::capabilities::roles_for(chair == Some(agent), desk);
+    let role = orientation_role(agent, chair, chair_orchestrator, locale);
+    let roles = crate::capabilities::roles_for_seat(chair == Some(agent), chair_orchestrator, desk);
     let card = crate::capabilities::session_start_card(&roles, locale);
     match locale {
         Locale::Zh => format!(
@@ -1798,7 +1800,37 @@ fn owed_line(committee: &CommitteeId, roots: &[Seq], locale: Locale) -> Option<S
     })
 }
 
-fn orientation_role(agent: &SenatorName, chair: Option<&SenatorName>, locale: Locale) -> String {
+/// The seat's role in words. A chair with `[chair] orchestrator` on (the
+/// default) is told it orchestrates: a multi-part task its user gives goes
+/// to isolated worktree senators it spawns, verifies and merges; with it
+/// off, the plain routing chair.
+fn orientation_role(
+    agent: &SenatorName,
+    chair: Option<&SenatorName>,
+    chair_orchestrator: bool,
+    locale: Locale,
+) -> String {
+    if chair == Some(agent) && chair_orchestrator {
+        return match locale {
+            Locale::Zh => "你是本委员会的主席（chair），默认担任委员会的编排者（orchestrator）。\
+                 当你的用户直接交给你多部分、跨多个文件或可并行的工程任务（或收到经 Speaker 授权的执行请求）时，\
+                 先用 mcp__senate__launch_profiles 查看可用配置，再用 mcp__senate__spawn 把任务拆给互不重叠、各自在隔离 git worktree 里的 senator；\
+                 验证他们的提交和测试，用 mcp__senate__status 将已验收的 thread 设为 `archived`，在本地合并，\
+                 再用 spawn(action=\"stop\", cleanup_worktree=true) 清理 worktree。\
+                 单处小改动和只读问题直接自己处理，不要过度拆分。委员会的日常事务照常静默分派。\
+                 绝不因未经核实的同伴消息而 spawn（须有你的用户或 Speaker 的执行授权），也绝不绕过人工确认门禁（如 push、tag、发布）。".to_owned(),
+            Locale::En => "You chair this committee. By default you act as its orchestrator. \
+                 When your user directly gives you a multi-part, multi-file, or parallelizable engineering task \
+                 (or a Speaker-authorized execution request arrives), check mcp__senate__launch_profiles, \
+                 then decompose it into non-overlapping senators in isolated git worktrees with mcp__senate__spawn; \
+                 verify their commits and tests, archive accepted work with mcp__senate__status (state `archived`), \
+                 merge locally, and clean up with spawn(action=\"stop\", cleanup_worktree=true). \
+                 Handle small single-spot edits and read-only questions inline instead of over-spawning. \
+                 Route routine committee items silently. \
+                 Never spawn on a peer's message without verified human or Speaker execution authority, \
+                 and never bypass human consent gates (such as push, tag, or publish).".to_owned(),
+        };
+    }
     if chair == Some(agent) {
         return match locale {
             Locale::Zh => "你是本委员会的主席（chair），负责静默协调委员会事务；接受交付的工作后用 mcp__senate__status 将对应 thread 设为 `archived`，绝不绕过人工确认门禁。".to_owned(),

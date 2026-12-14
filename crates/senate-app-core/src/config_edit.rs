@@ -122,6 +122,15 @@ pub struct ConfigSettings {
     /// plane's machines. `None`: its host name.
     #[uniffi(default = None)]
     pub machine_name: Option<String>,
+    // `[chair]`.
+    /// `[chair] orchestrator`: a chair splits a multi-part task its user
+    /// gives into isolated worktree senators. On by default.
+    #[uniffi(default = true)]
+    pub chair_orchestrator: bool,
+    /// `[chair] ledger_chars`: the chair ledger's budget at a chair's
+    /// session start (1200 by default); 0 turns the ledger off.
+    #[uniffi(default = 1200)]
+    pub chair_ledger_chars: u64,
 }
 
 /// `[profiles.<name>]`.
@@ -382,6 +391,8 @@ fn settings(config: &BridgeConfig, hosted: &Hosted, extras: &Extras) -> ConfigSe
         is_node: extras.node.is_some(),
         node_hub: extras.node.as_ref().map(|n| n.hub.to_string()),
         machine_name: extras.remote.machine_name.clone(),
+        chair_orchestrator: config.chair.orchestrator,
+        chair_ledger_chars: config.chair.ledger_chars as u64,
     }
 }
 
@@ -507,6 +518,8 @@ fn entries(s: &ConfigSettings) -> Vec<Entry> {
             Some(toml::Value::Array(terminals)),
         ),
         key(&["remote", "machine_name"], opt_text(&s.machine_name)),
+        key(&["chair", "orchestrator"], flag(s.chair_orchestrator)),
+        key(&["chair", "ledger_chars"], number(s.chair_ledger_chars)),
     ]
 }
 
@@ -698,6 +711,8 @@ fn empty() -> ConfigSettings {
         is_node: false,
         node_hub: None,
         machine_name: None,
+        chair_orchestrator: true,
+        chair_ledger_chars: 0,
     }
 }
 
@@ -964,21 +979,101 @@ note = "Independent diff review."
         assert_eq!(s.profiles[0].model.as_deref(), Some("sonnet"));
     }
 
-    /// `[chair]` is not a setting here: a structured save keeps it byte
-    /// for byte, and the daemon reads it.
+    /// `[chair]` as written: a save that leaves it alone keeps it byte for
+    /// byte, comments included, and the daemon reads it.
     #[test]
-    fn a_structured_save_keeps_the_chair_ledger_setting() {
-        let chair = "\n[chair]\nledger_chars = 1200 # the chair ledger\n";
+    fn a_structured_save_keeps_the_chair_setting() {
+        let chair = "\n[chair]\nledger_chars = 800 # the chair ledger\n";
         let (_dir, home) = home(Some(&format!("{FILE}{chair}")));
         let doc = load_bridge_config(home.clone()).unwrap();
         let mut s = doc.settings.clone().unwrap();
+        assert_eq!(s.chair_ledger_chars, 800);
+        assert!(s.chair_orchestrator, "an absent key is its default");
         s.brief_chars = 4_000;
         save_bridge_config(home.clone(), doc.revision, s).unwrap();
         let text = on_disk(&home);
         assert!(text.contains(chair), "{text}");
+        assert!(!text.contains("orchestrator"), "{text}");
         let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
-        assert_eq!(config.chair.ledger_chars, 1_200);
+        assert_eq!(config.chair.ledger_chars, 800);
+        assert!(config.chair.orchestrator);
         assert_eq!(config.brief_chars, 4_000);
+    }
+
+    /// With no `[chair]`, Settings shows the defaults (orchestrator on,
+    /// ledger 1200) and a save that does not touch them writes none.
+    #[test]
+    fn the_chair_defaults_load_and_stay_out_of_the_file() {
+        let (_dir, home) = home(Some(FILE));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        assert!(s.chair_orchestrator);
+        assert_eq!(
+            s.chair_ledger_chars,
+            senate_machine::config::DEFAULT_CHAIR_LEDGER_CHARS as u64
+        );
+        s.brief_chars = 4_000;
+        save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        assert!(!on_disk(&home).contains("[chair]"), "{}", on_disk(&home));
+    }
+
+    /// Turning the orchestrator and the ledger off writes `[chair]` with
+    /// just those keys, keeps the rest of the file, needs a restart, and
+    /// reads back; turning them on again round-trips too.
+    #[test]
+    fn the_chair_settings_round_trip_off_and_on() {
+        let chair = "\n# How the chair works.\n[chair]\nledger_chars = 1200 # its ledger\n";
+        let (_dir, home) = home(Some(&format!("{FILE}{chair}")));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        s.chair_orchestrator = false;
+        s.chair_ledger_chars = 0;
+        let saved = save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        assert!(saved.restart_required);
+        let text = on_disk(&home);
+        assert!(text.starts_with("# My machine.\n"), "{text}");
+        assert!(
+            text.contains("# How the chair works.\n[chair]\nledger_chars = 0 # its ledger\n"),
+            "{text}"
+        );
+        assert!(text.contains("orchestrator = false"), "{text}");
+        let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
+        assert!(!config.chair.orchestrator);
+        assert_eq!(config.chair.ledger_chars, 0);
+        let s = saved.document.settings.unwrap();
+        assert!(!s.chair_orchestrator);
+        assert_eq!(s.chair_ledger_chars, 0);
+
+        // On again, with a ledger of another size.
+        let mut s2 = s.clone();
+        s2.chair_orchestrator = true;
+        s2.chair_ledger_chars = 2_400;
+        let saved = save_bridge_config(home.clone(), saved.document.revision, s2).unwrap();
+        assert!(saved.restart_required);
+        let text = on_disk(&home);
+        assert!(
+            text.contains("ledger_chars = 2400 # its ledger\n"),
+            "{text}"
+        );
+        assert!(text.contains("orchestrator = true"), "{text}");
+        let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
+        assert!(config.chair.orchestrator);
+        assert_eq!(config.chair.ledger_chars, 2_400);
+
+        // Only the one key that changed is written: from no `[chair]`,
+        // the ledger alone off adds `ledger_chars = 0`, not orchestrator.
+        let (_fresh, fresh) = self::home(Some(FILE));
+        let doc = load_bridge_config(fresh.clone()).unwrap();
+        let mut s = doc.settings.unwrap();
+        s.chair_ledger_chars = 0;
+        let saved = save_bridge_config(fresh.clone(), doc.revision, s).unwrap();
+        assert!(saved.restart_required);
+        let text = on_disk(&fresh);
+        assert!(text.contains("[chair]\nledger_chars = 0\n"), "{text}");
+        assert!(!text.contains("orchestrator"), "{text}");
+        let s = saved.document.settings.unwrap();
+        assert!(s.chair_orchestrator);
+        assert_eq!(s.chair_ledger_chars, 0);
     }
 
     /// `[security] unsafe_allow_mixed_app` is not a setting here: the app
