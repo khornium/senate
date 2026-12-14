@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use crate::host::{COLORS, IO_CHUNK, KEYS, RESIZE};
+use crate::host::{COLORS, FOCUS, IO_CHUNK, KEYS, RESIZE};
 
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,6 +98,10 @@ async fn attach_input(
                     from.read_exact(&mut frame[1..5]).await?;
                     Ok(5)
                 }
+                FOCUS => {
+                    from.read_exact(&mut frame[1..2]).await?;
+                    Ok(2)
+                }
                 KEYS | COLORS => {
                     let length = from.read_u16().await?;
                     let n = usize::from(length);
@@ -158,7 +162,9 @@ mod tests {
 
     #[tokio::test]
     async fn attach_forwards_only_complete_known_frames() -> anyhow::Result<()> {
-        let input = [RESIZE, 0, 24, 0, 80, KEYS, 0, 2, b'a', b'b', 99];
+        let input = [
+            RESIZE, 0, 24, 0, 80, FOCUS, 1, FOCUS, 0, KEYS, 0, 2, b'a', b'b', 99,
+        ];
         let mut from = input.as_slice();
         let mut host = Vec::new();
         assert!(
@@ -168,6 +174,13 @@ mod tests {
         );
         assert_eq!(host, &input[..input.len() - 1]);
         let mut from = [KEYS, 0, 2, b'a'].as_slice();
+        assert!(
+            attach_input(&mut from, &mut host, &watch::channel(()).0)
+                .await
+                .is_err()
+        );
+        assert_eq!(host, &input[..input.len() - 1]);
+        let mut from = [FOCUS].as_slice();
         assert!(
             attach_input(&mut from, &mut host, &watch::channel(()).0)
                 .await

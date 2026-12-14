@@ -1,3 +1,5 @@
+use futures::StreamExt;
+
 use super::*;
 
 /// Bound on the zero-token snapshot a stop takes before the terminal ends.
@@ -79,9 +81,8 @@ impl Shared {
         let mut rows = Vec::new();
         let mut known = BTreeSet::new();
         let paused: BTreeSet<SenatorName> = self
-            .store
-            .all_paused()
-            .map_err(internal)?
+            .active_paused()
+            .await?
             .into_iter()
             .map(|p| p.agent)
             .collect();
@@ -266,6 +267,57 @@ impl Shared {
         })
     }
 
+    /// Locally recorded paused sessions that have not been unseated on the
+    /// server. Any paused row whose seat the server reports as unseated is
+    /// pruned from local state so it stops showing as active/paused across
+    /// CLI, TUI, GUI and compute-node session sync. Offline or timed-out
+    /// checks leave the pause intact.
+    pub(super) async fn active_paused(&self) -> Result<Vec<crate::state::Paused>, IpcError> {
+        let all = self.store.all_paused().map_err(internal)?;
+        if all.is_empty() {
+            return Ok(all);
+        }
+        let checks: Vec<(crate::state::Paused, bool)> = futures::stream::iter(all)
+            .map(|pause| async move {
+                let unseated = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.api
+                        .committee_seat_status(&pause.committee, &pause.agent),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|status| status.unseated);
+                (pause, unseated)
+            })
+            .buffered(8)
+            .collect()
+            .await;
+        let mut active = Vec::with_capacity(checks.len());
+        let mut pruned = false;
+        for (pause, unseated) in checks {
+            if unseated {
+                match self.store.clear_paused_on(&pause.agent, &pause.committee) {
+                    Ok(removed) => pruned |= removed,
+                    Err(error) => {
+                        tracing::warn!(
+                            senator = %pause.agent,
+                            committee = %pause.committee,
+                            %error,
+                            "clearing unseated paused session"
+                        );
+                    }
+                }
+            } else {
+                active.push(pause);
+            }
+        }
+        if pruned {
+            self.publish(WatchEvent::Sessions);
+        }
+        Ok(active)
+    }
+
     /// `senate senator seat|unseat`, and each seat a cleanup removes: the
     /// server's seat change, then what follows from it here.
     pub(super) async fn set_committee_seat(
@@ -278,6 +330,20 @@ impl Shared {
             .set_committee_seat(committee, request)
             .await
             .map_err(server_error)?;
+        if info.action == senate_core::CommitteeSeatAction::Unseat {
+            match self.store.clear_paused_on(&info.senator, committee) {
+                Ok(true) => self.publish(WatchEvent::Sessions),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        senator = %info.senator,
+                        %committee,
+                        %error,
+                        "clearing paused state after unseat"
+                    );
+                }
+            }
+        }
         self.seed_chair(committee).await;
         // A seat given back: a stream the server refused for want of it
         // connects now, not at its slow retry.

@@ -1553,7 +1553,8 @@ impl Shared {
         id: Option<EventId>,
     ) -> Result<senate_core::api::CommitteeSeatInfo, IpcError> {
         let primary = self.primary_on(&committee, senator).await?;
-        self.api
+        let info = self
+            .api
             .set_committee_seat(
                 &committee,
                 &senate_core::api::SetCommitteeSeat {
@@ -1566,7 +1567,20 @@ impl Shared {
                 },
             )
             .await
-            .map_err(|e| self.refusal(e))
+            .map_err(|e| self.refusal(e))?;
+        match self.store.clear_paused_on(&info.senator, &committee) {
+            Ok(true) => self.publish(WatchEvent::Sessions),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    senator = %info.senator,
+                    %committee,
+                    %error,
+                    "clearing paused state after speaker unseat"
+                );
+            }
+        }
+        Ok(info)
     }
 
     // ---- secretaries ----------------------------------------------------------

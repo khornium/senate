@@ -363,6 +363,22 @@ impl Front {
             {
                 Some(hub.call(request, false).await)
             }
+            Request::Docket { .. } if !caller_is_agent && hub.online() => {
+                // One hop to the control plane avoids N per-committee node_api
+                // handshakes; fall back to local parallelized reads if an older
+                // control plane does not serve Docket for compute nodes.
+                let reply = hub.call(request, false).await;
+                match &reply.error {
+                    Some(error)
+                        if error
+                            .message
+                            .contains("this request is not served for a compute node") =>
+                    {
+                        None
+                    }
+                    _ => Some(reply),
+                }
+            }
             _ => None,
         }
     }

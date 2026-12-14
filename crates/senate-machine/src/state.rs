@@ -1920,6 +1920,19 @@ impl Store {
         )? != 0)
     }
 
+    /// Forget that `agent` was paused on `committee` (e.g. when that seat is
+    /// unseated). Whether a matching pause record was removed.
+    pub(crate) fn clear_paused_on(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "DELETE FROM hosted_paused WHERE agent = ?1 AND committee = ?2",
+            params![agent_text(agent), committee.as_str()],
+        )? != 0)
+    }
+
     /// Record that `agent`'s hosted terminal was stopped on purpose (`senate
     /// session stop`, the `spawn` tool's stop): nothing brings it back on
     /// its own. A restore clears it ([`Store::clear_stopped`]).
@@ -4193,7 +4206,14 @@ mod tests {
 
         // Once it is no longer paused, its record is settled and forgotten.
         assert_eq!(store.forget_settled_auto_resumes().unwrap(), 0);
-        store.clear_paused(&claude()).unwrap();
+        assert!(
+            !store
+                .clear_paused_on(&claude(), &CommitteeId::new("other").unwrap())
+                .unwrap()
+        );
+        assert!(store.paused(&claude()).unwrap().is_some());
+        assert!(store.clear_paused_on(&claude(), &committee()).unwrap());
+        assert!(!store.clear_paused_on(&claude(), &committee()).unwrap());
         assert_eq!(store.forget_settled_auto_resumes().unwrap(), 1);
         assert!(store.auto_resumes().unwrap().is_empty());
     }

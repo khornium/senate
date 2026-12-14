@@ -68,7 +68,7 @@ One machine can be the **control plane** (a Mac Studio, say): it runs `senated -
 **On the Mac Studio (control plane).** Enable remote access as above, then make a node pairing code from your own terminal:
 
 ```sh
-senate setup remote pair --node --expires never
+senate setup remote pair --node --attach --expires never
 ```
 
 Optionally name it among its machines, and let its agents start sessions on a node (a person always may):

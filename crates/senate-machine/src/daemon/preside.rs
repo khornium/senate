@@ -42,27 +42,46 @@ impl Shared {
         &self,
         committee: Option<CommitteeId>,
     ) -> Result<SenateDocket, IpcError> {
+        use futures::StreamExt;
+
+        let committees = self.docket_committees(committee).await?;
+        let mut results = futures::stream::iter(committees.into_iter().map(|committee| {
+            let api = self.api.clone();
+            async move {
+                let page = api.docket(&committee).await.map_err(server_error)?;
+                let mut away: BTreeSet<SenatorName> = BTreeSet::new();
+                for item in &page.items {
+                    if let Awaiting::Away { agents } = &item.awaiting {
+                        away.extend(agents.iter().cloned());
+                    }
+                }
+                let mut checkpoints = Vec::new();
+                let mut cp_stream = futures::stream::iter(away.into_iter().map(|agent| {
+                    let api = api.clone();
+                    let committee = committee.clone();
+                    async move {
+                        api.latest_checkpoint(&committee, &agent)
+                            .await
+                            .map_err(server_error)
+                    }
+                }))
+                .buffered(4);
+                while let Some(res) = cp_stream.next().await {
+                    if let Some(record) = res? {
+                        checkpoints.push(record);
+                    }
+                }
+                Ok::<_, IpcError>((page, checkpoints))
+            }
+        }))
+        .buffered(8);
+
         let mut pages = Vec::new();
         let mut checkpoints = Vec::new();
-        for committee in self.docket_committees(committee).await? {
-            let page = self.api.docket(&committee).await.map_err(server_error)?;
-            let mut away: BTreeSet<SenatorName> = BTreeSet::new();
-            for item in &page.items {
-                if let Awaiting::Away { agents } = &item.awaiting {
-                    away.extend(agents.iter().cloned());
-                }
-            }
-            for agent in away {
-                if let Some(record) = self
-                    .api
-                    .latest_checkpoint(&committee, &agent)
-                    .await
-                    .map_err(server_error)?
-                {
-                    checkpoints.push(record);
-                }
-            }
+        while let Some(res) = results.next().await {
+            let (page, cps) = res?;
             pages.push(page);
+            checkpoints.extend(cps);
         }
         Ok(SenateDocket {
             senate: self.senate_name(),

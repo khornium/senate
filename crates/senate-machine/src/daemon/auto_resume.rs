@@ -122,7 +122,7 @@ impl Shared {
         if let Err(error) = self.store.forget_settled_auto_resumes() {
             tracing::warn!(%error, "forgetting settled auto-resume records");
         }
-        let paused = match self.store.all_paused() {
+        let paused = match self.active_paused().await {
             Ok(paused) => paused,
             Err(error) => {
                 tracing::warn!(%error, "reading paused sessions to resume");

@@ -12,7 +12,7 @@ impl Shared {
         let private_set: std::collections::BTreeSet<CommitteeId> =
             me.private.iter().map(|v| v.committee.clone()).collect();
         let local = self.on_status()?;
-        let paused = self.store.all_paused().map_err(internal)?;
+        let paused = self.active_paused().await?;
         futures::stream::iter(me.committees)
             .map(|committee| {
                 let is_private = private_set.contains(&committee);

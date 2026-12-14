@@ -1294,3 +1294,218 @@ async fn machines_a_node_reaches_its_control_plane_at_a_fallback_address() {
     let response = within(transport(me)).await.unwrap();
     assert!(response.status().as_u16() >= 200);
 }
+
+/// A compute node forwards a person's `Docket` request to the control plane
+/// in one hop (avoiding N per-committee `node_api` handshakes) and refuses
+/// agent callers.
+#[tokio::test]
+async fn machines_node_docket_forwards_to_hub_for_person_and_blocks_agents() {
+    let transport: crate::client::LocalTransport = Arc::new(|request: reqwest::Request| {
+        Box::pin(async move {
+            let body = match request.url().path() {
+                "/v1/me" => serde_json::json!({
+                    "name": "wendell",
+                    "person": "wendell",
+                    "role": "person",
+                    "committees": [],
+                    "agents": [],
+                    "private": []
+                })
+                .to_string(),
+                _ => "{}".into(),
+            };
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body))
+                .map_err(std::io::Error::other)?;
+            Ok(response.into())
+        })
+    });
+    let hub = Hub::start_with(Some(transport)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, link, _stop) = node_daemon(&hub, dir.path()).await;
+    until_linked(&link, true).await;
+
+    let reply: crate::ipc::DocketReply = ask_node(
+        &laptop,
+        Request::Docket {
+            session: SessionSelector::default(),
+            committee: None,
+        },
+    )
+    .await;
+    assert!(reply.senates.is_empty());
+
+    let denied = hub
+        .front
+        .node_up_call(
+            "laptop",
+            Request::Docket {
+                session: SessionSelector::default(),
+                committee: None,
+            },
+            false,
+            true,
+        )
+        .await;
+    assert!(
+        denied.is_err(),
+        "agents must not call hub Docket: {denied:?}"
+    );
+}
+
+/// A locally paused hosted session whose seat was unseated on the server is
+/// pruned from `hosted_paused` and stops appearing as paused/active in both
+/// `Sessions` and `Roster`.
+#[tokio::test]
+async fn machines_unseated_paused_session_is_pruned_from_sessions_and_roster() {
+    let unseated_agent: SenatorName = "agy-b794c8dd-d30a-4daa-ad4f-a4dd393b79f4".parse().unwrap();
+    let stayed_agent: SenatorName = "agy-11111111-1111-4111-8111-111111111111".parse().unwrap();
+    let committee = CommitteeId::new("webway").unwrap();
+
+    let seat_path = senate_core::api::committee_seat_path(&committee);
+    let unseated_name = unseated_agent.to_string();
+    let stayed_name = stayed_agent.to_string();
+    let transport: crate::client::LocalTransport = Arc::new(move |request: reqwest::Request| {
+        let seat_path = seat_path.clone();
+        let unseated_name = unseated_name.clone();
+        let stayed_name = stayed_name.clone();
+        Box::pin(async move {
+            let path = request.url().path();
+            let senator_q = request
+                .url()
+                .query_pairs()
+                .find(|(k, _)| k == "senator")
+                .map(|(_, v)| v.into_owned());
+            let (status, body) = if path == "/v1/me" {
+                (
+                    200,
+                    serde_json::json!({
+                        "name": "wendell",
+                        "person": "wendell",
+                        "role": "person",
+                        "committees": ["webway"],
+                        "agents": [],
+                        "private": []
+                    })
+                    .to_string(),
+                )
+            } else if path == "/v1/committee-aliases" || path == "/v1/aliases" {
+                (200, "{}".into())
+            } else if path == "/v1/committees/webway/presence" {
+                (200, r#"{"agents":[],"head":1,"duties":{}}"#.into())
+            } else if path == "/v1/committees/webway/chair" {
+                (404, r#"{"error":"no chair"}"#.into())
+            } else if path == "/v1/committees/webway/threads" {
+                (
+                    200,
+                    serde_json::to_string(&senate_core::api::ThreadsPage {
+                        head: senate_core::Seq(1),
+                        threads: Vec::new(),
+                    })
+                    .unwrap(),
+                )
+            } else if path == seat_path && senator_q.as_deref() == Some(unseated_name.as_str()) {
+                (200, r#"{"unseated":true}"#.into())
+            } else if path == seat_path && senator_q.as_deref() == Some(stayed_name.as_str()) {
+                (200, r#"{"unseated":false}"#.into())
+            } else {
+                (404, "{}".into())
+            };
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body))
+                .map_err(std::io::Error::other)?;
+            Ok(response.into())
+        })
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let front = test_front_with(dir.path(), "macbook", Some(transport)).await;
+    let shared = front.primary();
+
+    for (sid, agent) in [
+        ("agy:b794c8dd-d30a-4daa-ad4f-a4dd393b79f4", &unseated_agent),
+        ("agy:11111111-1111-4111-8111-111111111111", &stayed_agent),
+    ] {
+        let upsert = crate::state::SessionUpsert {
+            session_id: sid.into(),
+            cwd: dir.path().to_path_buf(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: Vec::new(),
+            runtime: crate::session::Runtime::Agy,
+            agent: agent.clone(),
+            agent_source: crate::agent::AgentSource::Session,
+        };
+        let model = crate::ipc::HostedModel::default();
+        shared
+            .store
+            .register_hosted_session(
+                &upsert,
+                &senate_core::EventId::new(),
+                &committee,
+                crate::state::HostedRegistration {
+                    cursor: None,
+                    model: &model,
+                    review_mode: None,
+                    private_codex: false,
+                    project: crate::state::HostedProject {
+                        trusted_common: None,
+                        worktree: None,
+                    },
+                },
+            )
+            .unwrap();
+        shared
+            .store
+            .set_session_state(sid, crate::session::SessionState::Ended)
+            .unwrap();
+        shared
+            .store
+            .mark_paused(agent, &committee, chrono::Utc::now(), None)
+            .unwrap();
+    }
+
+    let sessions = shared.on_sessions(false).await.unwrap();
+    let unseated_row = sessions
+        .rows
+        .iter()
+        .find(|r| r.primary == unseated_agent)
+        .unwrap();
+    let stayed_row = sessions
+        .rows
+        .iter()
+        .find(|r| r.primary == stayed_agent)
+        .unwrap();
+    assert!(!unseated_row.paused && !unseated_row.is_active());
+    assert!(stayed_row.paused && stayed_row.is_active());
+    assert!(shared.store.paused(&unseated_agent).unwrap().is_none());
+    assert!(shared.store.paused(&stayed_agent).unwrap().is_some());
+
+    let roster = shared.on_roster().await.unwrap();
+    let webway = roster.iter().find(|c| c.committee == committee).unwrap();
+    assert!(
+        !webway
+            .members
+            .iter()
+            .any(|m| m.senator == unseated_agent && m.active),
+        "unseated paused member must not appear active in roster: {:?}",
+        webway.members
+    );
+    assert!(
+        webway
+            .members
+            .iter()
+            .any(|m| m.senator == stayed_agent && m.active),
+        "still-seated paused member should stay active in roster: {:?}",
+        webway.members
+    );
+}

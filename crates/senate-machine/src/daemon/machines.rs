@@ -791,6 +791,7 @@ impl Front {
         let admitted = match &request {
             Request::Machines | Request::Sessions | Request::Spawn { .. } => true,
             Request::Timeline { .. }
+            | Request::Docket { .. }
             | Request::Stop { .. }
             | Request::ApproveSession { .. }
             | Request::FindSession { .. } => !caller_is_agent,
