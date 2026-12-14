@@ -293,7 +293,10 @@ private struct InputBarView: View {
     private func chooseFiles() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        // Files and folders; a package (`.xcresult`, `.app`) goes whole.
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
         if panel.runModal() == .OK { intake.takeFiles(panel.urls) }
     }
 }

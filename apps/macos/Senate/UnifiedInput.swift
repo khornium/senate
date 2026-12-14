@@ -546,6 +546,7 @@ final class InputBar {
         prompt: String,
         from key: DraftKey,
         submitted: String,
+        attachments: [Attachment] = [],
         post: @escaping (InputTask, String) async throws -> SecretaryReceipt,
         readActivity: @escaping (SecretaryReceipt) async throws -> SecretaryActivity
     ) -> Task<Void, Never>? {
@@ -572,7 +573,7 @@ final class InputBar {
                     throw error
                 }
                 try Task.checkCancellation()
-                self?.posted(id, receipt: receipt, from: key, submitted: submitted)
+                self?.posted(id, receipt: receipt, from: key, submitted: submitted, attachments: attachments)
                 let deadline = ContinuousClock.now.advanced(by: .seconds(900))
                 while !Task.isCancelled, self != nil, ContinuousClock.now < deadline {
                     let next = try await readActivity(receipt)
@@ -592,13 +593,14 @@ final class InputBar {
         return request
     }
 
-    private func posted(_ id: UUID, receipt: SecretaryReceipt, from key: DraftKey, submitted: String) {
+    private func posted(_ id: UUID, receipt: SecretaryReceipt, from key: DraftKey, submitted: String,
+                        attachments: [Attachment]) {
         posting.remove(key)
         updateTask(id) {
             $0.receipt = receipt
             $0.status = .waiting
         }
-        clearSent(key, text: submitted)
+        clearSent(key, text: submitted, attachments: attachments)
         // A new request's editor now follows up in its thread.
         if case .newTask = key.target, override == key.target { override = .task(id) }
     }
@@ -800,8 +802,10 @@ extension CoreStore {
         case .secretaryIntro: return secretaryStarting || secretarySession.map { isBusy("say:\($0.sessionId)") } ?? false
         case let .thread(committee, root): return isBusy("\(committee):\(root)")
         case let .conference(id): return isBusy("conf:\(id)")
-        case .newTask: return false
-        case let .task(id): return input.task(id)?.status.working ?? false
+        case .newTask: return attachmentSession(target).map { isBusy("say:\($0)") } ?? false
+        case let .task(id):
+            return input.task(id)?.status.working ?? false
+                || attachmentSession(target).map { isBusy("say:\($0)") } ?? false
         }
     }
 
@@ -902,6 +906,7 @@ extension CoreStore {
     /// where a continued task came from, or that a first message starts
     /// the Secretary.
     func inputCaption(_ target: InputTarget) -> String? {
+        if let session = attachmentSession(target), let progress = drops[session] { return progress.caption }
         switch target {
         case .secretaryIntro:
             return secretarySession == nil ? L("secretary.footnote", state.person ?? "?") : nil
@@ -915,9 +920,36 @@ extension CoreStore {
         }
     }
 
+    /// Whether `target` takes files: a session's own composer (running,
+    /// paused or stopped), and a request or a task's follow-up to a senator
+    /// (or the Secretary) whose session is known, where they are staged.
     func inputTakesAttachments(_ target: InputTarget) -> Bool {
         if case .session = target { return true }
-        return false
+        return attachmentSession(target) != nil
+    }
+
+    /// The session a target's files are staged in: the session itself, or
+    /// the one a request's recipient runs in (`sessionId(for:)`).
+    func attachmentSession(_ target: InputTarget) -> String? {
+        switch target {
+        case let .session(id): id
+        case let .newTask(recipient): sessionId(for: recipient)
+        case let .task(id): input.task(id).flatMap { sessionId(for: $0.recipient) }
+        case .secretaryIntro, .thread, .conference: nil
+        }
+    }
+
+    /// The session a task's recipient runs in, when there is one listed: a
+    /// senator's by its mention on its committee, the Secretary's own.
+    func sessionId(for recipient: TaskRecipient) -> String? {
+        switch recipient {
+        case .secretary:
+            return secretarySession?.sessionId
+        case let .senator(committee, _, senator):
+            let mention = "[\(senator)]"
+            return state.groups.lazy.flatMap(\.sessions)
+                .first { $0.mention == mention && $0.committee == committee }?.sessionId
+        }
     }
 
     // MARK: Actions
@@ -1263,13 +1295,17 @@ extension CoreStore {
     func sendTask(_ target: InputTarget) {
         guard state.online, let transport = input.transport ?? coreTransport else { return }
         let key = draftKey(target)
-        let submitted = input.draft(key).text
+        let draft = input.draft(key)
+        let submitted = draft.text
         let prompt = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
+        let files = inputTakesAttachments(target) ? draft.attachments : []
+        guard !prompt.isEmpty || !files.isEmpty else {
             actionError = L("error.empty_reply")
             return
         }
-        let id: UUID
+        // The task, made once its files (if any) are staged: a refusal
+        // then leaves no task behind, and the draft as it was.
+        let start: () -> UUID?
         switch target {
         case let .newTask(recipient):
             let context: String? = switch recipient {
@@ -1278,15 +1314,29 @@ extension CoreStore {
             case .secretary: nil
             case .senator: secretaryContext?.detail
             }
-            id = input.addTask(recipient, context: context, origin: place,
-                               request: recipient.isSecretary ? freezeRequestContext() : nil)
+            let origin = place
+            let request = recipient.isSecretary ? freezeRequestContext() : nil
+            start = { [weak self] in self?.input.addTask(recipient, context: context, origin: origin, request: request) }
         case let .task(task):
-            id = task
+            start = { task }
         default:
             return
         }
-        input.send(id, prompt: prompt, from: key, submitted: submitted, post: transport.post,
-                   readActivity: transport.read)
+        guard !files.isEmpty else {
+            guard let id = start() else { return }
+            input.send(id, prompt: prompt, from: key, submitted: submitted, post: transport.post,
+                       readActivity: transport.read)
+            return
+        }
+        guard let session = attachmentSession(target), !isBusy("say:\(session)") else { return }
+        Task { @MainActor in
+            var paths: [String] = []
+            guard await run("say:\(session)", { core in
+                paths = try await self.stage(files, sessionId: session, core: core)
+            }), let id = start() else { return }
+            input.send(id, prompt: Attachment.noteBody(prompt, paths: paths), from: key, submitted: submitted,
+                       attachments: files, post: transport.post, readActivity: transport.read)
+        }
     }
 
     /// The prompt as a task's recipient gets it: a Secretary request with

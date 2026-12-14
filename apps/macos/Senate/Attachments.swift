@@ -3,39 +3,146 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// A file or picture to send with a note to a session: dropped on its
-/// composer or pasted into it. It is staged in the session's drops on send
-/// (`sessionDrop`), and the note carries the path the agent can read.
+/// A file, folder or picture to send with a note to a session: dropped on
+/// its composer, chosen or pasted into it. It is staged in the session's
+/// drops on send, and the note carries the path the agent can read there.
+///
+/// A file or folder on disk is kept by its URL and streamed from disk when
+/// sent (`sessionDropPath`), never read whole into memory here; a picture
+/// pasted or picked from Photos has only its bytes (`sessionDrop`).
 struct Attachment: Identifiable, Equatable {
+    enum Content: Equatable {
+        /// Bytes in memory: a pasted screenshot, a photo.
+        case bytes(Data)
+        /// A file or folder (a package such as `.xcresult` too) on this Mac.
+        case file(URL)
+    }
+
     let id = UUID()
     let name: String
-    let data: Data
+    let content: Content
     /// A small picture of it, when it is an image.
     let thumbnail: NSImage?
+    /// A folder or package: sent as a folder, unpacked there.
+    let isFolder: Bool
+    /// Its size in bytes (a folder's: its files' together).
+    let size: Int
+
+    init(name: String, data: Data, thumbnail: NSImage?) {
+        self.name = name
+        content = .bytes(data)
+        self.thumbnail = thumbnail
+        isFolder = false
+        size = data.count
+    }
+
+    init(name: String, fileURL: URL, thumbnail: NSImage?, isFolder: Bool, size: Int) {
+        self.name = name
+        content = .file(fileURL)
+        self.thumbnail = thumbnail
+        self.isFolder = isFolder
+        self.size = size
+    }
 
     static func == (a: Attachment, b: Attachment) -> Bool { a.id == b.id }
 
-    /// The daemon takes up to 20 MiB a file.
-    nonisolated static let limit = 20 * 1024 * 1024
+    /// Its bytes, when it is held in memory.
+    var data: Data? {
+        if case let .bytes(data) = content { return data }
+        return nil
+    }
 
-    /// A file dropped or pasted by its URL.
+    /// The file or folder on disk it stands for.
+    var fileURL: URL? {
+        if case let .file(url) = content { return url }
+        return nil
+    }
+
+    /// The daemon takes up to 100 MiB a drop.
+    nonisolated static let limit = 100 * 1024 * 1024
+    /// A folder goes with at most this many entries.
+    nonisolated static let folderEntryLimit = 4_096
+
+    /// Why a file could not be taken.
+    enum Refusal: LocalizedError, Equatable {
+        case tooLarge(String)
+        case tooManyFiles(String)
+        case unreadable(String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .tooLarge(name):
+                LFallback("drop.too_large", "“%@” is larger than 100 MiB.", name)
+            case let .tooManyFiles(name):
+                LFallback("drop.too_many_files", "“%@” has more than 4,096 files.", name)
+            case let .unreadable(name):
+                LFallback("drop.unreadable", "“%@” could not be read.", name)
+            }
+        }
+    }
+
+    /// A file or folder dropped, chosen or pasted by its URL: kept by its
+    /// URL (nothing is read but a small picture of an image), its size
+    /// checked now. A link is taken for what it points to.
     static func file(_ url: URL) throws -> Attachment {
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size <= limit else { throw CocoaError(.fileReadTooLarge) }
-        let data = try Data(contentsOf: url)
-        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
-        return Attachment(name: url.lastPathComponent, data: data, thumbnail: Thumbnails.image(data))
+        let url = url.standardizedFileURL.resolvingSymlinksInPath()
+        let name = url.lastPathComponent
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .contentTypeKey]
+        guard let values = try? url.resourceValues(forKeys: keys) else { throw Refusal.unreadable(name) }
+        if values.isDirectory == true {
+            let size = try folderSize(url)
+            return Attachment(name: name, fileURL: url, thumbnail: nil, isFolder: true, size: size)
+        }
+        guard values.isRegularFile == true else { throw Refusal.unreadable(name) }
+        let size = values.fileSize ?? 0
+        guard size <= limit else { throw Refusal.tooLarge(name) }
+        let isImage = values.contentType?.conforms(to: .image) ?? false
+        return Attachment(name: name, fileURL: url, thumbnail: isImage ? Thumbnails.image(at: url) : nil,
+                          isFolder: false, size: size)
+    }
+
+    /// A folder's files' size together, refused past 100 MiB or 4,096
+    /// entries (counted as the daemon does: every file and folder in it;
+    /// links are left out).
+    nonisolated static func folderSize(_ url: URL, limit: Int = limit, entryLimit: Int = folderEntryLimit) throws -> Int {
+        let name = url.lastPathComponent
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let walk = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: [],
+                                                        errorHandler: { _, _ in true })
+        else { throw Refusal.unreadable(name) }
+        var total = 0
+        var entries = 0
+        for case let item as URL in walk {
+            let values = try? item.resourceValues(forKeys: Set(keys))
+            if values?.isSymbolicLink == true { continue }
+            entries += 1
+            guard entries <= entryLimit else { throw Refusal.tooManyFiles(name) }
+            if values?.isRegularFile == true {
+                total += values?.fileSize ?? 0
+                guard total <= limit else { throw Refusal.tooLarge(name) }
+            }
+        }
+        return total
     }
 
     /// A picture pasted as such (a screenshot on the clipboard): a PNG.
     static func picture(_ image: NSImage, at date: Date = Date()) -> Attachment? {
-        guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]), png.count <= limit
-        else { return nil }
+        guard let png = pngData(image), png.count <= limit else { return nil }
+        return Attachment(name: pastedName(at: date), data: png, thumbnail: Thumbnails.image(png))
+    }
+
+    /// An image as PNG bytes.
+    nonisolated static func pngData(_ image: NSImage) -> Data? {
+        guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    /// `paste-20261214-093000.png`: a pasted picture's name.
+    nonisolated static func pastedName(at date: Date = Date()) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyyMMdd-HHmmss"
-        return Attachment(name: "paste-\(f.string(from: date)).png", data: png, thumbnail: Thumbnails.image(png))
+        return "paste-\(f.string(from: date)).png"
     }
 
     /// A photo chosen from the system Photos picker.
@@ -50,6 +157,24 @@ struct Attachment: Identifiable, Equatable {
         f.dateFormat = "yyyyMMdd-HHmmss"
         let suffix = index.map { "-\($0)" } ?? ""
         return Attachment(name: "photo-\(f.string(from: date))\(suffix).\(ext)", data: data, thumbnail: Thumbnails.image(data))
+    }
+
+    /// A path as a shell word: as it is when it has nothing the shell reads
+    /// specially, else in single quotes (`'` written `'\''`).
+    nonisolated static func shellQuoted(_ path: String) -> String {
+        let plain = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-")
+        if !path.isEmpty, path.unicodeScalars.allSatisfy({ plain.contains($0) }) { return path }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// What a terminal gets for files dropped or pasted on it: their paths
+    /// as shell words, a space between, as a bracketed paste when the
+    /// program asked for one, then a space to type on after.
+    nonisolated static func terminalInsertion(_ paths: [String], bracketed: Bool) -> String {
+        let words = paths.map(shellQuoted).joined(separator: " ")
+        guard !words.isEmpty else { return "" }
+        return bracketed ? "\u{1b}[200~\(words)\u{1b}[201~ " : words + " "
     }
 
     /// The note as sent: what was written, then each staged file's path on
@@ -95,9 +220,10 @@ struct Attachment: Identifiable, Equatable {
 
 /// Small pictures of images sent to sessions, for the conversation's
 /// cards: served to the page as `senate-app://thumb/<token>`, a token it
-/// cannot guess, for images the app sent itself or that sit in a session's
-/// drops under the Senate home (`hosts/<host>/drops/<drop>/<file>`).
-/// Nothing else is read. Only small PNGs are kept, at most `capacity`, the
+/// cannot guess, for images the app sent itself, that sit in a session's
+/// drops under the Senate home (`drops/<session>/<drop>/<file>`, or the
+/// older `hosts/<host>/drops/<drop>/<file>`), or that were read from the
+/// machine that runs the session (`remember`). Nothing else is read. Only small PNGs are kept, at most `capacity`, the
 /// least recently used going first; a dropped image is made again from its
 /// file when asked for.
 nonisolated enum Thumbnails {
@@ -123,6 +249,25 @@ nonisolated enum Thumbnails {
         store(path: path, png: png)
     }
 
+    /// A file the app staged from disk: its small picture, read from the
+    /// file now.
+    static func remember(path: String, file: URL) {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil), let png = small(source) else { return }
+        store(path: path, png: png)
+    }
+
+    /// Whether a small picture of `path` is kept now.
+    static func has(_ path: String) -> Bool { lock.withLock { byPath[path] != nil } }
+
+    /// Whether `path` reads as a session's drop on whichever machine wrote
+    /// it: `…/drops/<session>/<drop>/<file>` or `…/drops/<drop>/<file>`.
+    /// Only those are asked of another machine for their pictures.
+    static func looksLikeDrop(_ path: String) -> Bool {
+        let parts = (path as NSString).pathComponents
+        guard path.hasPrefix("/"), !parts.contains(".."), let at = parts.lastIndex(of: "drops") else { return false }
+        return [3, 4].contains(parts.count - at)
+    }
+
     /// The page's URL for a small picture of the image at `path`, when it
     /// is one the app sent or one in a session's drops.
     static func url(for path: String, home: String?) -> String? {
@@ -139,16 +284,20 @@ nonisolated enum Thumbnails {
     }
 
     /// The file at `path` when it is a session's drop under `home`:
+    /// `<home>/drops/<session>/<drop>/<file>` or
     /// `<home>/hosts/<host>/drops/<drop>/<file>`, exactly, symlinks
-    /// followed, a regular file of at most 20 MiB.
+    /// followed, a regular file of at most `Attachment.limit`.
     static func drop(_ path: String, home: String?) -> URL? {
         guard let home else { return nil }
-        let hosts = URL(fileURLWithPath: home).appendingPathComponent("hosts").resolvingSymlinksInPath()
+        let root = URL(fileURLWithPath: home)
+        let sessions = root.appendingPathComponent("drops").resolvingSymlinksInPath().pathComponents
+        let hosts = root.appendingPathComponent("hosts").resolvingSymlinksInPath().pathComponents
         let real = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-        let base = hosts.pathComponents
         let parts = real.pathComponents
-        guard parts.count == base.count + 4, Array(parts.prefix(base.count)) == base,
-              parts[base.count + 1] == "drops",
+        let inSessions = parts.count == sessions.count + 3 && Array(parts.prefix(sessions.count)) == sessions
+        let inHosts = parts.count == hosts.count + 4 && Array(parts.prefix(hosts.count)) == hosts
+            && parts[hosts.count + 1] == "drops"
+        guard inSessions || inHosts,
               let values = try? real.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true, (values.fileSize ?? .max) <= Attachment.limit
         else { return nil }
@@ -178,6 +327,13 @@ nonisolated enum Thumbnails {
     /// The composer's chip: a small picture of what is about to be sent.
     static func image(_ data: Data) -> NSImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), let png = small(source) else { return nil }
+        return NSImage(data: png)
+    }
+
+    /// The composer's chip for an image file: read from disk with ImageIO,
+    /// never whole.
+    static func image(at url: URL) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let png = small(source) else { return nil }
         return NSImage(data: png)
     }
 

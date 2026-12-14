@@ -22,10 +22,17 @@ final class RemoteTerminalController: NSObject, TerminalViewDelegate {
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var size: (rows: UInt16, cols: UInt16) = (24, 80)
     @ObservationIgnored private(set) var sessionId: String?
+    /// Files and pictures dropped or pasted on the terminal while attached,
+    /// sent to the session's drops on that Mac.
+    let drops = TerminalDrops()
 
     func makeOrReuseView() -> TerminalView {
         if let view { return view }
-        let view = TerminalView(frame: .zero, font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular))
+        let view = DropTerminalView(frame: .zero)
+        view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.drops = drops
+        drops.view = view
+        drops.accepting = { [weak self] in self?.interactive == true }
         view.subviews.compactMap { $0 as? NSScroller }.first?.isHidden = true
         view.nativeBackgroundColor = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.10, alpha: 1)
         view.nativeForegroundColor = NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1)
@@ -43,6 +50,8 @@ final class RemoteTerminalController: NSObject, TerminalViewDelegate {
         close()
         self.sessionId = sessionId
         ended = false
+        drops.sessionId = sessionId
+        drops.core = { [weak app] in app?.core }
         guard let core = app.core, let machine = app.remote else {
             fail(L("remote.terminal.unavailable"))
             return
@@ -90,6 +99,7 @@ final class RemoteTerminalController: NSObject, TerminalViewDelegate {
     }
 
     func close() {
+        drops.cancel()
         events?.cancel()
         events = nil
         stream?.close()
@@ -225,6 +235,8 @@ struct RemoteTerminalPane: View {
                     .foregroundStyle(Theme.onSurfaceVariant)
                     .padding(Theme.Space.s)
             }
+            TerminalUploadCapsule(drops: controller.drops)
+                .animation(.snappy, value: controller.drops.upload)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: sessionId) {

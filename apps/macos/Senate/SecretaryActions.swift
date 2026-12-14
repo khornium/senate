@@ -609,6 +609,8 @@ extension CoreStore {
     func runAppControl(_ target: InputTarget) -> Bool {
         guard inputShowsSparkle(target) else { return false }
         let key = draftKey(target)
+        // Files go with a request to the Secretary, never to an app action.
+        guard input.draft(key).attachments.isEmpty || !inputTakesAttachments(target) else { return false }
         let submitted = input.draft(key).text
         let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }

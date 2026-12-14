@@ -106,6 +106,9 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
 
     private(set) var state: State = .idle
     private(set) var viewGeneration = 0
+    /// Files and pictures dropped or pasted on the terminal, sent to the
+    /// session's drops.
+    let drops = TerminalDrops()
     @ObservationIgnored private var terminalView: LocalProcessTerminalView?
     @ObservationIgnored private var activeLabel: String?
     @ObservationIgnored private var paneActive = false
@@ -150,7 +153,10 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
 
     func makeOrReuseTerminalView() -> LocalProcessTerminalView {
         if let terminalView { return terminalView }
-        let view = LocalProcessTerminalView(frame: .zero)
+        let view = DropLocalTerminalView(frame: .zero)
+        view.drops = drops
+        drops.view = view
+        drops.accepting = { [weak self] in self?.state == .running }
         // SwiftTerm supplies its own AppKit scroller, outside SwiftUI's environment.
         view.subviews.compactMap { $0 as? NSScroller }.first?.isHidden = true
         view.font = Self.font(for: fontScale)
@@ -165,7 +171,11 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         return view
     }
 
-    func ensureStarted(core: (any AppCoreProtocol)?, label: String) {
+    func ensureStarted(core: (any AppCoreProtocol)?, label: String, sessionId: String? = nil) {
+        if let sessionId {
+            drops.sessionId = sessionId
+            drops.core = { core }
+        }
         if activeLabel == label, state == .running {
             return
         }
@@ -210,9 +220,9 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
-    func reconnect(core: (any AppCoreProtocol)?, label: String) {
+    func reconnect(core: (any AppCoreProtocol)?, label: String, sessionId: String? = nil) {
         terminate()
-        ensureStarted(core: core, label: label)
+        ensureStarted(core: core, label: label, sessionId: sessionId)
         setFocused(true)
     }
 
@@ -236,6 +246,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         paneActive = false
         activeLabel = nil
         removeFocusObservers()
+        drops.cancel()
         let view = terminalView
         view?.processDelegate = nil
         terminalView = nil
@@ -277,6 +288,9 @@ struct EmbeddedTerminalView: View {
                 .id(controller.viewGeneration)
                 .padding(.horizontal, Theme.Space.xs)
                 .padding(.vertical, Theme.Space.xs)
+            TerminalUploadCapsule(drops: controller.drops)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .animation(.snappy, value: controller.drops.upload)
 
             if case let .exited(code) = controller.state {
                 statusOverlay(
