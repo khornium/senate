@@ -65,6 +65,21 @@ pub struct Utterance {
     /// (unseated, or no longer declared by its child Senate): a message
     /// sent again is not a duplicate of one of them.
     pub gone_relays: Vec<Seq>,
+    /// The agendas in force: the Senate's own (on `office`, while it is
+    /// public) and the committee's, the priorities routing and syntheses
+    /// keep in mind. Empty in a group bound to no committee.
+    pub agendas: Vec<AgendaNote>,
+}
+
+/// An active agenda the Brain is told of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgendaNote {
+    /// The committee that set it: `office` for the Senate's own.
+    pub committee: CommitteeId,
+    pub name: senate_core::Name,
+    pub title: String,
+    /// The body's first line, cut short.
+    pub summary: String,
 }
 
 /// One seat on the acting committee, as a relay can reach it: an agent of
@@ -323,6 +338,30 @@ pub enum Intent {
         #[serde(default)]
         args: String,
     },
+    /// The bound committee's proposals (`/proposal`, `/议案`): list, show,
+    /// approve or reject one exact revision. Approving and rejecting are a
+    /// person's alone.
+    #[serde(rename = "proposal")]
+    Proposal {
+        #[serde(default)]
+        args: String,
+    },
+    /// The bound committee's agendas, and the Senate's own on `office`
+    /// (`/agenda`, `/议程`): list, set or close. Setting and closing are
+    /// for a person who governs the committee.
+    #[serde(rename = "agenda")]
+    Agenda {
+        #[serde(default)]
+        args: String,
+    },
+    /// The bound committee's standing orders (`/order`, `/常设令`): list,
+    /// run now, pause, resume, revoke, their pending matters and
+    /// dismissing one. Everything but listing is a person's alone.
+    #[serde(rename = "order")]
+    Order {
+        #[serde(default)]
+        args: String,
+    },
     /// Nothing to do but say `reply` (which may be empty: say nothing).
     None { reply: String },
 }
@@ -345,6 +384,9 @@ impl Intent {
                 !(trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") || trimmed == "查看")
             }
             Self::BotSeat { args } => !crate::engine::bot_seat_is_list(args),
+            Self::Proposal { args } => crate::engine::proposal_changes_state(args),
+            Self::Agenda { args } => crate::engine::agenda_changes_state(args),
+            Self::Order { args } => crate::engine::order_changes_state(args),
             _ => true,
         }
     }

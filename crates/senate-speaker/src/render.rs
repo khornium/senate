@@ -724,6 +724,11 @@ fn author(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
 /// `[senator::claude] → [senator::copilot]`. A root, question or request
 /// always shows whom it went to; a reply in a thread does unless it went
 /// to everyone (`senator::*`, the committee).
+/// The byline a mirrored copy of `event` is headed with (`[senator::claude]`).
+pub(crate) fn byline(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
+    author(l, names, event)
+}
+
 fn label(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
     let author = author(l, names, event);
     let asks = matches!(event.kind, Kind::Question | Kind::Request) || event.thread.is_none();

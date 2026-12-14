@@ -17,6 +17,7 @@ mod direct;
 mod external_bots;
 mod flows;
 mod gone;
+mod governance;
 pub(crate) mod hub;
 mod memory;
 mod model_check;

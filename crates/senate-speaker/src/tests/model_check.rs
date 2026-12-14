@@ -242,6 +242,7 @@ fn utterance() -> Utterance {
         locale: Locale::En,
         work: false,
         gone_relays: Vec::new(),
+        agendas: Vec::new(),
     }
 }
 
