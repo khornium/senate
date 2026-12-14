@@ -124,3 +124,155 @@ async fn owner_and_senate_owner_can_unseat_and_manage_seat_policy_in_chat() {
     let sim_reply = rig.surface.posts().last().unwrap().markdown.clone();
     assert!(sim_reply.contains("Simulated messages"), "{sim_reply}");
 }
+
+#[tokio::test]
+async fn batch_unseat_validates_skips_and_executes_after_one_confirmation() {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    hub.set_senate_owners(&["pm"]);
+    hub.connect(&refund(), &path("claude")); // owned by alice
+    hub.connect(&refund(), &path("copilot")); // owned by bob
+    hub.set_alias_on(&refund(), "coder", "claude");
+    hub.set_alias_on(&refund(), "reviewer", "copilot");
+
+    let rig = Rig::start_config(
+        hub.clone(),
+        FakeSurface::new(),
+        ScriptedBrain::new(),
+        config_in(Locale::En),
+    )
+    .await;
+
+    // 1. Alice asks to batch-unseat her own agent (via alias + duplicate primary),
+    //    plus bob's agent (unauthorized), a person (`bob`), and a missing agent (`ghost`).
+    let ask_partial = rig
+        .append(mention(
+            "alice",
+            "/unseat @coder, claude\nreviewer bob ghost",
+            "m_batch_partial",
+        ))
+        .await;
+    rig.settle().await;
+    let confirm = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        confirm.markdown.contains("coder (claude)"),
+        "{}",
+        confirm.markdown
+    );
+    assert!(
+        confirm.markdown.contains("Skipped 3 item(s)"),
+        "{}",
+        confirm.markdown
+    );
+    assert!(confirm.markdown.contains("copilot"), "{}", confirm.markdown);
+    assert!(
+        confirm.markdown.contains("not authorized"),
+        "{}",
+        confirm.markdown
+    );
+    assert!(confirm.markdown.contains("bob"), "{}", confirm.markdown);
+    assert!(confirm.markdown.contains("ghost"), "{}", confirm.markdown);
+
+    // Confirming unseats only `claude` and frees its `coder` alias; `copilot` stays seated.
+    rig.append(in_thread(
+        "alice",
+        "yes",
+        "m_yes_partial",
+        ask_partial.seq,
+        confirm.thread_ref.clone(),
+        &confirm.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    let done = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(done.contains("Unseated `claude`"), "{done}");
+    assert!(done.contains("coder"), "{done}");
+    assert_eq!(
+        hub.aliases().await.unwrap().get(&refund(), &path("coder")),
+        None
+    );
+    assert_eq!(
+        hub.aliases()
+            .await
+            .unwrap()
+            .get(&refund(), &path("reviewer")),
+        Some(&path("copilot"))
+    );
+
+    // 2. When every target in a batch is invalid or unauthorized, no confirmation is queued.
+    rig.append(mention("alice", "/unseat copilot ghost", "m_batch_none"))
+        .await;
+    rig.settle().await;
+    let denied = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(denied.contains("No agents can be unseated"), "{denied}");
+    assert!(denied.contains("copilot"), "{denied}");
+    assert!(denied.contains("ghost"), "{denied}");
+
+    // 3. Re-seat claude and let Senate owner `pm` batch-unseat both `claude` and `copilot`
+    //    with newline/comma separators in one confirmation + one execution.
+    hub.connect(&refund(), &path("claude"));
+    hub.set_alias_on(&refund(), "coder", "claude");
+    let ask_all = rig
+        .append(mention(
+            "pm",
+            "/unseat @coder\nreviewer, claude",
+            "m_batch_all",
+        ))
+        .await;
+    rig.settle().await;
+    let confirm_all = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        confirm_all.markdown.contains("2 agents"),
+        "{}",
+        confirm_all.markdown
+    );
+    assert!(
+        confirm_all.markdown.contains("coder (claude)"),
+        "{}",
+        confirm_all.markdown
+    );
+    assert!(
+        confirm_all.markdown.contains("reviewer (copilot)"),
+        "{}",
+        confirm_all.markdown
+    );
+
+    rig.append(in_thread(
+        "pm",
+        "yes",
+        "m_yes_all",
+        ask_all.seq,
+        confirm_all.thread_ref.clone(),
+        &confirm_all.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    let summary = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(summary.contains("Unseated 2 agents"), "{summary}");
+    assert!(summary.contains("claude"), "{summary}");
+    assert!(summary.contains("copilot"), "{summary}");
+    assert!(summary.contains("coder"), "{summary}");
+    assert!(summary.contains("reviewer"), "{summary}");
+    assert_eq!(
+        hub.aliases().await.unwrap().get(&refund(), &path("coder")),
+        None
+    );
+    assert_eq!(
+        hub.aliases()
+            .await
+            .unwrap()
+            .get(&refund(), &path("reviewer")),
+        None
+    );
+    let unseated_count = hub
+        .events(&refund())
+        .iter()
+        .filter(|e| {
+            CommitteeSeatChange::of(e).is_some_and(|c| c.action == CommitteeSeatAction::Unseat)
+        })
+        .count();
+    assert!(
+        unseated_count >= 3,
+        "expected 3 unseat events, got {unseated_count}"
+    );
+}

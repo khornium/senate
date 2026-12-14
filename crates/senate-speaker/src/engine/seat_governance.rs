@@ -239,11 +239,74 @@ pub(super) fn render_policy_info(l: Locale, info: &CommitteeSeatPolicyInfo) -> S
     format!("{header}\n{}", format_policy_body(l, &info.effective))
 }
 
-pub(super) fn describe_unseat(l: Locale, committee: &CommitteeId, senator: &SenatorName) -> String {
-    l.pick(
-        format!("将 `{senator}` 从委员会 `{committee}` 除席并释放其委员会别名"),
-        format!("unseat `{senator}` from `{committee}` and release its committee aliases"),
-    )
+pub(super) fn describe_unseat(
+    l: Locale,
+    committee: &CommitteeId,
+    labels: &[String],
+    skipped: &[String],
+) -> String {
+    let mut out = if labels.len() == 1 {
+        let one = &labels[0];
+        l.pick(
+            format!("将 `{one}` 从委员会 `{committee}` 除席并释放其委员会别名"),
+            format!("unseat `{one}` from `{committee}` and release its committee aliases"),
+        )
+    } else {
+        let list = labels
+            .iter()
+            .map(|lbl| format!("- `{lbl}`"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        l.pick(
+            format!(
+                "将以下 {} 个 Agent 从委员会 `{committee}` 除席并释放其委员会别名：\n{list}",
+                labels.len()
+            ),
+            format!(
+                "unseat the following {} agents from `{committee}` and release their committee aliases:\n{list}",
+                labels.len()
+            ),
+        )
+    };
+    if !skipped.is_empty() {
+        let skip_list = skipped
+            .iter()
+            .map(|s| format!("- {s}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push_str(&l.pick(
+            format!("\n\n已跳过以下 {} 项：\n{skip_list}", skipped.len()),
+            format!("\n\nSkipped {} item(s):\n{skip_list}", skipped.len()),
+        ));
+    }
+    out
+}
+
+fn format_unseat_label(
+    aliases: &senate_core::alias::CommitteeAliases,
+    committee: &CommitteeId,
+    senator: &SenatorName,
+) -> String {
+    match aliases.alias_of(committee, senator) {
+        Some(alias) if alias != senator => format!("{alias} ({senator})"),
+        _ => senator.to_string(),
+    }
+}
+
+fn format_freed_aliases(l: Locale, removed: &[SenatorName]) -> String {
+    if removed.is_empty() {
+        String::new()
+    } else {
+        let list = removed
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        l.pick(
+            format!("，并已释放别名：{list}"),
+            format!(", and freed aliases: {list}"),
+        )
+    }
 }
 
 pub(super) fn describe_seat_policy(
@@ -287,10 +350,46 @@ impl Engine {
             .map(|p| p.handle.clone())
     }
 
+    fn resolve_direct_unseat_target(
+        &self,
+        aliases: &senate_core::alias::CommitteeAliases,
+        committee: &CommitteeId,
+        raw: &str,
+        l: Locale,
+    ) -> Result<Option<SenatorName>, String> {
+        let Ok(parsed) = raw.parse::<SenatorName>() else {
+            return Ok(None);
+        };
+        match aliases.resolve_bare(&parsed, Some(committee)) {
+            senate_core::alias::AliasMatch::One(primary)
+            | senate_core::alias::AliasMatch::Ambiguous {
+                own: Some(primary), ..
+            } => Ok(Some(primary)),
+            senate_core::alias::AliasMatch::Ambiguous { own: None, .. } => Err(l.pick(
+                format!("`{raw}` 对应多个不同委员会的别名，请改用完整的 Agent 名称。"),
+                format!(
+                    "`{raw}` matches aliases on multiple committees; use the agent's primary name."
+                ),
+            )),
+            senate_core::alias::AliasMatch::NotAlias => {
+                if self.roster.is_agent(&parsed) {
+                    Ok(Some(parsed))
+                } else if self.roster.is_person(&parsed) {
+                    Err(l.pick(
+                        format!("`{raw}` 是人类成员，不能被除席。"),
+                        format!("`{raw}` is a person and cannot be unseated."),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     pub(super) async fn request_unseat(
         &mut self,
         chat: &Event,
-        target: &str,
+        targets: &[String],
     ) -> Result<Flow, Stall> {
         let committee = chat.committee.clone();
         let l = self.locale(&committee);
@@ -308,101 +407,185 @@ impl Engine {
                 )
                 .await;
         };
-        let raw = target.trim().trim_start_matches('@');
-        if raw.is_empty() {
+        let mut cleaned = Vec::new();
+        for entry in targets {
+            for token in crate::syntax::parse_unseat_targets(entry) {
+                if !cleaned.iter().any(|existing| existing == &token) {
+                    cleaned.push(token);
+                }
+            }
+        }
+        if cleaned.is_empty() {
             return self
                 .say(
                     chat,
                     l.pick(
-                        "请指定要移除的 Agent 名称或别名，例如 `/unseat reviewer`。",
-                        "Name the agent or alias to unseat, e.g. `/unseat reviewer`.",
+                        "请指定要移除的 Agent 名称或别名，例如 `/unseat reviewer` 或 `/unseat agent1 agent2`。",
+                        "Name one or more agents or aliases to unseat, e.g. `/unseat reviewer` or `/unseat agent1 agent2`.",
                     ),
                 )
                 .await;
         }
 
-        // First try resolving via committee aliases or direct senator name.
         let aliases = self.hub.aliases().await.unwrap_or_default();
-        let resolved_agent = if let Ok(parsed) = raw.parse::<SenatorName>() {
-            match aliases.resolve_bare(&parsed, Some(&committee)) {
-                senate_core::alias::AliasMatch::One(primary)
-                | senate_core::alias::AliasMatch::Ambiguous {
-                    own: Some(primary), ..
-                } => Some(primary),
-                _ if self.roster.is_agent(&parsed) => Some(parsed),
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        let senator = match resolved_agent {
-            Some(agent) => agent,
-            None => {
-                let waiting = Waiting::Intent {
-                    intent: Intent::Unseat {
-                        target: raw.to_owned(),
-                    },
-                    said: raw.to_owned(),
-                    confirm: true,
-                };
-                match self.settle(chat, raw, "", waiting).await? {
-                    Settled::To(agent) if !self.roster.is_person(&agent) => agent,
-                    Settled::To(_) => {
-                        let msg = l.pick(
-                            format!("`{raw}` 是人类成员，不能被除席。"),
-                            format!("`{raw}` is a person and cannot be unseated."),
-                        );
-                        return self.say(chat, &msg).await;
-                    }
-                    Settled::Unknown | Settled::Child(_) => {
-                        let msg = l.pick(
-                            format!("在委员会 `{committee}` 里找不到可移除的 Agent `{raw}`。"),
-                            format!("Could not find an agent `{raw}` to unseat on `{committee}`."),
-                        );
-                        return self.say(chat, &msg).await;
-                    }
-                    Settled::Asked => return Ok(Flow::Done),
-                }
-            }
-        };
-
-        if self.roster.built_in() == Some(&senator) || self.roster.is_person(&senator) {
-            let msg = l.pick(
-                format!("`{senator}` 不是可除席的普通 Agent 席位。"),
-                format!("`{senator}` is not an ordinary agent seat and cannot be unseated."),
-            );
-            return self.say(chat, &msg).await;
-        }
-
-        let owns_agent = self.roster.owner_of(&senator) == Some(&person);
         let may_govern = self.hub.may_govern_committee(&person, &committee).await?;
-        if !owns_agent && !may_govern {
-            let owner_hint = self
-                .roster
-                .owner_of(&senator)
-                .map(|o| format!(" ({o})"))
-                .unwrap_or_default();
+
+        // Single target: preserve interactive `settle` fallback for fuzzy/owner names.
+        if cleaned.len() == 1 {
+            let raw = &cleaned[0];
+            let senator = match self.resolve_direct_unseat_target(&aliases, &committee, raw, l) {
+                Ok(Some(agent)) => agent,
+                Err(msg) => return self.say(chat, &msg).await,
+                Ok(None) => {
+                    let waiting = Waiting::Intent {
+                        intent: Intent::Unseat {
+                            targets: vec![raw.clone()],
+                        },
+                        said: raw.clone(),
+                        confirm: true,
+                    };
+                    match self.settle(chat, raw, "", waiting).await? {
+                        Settled::To(agent) if !self.roster.is_person(&agent) => agent,
+                        Settled::To(_) => {
+                            let msg = l.pick(
+                                format!("`{raw}` 是人类成员，不能被除席。"),
+                                format!("`{raw}` is a person and cannot be unseated."),
+                            );
+                            return self.say(chat, &msg).await;
+                        }
+                        Settled::Unknown | Settled::Child(_) => {
+                            let msg = l.pick(
+                                format!("在委员会 `{committee}` 里找不到可移除的 Agent `{raw}`。"),
+                                format!(
+                                    "Could not find an agent `{raw}` to unseat on `{committee}`."
+                                ),
+                            );
+                            return self.say(chat, &msg).await;
+                        }
+                        Settled::Asked => return Ok(Flow::Done),
+                    }
+                }
+            };
+
+            if self.roster.built_in() == Some(&senator) || self.roster.is_person(&senator) {
+                let msg = l.pick(
+                    format!("`{senator}` 不是可除席的普通 Agent 席位。"),
+                    format!("`{senator}` is not an ordinary agent seat and cannot be unseated."),
+                );
+                return self.say(chat, &msg).await;
+            }
+
+            let owns_agent = self.roster.owner_of(&senator) == Some(&person);
+            if !owns_agent && !may_govern {
+                let owner_hint = self
+                    .roster
+                    .owner_of(&senator)
+                    .map(|o| format!(" ({o})"))
+                    .unwrap_or_default();
+                let msg = l.pick(
+                    format!(
+                        "无权移除 `{senator}`{owner_hint}：只有该 Agent 的归属人、本委员会管理员或当前 Senate 负责人可以执行除席。"
+                    ),
+                    format!(
+                        "You are not authorized to unseat `{senator}`{owner_hint}: only its owner, a committee owner, or a Senate owner may unseat it."
+                    ),
+                );
+                return self.say(chat, &msg).await;
+            }
+
+            let label = format_unseat_label(&aliases, &committee, &senator);
+            self.restate_or_run(
+                chat,
+                PendingAction::Unseat {
+                    committee,
+                    senators: vec![senator],
+                    labels: vec![label],
+                    skipped: Vec::new(),
+                },
+                true,
+            )
+            .await?;
+            return Ok(Flow::Done);
+        }
+
+        // Batch targets: validate each item, deduplicate by resolved senator,
+        // and surface any skipped items explicitly instead of dropping them silently.
+        let mut senators = Vec::new();
+        let mut labels = Vec::new();
+        let mut skipped = Vec::new();
+        for raw in &cleaned {
+            let resolved = match self.resolve_direct_unseat_target(&aliases, &committee, raw, l) {
+                Ok(Some(agent)) => agent,
+                Ok(None) => {
+                    skipped.push(l.pick(
+                        format!("`{raw}`：找不到可移除的 Agent"),
+                        format!("`{raw}`: agent not found"),
+                    ));
+                    continue;
+                }
+                Err(reason) => {
+                    skipped.push(reason);
+                    continue;
+                }
+            };
+            if self.roster.built_in() == Some(&resolved) || self.roster.is_person(&resolved) {
+                skipped.push(l.pick(
+                    format!("`{resolved}`：不是可除席的普通 Agent 席位"),
+                    format!("`{resolved}`: not an ordinary agent seat"),
+                ));
+                continue;
+            }
+            if senators.iter().any(|existing| existing == &resolved) {
+                continue;
+            }
+            let owns_agent = self.roster.owner_of(&resolved) == Some(&person);
+            if !owns_agent && !may_govern {
+                let owner_hint = self
+                    .roster
+                    .owner_of(&resolved)
+                    .map(|o| l.pick(format!("（归属人：{o}）"), format!(" (owner: {o})")))
+                    .unwrap_or_default();
+                skipped.push(l.pick(
+                    format!("`{resolved}`：无权移除{owner_hint}"),
+                    format!("`{resolved}`: not authorized{owner_hint}"),
+                ));
+                continue;
+            }
+            labels.push(format_unseat_label(&aliases, &committee, &resolved));
+            senators.push(resolved);
+        }
+
+        if senators.is_empty() {
+            let list = skipped
+                .iter()
+                .map(|s| format!("- {s}"))
+                .collect::<Vec<_>>()
+                .join("\n");
             let msg = l.pick(
-                format!(
-                    "无权移除 `{senator}`{owner_hint}：只有该 Agent 的归属人、本委员会管理员或当前 Senate 负责人可以执行除席。"
-                ),
-                format!(
-                    "You are not authorized to unseat `{senator}`{owner_hint}: only its owner, a committee owner, or a Senate owner may unseat it."
-                ),
+                format!("没有可移除的目标：\n{list}"),
+                format!("No agents can be unseated:\n{list}"),
             );
             return self.say(chat, &msg).await;
         }
 
-        self.restate_or_run(chat, PendingAction::Unseat { committee, senator }, true)
-            .await?;
+        self.restate_or_run(
+            chat,
+            PendingAction::Unseat {
+                committee,
+                senators,
+                labels,
+                skipped,
+            },
+            true,
+        )
+        .await?;
         Ok(Flow::Done)
     }
 
     pub(super) async fn execute_unseat(
         &self,
         committee: &CommitteeId,
-        senator: &SenatorName,
+        senators: &[SenatorName],
         requester: &Address,
         trigger: &str,
     ) -> Result<String, ActionError> {
@@ -410,58 +593,127 @@ impl Engine {
         let Some(person) = self.human_person(requester) else {
             return Err(ActionError::Refused);
         };
-        let owns_agent = self.roster.owner_of(senator) == Some(&person);
         let may_govern = self
             .hub
             .may_govern_committee(&person, committee)
             .await
             .map_err(|e| ActionError::Retry(Stall::Hub(e)))?;
-        if !owns_agent && !may_govern {
-            return Err(ActionError::Refused);
+
+        if senators.len() == 1 {
+            let senator = &senators[0];
+            let owns_agent = self.roster.owner_of(senator) == Some(&person);
+            if !owns_agent && !may_govern {
+                return Err(ActionError::Refused);
+            }
+            let id = derived_event_id(&[
+                "speaker-unseat",
+                committee.as_str(),
+                senator.as_str(),
+                trigger,
+            ]);
+            let change = CommitteeSeatChange {
+                senator: senator.clone(),
+                action: CommitteeSeatAction::Unseat,
+                by: person,
+            };
+            let info = self
+                .hub
+                .set_committee_seat(committee, change, id, false)
+                .await
+                .map_err(|e| match e {
+                    HubError::Rejected(msg) => ActionError::NotRun(msg),
+                    other => ActionError::Retry(Stall::Hub(other)),
+                })?;
+            let freed = format_freed_aliases(l, &info.removed_aliases);
+            return Ok(l.pick(
+                format!(
+                    "已将 `{}` 从委员会 `{}` 除席（seq {}）{freed}。",
+                    info.senator, info.committee, info.seq
+                ),
+                format!(
+                    "Unseated `{}` from `{}` (seq {}){freed}.",
+                    info.senator, info.committee, info.seq
+                ),
+            ));
         }
-        let id = derived_event_id(&[
-            "speaker-unseat",
-            committee.as_str(),
-            senator.as_str(),
-            trigger,
-        ]);
-        let change = CommitteeSeatChange {
-            senator: senator.clone(),
-            action: CommitteeSeatAction::Unseat,
-            by: person,
-        };
-        let info = self
-            .hub
-            .set_committee_seat(committee, change, id, false)
-            .await
-            .map_err(|e| match e {
-                HubError::Rejected(msg) => ActionError::NotRun(msg),
-                other => ActionError::Retry(Stall::Hub(other)),
-            })?;
-        let freed = if info.removed_aliases.is_empty() {
-            String::new()
-        } else {
-            let list = info
-                .removed_aliases
+
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
+        for senator in senators {
+            let owns_agent = self.roster.owner_of(senator) == Some(&person);
+            if !owns_agent && !may_govern {
+                failed.push(l.pick(
+                    format!("`{senator}`：权限已变更，无权移除"),
+                    format!("`{senator}`: not authorized"),
+                ));
+                continue;
+            }
+            let id = derived_event_id(&[
+                "speaker-unseat",
+                committee.as_str(),
+                senator.as_str(),
+                trigger,
+            ]);
+            let change = CommitteeSeatChange {
+                senator: senator.clone(),
+                action: CommitteeSeatAction::Unseat,
+                by: person.clone(),
+            };
+            match self
+                .hub
+                .set_committee_seat(committee, change, id, false)
+                .await
+            {
+                Ok(info) => {
+                    let freed = format_freed_aliases(l, &info.removed_aliases);
+                    succeeded.push(l.pick(
+                        format!("- `{}`（seq {}）{freed}", info.senator, info.seq),
+                        format!("- `{}` (seq {}){freed}", info.senator, info.seq),
+                    ));
+                }
+                Err(HubError::Rejected(msg)) => {
+                    failed.push(format!("`{senator}`: {msg}"));
+                }
+                Err(other) => return Err(ActionError::Retry(Stall::Hub(other))),
+            }
+        }
+
+        if succeeded.is_empty() {
+            let list = failed
                 .iter()
-                .map(ToString::to_string)
+                .map(|f| format!("- {f}"))
                 .collect::<Vec<_>>()
-                .join(", ");
-            l.pick(
-                format!("，并已释放别名：{list}"),
-                format!(", and freed aliases: {list}"),
-            )
-        };
-        Ok(l.pick(
+                .join("\n");
+            return Err(ActionError::NotRun(l.pick(
+                format!("批量除席未能执行：\n{list}"),
+                format!("Batch unseat could not run:\n{list}"),
+            )));
+        }
+
+        let mut summary = l.pick(
             format!(
-                "已将 `{}` 从委员会 `{}` 除席（seq {}）{freed}。",
-                info.senator, info.committee, info.seq
+                "已从委员会 `{committee}` 批量除席 {} 个 Agent：\n{}",
+                succeeded.len(),
+                succeeded.join("\n")
             ),
             format!(
-                "Unseated `{}` from `{}` (seq {}){freed}.",
-                info.senator, info.committee, info.seq
+                "Unseated {} agents from `{committee}`:\n{}",
+                succeeded.len(),
+                succeeded.join("\n")
             ),
-        ))
+        );
+        if !failed.is_empty() {
+            let fail_list = failed
+                .iter()
+                .map(|f| format!("- {f}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            summary.push_str(&l.pick(
+                format!("\n\n以下 {} 项失败：\n{fail_list}", failed.len()),
+                format!("\n\n{} item(s) failed:\n{fail_list}", failed.len()),
+            ));
+        }
+        Ok(summary)
     }
 
     pub(super) async fn request_seat_policy(

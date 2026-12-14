@@ -864,10 +864,13 @@ enum PendingAction {
         payload: senate_core::MemoryPayload,
         body: String,
     },
-    /// Remove an agent's seat from `committee` (and free its committee aliases).
+    /// Remove one or more agents' seats from `committee` (and free their
+    /// committee aliases).
     Unseat {
         committee: CommitteeId,
-        senator: SenatorName,
+        senators: Vec<SenatorName>,
+        labels: Vec<String>,
+        skipped: Vec<String>,
     },
     /// Set or clear (`policy: None`) `committee`'s runtime seat policy override.
     SeatPolicy {
@@ -978,9 +981,12 @@ impl PendingAction {
                 Some(owner) if agent == to => render::describe_handback(l, committee, agent, owner),
                 _ => render::describe_reassign(l, committee, agent, to),
             },
-            Self::Unseat { committee, senator } => {
-                seat_governance::describe_unseat(l, committee, senator)
-            }
+            Self::Unseat {
+                committee,
+                labels,
+                skipped,
+                ..
+            } => seat_governance::describe_unseat(l, committee, labels, skipped),
             Self::SeatPolicy { committee, policy } => {
                 seat_governance::describe_seat_policy(l, committee, policy.as_ref())
             }
@@ -3415,7 +3421,7 @@ impl Engine {
                 instruction,
             } => self.request_work(chat, &target, &instruction).await,
             Intent::Reassign { from, to } => self.request_reassign(chat, &from, &to).await,
-            Intent::Unseat { target } => self.request_unseat(chat, &target).await,
+            Intent::Unseat { targets } => self.request_unseat(chat, &targets).await,
             Intent::SeatPolicy { args } => self.request_seat_policy(chat, &args).await,
             Intent::Remember { query } => {
                 let hits = self
@@ -4208,8 +4214,12 @@ impl Engine {
                 .execute_reassign(committee, agent, to, requester, strict)
                 .await
                 .map_err(ActionError::from),
-            PendingAction::Unseat { committee, senator } => {
-                self.execute_unseat(committee, senator, requester, trigger)
+            PendingAction::Unseat {
+                committee,
+                senators,
+                ..
+            } => {
+                self.execute_unseat(committee, senators, requester, trigger)
                     .await
             }
             PendingAction::SeatPolicy { committee, policy } => {

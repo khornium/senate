@@ -25,8 +25,8 @@ use crate::brain::{Intent, RelayKind};
 /// The one-line reminder of the fixed syntax.
 pub(crate) fn usage(locale: Locale) -> &'static str {
     locale.pick(
-        "固定写法：/tell <name> <内容>、/decide [--supersedes <seq>] <决策>、/brief、/memory [<关键词>]、/forget <seq>、/correct <seq> <内容>、/bind <committee>、/unbind、/status、/unseat <agent>、/seat-policy [参数]、/agents [<committee>]、/invite <handle>、/output answers|status|all、/work <name> <要做的事>、/reassign <from> <to>",
-        "Commands: /tell <name> <text>, /decide [--supersedes <seq>] <decision>, /brief, /memory [<words>], /forget <seq>, /correct <seq> <text>, /bind <committee>, /unbind, /status [--all], /unseat <agent>, /seat-policy [args], /agents [<committee>], /invite <handle>, /output answers|status|all, /work <name> <what to do>, /reassign <from> <to>",
+        "固定写法：/tell <name> <内容>、/decide [--supersedes <seq>] <决策>、/brief、/memory [<关键词>]、/forget <seq>、/correct <seq> <内容>、/bind <committee>、/unbind、/status、/unseat <agent>…、/seat-policy [参数]、/agents [<committee>]、/invite <handle>、/output answers|status|all、/work <name> <要做的事>、/reassign <from> <to>",
+        "Commands: /tell <name> <text>, /decide [--supersedes <seq>] <decision>, /brief, /memory [<words>], /forget <seq>, /correct <seq> <text>, /bind <committee>, /unbind, /status [--all], /unseat <agent>…, /seat-policy [args], /agents [<committee>], /invite <handle>, /output answers|status|all, /work <name> <what to do>, /reassign <from> <to>",
     )
 }
 
@@ -141,15 +141,13 @@ pub(crate) fn parse_command(text: &str, locale: Locale) -> Option<Result<Intent,
             }
         }
         "unseat" | "除席" | "移除" => {
-            let target = args.trim().trim_start_matches('@');
-            if !target.is_empty() && !target.contains(char::is_whitespace) {
-                Ok(Intent::Unseat {
-                    target: target.to_owned(),
-                })
+            let targets = parse_unseat_targets(args);
+            if !targets.is_empty() {
+                Ok(Intent::Unseat { targets })
             } else {
                 Err(wrong_use(
                     l,
-                    l.pick("/unseat <agent或别名>", "/unseat <agent-or-alias>"),
+                    l.pick("/unseat <agent或别名>…", "/unseat <agent-or-alias>…"),
                 ))
             }
         }
@@ -177,6 +175,22 @@ pub(crate) fn parse_command(text: &str, locale: Locale) -> Option<Result<Intent,
             Locale::En => format!("I do not know that command. {}", usage(l)),
         }),
     })
+}
+
+/// Split `/unseat` arguments on whitespace, commas (ASCII or full-width),
+/// Chinese enumeration commas, or semicolons; strip leading `@`; deduplicate
+/// preserving order.
+pub(crate) fn parse_unseat_targets(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in
+        raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；'))
+    {
+        let cleaned = token.trim().trim_start_matches('@');
+        if !cleaned.is_empty() && !out.iter().any(|existing| existing == cleaned) {
+            out.push(cleaned.to_owned());
+        }
+    }
+    out
 }
 
 /// `/tell` relays a question when it reads like one, else a note: a
@@ -906,5 +920,39 @@ mod tests {
         for reply in ["3", "0", "either", "claude or codex", "随便"] {
             assert_eq!(choice(reply, &candidates), None, "{reply}");
         }
+    }
+
+    #[test]
+    fn unseat_parses_single_and_batch_targets() {
+        assert_eq!(
+            parse_command("/unseat @reviewer", Locale::En),
+            Some(Ok(Intent::Unseat {
+                targets: vec!["reviewer".into()],
+            }))
+        );
+        assert_eq!(
+            parse_command(
+                "/unseat @codex-1 codex-2, codex-3，codex-1\n@codex-4、codex-2",
+                Locale::Zh
+            ),
+            Some(Ok(Intent::Unseat {
+                targets: vec![
+                    "codex-1".into(),
+                    "codex-2".into(),
+                    "codex-3".into(),
+                    "codex-4".into(),
+                ],
+            }))
+        );
+        assert_eq!(
+            parse_command("/移除 claude\ncopilot", Locale::Zh),
+            Some(Ok(Intent::Unseat {
+                targets: vec!["claude".into(), "copilot".into()],
+            }))
+        );
+        assert!(matches!(
+            parse_command("/unseat   ", Locale::En),
+            Some(Err(_))
+        ));
     }
 }

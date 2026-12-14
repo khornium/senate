@@ -303,10 +303,10 @@ pub enum Intent {
         query: String,
         replacement: Option<String>,
     },
-    /// Remove an agent's seat from the bound committee (and release its
-    /// committee aliases). Allowed for the agent's owner, a committee owner,
-    /// or a Senate owner; always confirmed before running.
-    Unseat { target: String },
+    /// Remove one or more agents' seats from the bound committee (and release
+    /// their committee aliases). Allowed for each agent's owner, a committee
+    /// owner, or a Senate owner; always confirmed before running.
+    Unseat { targets: Vec<String> },
     /// View or update the bound committee's seat admission and duplicate-duty
     /// policy (`args` empty / `show` = read-only view; mutations require a
     /// committee owner or Senate owner and confirmation).
