@@ -128,7 +128,12 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Secretaries {
             action: SecretaryOp::List,
             ..
-        } => Read,
+        }
+        | Request::Proposals { .. }
+        | Request::ProposalGet { .. }
+        | Request::Agendas { .. }
+        | Request::Orders { .. }
+        | Request::OrderMatters { .. } => Read,
 
         Request::ThreadMutate { operation, .. } if operation.requires_execution_authority() => {
             Speaker
@@ -180,7 +185,13 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
             ..
         }
         | Request::RestartHost { .. }
-        | Request::Joint(crate::ipc::JointRequest::Propose { .. }) => Control,
+        | Request::Joint(crate::ipc::JointRequest::Propose { .. })
+        // The person opens or revises a proposal, reports an advisory run
+        // they handled, runs an order they enacted, or dismisses a matter.
+        | Request::ProposalSubmit { .. }
+        | Request::OrderRunComplete { .. }
+        | Request::OrderRunNow { .. }
+        | Request::OrderMatterDelete { .. } => Control,
 
         Request::DeskDecide { .. }
         | Request::DeskApproveBatch { .. }
@@ -215,7 +226,13 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         )
         | Request::SetSecretarySession { .. }
         | Request::SetCommitteeSeat { .. }
-        | Request::SetCommitteeSeatPolicy { .. } => Speaker,
+        | Request::SetCommitteeSeatPolicy { .. }
+        // Governance that binds the committee or lets an order run (and
+        // hand out intake capabilities): verified on the device.
+        | Request::ProposalResolve { .. }
+        | Request::AgendaPut { .. }
+        | Request::OrderStatePut { .. }
+        | Request::OrderTokenManage { .. } => Speaker,
 
         // Notably `session_drop` (an upload connection whose reply is a
         // path on this Mac's disk) and `remote_control` (pairing).
@@ -305,6 +322,117 @@ mod tests {
             ..Scopes::default()
         };
         assert!(admit(&read, &terminal, true).is_err());
+    }
+
+    #[test]
+    fn governance_reads_and_writes_need_their_grants() {
+        let rev = "01JZ0000000000000000000001";
+        let cases = [
+            (
+                serde_json::json!({"op": "proposals", "committee": "senate"}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "proposal_get", "committee": "senate", "root_seq": 4}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "agendas", "committee": "office"}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "orders", "committee": "senate"}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "order_matters", "committee": "senate", "order": "sync"}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({
+                    "op": "proposal_submit", "committee": "senate", "body": "",
+                    "payload": {"v": 1, "title": "t", "resolution": "r", "effect": {"kind": "decision"}}
+                }),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({
+                    "op": "order_run_complete", "committee": "senate", "outcome": "finding", "run": 9
+                }),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "order_run_now", "committee": "senate", "name": "sync"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({
+                    "op": "order_matter_delete", "committee": "senate", "name": "sync", "matter": "m1"
+                }),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({
+                    "op": "proposal_resolve", "committee": "senate", "root_seq": 4,
+                    "action": "approve", "expected_revision": rev
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "proposal_resolve", "committee": "senate", "root_seq": 4,
+                    "action": {"reject": {"reason": "no"}}, "expected_revision": rev
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "agenda_put", "committee": "senate", "name": "q1", "title": "Q1"
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "order_state_put", "committee": "senate", "name": "sync", "change": "resume"
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "order_token_manage", "committee": "senate", "name": "sync",
+                    "admin": {"action": "issue", "label": "ci"}
+                }),
+                AppScope::Speaker,
+            ),
+        ];
+        for (value, scope) in cases {
+            let req = request(value.clone());
+            assert_eq!(required_scope(&req), Some(scope), "{value}");
+            // Speaker acts also need the device's user verification.
+            let expected = if scope == AppScope::Speaker {
+                Err(Refusal::Unverified)
+            } else {
+                Ok(scope)
+            };
+            assert_eq!(admit(&req, &all(), false), expected, "{value}");
+            assert_eq!(admit(&req, &all(), true), Ok(scope), "{value}");
+            let without = Scopes {
+                app_read: scope != AppScope::Read,
+                app_control: scope != AppScope::Control,
+                app_speaker: scope != AppScope::Speaker,
+                ..Scopes::default()
+            };
+            assert_eq!(
+                admit(&req, &without, true),
+                Err(Refusal::NoGrant(scope)),
+                "{value}"
+            );
+        }
+        // An app acts as the person, never as one of its agents.
+        let as_session = request(serde_json::json!({
+            "op": "order_run_complete", "session": {"session_id": "s"}, "outcome": "clear"
+        }));
+        assert!(admit(&as_session, &all(), true).is_err());
     }
 
     #[test]

@@ -185,6 +185,7 @@ mod desk_open;
 mod dispatch;
 mod execution_auth;
 mod front;
+mod governance;
 mod host_policy;
 mod hosted_approvals;
 mod hosts;
@@ -194,6 +195,7 @@ pub(crate) mod machines;
 pub(crate) mod managed_acp;
 mod model_catalog;
 pub(crate) mod node_mode;
+pub(crate) mod order_runner;
 
 /// How long a session listing uses the aliases it last fetched
 /// ([`Shared::session_aliases`]).
@@ -242,6 +244,11 @@ pub const INBOX_RETRIES: u32 = 6;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Bound on the gallop-and-bisect search for a committee's head.
 const HEAD_PROBES: usize = 128;
+/// Longest an open stream no bound session wants is kept
+/// ([`Shared::leave_grace`]).
+const LEAVE_GRACE_MAX: Duration = Duration::from_secs(15);
+/// How long a seat marked as departing on purpose stays marked.
+const EXPLICIT_DEPARTURE_TTL: Duration = Duration::from_secs(60);
 /// Bound on fetching committee context while a SessionStart hook waits.
 const HOOK_COMMITTEE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Hook context kept for the backlog when the brief would crowd it out.
@@ -493,9 +500,13 @@ impl Departures {
     /// seat is kept for as long as it is held, then `grace` more; any other
     /// for `grace` from when it was first seen absent. A seat not absent any
     /// more starts over.
+    ///
+    /// A seat in `explicit` (its session ended, stopped or paused on
+    /// purpose) gets no grace: it leaves as soon as no host holds it.
     fn keep(
         &mut self,
         absent: impl IntoIterator<Item = (Seat, bool)>,
+        explicit: &BTreeSet<Seat>,
         now: Instant,
         grace: Duration,
     ) -> (BTreeSet<Seat>, Option<Instant>) {
@@ -503,6 +514,9 @@ impl Departures {
         let mut kept = BTreeSet::new();
         let mut due: Option<Instant> = None;
         for (seat, held) in absent {
+            if !held && explicit.contains(&seat) {
+                continue;
+            }
             let from = if held {
                 now
             } else {
@@ -806,6 +820,14 @@ pub(crate) struct Shared {
     /// Committees whose chair moved from one senator to another: what
     /// waits on `chair` there is to be handed to the new chair ([`roles`]).
     chair_moved: Mutex<BTreeSet<CommitteeId>>,
+    /// The worktree standing-order runs this machine claimed and runs now
+    /// ([`order_runner`]).
+    order_runs: Mutex<order_runner::OrderRuns>,
+    /// Wakes the order runner: a stream saw a worktree run dispatched.
+    order_wake: Notify,
+    /// Seats whose session ended, stopped or paused on purpose: they leave
+    /// at once instead of waiting out [`Departures`]' grace.
+    explicit_departures: Mutex<BTreeMap<Seat, Instant>>,
 }
 
 /// What the automatic checkpoints know of one worktree.
@@ -1437,6 +1459,11 @@ async fn start_bridge(
         tasks.push(tokio::spawn(sweeper(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(host_notices(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(checkpointer(shared.clone(), rx.clone())));
+        // A compute node runs what its control plane hands it; the machine
+        // with the Senate claims its worktree runs ([`order_runner`]).
+        if front.hub.is_none() {
+            tasks.push(tokio::spawn(order_runner::run(shared.clone(), rx.clone())));
+        }
         shared.work.notify_one();
         // Not one of the daemon's tasks: shutdown does not wait for it.
         let startup = shared.clone();
@@ -1628,6 +1655,9 @@ impl Shared {
             companion_registered: Mutex::new(BTreeSet::new()),
             cover_dirty: Mutex::new(BTreeSet::new()),
             chair_moved: Mutex::new(BTreeSet::new()),
+            order_runs: Mutex::default(),
+            order_wake: Notify::new(),
+            explicit_departures: Mutex::default(),
             cover_open: Mutex::new(BTreeSet::new()),
         }))
     }
@@ -2314,9 +2344,28 @@ impl Shared {
     }
 
     /// How long an open stream no bound session wants is kept before it
-    /// leaves ([`Departures`]): half a heartbeat, 30 s by default.
+    /// leaves ([`Departures`]): half a heartbeat, at most
+    /// [`LEAVE_GRACE_MAX`] — long enough to ride out a transient
+    /// reconnect, short enough that presence does not lie for long.
     fn leave_grace(&self) -> Duration {
-        self.timing.heartbeat / 2
+        (self.timing.heartbeat / 2).min(LEAVE_GRACE_MAX)
+    }
+
+    /// `seat`'s session ended, stopped or paused on purpose: its stream
+    /// leaves without [`Departures`]' grace ([`Shared::reconcile`]).
+    pub(super) fn depart_explicitly(&self, seat: Seat) {
+        lock(&self.explicit_departures).insert(seat, Instant::now());
+    }
+
+    /// The seats departing on purpose now, forgetting marks that are old
+    /// or whose seat is wanted again (a session bound it since).
+    fn explicit_departures_now(&self, desired: &BTreeSet<Seat>) -> BTreeSet<Seat> {
+        let mut marks = lock(&self.explicit_departures);
+        let now = Instant::now();
+        marks.retain(|seat, at| {
+            !desired.contains(seat) && now.duration_since(*at) < EXPLICIT_DEPARTURE_TTL
+        });
+        marks.keys().cloned().collect()
     }
 
     /// Whether a running session host holds `seat`: a session of its
@@ -2358,7 +2407,9 @@ impl Shared {
             let held = self.host_holds(&seat, &paths);
             (seat, held)
         });
-        let (kept, due) = lock(&self.departures).keep(absent, Instant::now(), self.leave_grace());
+        let explicit = self.explicit_departures_now(&desired);
+        let (kept, due) =
+            lock(&self.departures).keep(absent, &explicit, Instant::now(), self.leave_grace());
         for (agent, committee) in &kept {
             tracing::debug!(%agent, %committee, "no bound session; keeping the committee stream a moment");
         }

@@ -41,7 +41,100 @@ impl Shared {
         if let Some(refused) = self.companion_refusal(&request) {
             return Reply::err(refused);
         }
+        if let Some(refused) = self.order_run_refusal(&request) {
+            return Reply::err(refused);
+        }
         match request {
+            Request::Proposals {
+                session,
+                committee,
+                state,
+            } => wrap(on_heap(|| self.on_proposals(&session, committee, state)).await),
+            Request::ProposalGet {
+                session,
+                committee,
+                root_seq,
+            } => wrap(on_heap(|| self.on_proposal_get(&session, committee, root_seq)).await),
+            Request::ProposalSubmit {
+                session,
+                committee,
+                thread,
+                payload,
+                body,
+                id,
+            } => wrap(
+                on_heap(|| self.on_proposal_submit(&session, committee, thread, payload, body, id))
+                    .await,
+            ),
+            Request::ProposalResolve {
+                committee,
+                root_seq,
+                action,
+                expected_revision,
+            } => wrap(
+                on_heap(|| self.on_proposal_resolve(committee, root_seq, action, expected_revision))
+                    .await,
+            ),
+            Request::Agendas { session, committee } => {
+                wrap(on_heap(|| self.on_agendas(&session, committee)).await)
+            }
+            Request::AgendaPut {
+                committee,
+                name,
+                title,
+                state,
+                body,
+            } => wrap(on_heap(|| self.on_agenda_put(committee, name, title, state, body)).await),
+            Request::Orders { session, committee } => {
+                wrap(on_heap(|| self.on_orders(&session, committee)).await)
+            }
+            Request::OrderMatters {
+                session,
+                committee,
+                order,
+            } => wrap(on_heap(|| self.on_order_matters(&session, committee, order)).await),
+            Request::OrderRunComplete {
+                session,
+                outcome,
+                summary,
+                proposal_seq,
+                handled_matters,
+                run,
+                committee,
+            } => wrap(
+                on_heap(|| {
+                    self.on_order_run_complete(
+                        &session,
+                        outcome,
+                        summary,
+                        proposal_seq,
+                        handled_matters,
+                        run,
+                        committee,
+                    )
+                })
+                .await,
+            ),
+            Request::OrderRunNow {
+                committee,
+                name,
+                matters,
+            } => wrap(on_heap(|| self.on_order_run_now(committee, name, matters)).await),
+            Request::OrderStatePut {
+                committee,
+                name,
+                change,
+            } => wrap(on_heap(|| self.on_order_state_put(committee, name, change)).await),
+            Request::OrderMatterDelete {
+                committee,
+                name,
+                matter,
+            } => wrap(on_heap(|| self.on_order_matter_delete(committee, name, matter)).await),
+            Request::OrderTokenManage {
+                committee,
+                name,
+                admin,
+            } => wrap(on_heap(|| self.on_order_token_manage(committee, name, admin)).await),
             Request::SetSecretarySession {
                 target_session,
                 senator,

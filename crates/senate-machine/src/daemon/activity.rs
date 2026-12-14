@@ -334,6 +334,7 @@ async fn follow(shared: Arc<Shared>, committee: CommitteeId, mut cursor: Seq) {
                 {
                     cursor = cursor.max(event.seq);
                     shared.activity.publish(&event, false);
+                    shared.order_runs_dispatched(&event);
                 }
             }
         }

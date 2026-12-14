@@ -1507,7 +1507,11 @@ impl ApiClient {
             committee,
             &["proposals", &root, "resolve"],
         ));
-        let resp = self.authed(self.http.post(url)).json(request).send().await?;
+        let resp = self
+            .authed(self.http.post(url))
+            .json(request)
+            .send()
+            .await?;
         Ok(checked(resp).await?.json().await?)
     }
 
@@ -1558,7 +1562,11 @@ impl ApiClient {
             committee,
             &["orders", name.as_str(), "run"],
         ));
-        let resp = self.authed(self.http.post(url)).json(request).send().await?;
+        let resp = self
+            .authed(self.http.post(url))
+            .json(request)
+            .send()
+            .await?;
         Ok(checked(resp).await?.json().await?)
     }
 
@@ -1650,7 +1658,11 @@ impl ApiClient {
         let request = api::ClaimOrderRunRequest {
             machine: machine.clone(),
         };
-        let resp = self.authed(self.http.post(url)).json(&request).send().await?;
+        let resp = self
+            .authed(self.http.post(url))
+            .json(&request)
+            .send()
+            .await?;
         let page: api::ClaimOrderRunResponse = checked(resp).await?.json().await?;
         Ok(page.run)
     }
@@ -1669,7 +1681,11 @@ impl ApiClient {
             committee,
             &["orders", name.as_str(), "runs", &run, "complete"],
         ));
-        let resp = self.authed(self.http.post(url)).json(request).send().await?;
+        let resp = self
+            .authed(self.http.post(url))
+            .json(request)
+            .send()
+            .await?;
         Ok(checked(resp).await?.json().await?)
     }
 }

@@ -69,6 +69,29 @@
 //! | `secretary_cover` | `session`, `thread`, `body`, `agent?`, `id?` | [`Posted`] |
 //! | `send` | `session`, `kind`, `to?`, `at?`, `body`, `refs?`, `id?` | [`SendReply`] |
 //! | `secretaries` | `session`, `action`, `for?`, `secretary?` | [`SecretariesReply`] |
+//! | `proposals` | `session?`, `committee?`, `state?` | [`ProposalsPage`](senate_core::api::ProposalsPage) |
+//! | `proposal_get` | `session?`, `committee?`, `root_seq` | [`ProposalDetail`](senate_core::api::ProposalDetail) |
+//! | `proposal_submit` | `session?`, `committee?`, `thread?`, `payload`, `body`, `id?` | [`Posted`] |
+//! | `proposal_resolve` | `committee`, `root_seq`, `action`, `expected_revision` | [`ResolveProposalResponse`](senate_core::api::ResolveProposalResponse) (person only) |
+//! | `agendas` | `session?`, `committee?` | [`AgendasPage`](senate_core::api::AgendasPage) |
+//! | `agenda_put` | `committee`, `name`, `title`, `state?`, `body?` | [`AgendaRecord`](senate_core::AgendaRecord) (person only) |
+//! | `orders` | `session?`, `committee?` | [`OrdersPage`](senate_core::api::OrdersPage) |
+//! | `order_matters` | `session?`, `committee?`, `order` | [`PendingMattersPage`](senate_core::api::PendingMattersPage) |
+//! | `order_run_complete` | `session?`, `outcome`, `summary?`, `proposal_seq?`, `handled_matters?`, `run?`, `committee?` | [`CompleteOrderRunResponse`](senate_core::api::CompleteOrderRunResponse) |
+//! | `order_run_now` | `committee`, `name`, `matters?` | [`RunOrderResponse`](senate_core::api::RunOrderResponse) (person only) |
+//! | `order_state_put` | `committee`, `name`, `change` | [`StandingOrderRecord`](senate_core::StandingOrderRecord) (person only) |
+//! | `order_matter_delete` | `committee`, `name`, `matter` | `{}` (person only) |
+//! | `order_token_manage` | `committee`, `name`, `admin` | [`OrderTokenResponse`](senate_core::api::OrderTokenResponse) (person only) |
+//!
+//! # Governance
+//!
+//! Proposals, agendas and standing orders ([`senate_core::api::governance`]).
+//! A session (or the app, without one) reads them and opens or revises a
+//! proposal; resolving a proposal, setting an agenda directly, running,
+//! pausing, resuming or revoking an order, dismissing a pending matter and
+//! managing intake tokens are the person's alone: refused from inside an
+//! agent's process tree, and approving a proposal always asks the person
+//! to confirm in person (Touch ID or the signed app).
 //!
 //! | `approvals` | — | [`ApprovalsReply`] |
 //! | `approve` | `id`, `decision` | [`ApproveReply`] |
@@ -2703,6 +2726,135 @@ pub enum Request {
         push: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
+    },
+    // ---- governance (proposals, agendas, standing orders) ----------------
+    /// A committee's proposals (`state`: open by default), newest first:
+    /// [`ProposalsPage`](senate_core::api::ProposalsPage).
+    Proposals {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+        #[serde(default)]
+        state: senate_core::api::ProposalStateFilter,
+    },
+    /// One proposal whole, its current revision included:
+    /// [`ProposalDetail`](senate_core::api::ProposalDetail).
+    ProposalGet {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+        root_seq: Seq,
+    },
+    /// Open a v1 proposal (`thread` absent) or revise an open one
+    /// (`thread`: its root seq): a `note` carrying `meta.proposal` =
+    /// `payload`, its `body` the long-form Markdown. A session running a
+    /// standing order's run has `origin_order` and `origin_order_rev`
+    /// filled in from its run. [`Posted`].
+    ProposalSubmit {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<Seq>,
+        payload: senate_core::ProposalPayload,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<EventId>,
+    },
+    /// The person approves or rejects the revision they read
+    /// (`expected_revision`). Person-only, never a session's:
+    /// [`ResolveProposalResponse`](senate_core::api::ResolveProposalResponse).
+    ProposalResolve {
+        committee: CommitteeId,
+        root_seq: Seq,
+        action: senate_core::api::ProposalAction,
+        expected_revision: EventId,
+    },
+    /// A committee's agendas: [`AgendasPage`](senate_core::api::AgendasPage).
+    Agendas {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+    },
+    /// The person sets an agenda directly (who governs the committee):
+    /// [`AgendaRecord`](senate_core::AgendaRecord).
+    AgendaPut {
+        committee: CommitteeId,
+        name: Name,
+        title: String,
+        #[serde(default)]
+        state: senate_core::AgendaState,
+        #[serde(default)]
+        body: String,
+    },
+    /// A committee's standing orders and how each runs:
+    /// [`OrdersPage`](senate_core::api::OrdersPage).
+    Orders {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+    },
+    /// One order's pending intake matters:
+    /// [`PendingMattersPage`](senate_core::api::PendingMattersPage).
+    OrderMatters {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+        order: Name,
+    },
+    /// Report how a standing order's run ended: the calling session's own
+    /// run (a confined worktree run), or with `run` (the run's dispatch
+    /// seq) an advisory run its committee's chair handled.
+    /// [`CompleteOrderRunResponse`](senate_core::api::CompleteOrderRunResponse).
+    OrderRunComplete {
+        #[serde(default)]
+        session: SessionSelector,
+        outcome: senate_core::OrderRunOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal_seq: Option<Seq>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        handled_matters: Vec<String>,
+        /// An advisory run's dispatch seq; absent for the session's own run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<Seq>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committee: Option<CommitteeId>,
+    },
+    /// The person's Run-Now (`matters`: these pending matters; empty, as
+    /// many as the batch takes): [`RunOrderResponse`](senate_core::api::RunOrderResponse).
+    OrderRunNow {
+        committee: CommitteeId,
+        name: Name,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        matters: Vec<String>,
+    },
+    /// The person pauses, resumes or revokes a standing order:
+    /// [`StandingOrderRecord`](senate_core::StandingOrderRecord).
+    OrderStatePut {
+        committee: CommitteeId,
+        name: Name,
+        change: senate_core::api::OrderStateChange,
+    },
+    /// The person dismisses one pending matter: `{}`.
+    OrderMatterDelete {
+        committee: CommitteeId,
+        name: Name,
+        matter: String,
+    },
+    /// The person issues, rotates, revokes or lists an order's intake
+    /// tokens: [`OrderTokenResponse`](senate_core::api::OrderTokenResponse).
+    OrderTokenManage {
+        committee: CommitteeId,
+        name: Name,
+        admin: senate_core::api::OrderTokenAdmin,
     },
     Conference(ConferenceRequest),
     Joint(JointRequest),

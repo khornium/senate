@@ -431,20 +431,21 @@ fn a_seat_that_binds_again_within_the_grace_never_leaves() {
     let t0 = Instant::now();
     let agy = seat("agy-1", "senate");
     // agy's session goes away: the stream is kept, due to leave at t0 + grace.
-    let (kept, due) = departures.keep([(agy.clone(), false)], t0, grace);
+    let (kept, due) = departures.keep_open([(agy.clone(), false)], t0, grace);
     assert!(kept.contains(&agy));
     assert_eq!(due, Some(t0 + grace));
     // Still gone 5 s later: still kept, still due at t0 + grace.
-    let (kept, due) = departures.keep([(agy.clone(), false)], t0 + Duration::from_secs(5), grace);
+    let (kept, due) =
+        departures.keep_open([(agy.clone(), false)], t0 + Duration::from_secs(5), grace);
     assert!(kept.contains(&agy));
     assert_eq!(due, Some(t0 + grace));
     // It binds again: no longer absent, forgotten.
-    let (kept, due) = departures.keep([], t0 + Duration::from_secs(6), grace);
+    let (kept, due) = departures.keep_open([], t0 + Duration::from_secs(6), grace);
     assert!(kept.is_empty());
     assert_eq!(due, None);
     // Gone again later: a fresh grace, not what was left of the first.
     let t1 = t0 + Duration::from_secs(40);
-    let (kept, due) = departures.keep([(agy.clone(), false)], t1, grace);
+    let (kept, due) = departures.keep_open([(agy.clone(), false)], t1, grace);
     assert!(kept.contains(&agy));
     assert_eq!(due, Some(t1 + grace));
 }
@@ -455,12 +456,12 @@ fn a_seat_gone_past_the_grace_leaves() {
     let mut departures = Departures::default();
     let t0 = Instant::now();
     let gone = seat("codex-1", "senate");
-    departures.keep([(gone.clone(), false)], t0, grace);
-    let (kept, due) = departures.keep([(gone.clone(), false)], t0 + grace, grace);
+    departures.keep_open([(gone.clone(), false)], t0, grace);
+    let (kept, due) = departures.keep_open([(gone.clone(), false)], t0 + grace, grace);
     assert!(kept.is_empty(), "{kept:?}");
     assert_eq!(due, None);
     // No grace (a test timing) leaves at once.
-    let (kept, _) = Departures::default().keep([(gone, false)], t0, Duration::ZERO);
+    let (kept, _) = Departures::default().keep_open([(gone, false)], t0, Duration::ZERO);
     assert!(kept.is_empty());
 }
 
@@ -472,18 +473,55 @@ fn a_seat_a_running_session_host_holds_stays_until_the_host_ends() {
     let hosted = seat("agy-2", "senate");
     let other = seat("claude-3", "senate");
     // Long past the grace, the host still runs: kept, the other leaves.
-    departures.keep([(hosted.clone(), true), (other.clone(), false)], t0, grace);
+    departures.keep_open([(hosted.clone(), true), (other.clone(), false)], t0, grace);
     let late = t0 + Duration::from_secs(600);
-    let (kept, due) = departures.keep([(hosted.clone(), true), (other, false)], late, grace);
+    let (kept, due) = departures.keep_open([(hosted.clone(), true), (other, false)], late, grace);
     assert_eq!(kept, BTreeSet::from([hosted.clone()]));
     assert_eq!(due, Some(late + grace));
     // The host ends: the grace runs from the last time it held the seat.
-    let (kept, _) = departures.keep(
+    let (kept, _) = departures.keep_open(
         [(hosted.clone(), false)],
         late + Duration::from_secs(10),
         grace,
     );
     assert!(kept.contains(&hosted));
-    let (kept, _) = departures.keep([(hosted, false)], late + grace, grace);
+    let (kept, _) = departures.keep_open([(hosted, false)], late + grace, grace);
     assert!(kept.is_empty());
+}
+
+impl Departures {
+    /// [`Departures::keep`] with nothing departing on purpose.
+    fn keep_open(
+        &mut self,
+        absent: impl IntoIterator<Item = (Seat, bool)>,
+        now: Instant,
+        grace: Duration,
+    ) -> (BTreeSet<Seat>, Option<Instant>) {
+        self.keep(absent, &BTreeSet::new(), now, grace)
+    }
+}
+
+#[test]
+fn a_seat_departing_on_purpose_leaves_without_the_grace() {
+    let grace = Duration::from_secs(15);
+    let mut departures = Departures::default();
+    let t0 = Instant::now();
+    let ended = seat("claude-9", "senate");
+    let blip = seat("agy-9", "senate");
+    let explicit = BTreeSet::from([ended.clone()]);
+    // SessionEnd/stop/pause: gone at once; a transient drop keeps its grace.
+    let (kept, due) = departures.keep(
+        [(ended.clone(), false), (blip.clone(), false)],
+        &explicit,
+        t0,
+        grace,
+    );
+    assert_eq!(kept, BTreeSet::from([blip.clone()]));
+    assert_eq!(due, Some(t0 + grace));
+    // The transient seat is gone by the grace's end.
+    let (kept, _) = departures.keep([(blip, false)], &BTreeSet::new(), t0 + grace, grace);
+    assert!(kept.is_empty());
+    // A host that still runs holds even a seat marked as departing.
+    let (kept, _) = Departures::default().keep([(ended.clone(), true)], &explicit, t0, grace);
+    assert!(kept.contains(&ended));
 }

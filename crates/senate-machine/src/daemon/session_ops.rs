@@ -1155,6 +1155,13 @@ impl Shared {
             }
             budget = budget.saturating_sub(format::char_len(&line) + 2);
             parts.push(line);
+            // Senate-wide priorities sit above the committee's own brief.
+            if let Some(office) = self.hook_office_agendas(&committee).await
+                && format::char_len(&office) + 2 <= budget / 2
+            {
+                budget = budget.saturating_sub(format::char_len(&office) + 2);
+                parts.push(office);
+            }
         }
         // A brief_chars near the hook's cap still leaves the backlog room.
         let reserve = if items.is_empty() {
@@ -1312,6 +1319,14 @@ impl Shared {
         }
         self.no_longer_working(session_id);
         let before = self.store.session(session_id).map_err(internal)?;
+        // A genuine end leaves presence at once. Not agy's: it ends and
+        // reopens its conversation on a reconnect, which the grace covers.
+        if let Some(session) = &before
+            && session.runtime != Runtime::Agy
+            && let Some(committee) = session.committee()
+        {
+            self.depart_explicitly((session.agent.clone(), committee.clone()));
+        }
         if self
             .store
             .set_session_state(session_id, SessionState::Ended)

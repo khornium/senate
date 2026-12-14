@@ -927,6 +927,8 @@ impl Shared {
                 "the hosted session's binding changed. Retry stop",
             ));
         };
+        // Stopped on purpose: presence goes at once, not after the grace.
+        self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         let paths = Paths::new(self.home.canonicalize().map_err(IpcError::internal)?);
         if host::awaiting_publication(&paths, &target.host_id) {
             return Err(IpcError::bad_request(
@@ -1799,6 +1801,8 @@ impl Shared {
             self.convention.as_ref(),
         );
         let mut start_terminal = |cwd: &Path| {
+            // A standing order's confined run gets no outbound credentials.
+            let confined = self.confines_launch(cwd).then(|| self.empty_gh_config());
             host::start(
                 &self.host_binary,
                 &paths,
@@ -1808,6 +1812,9 @@ impl Shared {
                 &launch,
                 |command| {
                     self.config.remove_webhook_secrets(command);
+                    if let Some(gh_config) = &confined {
+                        super::order_runner::scrub_outbound_credentials(command, gh_config);
+                    }
                     // Codex crosses the creation boundary at thread/start.
                     if runtime != HostedRuntime::Codex
                         && let Some(attempt) = attempt.as_deref_mut()

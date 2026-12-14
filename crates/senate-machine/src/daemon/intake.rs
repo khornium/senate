@@ -578,6 +578,7 @@ impl Shared {
             cached.expired = true;
         }
         self.activity.publish(event, true);
+        self.order_runs_dispatched(event);
         if self.observe_chair(event) {
             self.seed_chair(&event.committee).await;
         }

@@ -425,6 +425,44 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
             }
         }
 
+        // Governance. Reading proposals, agendas and orders is anyone's on
+        // the committee; opening or revising a proposal and reporting a
+        // run are a session's own acts, or the person's without one.
+        Request::Proposals { .. }
+        | Request::ProposalGet { .. }
+        | Request::Agendas { .. }
+        | Request::Orders { .. }
+        | Request::OrderMatters { .. } => SessionOrRead,
+        Request::ProposalSubmit { session, .. } | Request::OrderRunComplete { session, .. } => {
+            if session == &SessionSelector::default() {
+                PersonWrite
+            } else {
+                SessionOrRead
+            }
+        }
+        // Resolving a proposal enacts a decision, an agenda or a standing
+        // order (which may run unattended in a worktree here): the person's
+        // own confirmation, never a session's ([`always_requires_touch`]
+        // makes an approval biometric). Setting an agenda directly binds
+        // the committee the same way.
+        Request::ProposalResolve { .. } | Request::AgendaPut { .. } => Presence,
+        // Resuming an order lets it run again; issuing or rotating an
+        // intake token hands an outside system a capability. Pausing,
+        // revoking, dismissing a matter or revoking a token only takes
+        // away; Run-Now runs what a person already enacted.
+        Request::OrderStatePut { change, .. } => match change {
+            senate_core::api::OrderStateChange::Resume => Presence,
+            senate_core::api::OrderStateChange::Pause
+            | senate_core::api::OrderStateChange::Revoke => Operator,
+        },
+        Request::OrderTokenManage { admin, .. } => match admin {
+            senate_core::api::OrderTokenAdmin::Issue { .. }
+            | senate_core::api::OrderTokenAdmin::Rotate { .. } => Presence,
+            senate_core::api::OrderTokenAdmin::Revoke { .. }
+            | senate_core::api::OrderTokenAdmin::List => Operator,
+        },
+        Request::OrderRunNow { .. } | Request::OrderMatterDelete { .. } => Operator,
+
         Request::ServerHealth
         | Request::Ping
         | Request::Status
@@ -527,7 +565,11 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::DeskWorker { .. }
         | Request::BatchRevoke { .. }
         | Request::SeatGrantRevoke { .. }
-        | Request::Secretaries { .. } => true,
+        | Request::Secretaries { .. }
+        | Request::OrderRunNow { .. }
+        | Request::OrderStatePut { .. }
+        | Request::OrderMatterDelete { .. }
+        | Request::OrderTokenManage { .. } => true,
         _ => false,
     };
     // A session selector (a hosted chair stopping its member) and a list are
@@ -660,6 +702,21 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::RecordDecision { .. } => locale.pick(
             "决定由本人记录：请用 propose_decision 提议，或请本人在自己的终端或 Senate app 中记录",
             "Only the person records a decision: propose one with `propose_decision`, or ask the person to record it from their own terminal or the Senate app",
+        ),
+        Request::ProposalResolve { .. } => locale.pick(
+            "议案只能由本人批准或否决：请用 `proposal` 工具提出或修订议案，由本人在终端或 Senate app 中处理",
+            "Only a person approves or rejects a proposal: open or revise one with the `proposal` tool, and the person resolves it from their own terminal or the Senate app",
+        ),
+        Request::AgendaPut { .. } => locale.pick(
+            "议程由本人直接设定：请用 `agenda(action=\"propose\")` 提出议程议案",
+            "Only a person sets an agenda directly: propose one with `agenda(action=\"propose\")`",
+        ),
+        Request::OrderRunNow { .. }
+        | Request::OrderStatePut { .. }
+        | Request::OrderMatterDelete { .. }
+        | Request::OrderTokenManage { .. } => locale.pick(
+            "常设令的运行、暂停/恢复/撤销、事项和接入令牌由本人管理：请用 `order(action=\"propose\")` 提出修订议案",
+            "Only a person runs, pauses, resumes or revokes a standing order, dismisses its matters or manages its intake tokens: propose an amendment with `order(action=\"propose\")`",
         ),
         Request::ArchiveCommittee { .. } => {
             "Archiving a committee is the Speaker's own act: use your Senate MCP tools or ask the person to run `senate committees archive` from their own terminal"
@@ -847,6 +904,14 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
                 ..
             }
             | Request::SetUnsafeMode { enabled: true }
+            // An approval enacts what the proposal says: a standing order
+            // among them, which may run unattended in a local worktree.
+            // The daemon cannot read the proposal before the prompt, so
+            // every approval is confirmed in person.
+            | Request::ProposalResolve {
+                action: senate_core::api::ProposalAction::Approve,
+                ..
+            }
     )
 }
 
@@ -3039,6 +3104,112 @@ mod tests {
         assert!(person_only(&revoke_proxy).is_some());
         assert!(person_only(&enable_unsafe).is_some());
         assert!(person_only(&disable_unsafe).is_some());
+    }
+
+    #[test]
+    fn governance_is_the_persons_and_approval_needs_touch() {
+        let req = |v: serde_json::Value| -> Request { serde_json::from_value(v).unwrap() };
+        let rev = "01JZ0000000000000000000001";
+        let resolve = |action: serde_json::Value| {
+            req(serde_json::json!({
+                "op": "proposal_resolve", "committee": "senate", "root_seq": 4,
+                "action": action, "expected_revision": rev
+            }))
+        };
+        let approve = resolve(serde_json::json!("approve"));
+        let reject = resolve(serde_json::json!({"reject": {"reason": "no"}}));
+        let reject_silently = resolve(serde_json::json!({"reject": {}}));
+        // Every resolution is the person's, present; approving takes Touch ID.
+        for r in [&approve, &reject, &reject_silently] {
+            assert_eq!(request_effect(r), RequestEffect::Presence, "{r:?}");
+            assert!(person_only(r).is_some(), "{r:?}");
+        }
+        assert!(always_requires_touch(&approve));
+        assert!(!always_requires_touch(&reject));
+        assert!(!always_requires_touch(&reject_silently));
+
+        let agenda = req(
+            serde_json::json!({"op": "agenda_put", "committee": "senate", "name": "q1", "title": "Q1"}),
+        );
+        assert_eq!(request_effect(&agenda), RequestEffect::Presence);
+        assert!(person_only(&agenda).is_some());
+
+        let state = |change: &str| {
+            req(
+                serde_json::json!({"op": "order_state_put", "committee": "senate", "name": "sync", "change": change}),
+            )
+        };
+        assert_eq!(request_effect(&state("resume")), RequestEffect::Presence);
+        assert_eq!(request_effect(&state("pause")), RequestEffect::Operator);
+        assert_eq!(request_effect(&state("revoke")), RequestEffect::Operator);
+        let tokens = |admin: serde_json::Value| {
+            req(
+                serde_json::json!({"op": "order_token_manage", "committee": "senate", "name": "sync", "admin": admin}),
+            )
+        };
+        assert_eq!(
+            request_effect(&tokens(serde_json::json!({"action": "issue"}))),
+            RequestEffect::Presence
+        );
+        assert_eq!(
+            request_effect(&tokens(serde_json::json!({"action": "rotate", "id": rev}))),
+            RequestEffect::Presence
+        );
+        assert_eq!(
+            request_effect(&tokens(serde_json::json!({"action": "revoke", "id": rev}))),
+            RequestEffect::Operator
+        );
+        assert_eq!(
+            request_effect(&tokens(serde_json::json!({"action": "list"}))),
+            RequestEffect::Operator
+        );
+        let run_now =
+            req(serde_json::json!({"op": "order_run_now", "committee": "senate", "name": "sync"}));
+        let delete = req(
+            serde_json::json!({"op": "order_matter_delete", "committee": "senate", "name": "sync", "matter": "m"}),
+        );
+        for r in [
+            &run_now,
+            &delete,
+            &state("pause"),
+            &tokens(serde_json::json!({"action": "list"})),
+        ] {
+            assert!(person_only(r).is_some(), "{r:?}");
+            assert!(refused_behind_ssh(r), "{r:?}");
+        }
+
+        // A session's own governance writes and every read need only the session.
+        let submit = |session: serde_json::Value| {
+            req(serde_json::json!({
+                "op": "proposal_submit", "session": session, "body": "",
+                "payload": {"v": 1, "title": "t", "resolution": "r", "effect": {"kind": "decision"}}
+            }))
+        };
+        assert_eq!(
+            request_effect(&submit(serde_json::json!({"session_id": "s"}))),
+            RequestEffect::SessionOrRead
+        );
+        // With no session it is the person writing.
+        assert_eq!(
+            request_effect(&submit(serde_json::json!({}))),
+            RequestEffect::PersonWrite
+        );
+        let complete = req(serde_json::json!({
+            "op": "order_run_complete", "session": {"session_id": "s"}, "outcome": "clear"
+        }));
+        assert_eq!(request_effect(&complete), RequestEffect::SessionOrRead);
+        for read in [
+            serde_json::json!({"op": "proposals", "session": {"session_id": "s"}}),
+            serde_json::json!({"op": "agendas", "session": {"session_id": "s"}}),
+            serde_json::json!({"op": "orders", "session": {"session_id": "s"}}),
+            serde_json::json!({"op": "order_matters", "session": {"session_id": "s"}, "order": "sync"}),
+        ] {
+            assert_eq!(
+                request_effect(&req(read.clone())),
+                RequestEffect::SessionOrRead,
+                "{read}"
+            );
+        }
     }
 
     /// A batched approval is guarded exactly as one forward-and-authorize:
