@@ -4320,6 +4320,20 @@ fn known_agent_caller(socket: &Path) -> bool {
         || socket.parent().is_some_and(crate::mac_scope::hosted_here)
 }
 
+/// Whether to ask the daemon's XPC scope helper for a caller proof before
+/// sending a request. A known hosted agent skips only optional `Operator`
+/// proofs (`Request::Sessions`), which the daemon would refuse anyway; every
+/// `Session` proof (hooks, `whoami`, session-scoped MCP tools) and every
+/// required proof is still requested.
+#[cfg(target_os = "macos")]
+fn should_request_proof(
+    kind: crate::mac_scope::ProofKind,
+    required: bool,
+    known_agent: bool,
+) -> bool {
+    required || kind != crate::mac_scope::ProofKind::Operator || !known_agent
+}
+
 /// Encode a request, with a one-time macOS scope proof for person operations.
 /// A request the daemon only serves with a proof of its caller is not sent
 /// without one: the error says at which stage the proof failed.
@@ -4337,7 +4351,7 @@ pub async fn request_line(socket: &Path, request: &Request) -> Result<Vec<u8>, C
     }
     #[cfg(target_os = "macos")]
     if let Some((kind, required)) = proof_kind(request)
-        && (required || !known_agent_caller(socket))
+        && should_request_proof(kind, required, known_agent_caller(socket))
     {
         use crate::app_confirmation::macos::CallFailure;
         use crate::mac_scope::ProofFailure;
@@ -4678,12 +4692,50 @@ mod tests {
     #[test]
     fn only_sessions_proof_is_optional_and_skippable() {
         use crate::mac_scope::ProofKind;
-        // `sessions` is the optional operator proof a known agent skips;
-        // a required proof is never skipped.
-        assert_eq!(
-            super::proof_kind(&super::Request::Sessions),
-            Some((ProofKind::Operator, false))
-        );
+        // `sessions` is the optional operator proof a known agent skips.
+        let (kind, required) = super::proof_kind(&super::Request::Sessions).unwrap();
+        assert_eq!((kind, required), (ProofKind::Operator, false));
+        assert!(!super::should_request_proof(kind, required, true));
+        assert!(super::should_request_proof(kind, required, false));
+
+        // Session proofs (hooks, whoami, caller_session) must NEVER be skipped
+        // for hosted agents even though `required` is false.
+        let hook = Request::SessionHook(HookReport {
+            event: HookEvent::UserPromptSubmit,
+            session_id: "agy:test".into(),
+            cwd: "/tmp".into(),
+            transcript_path: None,
+            source: None,
+            branch: None,
+            git_root: None,
+            committee_file: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            ancestor_pids: Vec::new(),
+            runtime: Runtime::Agy,
+            agent_env: None,
+            agent_file: None,
+            host: None,
+        });
+        for req in [
+            hook,
+            Request::CallerSession,
+            Request::Whoami {
+                session: SessionSelector::default(),
+            },
+        ] {
+            let (kind, required) = super::proof_kind(&req).unwrap();
+            assert_eq!(kind, ProofKind::Session);
+            assert!(
+                super::should_request_proof(kind, required, true),
+                "hosted agent must still request Session proof for {}",
+                req.op()
+            );
+        }
+
+        // Required operator proofs are never skipped either.
+        assert!(super::should_request_proof(ProofKind::Operator, true, true));
     }
     use super::*;
 

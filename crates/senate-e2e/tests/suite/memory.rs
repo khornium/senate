@@ -45,11 +45,8 @@ async fn a_child_secretary_digests_private_chat_and_only_the_answer_crosses_up()
     )
     .unwrap();
     let child_brain = ScriptedBrain::new();
-    desk.machine = Some(
-        senated::Machine::start_with_brain(desk.paths.clone(), fast_timing(), child_brain.clone())
-            .await
-            .unwrap(),
-    );
+    desk.start_with_brain(fast_timing(), child_brain.clone())
+        .await;
     let child = &desk.senate().daemon;
     assert_eq!(child.built_in_session(), Some(&path("secretary")));
     let office = child.hub.office().unwrap();

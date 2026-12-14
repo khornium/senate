@@ -1269,6 +1269,24 @@ impl Desk {
         let machine = Machine::start_fixture(self.laptop.paths.clone(), timing)
             .await
             .unwrap();
+        self.wait_machine_socket().await;
+        self.machine = Some(machine);
+    }
+
+    /// [`Self::start_with`] using a scripted Speaker brain on the hosted Senate.
+    pub async fn start_with_brain(
+        &mut self,
+        timing: Timing,
+        brain: Arc<dyn senate_speaker::Brain>,
+    ) {
+        let machine = Machine::start_with_brain(self.laptop.paths.clone(), timing, brain)
+            .await
+            .unwrap();
+        self.wait_machine_socket().await;
+        self.machine = Some(machine);
+    }
+
+    async fn wait_machine_socket(&self) {
         // The developer-machine side is up once its socket answers.
         let socket = self.laptop.paths.socket();
         eventually_async("the machine's socket", || {
@@ -1285,7 +1303,6 @@ impl Desk {
             }
         })
         .await;
-        self.machine = Some(machine);
     }
 
     pub async fn stop(&mut self) {
