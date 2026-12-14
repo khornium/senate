@@ -53,14 +53,16 @@ mod registry;
 mod rules;
 mod seats;
 mod server;
+pub mod watchdog;
 
 pub use auth::{Authenticate, StaticTokens, bearer_token};
 pub use config::{
     ConfigError, DEFAULT_PRESENCE_GRACE_SECS, SeatPolicyConfig, ServerConfig, TokenConfig,
-    redact_url,
+    WatchdogConfig, redact_url,
 };
 pub use hub::{BROADCAST_CAPACITY, LiveStream, STREAM_BUFFER, ServerHub};
 pub use office::{DEFAULT_BUILT_IN_NAME, default_built_in_name};
 pub use server::{LocalBridge, Running, Server, ServerBuilder, ServerError};
+pub use watchdog::{Watchdog, WatchdogReport};
 
 mod observe;

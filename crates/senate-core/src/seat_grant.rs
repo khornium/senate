@@ -933,6 +933,45 @@ mod tests {
     }
 
     #[test]
+    fn trigger_sender_is_never_an_authorizing_caller() {
+        // A scheduled/webhook trigger writes as `trigger::<name>`: never a
+        // person, never an agent of one. No grant, however broad, releases
+        // its request; nor does naming a person `on_behalf_of` or a real
+        // chat source.
+        let roster = base_roster();
+        let people = roster.people();
+        let t0 = Utc::now();
+        let seated = vec![seat("claude"), seat("copilot")];
+        let grant = make_grant("claude", "alice", "bob", true, t0 + Duration::hours(1));
+        let fold = SeatGrantFold::fold([&grant_event(1, "senator::alice", &grant, t0)], people);
+        let now = t0 + Duration::minutes(1);
+        let trigger = Address::Other("trigger::nightly".into());
+        assert!(crate::task::is_trigger_address(&trigger));
+        let plain = NewEvent::new(committee("senate"), Kind::Request, trigger.clone(), "run")
+            .to(addr("senator::claude"))
+            .into_event(Seq(2), now);
+        assert!(authorize_event(&plain, &fold, &roster, &seated, now).is_none());
+        let proxied = NewEvent::new(committee("senate"), Kind::Request, trigger.clone(), "run")
+            .on_behalf_of(addr("senator::bob"))
+            .with_source(real_source())
+            .to(addr("senator::claude"))
+            .into_event(Seq(3), now);
+        assert!(authorize_event(&proxied, &fold, &roster, &seated, now).is_none());
+        assert!(classify_caller(&trigger, None, None, &roster).is_none());
+        assert!(
+            classify_caller(
+                &trigger,
+                proxied.on_behalf_of.as_ref(),
+                proxied.source.as_ref(),
+                &roster
+            )
+            .is_none()
+        );
+        // Still held for a verdict, so it parks rather than runs.
+        assert!(crate::needs_triage(&plain, &roster.people()));
+    }
+
+    #[test]
     fn authorize_covers_person_chat_relay_agents_multi_recipient_and_fail_closed_cases() {
         let roster = base_roster();
         let people = roster.people();

@@ -131,9 +131,49 @@ pub struct ServerConfig {
     /// Bearer tokens, each naming a person in the roster.
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+    /// The obligation watchdog (`[watchdog]`): notes stalled task threads.
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
     /// Every other top-level key, e.g. a gateway's or the Speaker's section.
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// `[watchdog]`: the server's proactive check on task-thread obligations
+/// ([`crate::watchdog`]). It only ever writes a note in a stalled thread;
+/// it never archives, cancels or retries anything.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    /// Seconds between checks; at least 1.
+    pub check_interval_secs: u64,
+    /// Grace after a recipient is unseated or away, unanswered.
+    pub orphan_grace_secs: u64,
+    /// How long a released request may go without any status or answer
+    /// from a recipient.
+    pub request_silent_secs: u64,
+    /// How long delivered work may await acceptance untouched.
+    pub stale_acceptance_secs: u64,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval_secs: 60,
+            orphan_grace_secs: 120,
+            request_silent_secs: 1_800,
+            stale_acceptance_secs: 86_400,
+        }
+    }
+}
+
+impl WatchdogConfig {
+    /// The interval between checks, never shorter than one second.
+    pub fn check_interval(&self) -> Duration {
+        Duration::from_secs(self.check_interval_secs.max(1))
+    }
 }
 
 /// One `[[tokens]]` entry: a bearer token and the person it names. Exactly
@@ -212,6 +252,7 @@ impl ServerConfig {
             lease_secs: default_lease_secs(),
             roster,
             tokens,
+            watchdog: WatchdogConfig::default(),
             extra: toml::Table::new(),
         }
     }
@@ -383,6 +424,7 @@ impl fmt::Debug for ServerConfig {
             .field("owners", &self.owners)
             .field("roster", &self.roster)
             .field("tokens", &self.tokens)
+            .field("watchdog", &self.watchdog)
             .field("extra", &self.extra.keys().collect::<Vec<_>>())
             .finish()
     }
