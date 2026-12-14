@@ -1144,6 +1144,7 @@ impl Shared {
                 agent,
                 self.senate_path().as_ref(),
                 chair,
+                self.config.chair.orchestrator,
                 desk,
                 brief.is_some_and(|b| !b.groups.is_empty()),
                 self.locale,

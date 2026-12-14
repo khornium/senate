@@ -172,6 +172,19 @@ struct SessionsSettings: View {
                 Text(verbatim: L("config.git_help"))
             }
             Section {
+                Toggle(isOn: editor.binding(\.chairOrchestrator, default: true)) {
+                    Text(verbatim: L("config.chair_orchestrator"))
+                    Text(verbatim: L("config.chair_orchestrator_help"))
+                }
+                Stepper(value: editor.binding(\.chairLedgerChars, default: 1200), in: 0...20_000, step: 400) {
+                    Text(verbatim: chairLedgerLabel)
+                }
+            } header: {
+                Text(verbatim: L("config.chair"))
+            } footer: {
+                Text(verbatim: L("config.chair_help"))
+            }
+            Section {
                 PathField(title: L("config.worktrees_root"), path: editor.binding(\.worktreesRoot, default: nil),
                           directory: true, placeholder: L("config.worktrees_root_default"))
                 FolderListEditor(items: editor.binding(\.trustedRepos, default: []))
@@ -215,6 +228,11 @@ struct SessionsSettings: View {
     private var briefLabel: String {
         let chars = Int(editor.draft?.briefChars ?? 0)
         return chars == 0 ? L("config.brief_off") : L("config.brief", chars)
+    }
+
+    private var chairLedgerLabel: String {
+        let chars = Int(editor.draft?.chairLedgerChars ?? 0)
+        return chars == 0 ? L("config.chair_ledger_off") : L("config.chair_ledger", chars)
     }
 }
 
