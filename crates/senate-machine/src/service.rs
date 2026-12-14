@@ -947,13 +947,75 @@ pub struct ProgramCopy {
 }
 
 impl ProgramCopy {
-    /// Whether the copy has the same bytes as what it is copied from.
+    /// Whether the copy has the same bytes as what it is copied from, or is
+    /// what installing signed of those bytes (see [`record_signed_copy`]).
     pub fn is_current(&self) -> bool {
         match (std::fs::read(&self.from), std::fs::read(&self.to)) {
-            (Ok(from), Ok(to)) => from == to,
+            (Ok(from), Ok(to)) => from == to || signed_from(&self.to, &from, &to),
             _ => false,
         }
     }
+}
+
+/// The record beside a copy that was signed as it was staged: the SHA-256
+/// of what it was copied from and of what it became.
+fn signed_record(to: &Path) -> Option<PathBuf> {
+    let name = to.file_name()?.to_string_lossy();
+    Some(to.with_file_name(format!(".{name}.signed-from")))
+}
+
+fn signed_from(to: &Path, from: &[u8], copy: &[u8]) -> bool {
+    use sha2::{Digest as _, Sha256};
+    let Some(record) = signed_record(to).and_then(|path| std::fs::read_to_string(path).ok()) else {
+        return false;
+    };
+    let expected = format!(
+        "{} {}",
+        hex::encode(Sha256::digest(from)),
+        hex::encode(Sha256::digest(copy))
+    );
+    record.trim() == expected
+}
+
+/// Note that the copy at `to` is `from_bytes` signed as it was staged
+/// (`signed`), so it still counts as current; or drop the note when it was
+/// copied as it was.
+pub fn record_signed_copy(to: &Path, from_bytes: &[u8], signed: bool) -> anyhow::Result<()> {
+    use sha2::{Digest as _, Sha256};
+    let Some(record) = signed_record(to) else {
+        return Ok(());
+    };
+    if !signed {
+        return match std::fs::remove_file(&record) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    let copy = std::fs::read(to).with_context(|| format!("reading {}", to.display()))?;
+    std::fs::write(
+        &record,
+        format!(
+            "{} {}\n",
+            hex::encode(Sha256::digest(from_bytes)),
+            hex::encode(Sha256::digest(&copy))
+        ),
+    )
+    .with_context(|| format!("writing {}", record.display()))
+}
+
+/// Ready a staged program copy (a new file, renamed over `to` next) to run
+/// as the service: on macOS, a `senated` that checks code identity is
+/// signed `dev.senate.daemon` unless it already is. Returns whether it
+/// signed.
+pub fn prepare_staged_program(staged: &Path, to: &Path) -> anyhow::Result<bool> {
+    #[cfg(target_os = "macos")]
+    if crate::app_confirmation::code_identity()
+        && to.file_name().is_some_and(|name| name == "senated")
+    {
+        return crate::app_confirmation::macos::ensure_daemon_code_identity(staged);
+    }
+    let _ = (staged, to);
+    Ok(false)
 }
 
 /// The service stages the daemon, its Windows launcher, and the sibling
@@ -1007,6 +1069,8 @@ fn replace_program(copy: &ProgramCopy) -> anyhow::Result<()> {
     let written = (|| -> anyhow::Result<()> {
         let bytes = std::fs::read(&copy.from)
             .with_context(|| format!("reading {}", copy.from.display()))?;
+        // A record from an earlier install no longer describes `to`.
+        record_signed_copy(&copy.to, &bytes, false)?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -1018,8 +1082,11 @@ fn replace_program(copy: &ProgramCopy) -> anyhow::Result<()> {
         crate::fsmode::set_mode(&staged, 0o755)?;
         file.sync_all()?;
         drop(file);
+        // Signed while nothing maps it yet, never in place after the rename.
+        let signed = prepare_staged_program(&staged, &copy.to)?;
         std::fs::rename(&staged, &copy.to)
             .with_context(|| format!("replacing {}", copy.to.display()))?;
+        record_signed_copy(&copy.to, &bytes, signed)?;
         // A directory cannot be opened as a file on Windows, nor synced.
         #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
@@ -1290,6 +1357,18 @@ pub fn apply_install(
     senated: &Path,
     manager: &dyn Manager,
 ) -> anyhow::Result<()> {
+    apply_install_then(plan, senated, manager, &mut |_| Ok(()))
+}
+
+/// [`apply_install`], running `staged` once the program copies are in
+/// place (with `plan.program`, the daemon the service runs) and before the
+/// service (re)starts: where macOS pins the installed daemon's CDHash.
+pub fn apply_install_then(
+    plan: &InstallPlan,
+    senated: &Path,
+    manager: &dyn Manager,
+    staged: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         senated.is_file(),
         "{} is not a file: pass the daemon's path with --senated",
@@ -1316,6 +1395,8 @@ pub fn apply_install(
     for copy in &plan.copies {
         replace_program(copy)?;
     }
+    // Pinned before launchd starts the daemon from it.
+    staged(&plan.program)?;
     let encoded = encode_service_file(plan.platform, &plan.contents);
     std::fs::write(&plan.file, &encoded)
         .with_context(|| format!("writing {}", plan.file.display()))?;
@@ -2096,6 +2177,67 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\necho '{name} {version}'\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// A copy signed as it was staged (macOS signs the service's
+    /// `senated`) is still current for the bytes it was copied from, and
+    /// stale once those change; the record goes when it is copied plain.
+    #[test]
+    fn a_copy_signed_as_staged_is_current_until_its_source_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = ProgramCopy {
+            from: dir.path().join("from/senated"),
+            to: dir.path().join("bin/senated"),
+        };
+        std::fs::create_dir_all(copy.from.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(copy.to.parent().unwrap()).unwrap();
+        std::fs::write(&copy.from, b"built").unwrap();
+        std::fs::write(&copy.to, b"built, then signed").unwrap();
+        assert!(!copy.is_current(), "different bytes, no record");
+        record_signed_copy(&copy.to, b"built", true).unwrap();
+        assert!(copy.is_current());
+        std::fs::write(&copy.from, b"rebuilt").unwrap();
+        assert!(!copy.is_current(), "a new build is not the signed copy");
+        std::fs::write(&copy.from, b"built").unwrap();
+        std::fs::write(&copy.to, b"tampered").unwrap();
+        assert!(!copy.is_current(), "nor is a changed copy");
+        std::fs::write(&copy.to, b"built").unwrap();
+        record_signed_copy(&copy.to, b"built", false).unwrap();
+        assert!(!dir.path().join("bin/.senated.signed-from").exists());
+        assert!(copy.is_current(), "a plain copy is current by its bytes");
+        record_signed_copy(&copy.to, b"built", false).unwrap();
+    }
+
+    /// The hook runs with the daemon's copy in place, before launchd is
+    /// asked to load it, and its failure stops the install there.
+    #[test]
+    fn the_install_hook_sees_the_staged_daemon_before_the_service_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = temp_spec(Platform::Macos, dir.path());
+        let senated = versioned(&dir.path().join("cargo"), "senated", "0.5.0");
+        let plan = plan_install(&s, &senated);
+        let manager = Fake::default();
+        let mut seen = None;
+        apply_install_then(&plan, &senated, &manager, &mut |program| {
+            seen = Some((program.to_path_buf(), std::fs::read(program)?));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            Some((s.managed_senated(), std::fs::read(&senated).unwrap()))
+        );
+
+        let s = temp_spec(Platform::Macos, &dir.path().join("second"));
+        let plan = plan_install(&s, &senated);
+        let manager = Fake::default();
+        let error = apply_install_then(&plan, &senated, &manager, &mut |_| {
+            anyhow::bail!("not pinned")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "not pinned");
+        assert!(manager.calls.borrow().is_empty(), "nothing was loaded");
+        assert!(!plan.file.exists(), "nor the service file written");
     }
 
     #[test]

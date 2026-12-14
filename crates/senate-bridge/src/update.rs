@@ -20,6 +20,13 @@
 //! (`senate setup service install` puts them there). When those exist
 //! apart from where this `senate` lives, they are replaced the same way
 //! after the install, so a service restart runs the new `senated`.
+//!
+//! Neither path needs GitHub. A `senate` that Cargo installed (in
+//! `$CARGO_HOME/bin`), or `senate update --cargo`, is updated by
+//! `cargo install`, the version read from the crates.io sparse index
+//! (`SENATE_CRATES_INDEX_URL` for another registry). With
+//! `SENATE_DOWNLOAD_BASE_URL` (a mirror) the latest version is the
+//! mirror's `LATEST` file, crates.io and GitHub asked only when it has none.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -32,6 +39,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_REPO: &str = "oops-rs/senate";
+/// The crates.io sparse index (`SENATE_CRATES_INDEX_URL` replaces it).
+pub const CRATES_INDEX: &str = "https://index.crates.io";
+/// The crate `cargo install` updates (with `senated`).
+pub const CRATE: &str = "senate";
 const GITHUB: &str = "https://github.com";
 const GITHUB_API: &str = "https://api.github.com";
 const SUMS: &str = "SHA256SUMS.txt";
@@ -80,6 +91,13 @@ impl Target {
         triple: "aarch64-unknown-linux-gnu",
         archive: ArchiveKind::TarGz,
         exe_suffix: "",
+    };
+    /// This machine, for `cargo install`, which builds for it whether or
+    /// not releases are published for it.
+    pub const HOST: Self = Self {
+        triple: "host",
+        archive: ArchiveKind::TarGz,
+        exe_suffix: if cfg!(windows) { ".exe" } else { "" },
     };
     pub const WINDOWS_X64: Self = Self {
         triple: "x86_64-pc-windows-msvc",
@@ -152,6 +170,9 @@ pub struct Source {
     /// The folder a version's assets are in, in place of
     /// `<github>/<repo>/releases/download/<tag>` (`SENATE_DOWNLOAD_BASE_URL`).
     pub download_base: Option<String>,
+    /// The sparse registry index versions are read from
+    /// (`SENATE_CRATES_INDEX_URL`, else crates.io).
+    pub crates_index: String,
 }
 
 impl Source {
@@ -166,7 +187,13 @@ impl Source {
             github: GITHUB.to_owned(),
             api: GITHUB_API.to_owned(),
             download_base: var("SENATE_DOWNLOAD_BASE_URL"),
+            crates_index: var("SENATE_CRATES_INDEX_URL").unwrap_or_else(|| CRATES_INDEX.to_owned()),
         }
+    }
+
+    /// The index file of [`CRATE`] in `crates_index`.
+    pub fn crate_index_url(&self) -> String {
+        sparse_index_url(&self.crates_index, CRATE)
     }
 
     fn base(&self, tag: &str) -> String {
@@ -262,7 +289,9 @@ pub struct Plan {
     /// What this run installs: newer for the latest release; any other
     /// version when one was named; anything with `--force`.
     pub will_install: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub archive_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub checksums_url: String,
     pub install_dir: PathBuf,
     /// The service's own copies (`<home>/bin`), updated after
@@ -271,7 +300,20 @@ pub struct Plan {
     pub service_dir: Option<PathBuf>,
     /// The running `senate` is Homebrew's: `brew upgrade senate` updates it.
     pub homebrew: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub release_page: String,
+    /// Installed by `cargo install` instead of a release archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cargo: Option<CargoPlan>,
+}
+
+/// How a Cargo install is updated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CargoPlan {
+    /// The sparse index file the version came from.
+    pub index_url: String,
+    /// `cargo install …`, as run.
+    pub command: Vec<String>,
 }
 
 impl Plan {
@@ -390,7 +432,10 @@ pub async fn plan(
         .to_path_buf();
     let tag = match &want.version {
         Some(version) => version.clone(),
-        None => latest_tag(source, locale).await?,
+        None => match &source.download_base {
+            Some(base) => mirror_latest(source, base, locale).await?,
+            None => latest_tag(source, locale).await?,
+        },
     };
     let (tag, version) = normalize_tag(&tag, locale)?;
     let update_available = version > *current;
@@ -415,6 +460,7 @@ pub async fn plan(
         service_dir: None,
         homebrew: homebrew_managed(&exe, cellar),
         release_page: source.release_page(&tag),
+        cargo: None,
         tag,
     };
     plan.archive_url = format!("{base}/{}", plan.archive_name());
@@ -532,7 +578,20 @@ pub fn replace_binaries(
     files: &[(PathBuf, String)],
     aside: bool,
 ) -> anyhow::Result<()> {
+    replace_binaries_with(dir, files, aside, &mut |_, _| Ok(false)).map(drop)
+}
+
+/// [`replace_binaries`], with `prepare(staged, dest)` run on each staged
+/// copy before any is renamed into place (where the service's `senated` is
+/// signed). Returns, for each file, what `prepare` said.
+pub fn replace_binaries_with(
+    dir: &Path,
+    files: &[(PathBuf, String)],
+    aside: bool,
+    prepare: &mut dyn FnMut(&Path, &Path) -> anyhow::Result<bool>,
+) -> anyhow::Result<Vec<bool>> {
     let pid = std::process::id();
+    let mut prepared = Vec::with_capacity(files.len());
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let unstage = |staged: &[(PathBuf, PathBuf)]| {
         for (tmp, _) in staged {
@@ -541,12 +600,16 @@ pub fn replace_binaries(
     };
     for (new, name) in files {
         let tmp = dir.join(format!(".{name}.new.{pid}"));
-        if let Err(error) = stage(new, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            unstage(&staged);
-            return Err(error).with_context(|| format!("writing {}", tmp.display()));
+        let dest = dir.join(name);
+        match stage(new, &tmp).and_then(|()| prepare(&tmp, &dest)) {
+            Ok(done) => prepared.push(done),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                unstage(&staged);
+                return Err(error).with_context(|| format!("writing {}", tmp.display()));
+            }
         }
-        staged.push((tmp, dir.join(name)));
+        staged.push((tmp, dest));
     }
     for (done, (tmp, dest)) in staged.iter().enumerate() {
         if let Err(error) = swap(tmp, dest, aside) {
@@ -554,7 +617,7 @@ pub fn replace_binaries(
             return Err(error).with_context(|| format!("replacing {}", dest.display()));
         }
     }
-    Ok(())
+    Ok(prepared)
 }
 
 fn stage(new: &Path, tmp: &Path) -> anyhow::Result<()> {
@@ -822,7 +885,21 @@ pub fn sync_service_copies(plan: &Plan, target: Target, installed: &[PathBuf]) -
     if aside {
         remove_aside(&dir, target);
     }
-    match replace_binaries(&dir, &files, aside) {
+    // The service's `senated` is signed as it is staged, before the
+    // rename (see `service::prepare_staged_program`); one signed so is
+    // recorded as a current copy of what it was copied from.
+    let synced = replace_binaries_with(&dir, &files, aside, &mut |staged, dest| {
+        crate::service::prepare_staged_program(staged, dest)
+    })
+    .and_then(|signed| {
+        for ((from, name), signed) in files.iter().zip(signed) {
+            let bytes =
+                std::fs::read(from).with_context(|| format!("reading {}", from.display()))?;
+            crate::service::record_signed_copy(&dir.join(name), &bytes, signed)?;
+        }
+        Ok(())
+    });
+    match synced {
         Ok(()) => ServiceSync::Synced {
             paths: files.into_iter().map(|(_, name)| dir.join(name)).collect(),
             dir,
@@ -831,6 +908,40 @@ pub fn sync_service_copies(plan: &Plan, target: Target, installed: &[PathBuf]) -
             dir,
             error: format!("{error:#}"),
         },
+    }
+}
+
+/// After the service's copies were synced: pin the new `<home>/bin/senated`
+/// in place of the old one (macOS, when a pin is recorded), so the service
+/// restarted onto it still proves itself. `Some` warning when that failed.
+pub fn refresh_service_pin(service: &ServiceSync, locale: Locale) -> Option<String> {
+    let ServiceSync::Synced { dir, .. } = service else {
+        return None;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let home = dir.parent()?;
+        let senated = dir.join("senated");
+        if !senated.is_file() {
+            return None;
+        }
+        crate::app_confirmation::macos::refresh_daemon_pin(home, &senated)
+            .err()
+            .map(|error| {
+                locale.pick(
+                    format!(
+                        "警告：无法更新已固定的 senated 代码哈希（{error:#}）。准备好后请在你自己的终端运行：senate setup service install --yes"
+                    ),
+                    format!(
+                        "warning: could not re-pin the updated senated's code hash ({error:#}). When ready, run from your own terminal: senate setup service install --yes"
+                    ),
+                )
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, locale);
+        None
     }
 }
 
@@ -924,7 +1035,7 @@ pub fn next_steps(
         "  senate setup doctor                  检查一切正常\n",
         "  senate setup doctor                  Check that everything is in order\n",
     ));
-    if app_installed {
+    if app_installed && !plan.release_page.is_empty() {
         out.push_str(&locale.pick(
             format!(
                 "\n也在用 Senate 应用？在 {} 下载 Senate-{}.dmg。\n",
@@ -937,6 +1048,293 @@ pub fn next_steps(
         ));
     }
     out
+}
+
+/// The latest version a mirror (`SENATE_DOWNLOAD_BASE_URL`) offers: its
+/// `LATEST` file (`v0.36.0` or `0.36.0`). Only when it has none (404) is
+/// the version read from the crates index, then GitHub.
+pub async fn mirror_latest(source: &Source, base: &str, locale: Locale) -> anyhow::Result<String> {
+    let url = format!("{}/LATEST", base.trim_end_matches('/'));
+    let response = client(true)?
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("reading {url}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return match crates_latest(source, None, locale).await {
+            Ok(version) => Ok(format!("v{version}")),
+            Err(_) => latest_tag(source, locale).await,
+        };
+    }
+    let body = response
+        .error_for_status()
+        .with_context(|| format!("reading {url}"))?
+        .bytes()
+        .await
+        .with_context(|| format!("reading {url}"))?;
+    let text = std::str::from_utf8(&body).unwrap_or_default().trim();
+    if text.is_empty() || text.len() > 64 || text.contains(char::is_whitespace) {
+        bail!(
+            "{}",
+            locale.pick(
+                format!("{url} 不是一个版本号（应为一行，形如 v0.36.0）"),
+                format!("{url} does not name a version (expected one line such as v0.36.0)"),
+            )
+        );
+    }
+    normalize_tag(text, locale).map(|(tag, _)| tag)
+}
+
+/// Where Cargo installs binaries: `$CARGO_HOME/bin`, else `~/.cargo/bin`.
+pub fn cargo_bin_dir() -> Option<PathBuf> {
+    match std::env::var_os("CARGO_HOME").filter(|home| !home.is_empty()) {
+        Some(home) => Some(PathBuf::from(home).join("bin")),
+        None => dirs::home_dir().map(|home| home.join(".cargo").join("bin")),
+    }
+}
+
+/// Whether `exe` is a binary Cargo installed: it lives in `cargo_bin`
+/// (both compared canonical).
+pub fn cargo_managed(exe: &Path, cargo_bin: Option<&Path>) -> bool {
+    let Some(bin) = cargo_bin.and_then(|bin| bin.canonicalize().ok()) else {
+        return false;
+    };
+    exe.canonicalize()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .is_some_and(|dir| dir == bin)
+}
+
+/// The index file of crate `name` in the sparse registry at `index`
+/// (`sparse+` and a trailing `/` allowed): `se/na/senate` for `senate`.
+pub fn sparse_index_url(index: &str, name: &str) -> String {
+    let index = index.strip_prefix("sparse+").unwrap_or(index);
+    let index = index.trim_end_matches('/');
+    let lower = name.to_ascii_lowercase();
+    let path = match lower.len() {
+        1 => format!("1/{lower}"),
+        2 => format!("2/{lower}"),
+        3 => format!("3/{}/{lower}", &lower[..1]),
+        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+    };
+    format!("{index}/{path}")
+}
+
+/// The version to install out of a sparse index file (one JSON object a
+/// line): `want` when it is there and not yanked, else the highest
+/// version not yanked (pre-releases only when nothing else is).
+pub fn version_from_sparse_index(body: &str, want: Option<&Version>) -> Option<Version> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        vers: String,
+        #[serde(default)]
+        yanked: bool,
+    }
+    let versions: Vec<Version> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+        .filter(|entry| !entry.yanked)
+        .filter_map(|entry| Version::parse(entry.vers.trim()).ok())
+        .collect();
+    if let Some(want) = want {
+        return versions.into_iter().find(|version| version == want);
+    }
+    let stable = versions
+        .iter()
+        .filter(|version| version.pre.is_empty())
+        .max();
+    stable.or_else(|| versions.iter().max()).cloned()
+}
+
+/// The newest `senate` in the crates index, or `want` if it is there.
+pub async fn crates_latest(
+    source: &Source,
+    want: Option<&Version>,
+    locale: Locale,
+) -> anyhow::Result<Version> {
+    let url = source.crate_index_url();
+    let body = client(true)?
+        .get(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("reading {url}"))?
+        .text()
+        .await
+        .with_context(|| format!("reading {url}"))?;
+    version_from_sparse_index(&body, want).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            match want {
+                Some(want) => locale.pick(
+                    format!("{url} 中没有可安装的 {CRATE} {want}（不存在或已撤回）"),
+                    format!("{url} has no installable {CRATE} {want} (missing or yanked)"),
+                ),
+                None => locale.pick(
+                    format!("{url} 中没有可安装的 {CRATE} 版本"),
+                    format!("{url} lists no installable {CRATE} version"),
+                ),
+            }
+        )
+    })
+}
+
+/// The `cargo` to run: `$CARGO`, else `cargo` on `PATH`.
+pub fn cargo_program() -> std::ffi::OsString {
+    std::env::var_os("CARGO")
+        .filter(|cargo| !cargo.is_empty())
+        .unwrap_or_else(|| "cargo".into())
+}
+
+/// Resolve a `cargo install` of `senate` and `senated` for the `senate` at
+/// `exe` at `current`. Into Cargo's own bin directory when `exe` is
+/// there; else (`--cargo`) into `exe`'s, through `--root`.
+pub async fn plan_cargo(
+    source: &Source,
+    want: &Want,
+    current: &Version,
+    exe: &Path,
+    cargo_bin: Option<&Path>,
+    locale: Locale,
+) -> anyhow::Result<Plan> {
+    let exe = exe
+        .canonicalize()
+        .with_context(|| format!("resolving {}", exe.display()))?;
+    let dir = exe
+        .parent()
+        .context("the running senate has no parent directory")?
+        .to_path_buf();
+    let named = want
+        .version
+        .as_deref()
+        .map(|text| normalize_tag(text, locale))
+        .transpose()?;
+    let version = match &named {
+        // A named version is checked against the index when it can be
+        // read; cargo itself refuses one that is not there.
+        Some((_, version)) => match crates_latest(source, Some(version), locale).await {
+            Ok(version) => version,
+            Err(error) if error.chain().any(|cause| cause.is::<reqwest::Error>()) => {
+                version.clone()
+            }
+            Err(error) => return Err(error),
+        },
+        None => crates_latest(source, None, locale).await?,
+    };
+    let root = if cargo_managed(&exe, cargo_bin) {
+        None
+    } else {
+        anyhow::ensure!(
+            dir.file_name().is_some_and(|name| name == "bin"),
+            "{}",
+            locale.pick(
+                format!(
+                    "{} 不是 bin 目录，cargo install 无法安装到这里；请运行 cargo install --locked senate senated",
+                    dir.display()
+                ),
+                format!(
+                    "{} is not a bin directory cargo install can install into; run cargo install --locked senate senated",
+                    dir.display()
+                ),
+            )
+        );
+        dir.parent().map(Path::to_path_buf)
+    };
+    let update_available = version > *current;
+    let will_install = want.force
+        || if named.is_some() {
+            version != *current
+        } else {
+            update_available
+        };
+    let mut command: Vec<String> = [
+        cargo_program().to_string_lossy().into_owned(),
+        "install".into(),
+        "--locked".into(),
+        "--version".into(),
+        version.to_string(),
+    ]
+    .into();
+    if want.force {
+        command.push("--force".into());
+    }
+    if let Some(root) = &root {
+        command.push("--root".into());
+        command.push(root.display().to_string());
+    }
+    command.extend(BINARIES.map(str::to_owned));
+    Ok(Plan {
+        repo: CRATE.to_owned(),
+        target: "cargo",
+        archive_kind: ArchiveKind::TarGz,
+        current_version: current.to_string(),
+        tag: format!("v{version}"),
+        target_version: version.to_string(),
+        update_available,
+        will_install,
+        archive_url: String::new(),
+        checksums_url: String::new(),
+        install_dir: dir,
+        service_dir: None,
+        homebrew: false,
+        release_page: String::new(),
+        cargo: Some(CargoPlan {
+            index_url: source.crate_index_url(),
+            command,
+        }),
+    })
+}
+
+/// Run the plan's `cargo install`, its output passed through to stderr.
+/// Returns the `senate` and `senated` it put in `install_dir`.
+pub fn install_cargo(plan: &Plan, target: Target, locale: Locale) -> anyhow::Result<Vec<PathBuf>> {
+    let cargo = plan
+        .cargo
+        .as_ref()
+        .context("this update is not a cargo install")?;
+    let (program, args) = cargo
+        .command
+        .split_first()
+        .context("an empty cargo command")?;
+    let status = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .with_context(|| {
+            locale.pick(
+                format!("无法运行 {program}（设置 CARGO 指向 cargo）"),
+                format!("could not run {program} (set CARGO to cargo's path)"),
+            )
+        })?;
+    anyhow::ensure!(
+        status.success(),
+        "{}",
+        locale.pick(
+            format!(
+                "{} 失败（{status}）；没有改动服务的副本",
+                cargo.command.join(" ")
+            ),
+            format!(
+                "{} failed ({status}); the service's copies were not changed",
+                cargo.command.join(" ")
+            ),
+        )
+    );
+    let installed: Vec<PathBuf> = BINARIES
+        .iter()
+        .map(|bin| plan.install_dir.join(target.exe(bin)))
+        .collect();
+    for path in &installed {
+        anyhow::ensure!(
+            path.is_file(),
+            "cargo install did not leave {}",
+            path.display()
+        );
+    }
+    Ok(installed)
 }
 
 #[cfg(test)]
@@ -1301,6 +1699,7 @@ mod tests {
             github: server.url.clone(),
             api: server.url.clone(),
             download_base: None,
+            crates_index: server.url.clone(),
         }
     }
 
@@ -1688,6 +2087,7 @@ mod tests {
             service_dir: None,
             homebrew: false,
             release_page: "https://github.com/oops-rs/senate/releases/tag/v0.18.0".into(),
+            cargo: None,
         };
         let none = ServiceSync::Untouched;
         let both = next_steps(&plan, true, &none, true, EN);
@@ -1720,6 +2120,7 @@ mod tests {
             service_dir: Some(PathBuf::from("/home/me/.senate/bin")),
             homebrew: false,
             release_page: String::new(),
+            cargo: None,
         };
         let synced = ServiceSync::Synced {
             dir: PathBuf::from("/home/me/.senate/bin"),
@@ -1992,6 +2393,428 @@ mod tests {
         assert_eq!(
             json["service_dir"],
             bin.canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    // ---- Cargo installs, the crates index and mirrors: no GitHub ----
+
+    /// A server answering `files` (path → body; a missing path is 404) and
+    /// counting every request, and those to GitHub's paths.
+    struct Mock {
+        server: Server,
+        hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Mock {
+        fn github_hits(&self) -> usize {
+            self.hits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.contains("/releases") || path.starts_with("/repos/"))
+                .count()
+        }
+    }
+
+    async fn mock(files: Vec<(&'static str, String)>) -> Mock {
+        use axum::http::{StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+        let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = hits.clone();
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let seen = seen.clone();
+            let files = files.clone();
+            async move {
+                seen.lock().unwrap().push(uri.path().to_owned());
+                match files.iter().find(|(path, _)| *path == uri.path()) {
+                    Some((_, body)) => body.clone().into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Mock {
+            server: Server { url, task },
+            hits,
+        }
+    }
+
+    fn mock_source(mock: &Mock, download_base: Option<String>) -> Source {
+        Source {
+            repo: "oops-rs/senate".into(),
+            github: mock.server.url.clone(),
+            api: mock.server.url.clone(),
+            download_base,
+            crates_index: mock.server.url.clone(),
+        }
+    }
+
+    const INDEX: &str = concat!(
+        r#"{"name":"senate","vers":"0.34.0","deps":[],"cksum":"a","features":{},"yanked":false}"#,
+        "\n",
+        r#"{"name":"senate","vers":"0.36.0","deps":[],"cksum":"b","features":{},"yanked":false}"#,
+        "\n",
+        r#"{"name":"senate","vers":"0.37.0","deps":[],"cksum":"c","features":{},"yanked":true}"#,
+        "\n",
+        r#"{"name":"senate","vers":"0.38.0-rc.1","deps":[],"cksum":"d","features":{},"yanked":false}"#,
+        "\n",
+        r#"{"name":"senate","vers":"0.35.1","deps":[],"cksum":"e","features":{},"yanked":false}"#,
+        "\n",
+    );
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_installs_are_recognised_by_cargo_s_bin_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("cargo/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("senate"), b"senate").unwrap();
+        let elsewhere = root.path().join("local/bin");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("senate"), b"senate").unwrap();
+        assert!(cargo_managed(&bin.join("senate"), Some(&bin)));
+        assert!(!cargo_managed(&elsewhere.join("senate"), Some(&bin)));
+        assert!(!cargo_managed(&bin.join("senate"), None));
+        assert!(
+            !cargo_managed(&bin.join("senate"), Some(&root.path().join("missing"))),
+            "a missing cargo bin holds nothing"
+        );
+        // A link to the cargo binary is the cargo binary.
+        let link = elsewhere.join("linked");
+        std::os::unix::fs::symlink(bin.join("senate"), &link).unwrap();
+        assert!(cargo_managed(&link, Some(&bin)));
+        // A subdirectory of cargo's bin is not cargo's.
+        std::fs::create_dir_all(bin.join("nested")).unwrap();
+        std::fs::write(bin.join("nested/senate"), b"senate").unwrap();
+        assert!(!cargo_managed(&bin.join("nested/senate"), Some(&bin)));
+    }
+
+    #[test]
+    fn the_sparse_index_path_follows_cargo_s_layout() {
+        assert_eq!(
+            sparse_index_url(CRATES_INDEX, "senate"),
+            "https://index.crates.io/se/na/senate"
+        );
+        assert_eq!(
+            sparse_index_url("sparse+https://r.internal/index/", "Senate"),
+            "https://r.internal/index/se/na/senate"
+        );
+        assert_eq!(sparse_index_url("http://x", "a"), "http://x/1/a");
+        assert_eq!(sparse_index_url("http://x", "ab"), "http://x/2/ab");
+        assert_eq!(sparse_index_url("http://x", "abc"), "http://x/3/a/abc");
+    }
+
+    #[test]
+    fn the_sparse_index_gives_the_newest_version_not_yanked() {
+        assert_eq!(version_from_sparse_index(INDEX, None), Some(v("0.36.0")));
+        assert_eq!(
+            version_from_sparse_index(INDEX, Some(&v("0.34.0"))),
+            Some(v("0.34.0"))
+        );
+        assert_eq!(
+            version_from_sparse_index(INDEX, Some(&v("0.37.0"))),
+            None,
+            "a yanked version is not installable"
+        );
+        assert_eq!(version_from_sparse_index(INDEX, Some(&v("9.9.9"))), None);
+        // One line, no trailing newline; blank and broken lines skipped.
+        let one = r#"{"name":"senate","vers":"0.18.0","yanked":false}"#;
+        assert_eq!(version_from_sparse_index(one, None), Some(v("0.18.0")));
+        let messy = format!("\n{one}\nnot json\n\n");
+        assert_eq!(version_from_sparse_index(&messy, None), Some(v("0.18.0")));
+        // Only pre-releases: the newest of them.
+        let pre = r#"{"name":"senate","vers":"1.0.0-rc.2"}"#;
+        assert_eq!(version_from_sparse_index(pre, None), Some(v("1.0.0-rc.2")));
+        assert_eq!(version_from_sparse_index("", None), None);
+        let yanked = r#"{"name":"senate","vers":"0.1.0","yanked":true}"#;
+        assert_eq!(version_from_sparse_index(yanked, None), None);
+    }
+
+    #[tokio::test]
+    async fn a_cargo_update_reads_the_crates_index_and_plans_cargo_install() {
+        let mock = mock(vec![("/se/na/senate", INDEX.to_owned())]).await;
+        let source = mock_source(&mock, None);
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("cargo/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = installed(&bin);
+
+        let plan = plan_cargo(
+            &source,
+            &Want::default(),
+            &v("0.35.1"),
+            &exe,
+            Some(&bin),
+            EN,
+        )
+        .await
+        .unwrap();
+        assert!(plan.update_available && plan.will_install);
+        assert_eq!(
+            (plan.tag.as_str(), plan.target_version.as_str()),
+            ("v0.36.0", "0.36.0")
+        );
+        let cargo = plan.cargo.as_ref().unwrap();
+        assert_eq!(cargo.index_url, format!("{}/se/na/senate", mock.server.url));
+        assert_eq!(
+            cargo.command[1..],
+            [
+                "install",
+                "--locked",
+                "--version",
+                "0.36.0",
+                "senate",
+                "senated"
+            ],
+            "into cargo's own bin: no --root"
+        );
+        assert_eq!(plan.install_dir, bin.canonicalize().unwrap());
+        assert!(plan.archive_url.is_empty() && plan.release_page.is_empty());
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(
+            !json.contains("github") && !json.contains("archive_url"),
+            "{json}"
+        );
+
+        // Up to date: nothing to install, unless forced.
+        let same = plan_cargo(
+            &source,
+            &Want::default(),
+            &v("0.36.0"),
+            &exe,
+            Some(&bin),
+            EN,
+        )
+        .await
+        .unwrap();
+        assert!(!same.update_available && !same.will_install);
+        let forced = Want {
+            version: None,
+            force: true,
+        };
+        let forced = plan_cargo(&source, &forced, &v("0.36.0"), &exe, Some(&bin), EN)
+            .await
+            .unwrap();
+        assert!(forced.will_install);
+        assert!(
+            forced
+                .cargo
+                .unwrap()
+                .command
+                .contains(&"--force".to_owned())
+        );
+
+        // A named version is checked against the index: an older one is
+        // installed, a yanked one refused.
+        let older = Want {
+            version: Some("v0.34.0".into()),
+            force: false,
+        };
+        let older = plan_cargo(&source, &older, &v("0.36.0"), &exe, Some(&bin), EN)
+            .await
+            .unwrap();
+        assert!(older.will_install && !older.update_available);
+        assert!(older.cargo.unwrap().command.contains(&"0.34.0".to_owned()));
+        let yanked = Want {
+            version: Some("0.37.0".into()),
+            force: false,
+        };
+        let error = plan_cargo(&source, &yanked, &v("0.36.0"), &exe, Some(&bin), EN)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing or yanked"),
+            "{error:#}"
+        );
+
+        // `--cargo` for a senate outside cargo's bin installs beside it.
+        let local = root.path().join("local/bin");
+        std::fs::create_dir_all(&local).unwrap();
+        let other = installed(&local);
+        let plan = plan_cargo(
+            &source,
+            &Want::default(),
+            &v("0.35.1"),
+            &other,
+            Some(&bin),
+            EN,
+        )
+        .await
+        .unwrap();
+        let command = plan.cargo.unwrap().command;
+        let root_at = command.iter().position(|arg| arg == "--root").unwrap();
+        assert_eq!(
+            Path::new(&command[root_at + 1]),
+            local.canonicalize().unwrap().parent().unwrap()
+        );
+        assert_eq!(mock.github_hits(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cargo_install_runs_cargo_and_returns_both_binaries() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = root.path().join("fake-cargo");
+        let log = root.path().join("args");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nprintf new > '{}/senate'\nprintf new > '{}/senated'\n",
+                log.display(),
+                bin.display(),
+                bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let plan = Plan {
+            cargo: Some(CargoPlan {
+                index_url: "http://index".into(),
+                command: vec![
+                    fake.display().to_string(),
+                    "install".into(),
+                    "--locked".into(),
+                    "--version".into(),
+                    "0.36.0".into(),
+                    "senate".into(),
+                    "senated".into(),
+                ],
+            }),
+            install_dir: bin.clone(),
+            ..dry_plan()
+        };
+        let installed = install_cargo(&plan, Target::LINUX_X64, EN).unwrap();
+        assert_eq!(installed, [bin.join("senate"), bin.join("senated")]);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().trim(),
+            "install --locked --version 0.36.0 senate senated"
+        );
+
+        let failing = Plan {
+            cargo: Some(CargoPlan {
+                index_url: "http://index".into(),
+                command: vec!["/usr/bin/false".into()],
+            }),
+            ..plan
+        };
+        assert!(install_cargo(&failing, Target::LINUX_X64, EN).is_err());
+    }
+
+    /// A plan with nothing in it, for tests to fill in.
+    fn dry_plan() -> Plan {
+        Plan {
+            repo: CRATE.into(),
+            target: "cargo",
+            archive_kind: ArchiveKind::TarGz,
+            current_version: "0.35.1".into(),
+            tag: "v0.36.0".into(),
+            target_version: "0.36.0".into(),
+            update_available: true,
+            will_install: true,
+            archive_url: String::new(),
+            checksums_url: String::new(),
+            install_dir: PathBuf::new(),
+            service_dir: None,
+            homebrew: false,
+            release_page: String::new(),
+            cargo: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mirror_names_its_latest_version_without_github() {
+        let mock = mock(vec![("/mirror/LATEST", "v0.36.0\n".to_owned())]).await;
+        let base = format!("{}/mirror", mock.server.url);
+        let source = mock_source(&mock, Some(base.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan(
+            &source,
+            Target::MACOS_ARM,
+            &Want::default(),
+            &v("0.35.1"),
+            &exe,
+            None,
+            EN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.tag, "v0.36.0");
+        assert!(plan.update_available);
+        assert_eq!(
+            plan.archive_url,
+            format!("{base}/senate-v0.36.0-aarch64-apple-darwin.tar.gz")
+        );
+        assert_eq!(plan.checksums_url, format!("{base}/SHA256SUMS.txt"));
+        assert_eq!(*mock.hits.lock().unwrap(), ["/mirror/LATEST"]);
+        assert_eq!(mock.github_hits(), 0);
+
+        // A bare version is read the same.
+        let bare = mock_with_latest("0.36.0").await;
+        let source = mock_source(&bare, Some(format!("{}/mirror", bare.server.url)));
+        assert_eq!(
+            mirror_latest(&source, source.download_base.as_deref().unwrap(), EN)
+                .await
+                .unwrap(),
+            "v0.36.0"
+        );
+        // Something that is not one version is refused, not guessed at.
+        for junk in ["", "v0.36.0 v0.37.0", &"9".repeat(65), "<html>"] {
+            let bad = mock_with_latest(junk).await;
+            let source = mock_source(&bad, Some(format!("{}/mirror", bad.server.url)));
+            assert!(
+                mirror_latest(&source, source.download_base.as_deref().unwrap(), EN)
+                    .await
+                    .is_err(),
+                "{junk:?}"
+            );
+            assert_eq!(bad.github_hits(), 0);
+        }
+    }
+
+    async fn mock_with_latest(latest: &str) -> Mock {
+        mock(vec![("/mirror/LATEST", latest.to_owned())]).await
+    }
+
+    #[tokio::test]
+    async fn a_mirror_without_latest_asks_the_crates_index_before_github() {
+        let mock = mock(vec![("/se/na/senate", INDEX.to_owned())]).await;
+        let base = format!("{}/mirror", mock.server.url);
+        let index = mock_source(&mock, Some(base));
+        assert_eq!(
+            mirror_latest(&index, index.download_base.as_deref().unwrap(), EN)
+                .await
+                .unwrap(),
+            "v0.36.0"
+        );
+        assert_eq!(
+            *mock.hits.lock().unwrap(),
+            ["/mirror/LATEST", "/se/na/senate"]
+        );
+        assert_eq!(mock.github_hits(), 0);
+
+        // Neither: GitHub's redirect is the last resort.
+        let server = serve(Release {
+            tag: "v0.18.0",
+            redirect: true,
+            ..Release::default()
+        })
+        .await;
+        let mut github = source(&server);
+        github.download_base = Some(format!("{}/mirror", server.url));
+        assert_eq!(
+            mirror_latest(&github, github.download_base.as_deref().unwrap(), EN)
+                .await
+                .unwrap(),
+            "v0.18.0"
         );
     }
 }

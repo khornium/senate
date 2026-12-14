@@ -718,14 +718,14 @@ impl ProofFailure {
         let why = match self {
             Self::NoHome => "the daemon socket has no home directory".to_owned(),
             Self::Call(CallFailure::NoTeam) => {
-                "this senate was built without a signing team, so it cannot prove where it runs"
+                "this senate is a debug build that checks no code identity, so it cannot prove where it runs (build it with --release)"
                     .to_owned()
             }
             Self::Call(CallFailure::Lookup) => format!(
                 "the daemon's proof service {service} was not found: the signed daemon is not running as the launchd service for this home"
             ),
             Self::Call(CallFailure::Requirement | CallFailure::NoPin) => {
-                "the running daemon's code did not satisfy this build's signing requirement and the installed daemon pin; do not mix official and self-built senate, senated and Senate.app, and reinstall the service from your terminal"
+                "the running daemon's code did not satisfy this build's signing requirement and the installed daemon pin; do not mix release and self-built senate, senated and Senate.app, and reinstall the service from your terminal"
                     .to_owned()
             }
             Self::Call(CallFailure::TimedOut) | Self::TimedOut => {

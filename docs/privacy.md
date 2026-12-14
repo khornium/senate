@@ -33,10 +33,10 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 
 ### `senate update` and the installers
 
-- **Hosts:** `https://github.com/<repo>/releases/latest` (redirect), `https://api.github.com` (fallback), and the release archive plus `SHA256SUMS.txt` from GitHub's release download host.
+- **Hosts:** `https://github.com/<repo>/releases/latest` (redirect), `https://api.github.com` (fallback), and the release archive plus `SHA256SUMS.txt` from GitHub's release download host. A Cargo install (or `senate update --cargo`) reads `https://index.crates.io/se/na/senate` instead and runs `cargo install`, which talks to your Cargo registry; GitHub is not contacted. With `SENATE_DOWNLOAD_BASE_URL`, the latest version is that mirror's `LATEST` file, and only when it has none (404) the crates.io index, then GitHub.
 - **Trigger:** only when you run `senate update`, `install.sh` or `install.ps1`. The CLI and daemon never check for updates on their own.
 - **Sent:** HTTPS GETs with `User-Agent: senate/<version>`.
-- **Redirect elsewhere:** `SENATE_REPO` and `SENATE_DOWNLOAD_BASE_URL` (for a mirror). Homebrew or app-managed installs update through those instead.
+- **Redirect elsewhere:** `SENATE_REPO`, `SENATE_DOWNLOAD_BASE_URL` (a mirror holding `LATEST`, `SHA256SUMS.txt` and the archives) and `SENATE_CRATES_INDEX_URL` (another sparse registry index). Homebrew or app-managed installs update through those instead.
 
 ### Remote Senate server
 

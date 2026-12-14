@@ -2,7 +2,9 @@
 //! this `senate` is. The work is [`crate::update`]'s; this is the command:
 //! its flags, what it prints, and the one question it asks. When the
 //! installed service runs its own copies in `<home>/bin`, those are updated
-//! too, so restarting the service runs the new `senated`.
+//! too, so restarting the service runs the new `senated`. A `senate` Cargo
+//! installed (or `--cargo`) is updated with `cargo install`, the version
+//! read from the crates.io sparse index: no GitHub involved.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
@@ -37,6 +39,12 @@ pub(super) struct Update {
     /// Print the result as JSON (installing with --json needs --yes).
     #[arg(long)]
     json: bool,
+    /// Update with `cargo install --locked senate senated`, the version read
+    /// from the crates.io sparse index (`SENATE_CRATES_INDEX_URL` for
+    /// another registry). The default for a `senate` Cargo installed,
+    /// unless `SENATE_DOWNLOAD_BASE_URL` names a mirror.
+    #[arg(long)]
+    cargo: bool,
 }
 
 /// What `--json` prints: the plan, and what became of it.
@@ -54,7 +62,6 @@ struct Report<'a> {
 }
 
 pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
-    let target = Target::current(locale)?;
     let exe = std::env::current_exe().context("locating this binary")?;
     // Senate.app's own binaries (a link to them included) are updated by
     // updating the app.
@@ -73,16 +80,36 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let source = Source::from_env();
+    let cargo_bin = update::cargo_bin_dir();
+    let use_cargo = args.cargo
+        || (source.download_base.is_none() && update::cargo_managed(&exe, cargo_bin.as_deref()));
+    // Cargo builds for this machine, prebuilt release or not.
+    let target = if use_cargo {
+        Target::current(locale).unwrap_or(Target::HOST)
+    } else {
+        Target::current(locale)?
+    };
     let rt = super::runtime(false)?;
-    let mut plan = rt.block_on(update::plan(
-        &source,
-        target,
-        &want,
-        &current,
-        &exe,
-        cellar.as_deref(),
-        locale,
-    ))?;
+    let mut plan = if use_cargo {
+        rt.block_on(update::plan_cargo(
+            &source,
+            &want,
+            &current,
+            &exe,
+            cargo_bin.as_deref(),
+            locale,
+        ))?
+    } else {
+        rt.block_on(update::plan(
+            &source,
+            target,
+            &want,
+            &current,
+            &exe,
+            cellar.as_deref(),
+            locale,
+        ))?
+    };
     let service_installed = super::service_spec()
         .map(|(spec, _)| spec.file().exists())
         .unwrap_or(false);
@@ -153,18 +180,37 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
     if let Some(dir) = exe.parent() {
         update::remove_aside(dir, target);
     }
-    let mut reporter = DownloadReporter::new(!args.json && std::io::stderr().is_terminal());
-    let result = rt.block_on(update::install_with_progress(
-        &plan,
-        target,
-        locale,
-        &mut |event| reporter.handle(event),
-    ));
-    reporter.finish_line();
-    let mut installed = result?;
+    let mut installed = if plan.cargo.is_some() {
+        if !args.json {
+            eprintln!(
+                "senate update: {}",
+                plan.cargo
+                    .as_ref()
+                    .map(|cargo| cargo.command.join(" "))
+                    .unwrap_or_default()
+            );
+        }
+        update::install_cargo(&plan, target, locale)?
+    } else {
+        let mut reporter = DownloadReporter::new(!args.json && std::io::stderr().is_terminal());
+        let result = rt.block_on(update::install_with_progress(
+            &plan,
+            target,
+            locale,
+            &mut |event| reporter.handle(event),
+        ));
+        reporter.finish_line();
+        result?
+    };
     let service = update::sync_service_copies(&plan, target, &installed);
     installed.extend_from_slice(service.paths());
-    let warning = service.warning(locale);
+    let warning = [
+        service.warning(locale),
+        update::refresh_service_pin(&service, locale),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|a, b| format!("{a}\n{b}"));
     if args.json {
         return report("installed", installed, warning);
     }
@@ -256,7 +302,8 @@ fn up_to_date(plan: &Plan, named: bool, locale: Locale) -> String {
 }
 
 fn render_check(plan: &Plan, named: bool, locale: Locale) -> String {
-    let mut out = locale.pick(
+    let mut out = source_line(plan, locale);
+    out += &locale.pick(
         format!(
             "当前版本：{}\n目标版本：{}（{}）\n",
             plan.current_version, plan.target_version, plan.tag
@@ -275,10 +322,11 @@ fn render_check(plan: &Plan, named: bool, locale: Locale) -> String {
                 .to_owned(),
         )
     } else {
-        let command = if named {
-            format!("senate update --version {}", plan.tag)
-        } else {
-            "senate update".to_owned()
+        let command = match (named, plan.cargo.is_some()) {
+            (true, false) => format!("senate update --version {}", plan.tag),
+            (false, false) => "senate update".to_owned(),
+            (true, true) => format!("senate update --cargo --version {}", plan.tag),
+            (false, true) => "senate update --cargo".to_owned(),
         };
         locale.pick(
             format!("有新版本：运行 {command} 安装。"),
@@ -290,7 +338,21 @@ fn render_check(plan: &Plan, named: bool, locale: Locale) -> String {
     out
 }
 
+/// Where the version came from, for `--check`.
+fn source_line(plan: &Plan, locale: Locale) -> String {
+    match &plan.cargo {
+        Some(cargo) => locale.pick(
+            format!("来源：cargo（{}）\n", cargo.index_url),
+            format!("Source:          cargo ({})\n", cargo.index_url),
+        ),
+        None => String::new(),
+    }
+}
+
 fn render_dry_run(plan: &Plan, locale: Locale) -> String {
+    if let Some(cargo) = &plan.cargo {
+        return render_cargo_dry_run(plan, cargo, locale);
+    }
     let would = match (plan.will_install, plan.homebrew) {
         (_, true) => locale.pick(
             "否：由 Homebrew 管理，请运行 brew upgrade senate",
@@ -315,6 +377,53 @@ fn render_dry_run(plan: &Plan, locale: Locale) -> String {
             locale.pick("校验和", "checksums"),
             plan.checksums_url.clone(),
         ),
+        (
+            locale.pick("安装目录", "install dir"),
+            plan.install_dir.display().to_string(),
+        ),
+    ];
+    let service = plan.service_dir.as_ref().map(|dir| {
+        (
+            locale.pick("服务副本", "service copies"),
+            dir.display().to_string(),
+        )
+    });
+    let rows = rows
+        .into_iter()
+        .chain(service)
+        .chain([(locale.pick("将安装", "would install"), would.to_owned())]);
+    let mut out = locale
+        .pick("senate update（演习）：\n", "senate update (dry run):\n")
+        .to_owned();
+    for (label, value) in rows {
+        out.push_str(&format!("  {:<14} {value}\n", format!("{label}:")));
+    }
+    out
+}
+
+/// `--dry-run` of a `cargo install` update: the index, the command, and
+/// where it installs; no release archive.
+fn render_cargo_dry_run(plan: &Plan, cargo: &update::CargoPlan, locale: Locale) -> String {
+    let would = if plan.will_install {
+        locale.pick("是", "yes")
+    } else {
+        locale.pick(
+            "否：已是这个版本（--force 重新安装）",
+            "no: already on this version (--force reinstalls)",
+        )
+    };
+    let rows = [
+        (locale.pick("来源", "source"), "cargo".to_owned()),
+        (locale.pick("索引", "index"), cargo.index_url.clone()),
+        (
+            locale.pick("当前版本", "current"),
+            plan.current_version.clone(),
+        ),
+        (
+            locale.pick("目标版本", "version"),
+            plan.target_version.clone(),
+        ),
+        (locale.pick("命令", "command"), cargo.command.join(" ")),
         (
             locale.pick("安装目录", "install dir"),
             plan.install_dir.display().to_string(),
@@ -498,7 +607,76 @@ mod tests {
             service_dir: None,
             homebrew,
             release_page: "https://x".into(),
+            cargo: None,
         }
+    }
+
+    fn cargo_plan(current: &str, target: &str) -> Plan {
+        Plan {
+            repo: update::CRATE.into(),
+            target: "cargo",
+            archive_url: String::new(),
+            checksums_url: String::new(),
+            release_page: String::new(),
+            install_dir: PathBuf::from("/home/me/.cargo/bin"),
+            service_dir: Some(PathBuf::from("/home/me/.senate/bin")),
+            cargo: Some(update::CargoPlan {
+                index_url: "https://index.crates.io/se/na/senate".into(),
+                command: [
+                    "cargo",
+                    "install",
+                    "--locked",
+                    "--version",
+                    target,
+                    "senate",
+                    "senated",
+                ]
+                .map(str::to_owned)
+                .into(),
+            }),
+            ..plan(current, target, false)
+        }
+    }
+
+    #[test]
+    fn a_cargo_check_and_dry_run_name_the_index_and_command_not_github() {
+        let en = Locale::En;
+        let plan = cargo_plan("0.35.1", "0.36.0");
+        let check = render_check(&plan, false, en);
+        assert!(
+            check.contains("cargo (https://index.crates.io/se/na/senate)"),
+            "{check}"
+        );
+        assert!(check.contains("run senate update --cargo to"), "{check}");
+        let dry = render_dry_run(&plan, en);
+        for want in [
+            "source:",
+            "cargo",
+            "index:",
+            "https://index.crates.io/se/na/senate",
+            "current:       0.35.1",
+            "version:       0.36.0",
+            "cargo install --locked --version 0.36.0 senate senated",
+            "/home/me/.cargo/bin",
+            "service copies: /home/me/.senate/bin",
+            "would install: yes",
+        ] {
+            assert!(dry.contains(want), "{want}: {dry}");
+        }
+        let json = serde_json::to_value(Report {
+            status: "dry_run",
+            plan: &plan,
+            installed: Vec::new(),
+            service_warning: None,
+        })
+        .unwrap();
+        assert_eq!(json["cargo"]["command"][1], "install");
+        assert!(json.get("archive_url").is_none());
+        for text in [check, dry, json.to_string()] {
+            assert!(!text.contains("github"), "{text}");
+        }
+        let same = render_dry_run(&cargo_plan("0.36.0", "0.36.0"), Locale::Zh);
+        assert!(same.contains("--force"), "{same}");
     }
 
     #[test]

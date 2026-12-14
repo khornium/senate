@@ -635,11 +635,27 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                     let app = app
                         .as_deref()
                         .or_else(|| default_app.is_dir().then_some(default_app));
-                    crate::app_confirmation::macos::install_pins(paths.home(), app, &senated)?;
+                    // The pin is the CDHash of the copy the service runs,
+                    // `<home>/bin/senated` as staged (and signed
+                    // `dev.senate.daemon` when it was not), taken before
+                    // launchd starts it.
+                    service::apply_install_then(
+                        &plan,
+                        &senated,
+                        &service::SystemManager,
+                        &mut |program| {
+                            if crate::app_confirmation::code_identity() {
+                                crate::app_confirmation::macos::sign_daemon_by_replacing(program)?;
+                            }
+                            crate::app_confirmation::macos::install_pins(paths.home(), app, program)
+                        },
+                    )?;
                 }
                 #[cfg(not(target_os = "macos"))]
-                anyhow::ensure!(app.is_none(), "--app requires macOS");
-                service::apply_install(&plan, &senated, &service::SystemManager)?;
+                {
+                    anyhow::ensure!(app.is_none(), "--app requires macOS");
+                    service::apply_install(&plan, &senated, &service::SystemManager)?;
+                }
                 let paths = Paths::new(&spec.senate_home);
                 if !runtime(false)?.block_on(wait_for_service(&paths, Duration::from_secs(5))) {
                     anyhow::bail!(
@@ -709,11 +725,29 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
             paths.ensure_home()?;
             #[cfg(target_os = "macos")]
             {
-                crate::app_confirmation::macos::install_pins(
-                    paths.home(),
-                    app.as_deref(),
-                    &std::path::absolute(senated)?,
-                )?;
+                use crate::app_confirmation::macos;
+                let senated = std::path::absolute(senated)?;
+                if crate::app_confirmation::code_identity()
+                    && !macos::has_daemon_code_identity(&senated)
+                {
+                    // Only Senate's own copy is re-signed, by a new file
+                    // renamed over it; a binary elsewhere (`~/.cargo/bin`)
+                    // is never changed.
+                    let own_bin = spec.bin_dir().canonicalize().ok();
+                    let inside = senated
+                        .canonicalize()
+                        .ok()
+                        .zip(own_bin)
+                        .is_some_and(|(path, dir)| path.parent() == Some(dir.as_path()));
+                    anyhow::ensure!(
+                        inside,
+                        "{} is not signed as dev.senate.daemon. Pin the service's own copy with senate setup service install --yes, which copies senated into {} and signs it there",
+                        senated.display(),
+                        spec.bin_dir().display()
+                    );
+                    macos::sign_daemon_by_replacing(&senated)?;
+                }
+                macos::install_pins(paths.home(), app.as_deref(), &senated)?;
                 println!("pinned in {}", paths.home().display());
             }
             #[cfg(not(target_os = "macos"))]

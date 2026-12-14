@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
 
 Both installers verify the archive's SHA-256 checksum against the GitHub Release's `SHA256SUMS.txt` before installing. Prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`) are built on every `v*` tag via `.github/workflows/release.yml`.
 
-To upgrade an existing prebuilt installation later, run `senate update`.
+To upgrade an existing installation later, run `senate update` (a Cargo install is upgraded with `cargo install`).
 
 ### Install from Crates.io (Requires Rust 1.95+, Edition 2024)
 
@@ -45,7 +45,9 @@ cargo install senate senated
 #   senated  (daemon: your machine's, or a team server)
 ```
 
-`senate setup service install` copies the `senated` it finds next to `senate` (and that `senate`) into `~/.senate/bin` and runs the copy, so install both the same way. An upgrade overwrites the installed binaries in place, which macOS refuses to start a service from (`OS_REASON_CODESIGNING`). The copy is untouched, so the service keeps running the old version until you run `senate setup service install --yes` again. `senate setup doctor` says when the copy is behind. (The `senate` binary comes only from the `senate` package; `senate-bridge` is its library.)
+No feature flags or manual signing are needed, on macOS included: Touch ID, the `launchd` service and the official `Senate.app` work with these binaries (see [Building from source on macOS](self-built.md)).
+
+`senate setup service install` copies the `senated` it finds next to `senate` (and that `senate`) into `~/.senate/bin` and runs the copy, so install both the same way. On macOS that copy is signed as `dev.senate.daemon` and its code hash pinned. A `cargo install` overwrites the installed binaries in place, which macOS refuses to start a service from (`OS_REASON_CODESIGNING`). The copy is untouched, so the service keeps running the old version until it is updated. `senate update` does both: it runs `cargo install --locked senate senated` for the newest version on crates.io and then updates the service's copies; run `senate setup service restart` afterwards. `senate setup doctor` says when the copy is behind. (The `senate` binary comes only from the `senate` package; `senate-bridge` is its library.)
 
 ### Shell Completion
 

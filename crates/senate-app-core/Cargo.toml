@@ -13,8 +13,9 @@ name = "senate_app_core"
 crate-type = ["lib", "staticlib"]
 
 [features]
-# Developer ID and CDHash pinning bypassed for source builds
-# (see senate-machine's `self-built`). Never in official releases.
+# Developer ID and CDHash pinning bypassed, only to pair with a Senate.app
+# built from source (see senate-machine's `self-built`). Never in official
+# releases, and not needed for `cargo install senate senated`.
 self-built = ["senate-machine/self-built"]
 default = ["desktop"]
 desktop = [

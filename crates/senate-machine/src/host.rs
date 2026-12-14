@@ -3043,7 +3043,7 @@ mod tests {
     async fn advisory_host_admits_a_live_replacement_of_the_same_executable() -> anyhow::Result<()>
     {
         #[cfg(target_os = "macos")]
-        if crate::app_confirmation::team().is_some() {
+        if crate::app_confirmation::strict_identity() {
             return Ok(()); // this fixture executable is not the signed release daemon
         }
         let home = tempfile::tempdir_in("/tmp")?;

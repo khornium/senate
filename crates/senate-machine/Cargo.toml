@@ -8,8 +8,10 @@ repository.workspace = true
 description = "The developer-machine side of Senate: sessions, delivery, hosted terminals, MCP tools and hooks for a person's coding agents, across every Senate the machine serves. `senated --machine` runs it; the `senate` command (senate-bridge) and the native apps are its clients."
 
 [features]
-# For people building Senate from source without its Developer ID
-# certificate: code identity becomes the signing identifier alone
+# Only for building Senate.app itself from source without Senate's Developer
+# ID certificate (a plain `cargo install senate senated` needs no feature and
+# pairs with the official Senate.app): code identity becomes the signing
+# identifier alone
 # (`dev.senate.app`, `dev.senate.daemon`, ad hoc signatures qualify) and no
 # CDHash pin is compared. Touch ID, app confirmation, hosted-session
 # isolation and the person-only guards are unchanged. Never enabled by

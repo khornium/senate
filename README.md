@@ -59,9 +59,11 @@ irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
 cargo install senate senated
 ```
 
-Upgrade prebuilt installs anytime with `senate update`. For shell completions, building from source, team server setup, and WSL 2, see [Setup & Deployment](docs/setup.md).
+`cargo install senate senated` works out of the box on macOS, Linux, and Windows: no feature flags, no environment variables and no manual `codesign`. On macOS that includes Touch ID, the `launchd` service (`senate setup service install` signs its own copy of `senated` and pins it by code hash), and pairing with the official `Senate.app`.
 
-On macOS, a build from source without Senate's Developer ID certificate needs `--features self-built` for Touch ID, app confirmation and `senate setup service install`. See [Building from source on macOS](docs/self-built.md).
+Upgrade anytime with `senate update`: prebuilt installs from the release archives, Cargo installs with `cargo install` (versions read from the crates.io index; `senate update --cargo` to choose it). Neither needs GitHub when `SENATE_DOWNLOAD_BASE_URL` points to a mirror that serves a `LATEST` file. For shell completions, building from source, team server setup, and WSL 2, see [Setup & Deployment](docs/setup.md).
+
+`--features self-built` is only needed to build `Senate.app` itself from source without Senate's Developer ID certificate. See [Building from source on macOS](docs/self-built.md).
 
 ## Quick Start (Solo on One Machine)
 

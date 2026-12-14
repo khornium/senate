@@ -19,8 +19,9 @@ path = "src/main.rs"
 [features]
 default = ["observe-cli"]
 observe-cli = ["senate-bridge/observe-cli"]
-# Developer ID and CDHash pinning bypassed for source builds
-# (see senate-machine's `self-built`). Never in official releases.
+# Developer ID and CDHash pinning bypassed, only to pair with a Senate.app
+# built from source (see senate-machine's `self-built`). Never in official
+# releases, and not needed for `cargo install senate senated`.
 self-built = ["senate-bridge/self-built"]
 # Stand-in caller proofs for a client's tests against a fake daemon.
 fake-proofs = ["senate-bridge/fake-proofs"]

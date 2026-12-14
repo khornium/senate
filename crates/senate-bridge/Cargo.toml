@@ -13,8 +13,9 @@ description = "The library behind the `senate` command (the `senate` package): i
 # `senate` package's (crates/senate); the daemon is `senated`.
 
 [features]
-# Developer ID and CDHash pinning bypassed for source builds
-# (see senate-machine's `self-built`). Never in official releases.
+# Developer ID and CDHash pinning bypassed, only to pair with a Senate.app
+# built from source (see senate-machine's `self-built`). Never in official
+# releases, and not needed for `cargo install senate senated`.
 self-built = ["senate-machine/self-built"]
 default = ["observe-cli"]
 observe-cli = ["dep:axum", "dep:senate-observe-client", "senate-observe/replay"]

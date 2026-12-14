@@ -825,11 +825,13 @@ pub(crate) fn service_name(home: &std::path::Path) -> String {
     )
 }
 
-/// Whether this binary was built with the `self-built` feature: for people
-/// building Senate from source without its Developer ID certificate. Code
-/// identity is then the signing identifier alone (`dev.senate.app`,
-/// `dev.senate.daemon`; ad-hoc signatures qualify) and no CDHash pin is
-/// compared. Never enabled in official releases.
+/// Whether this binary was built with the `self-built` feature: only for
+/// building `Senate.app` itself from source without Senate's Developer ID
+/// certificate (a plain `cargo install senate senated` needs no feature and
+/// pairs with the official app). Code identity is then the signing
+/// identifier alone (`dev.senate.app`, `dev.senate.daemon`; ad-hoc
+/// signatures qualify) and no CDHash pin is compared. Never enabled in
+/// official releases.
 pub const SELF_BUILT: bool = cfg!(feature = "self-built");
 
 /// `[security] unsafe_allow_mixed_app` as this process fixed it, once
@@ -918,24 +920,28 @@ pub fn build_check(
 }
 
 /// What a person reads when the running daemon's build differs from this
-/// one's: official (Developer ID) and `self-built` binaries refuse each
-/// other, so the remedy is one source for all of them.
+/// one's. A release build (the official Developer ID release, or a plain
+/// `cargo install`) and a `self-built` one (for developing Senate.app from
+/// source) refuse each other, so the remedy is one kind for all of them.
 pub fn mixed_build_notice(daemon_self_built: bool, locale: Locale) -> Option<String> {
     let kind = |self_built: bool| {
         if self_built {
             locale.pick("自行构建（self-built）", "self-built")
         } else {
-            locale.pick("官方", "official")
+            locale.pick(
+                "发布构建（官方或 cargo install）",
+                "a release build (official or cargo install)",
+            )
         }
     };
     (daemon_self_built != SELF_BUILT).then(|| {
         let (ours, theirs) = (kind(SELF_BUILT), kind(daemon_self_built));
         locale.pick(
             format!(
-                "此构建为{ours}版本，但运行中的 senated 为{theirs}版本。官方与自行构建的程序互相拒绝：请全部使用官方发布的 senate、senated 与 Senate.app，或全部以 --features self-built 构建（Senate.app 使用 SENATE_SELF_BUILT=1）。"
+                "此构建为{ours}，但运行中的 senated 为{theirs}。发布构建与以 --features self-built 构建的程序互相拒绝：请用官方发布或 cargo install senate senated 安装 senate 与 senated（可与官方 Senate.app 配合），或在从源码构建 Senate.app 时将三者全部以 --features self-built 构建（Senate.app 使用 SENATE_SELF_BUILT=1）。"
             ),
             format!(
-                "This build is {ours} but the running senated is {theirs}. Official and self-built binaries refuse each other: install senate, senated and Senate.app all from the official release, or build all three with --features self-built (SENATE_SELF_BUILT=1 for Senate.app)."
+                "This build is {ours} but the running senated is {theirs}. Release builds and --features self-built builds refuse each other: install senate and senated from the official release or with cargo install senate senated (either pairs with the official Senate.app), or, to build Senate.app from source, build all three with --features self-built (SENATE_SELF_BUILT=1 for Senate.app)."
             ),
         )
     })
@@ -945,26 +951,56 @@ pub fn mixed_build_notice(daemon_self_built: bool, locale: Locale) -> Option<Str
 /// requirement: a mixed official/self-built install, or a stale pin.
 pub fn daemon_identity_notice(locale: Locale) -> &'static str {
     locale.pick(
-        "运行中的 senated 的代码签名与此构建不符。不要混用官方与自行构建（self-built）的程序；若它们来源一致，请运行 senate setup service install --yes 重新安装服务。",
-        "The running senated's code signature does not match this build. Do not mix official and self-built binaries; if they all come from one source, reinstall the service with senate setup service install --yes.",
+        "运行中的 senated 的代码签名与已固定的 CDHash 或此构建不符。不要混用发布构建与自行构建（self-built）的程序；若它们同属一类，请运行 senate setup service install --yes 重新安装服务。",
+        "The running senated's code signature does not match its pinned CDHash or this build. Do not mix release and self-built binaries; if they are all one kind, reinstall the service with senate setup service install --yes.",
     )
 }
 
-/// Whether this build checks code identity at all: a Developer ID team, or
-/// the `self-built` identifier-only stand-in.
+/// Senate's public Apple Developer Team ID: the team an official
+/// `Senate.app` (`dev.senate.app`) is signed by. Every build that checks
+/// code identity requires it of the app unless `SENATE_PERSON_TEAM_ID`
+/// names another at compile time (a fork signing its own `Senate.app`).
+pub const OFFICIAL_APP_TEAM_ID: &str = "C9389K29F8";
+
+/// The signing identifier of `senated`.
+pub const DAEMON_IDENTIFIER: &str = "dev.senate.daemon";
+
+/// Whether this build checks code identity at all. Every release build does
+/// (`cargo install` included, with no feature or variable), as do a
+/// `self-built` build and one with `SENATE_PERSON_TEAM_ID`. A debug build
+/// (`cargo test`, the `perf` profile) without either stays unsigned, so its
+/// fixtures stand in for the daemon outside launchd.
 #[cfg(target_os = "macos")]
-pub(crate) fn code_identity() -> bool {
-    SELF_BUILT || team().is_some()
+pub fn code_identity() -> bool {
+    !cfg!(debug_assertions) || SELF_BUILT || explicit_team().is_some()
+}
+
+/// The team `SENATE_PERSON_TEAM_ID` named at compile time, when it is a
+/// valid one (ten of `A-Z0-9`).
+#[cfg(target_os = "macos")]
+pub(crate) fn explicit_team() -> Option<&'static str> {
+    option_env!("SENATE_PERSON_TEAM_ID").filter(|team| valid_team(team))
+}
+
+/// The Developer ID team `Senate.app` must be signed by.
+#[cfg(target_os = "macos")]
+pub(crate) fn app_team() -> &'static str {
+    explicit_team().unwrap_or(OFFICIAL_APP_TEAM_ID)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn team() -> Option<&'static str> {
-    option_env!("SENATE_PERSON_TEAM_ID").filter(|team| {
-        team.len() == 10
-            && team
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    })
+fn valid_team(team: &str) -> bool {
+    team.len() == 10
+        && team
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Whether this build holds code to Developer ID and CDHash pins (it checks
+/// code identity and is not `self-built`), or was given a team explicitly.
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn strict_identity() -> bool {
+    explicit_team().is_some() || (code_identity() && !SELF_BUILT)
 }
 
 /// Poll the trusted local daemon for CLI approvals. A mismatched daemon, an
@@ -1133,8 +1169,19 @@ pub mod macos {
         }
     }
 
+    /// The code requirement for `identifier` in this build: `None` when it
+    /// checks no code identity (an unsigned debug build).
     pub(crate) fn requirement(identifier: &str) -> Option<CString> {
-        CString::new(requirement_text(identifier, SELF_BUILT, mixed(), team())?).ok()
+        if !code_identity() {
+            return None;
+        }
+        CString::new(requirement_text(
+            identifier,
+            SELF_BUILT,
+            mixed(),
+            app_team(),
+        ))
+        .ok()
     }
 
     /// Whether code is known by its signing identifier alone, with no
@@ -1151,29 +1198,62 @@ pub mod macos {
     }
 
     /// The code requirement for `identifier`.
+    ///
+    /// `Senate.app` (`dev.senate.app`) is held to Developer ID: Apple's
+    /// anchor, its identifier and `app_team`, and (outside `self_built`
+    /// and `mixed`) its pinned CDHash, so no program of the user's can sign
+    /// itself `dev.senate.app` and stand in for it.
+    ///
+    /// `senated` (`dev.senate.daemon`) is its identifier, whoever signed it:
+    /// Developer ID or ad hoc (`senate setup service install` signs a
+    /// `cargo install`ed one). What makes it Senate's daemon is the exact
+    /// CDHash of `<home>/bin/senated` pinned at install, which
+    /// [`exchange`] and [`pin_matches`] add; with no pin recorded,
+    /// [`exchange`] falls back to [`unpinned_daemon_requirement`].
     pub(crate) fn requirement_text(
         identifier: &str,
         self_built: bool,
         mixed: bool,
-        team: Option<&str>,
-    ) -> Option<String> {
-        if mixed {
-            // `unsafe_allow_mixed_app`: any valid signature with the
-            // identifier, Developer ID or self-built (ad hoc included).
-            return Some(format!("identifier \"{identifier}\""));
+        app_team: &str,
+    ) -> String {
+        if mixed || identifier == DAEMON_IDENTIFIER {
+            // `unsafe_allow_mixed_app`, or the daemon: any valid signature
+            // with the identifier, Developer ID or ad hoc.
+            return format!("identifier \"{identifier}\"");
         }
         if self_built {
             // Any valid signature (ad hoc included) with the identifier, but
-            // never Apple-anchored code: an official Developer ID build and a
+            // never Apple-anchored code: an official Developer ID app and a
             // self-built one refuse each other.
-            return Some(format!(
-                "identifier \"{identifier}\" and !anchor apple generic"
-            ));
+            return format!("identifier \"{identifier}\" and !anchor apple generic");
         }
-        let team = team?;
-        Some(format!(
-            "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\""
-        ))
+        format!(
+            "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{app_team}\""
+        )
+    }
+
+    /// The daemon requirement while no CDHash is pinned: Developer ID from
+    /// the app's team, as before any install recorded a pin. An ad hoc
+    /// `dev.senate.daemon` is only trusted by its pinned CDHash.
+    pub(crate) fn unpinned_daemon_requirement(app_team: &str) -> String {
+        format!(
+            "anchor apple generic and identifier \"{DAEMON_IDENTIFIER}\" and certificate leaf[subject.OU] = \"{app_team}\""
+        )
+    }
+
+    /// `requirement` narrowed to the pinned daemon CDHashes: the current
+    /// pin, and the one it replaced while a `senate update` waits for the
+    /// service to restart.
+    pub(crate) fn pinned_daemon_requirement(requirement: &str, pins: &InstalledCode) -> String {
+        let cdhash = |hash: &[u8; 20]| format!("cdhash H\"{}\"", hex::encode(hash));
+        match pins.prior_daemon {
+            Some(prior) if prior != pins.daemon => format!(
+                "{requirement} and ({} or {})",
+                cdhash(&pins.daemon),
+                cdhash(&prior)
+            ),
+            _ => format!("{requirement} and {}", cdhash(&pins.daemon)),
+        }
     }
 
     const PIN_NAME: &str = "presence-code.json";
@@ -1190,12 +1270,26 @@ pub mod macos {
         }
     }
 
+    /// [`pin_matches`] for the daemon: its current pin, or the prior one a
+    /// `senate update` left accepted until the service restarts.
+    pub(crate) fn daemon_pin_matches(actual: Option<[u8; 20]>, pins: &InstalledCode) -> bool {
+        pin_matches(actual, pins.daemon)
+            || pins
+                .prior_daemon
+                .is_some_and(|prior| pin_matches(actual, prior))
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub(crate) struct InstalledCode {
         app: Option<(PathBuf, [u8; 20])>,
         daemon: [u8; 20],
         #[serde(default)]
         approval_touch_id: bool,
+        /// The daemon CDHash `daemon` replaced when `senate update` synced
+        /// `<home>/bin/senated`: still accepted, so the old daemon proves
+        /// `senate setup service restart`, until the new one runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_daemon: Option<[u8; 20]>,
     }
 
     fn installed(home: &Path) -> Option<InstalledCode> {
@@ -1294,12 +1388,9 @@ pub mod macos {
             .or(change.prior.as_ref())
             .context("The installed code pin is missing. Reinstall the service.")?;
         let daemon_rule =
-            requirement("dev.senate.daemon").context("missing daemon signing requirement")?;
+            requirement(DAEMON_IDENTIFIER).context("missing daemon signing requirement")?;
         anyhow::ensure!(
-            pin_matches(
-                guest_hash(None, std::process::id(), &daemon_rule),
-                code.daemon
-            ),
+            daemon_pin_matches(guest_hash(None, std::process::id(), &daemon_rule), code),
             "The daemon does not match the new pin. Reinstall the service."
         );
         if let Some((path, hash)) = &code.app {
@@ -1382,7 +1473,7 @@ pub mod macos {
     }
 
     pub(crate) fn signed_daemon(pid: u32) -> bool {
-        requirement("dev.senate.daemon").is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
+        requirement(DAEMON_IDENTIFIER).is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
     }
 
     pub(crate) fn has_daemon_pin(home: &Path) -> bool {
@@ -1544,8 +1635,8 @@ pub mod macos {
         let Some(pins) = trusted_code(home) else {
             return false;
         };
-        requirement("dev.senate.daemon").is_some_and(|requirement| {
-            pin_matches(guest_hash(None, pid, &requirement), pins.daemon)
+        requirement(DAEMON_IDENTIFIER).is_some_and(|requirement| {
+            daemon_pin_matches(guest_hash(None, pid, &requirement), &pins)
         })
     }
 
@@ -1571,16 +1662,14 @@ pub mod macos {
             if accepted(home).is_some() {
                 return trusted_helper(home, pid);
             }
-            let Some(rule) = requirement("dev.senate.daemon") else {
+            let Some(rule) = requirement(DAEMON_IDENTIFIER) else {
                 return false;
             };
             let Some(candidate) = installed(home) else {
                 return false;
             };
-            pin_matches(
-                guest_hash(None, std::process::id(), &rule),
-                candidate.daemon,
-            ) && pin_matches(guest_hash(None, pid, &rule), candidate.daemon)
+            daemon_pin_matches(guest_hash(None, std::process::id(), &rule), &candidate)
+                && daemon_pin_matches(guest_hash(None, pid, &rule), &candidate)
         }) {
             return false;
         }
@@ -1597,7 +1686,7 @@ pub mod macos {
     pub(super) fn run_presence_helper() -> anyhow::Result<()> {
         use std::io::Read as _;
 
-        let requirement = requirement("dev.senate.daemon")
+        let requirement = requirement(DAEMON_IDENTIFIER)
             .ok_or_else(|| anyhow::anyhow!("Missing daemon signing requirement"))?;
         let own_signature = guest_hash(None, std::process::id(), &requirement);
         let parent = std::os::unix::process::parent_id();
@@ -1624,20 +1713,19 @@ pub mod macos {
         unsafe_mixed_app_at(home);
 
         if !code_identity() {
-            anyhow::ensure!(app.is_none(), "This build has no configured signing team");
+            anyhow::ensure!(
+                app.is_none(),
+                "This debug build checks no code identity: build senate and senated with --release to pin Senate.app"
+            );
             return Ok(());
         }
         let daemon_rule =
-            requirement("dev.senate.daemon").context("Invalid daemon signing requirement")?;
+            requirement(DAEMON_IDENTIFIER).context("Invalid daemon signing requirement")?;
         let daemon = hash_path(daemon, &daemon_rule).with_context(|| {
-            if SELF_BUILT {
-                format!(
-                    "senated does not have the required code identity. A self-built senated must be signed with its identifier: codesign --force --sign - --identifier dev.senate.daemon {}",
-                    daemon.display()
-                )
-            } else {
-                "senated does not have the required code identity".to_owned()
-            }
+            format!(
+                "{} is not signed as {DAEMON_IDENTIFIER}. Reinstall the service with senate setup service install --yes, which signs its copy of senated",
+                daemon.display()
+            )
         })?;
         let app = app
             .map(|path| -> anyhow::Result<_> {
@@ -1648,9 +1736,12 @@ pub mod macos {
                     requirement("dev.senate.app").context("Invalid app signing requirement")?;
                 let hash = hash_path(&path, &app_rule).with_context(|| {
                     if SELF_BUILT {
-                        "The Senate app does not have the required code identity. A self-built Senate.app must be signed (ad hoc is enough) with the identifier dev.senate.app"
+                        "The Senate app does not have the required code identity. A self-built Senate.app must be signed (ad hoc is enough) with the identifier dev.senate.app".to_owned()
                     } else {
-                        "The installed Senate app does not have the required code identity"
+                        format!(
+                            "The installed Senate app is not signed by Senate's Developer ID (team {}). Install the official Senate.app, or build senate and senated with --features self-built to pair with a Senate.app built from source",
+                            app_team()
+                        )
                     }
                 })?;
                 Ok((path, hash))
@@ -1663,8 +1754,130 @@ pub mod macos {
                 app,
                 daemon,
                 approval_touch_id,
+                prior_daemon: None,
             },
         )
+    }
+
+    /// Whether `path` is signed as `dev.senate.daemon` (Developer ID or ad
+    /// hoc).
+    pub fn has_daemon_code_identity(path: &Path) -> bool {
+        CString::new(format!("identifier \"{DAEMON_IDENTIFIER}\""))
+            .ok()
+            .is_some_and(|rule| hash_path(path, &rule).is_some())
+    }
+
+    /// Give the `senated` at `staged` (a new file nothing runs yet, renamed
+    /// into place afterwards) the daemon's code identity: an ad hoc
+    /// signature with the identifier `dev.senate.daemon`. A binary that
+    /// already has it (an official Developer ID build, or one signed
+    /// before) is left as it is. Returns whether it signed.
+    ///
+    /// Only ever a file about to be renamed over its destination: the
+    /// kernel caches a mapped file's signature, so code is never re-signed
+    /// in place.
+    pub fn ensure_daemon_code_identity(staged: &Path) -> anyhow::Result<bool> {
+        use anyhow::Context as _;
+        if has_daemon_code_identity(staged) {
+            return Ok(false);
+        }
+        let out = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", DAEMON_IDENTIFIER])
+            .arg(staged)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("running /usr/bin/codesign")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "codesign could not sign {} as {DAEMON_IDENTIFIER}: {}",
+            staged.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        anyhow::ensure!(
+            has_daemon_code_identity(staged),
+            "{} is not signed as {DAEMON_IDENTIFIER} after codesign",
+            staged.display()
+        );
+        Ok(true)
+    }
+
+    /// Give the `senated` at `path` the daemon's code identity without
+    /// writing into it: a copy beside it is signed and renamed over it.
+    /// Nothing is written when it already has it.
+    pub fn sign_daemon_by_replacing(path: &Path) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        if has_daemon_code_identity(path) {
+            return Ok(());
+        }
+        let dir = path.parent().context("senated has no directory")?;
+        let staged = tempfile::Builder::new()
+            .prefix(".senated.")
+            .suffix(".new")
+            .tempfile_in(dir)
+            .with_context(|| format!("staging a copy in {}", dir.display()))?
+            .into_temp_path();
+        std::fs::copy(path, &staged).with_context(|| format!("copying {}", path.display()))?;
+        std::fs::set_permissions(&staged, std::fs::metadata(path)?.permissions())?;
+        ensure_daemon_code_identity(&staged)?;
+        staged
+            .persist(path)
+            .with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    }
+
+    /// After `senate update` synced `<home>/bin/senated` to `daemon`: pin
+    /// its CDHash in place of the old one, keeping the app pin and the
+    /// Touch ID policy. The old CDHash stays accepted (`prior_daemon`) so
+    /// the daemon still running proves `senate setup service restart`.
+    /// Nothing changes when nothing is pinned, or the build checks no code
+    /// identity.
+    pub fn refresh_daemon_pin(home: &Path, daemon: &Path) -> anyhow::Result<bool> {
+        use anyhow::Context as _;
+        unsafe_mixed_app_at(home);
+        if !code_identity() || identifier_only() {
+            return Ok(false);
+        }
+        let Some(code) = accepted(home) else {
+            return Ok(false);
+        };
+        let rule = requirement(DAEMON_IDENTIFIER).context("Invalid daemon signing requirement")?;
+        let hash = hash_path(daemon, &rule).with_context(|| {
+            format!("{} is not signed as {DAEMON_IDENTIFIER}", daemon.display())
+        })?;
+        if hash == code.daemon {
+            return Ok(false);
+        }
+        write_install(
+            home,
+            &InstalledCode {
+                prior_daemon: Some(code.daemon),
+                daemon: hash,
+                ..code
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// As the pinned daemon starts: drop the prior CDHash a `senate
+    /// update` left accepted, now that the new one runs.
+    pub(crate) fn settle_daemon_pin(home: &Path) {
+        let Some(code) = accepted(home).filter(|code| code.prior_daemon.is_some()) else {
+            return;
+        };
+        if pending_change(home).is_some() {
+            return;
+        }
+        let own = requirement(DAEMON_IDENTIFIER)
+            .and_then(|rule| guest_hash(None, std::process::id(), &rule));
+        if own == Some(code.daemon) {
+            let settled = InstalledCode {
+                prior_daemon: None,
+                ..code
+            };
+            if let Err(error) = write_install(home, &settled) {
+                tracing::warn!(%error, "could not drop the prior daemon pin");
+            }
+        }
     }
 
     pub(crate) fn listen(paths: &Paths, queue: Arc<Queue>) -> Option<Listener> {
@@ -1757,7 +1970,7 @@ pub mod macos {
     /// Why the daemon's Mach service gave no reply.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum CallFailure {
-        /// This binary was built without a signing team.
+        /// This build checks no code identity (an unsigned debug build).
         NoTeam,
         /// The pin is required and none is recorded.
         NoPin,
@@ -1773,8 +1986,8 @@ pub mod macos {
     }
 
     /// One request and its raw reply over the daemon's Mach service. The
-    /// service must satisfy `dev.senate.daemon` with this build's team and,
-    /// when one is recorded, the installed daemon pin.
+    /// service must be `dev.senate.daemon` with the installed CDHash pin;
+    /// with none recorded, a Developer ID daemon of the app's team.
     pub(crate) fn exchange(
         service: &str,
         message: &[u8],
@@ -1783,7 +1996,7 @@ pub mod macos {
     ) -> Result<Vec<u8>, CallFailure> {
         let name = CString::new(service).map_err(|_| CallFailure::Local)?;
         unsafe_mixed_app_at(home);
-        let mut requirement = requirement("dev.senate.daemon").ok_or(CallFailure::NoTeam)?;
+        let mut requirement = requirement(DAEMON_IDENTIFIER).ok_or(CallFailure::NoTeam)?;
         // A self-built daemon (or any, under `unsafe_allow_mixed_app`) has
         // no CDHash pin: its identifier is its identity.
         let pin = if identifier_only() {
@@ -1792,14 +2005,18 @@ pub mod macos {
             trusted_code(home)
         };
         if let Some(pin) = pin {
-            requirement = CString::new(format!(
-                "{} and cdhash H\"{}\"",
+            requirement = CString::new(pinned_daemon_requirement(
                 requirement.to_str().map_err(|_| CallFailure::Local)?,
-                hex::encode(pin.daemon)
+                &pin,
             ))
             .map_err(|_| CallFailure::Local)?;
         } else if require_pin && !identifier_only() {
             return Err(CallFailure::NoPin);
+        } else if !identifier_only() {
+            // Nothing pinned yet: only a Developer ID daemon, never an ad
+            // hoc `dev.senate.daemon` without its pinned CDHash.
+            requirement = CString::new(unpinned_daemon_requirement(app_team()))
+                .map_err(|_| CallFailure::Local)?;
         }
         let mut size = 0;
         let mut status = 0;
@@ -1878,6 +2095,7 @@ pub mod macos {
             app: None,
             daemon: [37; 20],
             approval_touch_id: true,
+            prior_daemon: None,
         };
         write_install(dir.path(), &approved)?;
         assert!(pending_change(dir.path()).is_none());
@@ -1889,54 +2107,109 @@ pub mod macos {
         Ok(())
     }
 
-    /// The requirement text for each mode: strict official pins the team,
-    /// strict self-built refuses Apple-anchored code, and only
-    /// `unsafe_allow_mixed_app` drops the anchor condition. Every mode
-    /// names the identifier.
+    /// The requirement text for each mode: the app is held to Developer ID
+    /// (Senate's team by default) unless `self_built` refuses Apple-anchored
+    /// code or `unsafe_allow_mixed_app` drops the anchor; the daemon is its
+    /// identifier in every mode, its CDHash pinned on top.
     #[cfg(test)]
     #[test]
-    fn mixed_requirement_drops_only_the_anchor_condition() {
-        let official =
-            requirement_text("dev.senate.app", false, false, Some("ABCDE12345")).unwrap();
-        assert!(
-            official.starts_with("anchor apple generic and identifier \"dev.senate.app\"")
-                && official.contains("subject.OU] = \"ABCDE12345\""),
-            "{official}"
-        );
-        assert_eq!(requirement_text("dev.senate.app", false, false, None), None);
+    fn the_app_requires_developer_id_and_the_daemon_its_identifier() {
+        let official = requirement_text("dev.senate.app", false, false, OFFICIAL_APP_TEAM_ID);
         assert_eq!(
-            requirement_text("dev.senate.app", true, false, None).unwrap(),
+            official,
+            "anchor apple generic and identifier \"dev.senate.app\" and certificate leaf[subject.OU] = \"C9389K29F8\""
+        );
+        assert!(
+            requirement_text("dev.senate.app", false, false, "ABCDE12345")
+                .ends_with("subject.OU] = \"ABCDE12345\""),
+            "SENATE_PERSON_TEAM_ID overrides the app's team"
+        );
+        assert_eq!(
+            requirement_text("dev.senate.app", true, false, OFFICIAL_APP_TEAM_ID),
             "identifier \"dev.senate.app\" and !anchor apple generic"
         );
-        for (self_built, team) in [(false, Some("ABCDE12345")), (true, None), (false, None)] {
+        assert_eq!(
+            requirement_text("dev.senate.app", false, true, OFFICIAL_APP_TEAM_ID),
+            "identifier \"dev.senate.app\""
+        );
+        for (self_built, mixed) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(
-                requirement_text("dev.senate.daemon", self_built, true, team).unwrap(),
+                requirement_text(DAEMON_IDENTIFIER, self_built, mixed, OFFICIAL_APP_TEAM_ID),
                 "identifier \"dev.senate.daemon\""
             );
         }
+        assert_eq!(
+            unpinned_daemon_requirement(OFFICIAL_APP_TEAM_ID),
+            "anchor apple generic and identifier \"dev.senate.daemon\" and certificate leaf[subject.OU] = \"C9389K29F8\""
+        );
+        assert_eq!(app_team(), explicit_team().unwrap_or(OFFICIAL_APP_TEAM_ID));
+        let pins = InstalledCode {
+            app: None,
+            daemon: [0xab; 20],
+            approval_touch_id: false,
+            prior_daemon: None,
+        };
+        let one = pinned_daemon_requirement("identifier \"dev.senate.daemon\"", &pins);
+        assert_eq!(
+            one,
+            format!(
+                "identifier \"dev.senate.daemon\" and cdhash H\"{}\"",
+                "ab".repeat(20)
+            )
+        );
+        let two = pinned_daemon_requirement(
+            "identifier \"dev.senate.daemon\"",
+            &InstalledCode {
+                prior_daemon: Some([0xcd; 20]),
+                ..pins
+            },
+        );
+        assert!(
+            two.ends_with(&format!(
+                "and (cdhash H\"{}\" or cdhash H\"{}\")",
+                "ab".repeat(20),
+                "cd".repeat(20)
+            )),
+            "{two}"
+        );
     }
 
     /// Under `unsafe_allow_mixed_app` an Apple-anchored (official) signature
     /// and an ad hoc (self-built) one both satisfy their identifier, while
-    /// the strict self-built requirement refuses the official one and
+    /// the strict self-built app requirement refuses the official one and
     /// another identifier is refused either way.
     #[cfg(test)]
     #[test]
     fn mixed_requirement_accepts_official_and_ad_hoc_code_by_identifier_only() {
         let rule = |text: String| CString::new(text).unwrap();
         let terminal = Path::new("/System/Applications/Utilities/Terminal.app");
-        let mixed = rule(requirement_text("com.apple.Terminal", false, true, None).unwrap());
+        let mixed = rule(requirement_text(
+            "com.apple.Terminal",
+            false,
+            true,
+            OFFICIAL_APP_TEAM_ID,
+        ));
         assert!(
             hash_path(terminal, &mixed).is_some(),
             "official code accepted"
         );
-        let strict = rule(requirement_text("com.apple.Terminal", true, false, None).unwrap());
+        let strict = rule(requirement_text(
+            "com.apple.Terminal",
+            true,
+            false,
+            OFFICIAL_APP_TEAM_ID,
+        ));
         assert_eq!(
             hash_path(terminal, &strict),
             None,
             "strict self-built refuses it"
         );
-        let app = rule(requirement_text("dev.senate.app", false, true, None).unwrap());
+        let app = rule(requirement_text(
+            "dev.senate.app",
+            false,
+            true,
+            OFFICIAL_APP_TEAM_ID,
+        ));
         assert_eq!(
             hash_path(terminal, &app),
             None,
@@ -1947,17 +2220,136 @@ pub mod macos {
         if !identifier.is_empty() {
             // The test binary is linker-signed ad hoc, as a self-built one is.
             let exe = std::env::current_exe().unwrap();
-            let own = rule(requirement_text(&identifier, false, true, None).unwrap());
+            let own = rule(requirement_text(
+                &identifier,
+                false,
+                true,
+                OFFICIAL_APP_TEAM_ID,
+            ));
             assert!(hash_path(&exe, &own).is_some(), "ad hoc code accepted");
             assert_eq!(hash_path(&exe, &app), None, "another identifier is refused");
-            let official =
-                rule(requirement_text(&identifier, false, false, Some("ABCDE12345")).unwrap());
+            let official = rule(requirement_text(&identifier, false, false, "ABCDE12345"));
             assert_eq!(
                 hash_path(&exe, &official),
                 None,
                 "strict official refuses ad hoc"
             );
         }
+    }
+
+    /// A small Mach-O in `dir`, as a fresh `cargo install` leaves one: a
+    /// valid signature without the daemon's identifier.
+    #[cfg(test)]
+    fn unsigned_daemon_copy(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::copy("/usr/bin/true", &path).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", "senated-0123abcd"])
+            .arg(&path)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    /// `service install` signs a fresh `cargo install`ed `senated` as
+    /// `dev.senate.daemon`, and leaves one that already is untouched.
+    #[cfg(test)]
+    #[test]
+    fn a_cargo_built_senated_is_signed_as_the_daemon_and_a_signed_one_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = unsigned_daemon_copy(dir.path(), "senated");
+        let rule = c"identifier \"dev.senate.daemon\"";
+        assert_eq!(hash_path(&staged, rule), None);
+        assert!(ensure_daemon_code_identity(&staged).unwrap(), "signed");
+        let hash = hash_path(&staged, rule).expect("signed as dev.senate.daemon");
+        let signed = std::fs::read(&staged).unwrap();
+        assert!(!ensure_daemon_code_identity(&staged).unwrap(), "left alone");
+        assert_eq!(std::fs::read(&staged).unwrap(), signed, "not rewritten");
+        assert_eq!(hash_path(&staged, rule), Some(hash));
+
+        // Signed by replacing, never in place: a new file, same identity.
+        let other = unsigned_daemon_copy(dir.path(), "other");
+        let inode =
+            |path: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap());
+        let before = inode(&other);
+        sign_daemon_by_replacing(&other).unwrap();
+        assert_ne!(inode(&other), before, "renamed over, not rewritten");
+        assert!(has_daemon_code_identity(&other));
+        let after = inode(&other);
+        sign_daemon_by_replacing(&other).unwrap();
+        assert_eq!(inode(&other), after, "nothing to do the second time");
+    }
+
+    /// An ad hoc `dev.senate.daemon` is accepted by its pinned CDHash and
+    /// refused under any other, while an ad hoc `dev.senate.app` is refused
+    /// by the Developer ID app requirement unless `self_built` or `mixed`.
+    #[cfg(test)]
+    #[test]
+    fn an_ad_hoc_daemon_is_known_by_its_pinned_cdhash_and_an_ad_hoc_app_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = unsigned_daemon_copy(dir.path(), "senated");
+        ensure_daemon_code_identity(&daemon).unwrap();
+        let base = requirement_text(DAEMON_IDENTIFIER, false, false, OFFICIAL_APP_TEAM_ID);
+        let actual = hash_path(&daemon, &CString::new(base.clone()).unwrap()).unwrap();
+        let pins = |daemon: [u8; 20], prior_daemon| InstalledCode {
+            app: None,
+            daemon,
+            approval_touch_id: false,
+            prior_daemon,
+        };
+        let pinned =
+            |code: &InstalledCode| CString::new(pinned_daemon_requirement(&base, code)).unwrap();
+        assert_eq!(
+            hash_path(&daemon, &pinned(&pins(actual, None))),
+            Some(actual)
+        );
+        assert_eq!(hash_path(&daemon, &pinned(&pins([7; 20], None))), None);
+        assert_eq!(
+            hash_path(&daemon, &pinned(&pins([7; 20], Some(actual)))),
+            Some(actual),
+            "the prior pin is still accepted until the service restarts"
+        );
+        assert_eq!(
+            hash_path(
+                &daemon,
+                &CString::new(unpinned_daemon_requirement(OFFICIAL_APP_TEAM_ID)).unwrap()
+            ),
+            None,
+            "an ad hoc daemon is never trusted without its pin"
+        );
+
+        let app = dir.path().join("app");
+        std::fs::copy("/usr/bin/true", &app).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", "dev.senate.app"])
+                .arg(&app)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let app_rule = |self_built, mixed| {
+            CString::new(requirement_text(
+                "dev.senate.app",
+                self_built,
+                mixed,
+                OFFICIAL_APP_TEAM_ID,
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            hash_path(&app, &app_rule(false, false)),
+            None,
+            "official refuses ad hoc"
+        );
+        assert!(
+            hash_path(&app, &app_rule(true, false)).is_some(),
+            "self-built"
+        );
+        assert!(hash_path(&app, &app_rule(false, true)).is_some(), "mixed");
     }
 
     /// A self-built build knows code by its signing identifier alone, ad hoc
@@ -1996,7 +2388,7 @@ pub mod macos {
         } else {
             assert!(!pin_matches(Some([1; 20]), [2; 20]));
             assert!(pin_matches(Some([2; 20]), [2; 20]));
-            if team().is_none() {
+            if !code_identity() {
                 assert!(requirement("dev.senate.app").is_none());
             }
         }
@@ -2070,15 +2462,15 @@ mod tests {
         assert_eq!(mixed_build_notice(SELF_BUILT, Locale::En), None);
         let en = mixed_build_notice(!SELF_BUILT, Locale::En).expect("a mismatch is refused");
         assert!(
-            en.contains("official")
+            en.contains("official or cargo install")
                 && en.contains("self-built")
                 && en.contains("refuse each other"),
             "{en}"
         );
         let (ours, theirs) = if SELF_BUILT {
-            ("is self-built", "senated is official")
+            ("is self-built", "senated is a release build")
         } else {
-            ("is official", "senated is self-built")
+            ("is a release build", "senated is self-built")
         };
         assert!(en.contains(ours) && en.contains(theirs), "{en}");
         let zh = mixed_build_notice(!SELF_BUILT, Locale::Zh).unwrap();

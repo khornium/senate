@@ -1135,7 +1135,7 @@ pub async fn start_with_host_binary(
 
 fn debug_scope_fixture(home: &Path, fixture_bootstrap: bool) -> bool {
     #[cfg(target_os = "macos")]
-    let unsigned = crate::app_confirmation::team().is_none();
+    let unsigned = crate::app_confirmation::explicit_team().is_none();
     #[cfg(not(target_os = "macos"))]
     let unsigned = true;
     cfg!(debug_assertions)
@@ -1273,6 +1273,10 @@ async fn start_bridge(
         .with_routes(codex.routes.clone()),
     );
     tracing::debug!(transport = %codex.transport, "Codex sessions are pushed through the app-server");
+    #[cfg(target_os = "macos")]
+    if crate::app_confirmation::code_identity() {
+        crate::app_confirmation::macos::settle_daemon_pin(paths.home());
+    }
     #[cfg(target_os = "macos")]
     let scope = crate::app_confirmation::code_identity().then(|| {
         crate::mac_scope::Scope::start(paths.home(), &config.security)
