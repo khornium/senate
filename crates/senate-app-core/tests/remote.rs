@@ -12,6 +12,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use senate_app_core::link::Link;
 use senate_app_core::{
     AppCore, AppState, ApprovalDecision, ApprovalRequest, CoreError, CoreListener, HostedSession,
     RemoteConfig,
@@ -373,4 +374,168 @@ async fn keepalive_lines_leave_the_streams_and_the_answers_alone() {
         .await
         .unwrap();
     assert_eq!(machine.sessions(), 1);
+}
+
+/// `s-claude`'s timeline grown to `extra` more items, long ones: a
+/// catch-up and a page of a real conversation's size.
+fn long_conversation(w: &mut common::World, extra: u64) -> usize {
+    use senate_machine::ipc::{TimelineItem, TimelineKind};
+    let items = w.timelines.entry("s-claude".into()).or_default();
+    let last = items.iter().map(|i| i.seq).max().unwrap_or(0);
+    for seq in last + 1..=last + extra {
+        items.push(TimelineItem {
+            seq,
+            ts: None,
+            truncated: false,
+            kind: TimelineKind::AssistantMessage {
+                text: format!(
+                    "Step {seq}: read crates/senate-machine/src/remote/session.rs, \
+                     then ran the remote tests again; all of them pass."
+                ),
+            },
+        });
+    }
+    items.len()
+}
+
+fn remote_link(link: &Link) -> &senate_app_core::link::RemoteLink {
+    match link {
+        Link::Remote(remote) => remote,
+        Link::Local(_) => panic!("a remote link"),
+    }
+}
+
+#[tokio::test]
+async fn a_v9_mac_packs_the_long_catch_up_and_the_session_and_they_read_the_same() {
+    let (_dir, socket, world) = setup();
+    let total = {
+        let mut w = world.lock().unwrap();
+        common::busy_senate(&mut w);
+        common::session_tree(&mut w);
+        long_conversation(&mut w, 400)
+    };
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let (credentials, machine) = fake::listen_with(
+        socket.clone(),
+        grant(true, true, false),
+        fake::Options::default(),
+    )
+    .await
+    .unwrap();
+    let link = Link::remote(&credentials).unwrap();
+
+    // The catch-up: one long line, packed on the wire and whole here.
+    let mut timeline = link.timeline_watch("s-claude", 0).await.unwrap();
+    let first = timeline.next().await.unwrap().unwrap();
+    assert_eq!(first.items.len(), total);
+    let expected = world.lock().unwrap().timelines["s-claude"].clone();
+    assert_eq!(first.items, expected);
+    assert_eq!(machine.packed_streams(), 1);
+    let (from_daemon, to_device) = machine.stream_bytes();
+    assert!(
+        from_daemon > 30_000 && to_device * 3 < from_daemon,
+        "{to_device} bytes on the wire for the daemon's {from_daemon}"
+    );
+    drop(timeline);
+
+    // The watch stream reads as it did.
+    let watch = link.watch().await.unwrap();
+    assert_eq!(machine.packed_streams(), 2);
+    drop(watch);
+
+    // A long reply on the session: packed, and the same page.
+    let page: serde_json::Value = link
+        .call(&Request::Timeline {
+            session_id: "s-claude".into(),
+            direction: Default::default(),
+            cursor: None,
+            limit: Some(300),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(300));
+    assert!(remote_link(&link).session_packed());
+    assert_eq!(machine.sessions(), 1);
+    assert_eq!(machine.packed_sessions(), 1);
+    // And a long request: a reply's body, packed going up.
+    let long_body = "from the phone, at length. ".repeat(2000);
+    let _: serde_json::Value = link
+        .call(
+            &serde_json::from_value(serde_json::json!({
+                "op": "answer",
+                "session": {},
+                "committee": "refund-v2",
+                "thread": 118,
+                "body": long_body,
+                "as_person": true,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::Answer { body, .. } if *body == long_body
+    )));
+    assert_eq!(machine.single_calls(), 0);
+}
+
+#[tokio::test]
+async fn a_mac_from_before_v9_gets_unpacked_sessions_and_kept_alive_streams() {
+    let (_dir, socket, world) = setup();
+    let total = {
+        let mut w = world.lock().unwrap();
+        common::busy_senate(&mut w);
+        common::session_tree(&mut w);
+        long_conversation(&mut w, 400)
+    };
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    // A v8 Mac: it closes a packed call unanswered.
+    let options = fake::Options {
+        pack: false,
+        keepalive: Duration::from_millis(20),
+        ..fake::Options::default()
+    };
+    let (credentials, machine) =
+        fake::listen_with(socket.clone(), grant(true, true, false), options)
+            .await
+            .unwrap();
+    let link = Link::remote(&credentials).unwrap();
+
+    let mut timeline = link.timeline_watch("s-claude", 0).await.unwrap();
+    let first = timeline.next().await.unwrap().unwrap();
+    assert_eq!(first.items.len(), total);
+    // Kept alive as v6 has it: quiet past many keepalives, still open.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(timeline);
+    assert_eq!(machine.packed_streams(), 0);
+    let (from_daemon, to_device) = machine.stream_bytes();
+    assert!(to_device > from_daemon, "keepalives and every byte as is");
+
+    let page: serde_json::Value = link
+        .call(&Request::Timeline {
+            session_id: "s-claude".into(),
+            direction: Default::default(),
+            cursor: None,
+            limit: Some(300),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(300));
+    assert!(remote_link(&link).session_connected());
+    assert!(!remote_link(&link).session_packed());
+    assert_eq!(machine.sessions(), 1);
+    assert_eq!(machine.packed_sessions(), 0);
+    assert_eq!(machine.single_calls(), 0);
+
+    // Taken for a v8 Mac for a while: the next stream and session are
+    // asked unpacked at once, without a packed try first.
+    let before = machine.connections();
+    let mut again = link.timeline_watch("s-claude", 0).await.unwrap();
+    again.next().await.unwrap().unwrap();
+    remote_link(&link).reset();
+    let _: serde_json::Value = link.call(&Request::Sessions).await.unwrap();
+    assert_eq!(machine.connections(), before + 2);
+    assert_eq!(machine.sessions(), 2);
+    assert_eq!(machine.packed_sessions(), 0);
 }

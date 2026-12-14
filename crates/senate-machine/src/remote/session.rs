@@ -17,6 +17,13 @@
 //!
 //! A machine from before v6 closes a session call unanswered; the client
 //! ([`AppSession`]) then makes single `app_call`s for a while.
+//!
+//! A v9 session (`gzip`) packs each long frame both ways, and a v9 stream
+//! its long lines ([`super::pack::pack_line`]): a frame is checked against
+//! its limit as JSON first, and goes packed only when that is shorter. A
+//! packed frame is one buffer, so a keepalive never comes inside one. A
+//! machine from before v9 closes a packed call unanswered; the client
+//! then opens a v6 session for a while.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -31,8 +38,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use super::pack::{pack_line, unpack_line};
 use super::{
-    Client, Closed, HANDSHAKE, MAX_APP_REQUEST, MAX_REPLY, Pipe, locked, read_message, refused,
+    Client, Closed, HANDSHAKE, MAX_APP_REQUEST, MAX_REPLY, Pipe, locked, read_line, read_message,
+    refused,
 };
 use crate::ipc::{self, Request};
 
@@ -87,6 +96,22 @@ pub(super) fn line<T: Serialize>(frame: &T, limit: usize) -> anyhow::Result<Vec<
     Ok(bytes)
 }
 
+/// A frame of a session whose long frames are packed when `packed` (v9):
+/// read whole and unpacked to at most what a plain one may be.
+async fn read_frame<T, S>(reader: &mut Pipe<S>, limit: usize, packed: bool) -> anyhow::Result<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: AsyncRead + Unpin,
+{
+    if !packed {
+        return read_message(reader, limit).await;
+    }
+    let line = read_line(reader, limit).await?;
+    // A plain line is shorter than `limit` with its newline.
+    let frame = unpack_line(line, reader, limit - 1).await?;
+    Ok(serde_json::from_slice(&frame)?)
+}
+
 /// Write each line from `lines` whole, and `keepalive` after `every`
 /// without another. Ends when the senders are gone or a write fails.
 pub(super) async fn write_lines<W: AsyncWrite + Unpin>(
@@ -120,12 +145,13 @@ pub(super) async fn write_lines<W: AsyncWrite + Unpin>(
 /// Serve a session on a connection the machine has accepted: each call
 /// is `handle`d (admitted, run and audited by the caller; `Err` is a
 /// refusal's message) and answered by id, at most [`MAX_IN_FLIGHT`] at
-/// once. Returns when the device closes the connection or goes silent
-/// for `silence`, after the calls it made are answered.
+/// once; long frames packed both ways when `packed` (v9). Returns when the
+/// device closes the connection or goes silent for `silence`, or sends a
+/// frame it may not, after the calls it made are answered.
 pub(super) async fn serve<R, W, H, F>(
     reader: R,
     writer: W,
-    (every, silence): (Duration, Duration),
+    (every, silence, packed): (Duration, Duration, bool),
     handle: H,
 ) where
     R: AsyncRead + Unpin,
@@ -138,8 +164,11 @@ pub(super) async fn serve<R, W, H, F>(
     let keepalive = line(&Down::Keepalive {}, MAX_REPLY).unwrap_or_default();
     let reading = async move {
         let mut reader = Pipe::new(reader);
-        while let Ok(Ok(frame)) =
-            tokio::time::timeout(silence, read_message::<Up, _>(&mut reader, MAX_APP_REQUEST)).await
+        while let Ok(Ok(frame)) = tokio::time::timeout(
+            silence,
+            read_frame::<Up, _>(&mut reader, MAX_APP_REQUEST, packed),
+        )
+        .await
         {
             if frames_tx.send(frame).await.is_err() {
                 break;
@@ -152,7 +181,7 @@ pub(super) async fn serve<R, W, H, F>(
             Ok(reply) => Down::Reply { id, reply },
             Err(message) => Down::Refused { id, message },
         };
-        line(&frame, MAX_REPLY).or_else(|_| {
+        let plain = line(&frame, MAX_REPLY).or_else(|_| {
             line(
                 &Down::Refused {
                     id,
@@ -160,7 +189,8 @@ pub(super) async fn serve<R, W, H, F>(
                 },
                 MAX_REPLY,
             )
-        })
+        });
+        if packed { plain.map(pack_line) } else { plain }
     };
     let working = async move {
         let mut work = FuturesUnordered::new();
@@ -200,9 +230,16 @@ pub(super) async fn serve<R, W, H, F>(
 }
 
 /// Pass the daemon's stream lines on whole, and a blank line after `every`
-/// without one: what a v6 client reads to know the stream is alive.
-/// Ends at the end of `from` (everything passed on) or a failed write.
-pub(super) async fn relay<R, W>(from: R, mut to: W, every: Duration) -> std::io::Result<()>
+/// without one: what a v6 client reads to know the stream is alive. Each
+/// long line goes packed when `packed` (v9), header and bytes in one
+/// write. Ends at the end of `from` (everything passed on) or a failed
+/// write.
+pub(super) async fn relay<R, W>(
+    from: R,
+    mut to: W,
+    every: Duration,
+    packed: bool,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -231,8 +268,12 @@ where
                     return Ok(());
                 }
                 if pending.last() == Some(&b'\n') {
-                    put(&mut to, &pending).await?;
-                    pending.clear();
+                    if packed {
+                        put(&mut to, &pack_line(std::mem::take(&mut pending))).await?;
+                    } else {
+                        put(&mut to, &pending).await?;
+                        pending.clear();
+                    }
                     tick.reset();
                 }
             }
@@ -250,6 +291,8 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<ipc::Reply, String>
 
 /// One open session connection, on the client.
 struct Conn {
+    /// Its long frames go packed both ways (v9).
+    packed: bool,
     up: mpsc::Sender<Vec<u8>>,
     pending: Pending,
     closed: Arc<AtomicBool>,
@@ -280,7 +323,7 @@ impl Drop for Waiter<'_> {
 }
 
 impl Conn {
-    fn start<S>(stream: S, every: Duration, silence: Duration) -> Self
+    fn start<S>(stream: S, every: Duration, silence: Duration, packed: bool) -> Self
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -292,10 +335,11 @@ impl Conn {
             lines,
             pending.clone(),
             closed.clone(),
-            (every, silence),
+            (every, silence, packed),
         ))
         .abort_handle();
         Self {
+            packed,
             up,
             pending,
             closed,
@@ -307,12 +351,15 @@ impl Conn {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Call `id`, its `frame` a plain line (packed here on a v9
+    /// connection).
     async fn call(
         &self,
         id: u64,
         frame: Vec<u8>,
         timeout: Duration,
     ) -> Result<ipc::Reply, CallError> {
+        let frame = if self.packed { pack_line(frame) } else { frame };
         let (answer, answered) = oneshot::channel();
         locked(&self.pending).insert(id, answer);
         let _waiter = Waiter(&self.pending, id);
@@ -343,7 +390,7 @@ async fn drive<S>(
     lines: mpsc::Receiver<Vec<u8>>,
     pending: Pending,
     closed: Arc<AtomicBool>,
-    (every, silence): (Duration, Duration),
+    (every, silence, packed): (Duration, Duration, bool),
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -352,9 +399,11 @@ async fn drive<S>(
     let reading = async {
         let mut reader = Pipe::new(reader);
         loop {
-            let frame =
-                tokio::time::timeout(silence, read_message::<Down, _>(&mut reader, MAX_REPLY))
-                    .await;
+            let frame = tokio::time::timeout(
+                silence,
+                read_frame::<Down, _>(&mut reader, MAX_REPLY, packed),
+            )
+            .await;
             let (id, outcome) = match frame {
                 Ok(Ok(Down::Reply { id, reply })) => (id, Ok(reply)),
                 Ok(Ok(Down::Refused { id, message })) => (id, Err(message)),
@@ -447,6 +496,11 @@ impl AppSession {
         self.live().is_some()
     }
 
+    /// Whether the open session connection packs its long frames (v9).
+    pub fn packed(&self) -> bool {
+        self.live().is_some_and(|conn| conn.packed)
+    }
+
     fn live(&self) -> Option<Arc<Conn>> {
         locked(&self.conn)
             .as_ref()
@@ -463,8 +517,8 @@ impl AppSession {
             return Ok(conn);
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let stream = self.client().open_session().await?;
-        let conn = Arc::new(Conn::start(stream, self.timing.0, self.timing.1));
+        let (stream, packed) = self.client().open_session().await?;
+        let conn = Arc::new(Conn::start(stream, self.timing.0, self.timing.1, packed));
         if self.epoch.load(Ordering::Acquire) == epoch {
             *locked(&self.conn) = Some(conn.clone());
         }
@@ -551,7 +605,7 @@ mod tests {
     /// what `answer` says after `delay` (to show calls overlap).
     async fn machine(
         stream: DuplexStream,
-        timing: (Duration, Duration),
+        timing: (Duration, Duration, bool),
         answer: impl Fn(&Request, bool) -> Result<ipc::Reply, String>,
         delay: impl Fn(&Request) -> Duration,
     ) {
@@ -613,7 +667,7 @@ mod tests {
         let (device, host) = tokio::io::duplex(1 << 16);
         let served = tokio::spawn(machine(
             host,
-            (KEEPALIVE, SILENCE_LIMIT),
+            (KEEPALIVE, SILENCE_LIMIT, false),
             |request, verified| {
                 Ok(reply(serde_json::json!({
                     "op": super::super::app::kind(request),
@@ -627,7 +681,7 @@ mod tests {
                 _ => Duration::from_secs(1),
             },
         ));
-        let conn = Arc::new(Conn::start(device, KEEPALIVE, SILENCE_LIMIT));
+        let conn = Arc::new(Conn::start(device, KEEPALIVE, SILENCE_LIMIT, false));
         let call = |id: u64, request: Request, verified: bool| {
             let conn = conn.clone();
             async move {
@@ -667,14 +721,14 @@ mod tests {
         let (device, host) = tokio::io::duplex(1 << 16);
         let served = tokio::spawn(machine(
             host,
-            (KEEPALIVE, SILENCE_LIMIT),
+            (KEEPALIVE, SILENCE_LIMIT, false),
             |request, _| match request {
                 Request::Ping => Err("device has no app_control grant".into()),
                 _ => Ok(reply(serde_json::json!("fine"))),
             },
             |_| Duration::ZERO,
         ));
-        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT);
+        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT, false);
         let frame = |id, request| {
             line(
                 &Up::Call {
@@ -713,7 +767,7 @@ mod tests {
             serve(
                 host_reader,
                 host_writer,
-                (KEEPALIVE, SILENCE_LIMIT),
+                (KEEPALIVE, SILENCE_LIMIT, false),
                 |_, _| async {
                     tokio::time::sleep(Duration::from_secs(80)).await;
                     Ok(reply(serde_json::json!("late")))
@@ -770,7 +824,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_machine_is_called_dead_and_its_waiters_fail() {
         let (device, host) = tokio::io::duplex(1 << 16);
-        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT);
+        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT, false);
         let frame = line(
             &Up::Call {
                 id: 1,
@@ -800,11 +854,11 @@ mod tests {
         let (device, host) = tokio::io::duplex(1 << 20);
         let served = tokio::spawn(machine(
             host,
-            (KEEPALIVE, SILENCE_LIMIT),
+            (KEEPALIVE, SILENCE_LIMIT, false),
             |_, _| Ok(reply(serde_json::json!(null))),
             |_| Duration::from_secs(10),
         ));
-        let conn = Arc::new(Conn::start(device, KEEPALIVE, SILENCE_LIMIT));
+        let conn = Arc::new(Conn::start(device, KEEPALIVE, SILENCE_LIMIT, false));
         let calls = (1..=(MAX_IN_FLIGHT as u64 + 1)).map(|id| {
             let conn = conn.clone();
             async move {
@@ -829,7 +883,7 @@ mod tests {
     async fn the_stream_relay_keeps_lines_whole_and_fills_quiet_with_blank_ones() {
         let (mut daemon, lines) = tokio::io::duplex(1 << 16);
         let (out, mut device) = tokio::io::duplex(1 << 16);
-        let relayed = tokio::spawn(relay(lines, out, KEEPALIVE));
+        let relayed = tokio::spawn(relay(lines, out, KEEPALIVE, false));
         daemon.write_all(b"{\"a\":1}\n{\"b\":").await.unwrap();
         // Quiet in the middle of a line: no blank line inside it.
         tokio::time::sleep(KEEPALIVE * 2).await;
@@ -844,5 +898,400 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seen, "{\"a\":1}\n{\"b\":2}\n\n{\"c\":3}\n");
+    }
+
+    /// A request `len` bytes long or so, that gzip shrinks as JSON does.
+    fn answer(body_len: usize, seed: usize) -> Request {
+        let mut body = String::new();
+        while body.len() < body_len {
+            body.push_str(&format!(
+                "line {seed}: the quick brown fox and the lazy dog. "
+            ));
+        }
+        serde_json::from_value(serde_json::json!({
+            "op": "answer",
+            "session": {},
+            "thread": seed,
+            "body": body,
+        }))
+        .unwrap()
+    }
+
+    fn body(request: &Request) -> Option<&str> {
+        match request {
+            Request::Answer { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    /// A reply of about `rows` inbox rows: a timeline or an inbox's size.
+    fn rows(rows: usize, tag: &str) -> serde_json::Value {
+        let rows: Vec<_> = (0..rows)
+            .map(|i| {
+                serde_json::json!({
+                    "seq": i,
+                    "committee": "senate",
+                    "from": "senator::claude-b5af4b6b",
+                    "title": format!("{tag}: row {i}"),
+                    "state": "open",
+                })
+            })
+            .collect();
+        serde_json::json!({ "tag": tag, "rows": rows })
+    }
+
+    /// Copy `from` to `to`, keeping what went by.
+    async fn pump(
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+        seen: Arc<Mutex<Vec<u8>>>,
+    ) {
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            let n = match tokio::io::AsyncReadExt::read(&mut from, &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            seen.lock().unwrap().extend_from_slice(&buf[..n]);
+            if to.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown().await;
+    }
+
+    type Wire = Arc<Mutex<Vec<u8>>>;
+
+    /// A device's and a machine's ends of one connection, and what went
+    /// up and down it.
+    fn tapped() -> (DuplexStream, DuplexStream, Wire, Wire) {
+        let (device, near) = tokio::io::duplex(1 << 20);
+        let (far, host) = tokio::io::duplex(1 << 20);
+        let (up, down) = (Wire::default(), Wire::default());
+        let (near_read, near_write) = tokio::io::split(near);
+        let (far_read, far_write) = tokio::io::split(far);
+        tokio::spawn(pump(near_read, far_write, up.clone()));
+        tokio::spawn(pump(far_read, near_write, down.clone()));
+        (device, host, up, down)
+    }
+
+    /// The frames on a v9 wire, each unpacked, and how many came packed.
+    async fn unpacked(wire: &[u8], limit: usize) -> (Vec<serde_json::Value>, usize) {
+        let mut reader = BufReader::new(wire);
+        let (mut frames, mut packed) = (Vec::new(), 0);
+        loop {
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line).await.unwrap() == 0 {
+                return (frames, packed);
+            }
+            packed += usize::from(line.starts_with(b":gz "));
+            let frame = unpack_line(line, &mut reader, limit).await.unwrap();
+            frames.push(serde_json::from_slice(&frame).unwrap());
+        }
+    }
+
+    fn call_line(id: u64, request: Request) -> Vec<u8> {
+        line(
+            &Up::Call {
+                id,
+                request: Box::new(request),
+                user_verified: false,
+            },
+            MAX_APP_REQUEST,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_packed_session_shrinks_long_frames_both_ways_and_leaves_short_ones() {
+        let (device, host, up, down) = tapped();
+        let served = tokio::spawn(machine(
+            host,
+            (KEEPALIVE, SILENCE_LIMIT, true),
+            |request, _| {
+                Ok(reply(match body(request) {
+                    // A long answer for a long request: a timeline's size.
+                    Some(body) => rows(body.len() / 40, "inbox"),
+                    None => serde_json::json!("short"),
+                }))
+            },
+            |_| Duration::ZERO,
+        ));
+        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT, true);
+        let long = answer(64 * 1024, 1);
+        let long_line = call_line(1, long.clone());
+        let replied = conn
+            .call(1, long_line.clone(), Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|_| panic!("the long call failed"));
+        let expected = rows(body(&long).unwrap().len() / 40, "inbox");
+        assert_eq!(replied.result.as_ref(), Some(&expected));
+        let short = conn
+            .call(2, call_line(2, status()), Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|_| panic!("the short call failed"));
+        assert_eq!(short.result, Some(serde_json::json!("short")));
+        drop(conn);
+        served.await.unwrap();
+
+        // Up: the long call packed, more than three times smaller; the
+        // short one as it was.
+        let up = up.lock().unwrap().clone();
+        let (frames, packed) = unpacked(&up, MAX_APP_REQUEST).await;
+        assert_eq!(packed, 1, "{}", String::from_utf8_lossy(&up));
+        let calls: Vec<_> = frames.iter().filter(|f| f["type"] == "call").collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["request"]["body"], body(&long).unwrap());
+        let short_line = call_line(2, status());
+        assert!(
+            up.ends_with(&short_line) || up.windows(short_line.len()).any(|w| w == short_line),
+            "the short call goes plain"
+        );
+        let long_on_wire = up.len() - short_line.len();
+        assert!(
+            long_on_wire * 3 < long_line.len(),
+            "{long_on_wire} on the wire for {}",
+            long_line.len()
+        );
+
+        // Down: the long reply packed, the short one plain.
+        let down = down.lock().unwrap().clone();
+        let (frames, packed) = unpacked(&down, MAX_REPLY).await;
+        assert_eq!(packed, 1);
+        let replies: Vec<_> = frames.iter().filter(|f| f["type"] == "reply").collect();
+        assert_eq!(replies[0]["reply"]["result"], expected);
+        let long_reply = line(
+            &Down::Reply {
+                id: 1,
+                reply: reply(expected.clone()),
+            },
+            MAX_REPLY,
+        )
+        .unwrap();
+        let short_reply = line(
+            &Down::Reply {
+                id: 2,
+                reply: reply(serde_json::json!("short")),
+            },
+            MAX_REPLY,
+        )
+        .unwrap();
+        assert!(down.ends_with(&short_reply), "the short reply goes plain");
+        let long_on_wire = down.len() - short_reply.len();
+        assert!(
+            long_on_wire * 3 < long_reply.len(),
+            "{long_on_wire} on the wire for {}",
+            long_reply.len()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_packed_calls_and_keepalives_never_tear_a_frame() {
+        let (device, host, up, down) = tapped();
+        // Keepalives every few milliseconds both ways, answers out of
+        // order: they interleave at every frame boundary there is.
+        let every = Duration::from_millis(3);
+        let served = tokio::spawn(machine(
+            host,
+            (every, SILENCE_LIMIT, true),
+            |request, _| {
+                let body = body(request).unwrap_or_default();
+                Ok(reply(rows(body.len() / 40, &body[..12])))
+            },
+            |request| {
+                let len = body(request).map_or(0, str::len);
+                Duration::from_millis(1 + (len as u64 * 7919) % 40)
+            },
+        ));
+        let conn = Arc::new(Conn::start(device, every, SILENCE_LIMIT, true));
+        let calls = (1..=MAX_IN_FLIGHT as u64).map(|id| {
+            let conn = conn.clone();
+            async move {
+                // Long and short ones, each its own.
+                let size = if id % 3 == 0 {
+                    100
+                } else {
+                    8 * 1024 * id as usize
+                };
+                let request = answer(size, id as usize);
+                let tag = body(&request).unwrap()[..12].to_owned();
+                let expected = rows(body(&request).unwrap().len() / 40, &tag);
+                tokio::time::sleep(Duration::from_millis(id * 2)).await;
+                match conn
+                    .call(id, call_line(id, request), Duration::from_secs(30))
+                    .await
+                {
+                    Ok(reply) => assert_eq!(reply.result, Some(expected), "call {id}"),
+                    Err(_) => panic!("call {id} failed"),
+                }
+            }
+        });
+        futures::future::join_all(calls).await;
+        // Quiet for a while: keepalives only.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(conn);
+        served.await.unwrap();
+
+        let up = up.lock().unwrap().clone();
+        let (frames, packed) = unpacked(&up, MAX_APP_REQUEST).await;
+        let calls = frames.iter().filter(|f| f["type"] == "call").count();
+        let keepalives = frames.iter().filter(|f| f["type"] == "keepalive").count();
+        assert_eq!(calls, MAX_IN_FLIGHT);
+        assert!(packed >= MAX_IN_FLIGHT * 2 / 3, "{packed} packed");
+        assert!(keepalives >= 3, "{keepalives} keepalives up");
+
+        let down = down.lock().unwrap().clone();
+        let (frames, packed) = unpacked(&down, MAX_REPLY).await;
+        let replies = frames.iter().filter(|f| f["type"] == "reply").count();
+        let keepalives = frames.iter().filter(|f| f["type"] == "keepalive").count();
+        assert_eq!(replies, MAX_IN_FLIGHT);
+        assert!(packed >= MAX_IN_FLIGHT * 2 / 3, "{packed} packed");
+        assert!(keepalives >= 3, "{keepalives} keepalives down");
+    }
+
+    /// `:gz <N>\n` and gzip of `bytes`.
+    fn packed(bytes: &[u8]) -> Vec<u8> {
+        let gzip = super::super::pack::gzip(bytes).unwrap();
+        let mut framed = format!(":gz {}\n", gzip.len()).into_bytes();
+        framed.extend(gzip);
+        framed
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_packed_reply_past_its_limit_ends_the_connection() {
+        let (device, host) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT, true);
+        let (host_read, mut host_write) = tokio::io::split(host);
+        let mut host_read = BufReader::new(host_read);
+        let machine = tokio::spawn(async move {
+            let mut call = Vec::new();
+            host_read.read_until(b'\n', &mut call).await.unwrap();
+            // A few kilobytes that stand for more than any reply may be.
+            let mut bomb = br#"{"type":"reply","id":1,"reply":{"ok":true,"result":""#.to_vec();
+            bomb.resize(MAX_REPLY + 1, b'a');
+            bomb.extend_from_slice(br#""}}"#);
+            let bomb = packed(&bomb);
+            assert!(bomb.len() < 64 * 1024);
+            host_write.write_all(&bomb).await.unwrap();
+            // Held open: the device ends it.
+            std::future::pending::<()>().await;
+        });
+        let outcome = conn
+            .call(1, call_line(1, status()), Duration::from_secs(30))
+            .await;
+        assert!(matches!(outcome, Err(CallError::Failed(_))));
+        assert!(conn.closed());
+        machine.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_packed_call_past_its_limit_or_on_a_plain_session_is_never_served() {
+        for (session_packed, frame) in [
+            // Past the limit, on a packed session.
+            (true, {
+                let mut bomb = line(
+                    &Up::Call {
+                        id: 1,
+                        request: Box::new(answer(MAX_APP_REQUEST, 1)),
+                        user_verified: false,
+                    },
+                    usize::MAX,
+                )
+                .unwrap();
+                bomb.pop();
+                packed(&bomb)
+            }),
+            // Within it, on a session that is not packed (v6).
+            (false, {
+                let mut call = call_line(1, answer(4096, 1));
+                call.pop();
+                packed(&call)
+            }),
+        ] {
+            let (mut device, host) = tokio::io::duplex(1 << 20);
+            let handled = Arc::new(AtomicU64::new(0));
+            let (reader, writer) = tokio::io::split(host);
+            let count = handled.clone();
+            let served = tokio::spawn(async move {
+                serve(
+                    reader,
+                    writer,
+                    (KEEPALIVE, SILENCE_LIMIT, session_packed),
+                    |_, _| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(reply(serde_json::json!(null))) }
+                    },
+                )
+                .await;
+            });
+            device.write_all(&frame).await.unwrap();
+            // And a good call after it, which comes too late.
+            device.write_all(&call_line(2, status())).await.unwrap();
+            // The machine ends the session at once, not at the silence
+            // limit.
+            tokio::time::timeout(Duration::from_secs(1), served)
+                .await
+                .expect("the session goes on")
+                .unwrap();
+            assert_eq!(
+                handled.load(Ordering::SeqCst),
+                0,
+                "packed: {session_packed}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_packed_relay_packs_long_lines_whole_and_keeps_the_blank_ones() {
+        let (mut daemon, lines) = tokio::io::duplex(1 << 20);
+        let (out, mut device) = tokio::io::duplex(1 << 20);
+        let relayed = tokio::spawn(relay(lines, out, KEEPALIVE, true));
+        let catch_up = {
+            let mut line = serde_json::to_vec(&rows(2000, "catch-up")).unwrap();
+            line.push(b'\n');
+            line
+        };
+        // A long line in two halves, quiet in between: no blank line in it.
+        let (first, second) = catch_up.split_at(catch_up.len() / 2);
+        daemon.write_all(first).await.unwrap();
+        tokio::time::sleep(KEEPALIVE * 2).await;
+        daemon.write_all(second).await.unwrap();
+        daemon.write_all(b"{\"b\":2}\n").await.unwrap();
+        // Then quiet between lines.
+        tokio::time::sleep(KEEPALIVE + Duration::from_secs(1)).await;
+        daemon.write_all(&catch_up).await.unwrap();
+        drop(daemon);
+        relayed.await.unwrap().unwrap();
+        let mut wire = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut device, &mut wire)
+            .await
+            .unwrap();
+        assert!(
+            wire.len() * 3 < catch_up.len() * 2,
+            "{} on the wire for {}",
+            wire.len(),
+            catch_up.len() * 2
+        );
+        let mut reader = BufReader::new(wire.as_slice());
+        let mut seen = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line).await.unwrap() == 0 {
+                break;
+            }
+            let was_packed = line.starts_with(b":gz ");
+            let line = unpack_line(line, &mut reader, ipc::MAX_LINE).await.unwrap();
+            seen.push((was_packed, line));
+        }
+        let catch_up = catch_up[..catch_up.len() - 1].to_vec();
+        assert_eq!(
+            seen,
+            vec![
+                (true, catch_up.clone()),
+                (false, b"{\"b\":2}".to_vec()),
+                (false, Vec::new()),
+                (true, catch_up),
+            ]
+        );
     }
 }
