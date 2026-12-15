@@ -27,10 +27,11 @@ use super::transport::{self, RemoteSurface};
 use crate::{Assembly, ChatGateway, SenatedConfig};
 
 const TOKEN: &str = "conformance-token";
-const EVERY_OP: [&str; 16] = [
+const EVERY_OP: [&str; 17] = [
     "post",
     "post_direct",
     "post_mentioning",
+    "post_bot_mention",
     "post_card",
     "update_card",
     "pin",
@@ -89,7 +90,8 @@ async fn fake_adapter(path: &Path, capabilities: &[&str], calls: Calls) {
             None => {
                 serial += 1;
                 let value = match op.as_str() {
-                    "post" | "post_mentioning" | "post_card" | "post_direct" => json!({
+                    "post" | "post_mentioning" | "post_bot_mention" | "post_card"
+                    | "post_direct" => json!({
                         "message_ref": format!("m-{serial}"),
                         "thread_ref": null,
                         "duplicate": false,
@@ -283,6 +285,21 @@ async fn an_adapter_with_every_op_serves_every_surface_method() {
         (
             "post_mentioning".into(),
             json!({"target":{"kind":"reply","message_ref":"m-ask","in_thread":true},"markdown":"your turn","user":"u-alice","operation_id":"op-mention"})
+        )
+    );
+
+    // A sub-question to an external bot: its own op, so the adapter sends a
+    // fresh message and leaves the reply progress on `m-ask` open.
+    let asked = surface
+        .post_bot_mention(reply.clone(), "stock?", "ou_bot", "op-bot")
+        .await
+        .unwrap();
+    assert!(asked.message_ref.starts_with("m-"));
+    assert_eq!(
+        served.last(),
+        (
+            "post_bot_mention".into(),
+            json!({"target":{"kind":"reply","message_ref":"m-ask","in_thread":true},"markdown":"stock?","user":"ou_bot","operation_id":"op-bot"})
         )
     );
 
@@ -510,7 +527,13 @@ async fn an_adapter_from_before_the_new_ops_keeps_working() {
     ));
     unsupported(
         surface
-            .post_mentioning(reply, "hi", "u-alice", "a")
+            .post_mentioning(reply.clone(), "hi", "u-alice", "a")
+            .await
+            .map(drop),
+    );
+    unsupported(
+        surface
+            .post_bot_mention(reply.clone(), "hi", "ou_bot", "a2")
             .await
             .map(drop),
     );
@@ -548,6 +571,29 @@ async fn an_adapter_from_before_the_new_ops_keeps_working() {
         served.calls.lock().unwrap().len(),
         before,
         "an op the adapter did not advertise never reaches it"
+    );
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn a_bot_mention_falls_back_to_a_plain_mention_on_an_older_adapter() {
+    let served = serve(&["post", "post_mentioning", "release_group"]).await;
+    let reply = PostTarget::Reply {
+        message_ref: "m-ask".into(),
+        in_thread: true,
+    };
+    let posted = served
+        .surface
+        .post_bot_mention(reply, "stock?", "ou_bot", "op-bot")
+        .await
+        .unwrap();
+    assert!(posted.message_ref.starts_with("m-"));
+    assert_eq!(
+        served.last(),
+        (
+            "post_mentioning".into(),
+            json!({"target":{"kind":"reply","message_ref":"m-ask","in_thread":true},"markdown":"stock?","user":"ou_bot","operation_id":"op-bot"})
+        )
     );
     served.stop().await;
 }

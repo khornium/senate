@@ -219,6 +219,17 @@ impl Message {
         self.0.mentions.push(PlatformMention {
             user: user.to_owned(),
             name: name.to_owned(),
+            is_bot: false,
+        });
+        self
+    }
+
+    /// `mentioning`, of a bot account.
+    pub fn mentioning_bot(mut self, user: &str, name: &str) -> Self {
+        self.0.mentions.push(PlatformMention {
+            user: user.to_owned(),
+            name: name.to_owned(),
+            is_bot: true,
         });
         self
     }

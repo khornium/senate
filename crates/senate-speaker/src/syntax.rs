@@ -156,9 +156,11 @@ pub(crate) fn parse_command(text: &str, locale: Locale) -> Option<Result<Intent,
                 args: args.trim().to_owned(),
             })
         }
-        "bot-seat" | "bot_seat" | "bot-seats" | "外部席位" => Ok(Intent::BotSeat {
-            args: args.trim().to_owned(),
-        }),
+        "bot" | "bots" | "bot-seat" | "bot_seat" | "bot-seats" | "外部席位" => {
+            Ok(Intent::BotSeat {
+                args: args.trim().to_owned(),
+            })
+        }
         "proposal" | "proposals" | "议案" => Ok(Intent::Proposal {
             args: args.trim().to_owned(),
         }),
@@ -625,6 +627,25 @@ mod tests {
             assert!(matches!(parse_command(wrong, zh), Some(Err(_))), "{wrong}");
         }
         assert!(matches!(parse_command("/agents a b", zh), Some(Err(_))));
+    }
+
+    #[test]
+    fn bot_is_short_for_bot_seat() {
+        for command in ["/bot", "/bots", "/bot-seat", "/外部席位"] {
+            assert_eq!(
+                parse_command(&format!("{command} add @iBot 负责库存"), Locale::Zh),
+                Some(Ok(Intent::BotSeat {
+                    args: "add @iBot 负责库存".into()
+                })),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            parse_command("/bot ls", Locale::En),
+            Some(Ok(Intent::BotSeat { args: "ls".into() }))
+        );
+        assert!(!crate::engine::bot_seat_is_list("add @iBot x"));
+        assert!(crate::engine::bot_seat_is_list("ls"));
     }
 
     #[test]
