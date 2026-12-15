@@ -2963,6 +2963,9 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                if let Err(error) = shared.reconcile_orphaned_codex_hosts().await {
+                    tracing::warn!(%error, "checking dedicated Codex terminals");
+                }
                 shared.sweep_once();
                 shared.reconcile_approvals();
                 shared.publish_status();

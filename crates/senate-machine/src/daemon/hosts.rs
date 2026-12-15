@@ -1110,6 +1110,28 @@ impl Shared {
         self.store.clear_codex_backend(sid, &id).map_err(internal)
     }
 
+    /// Old terminal binaries did not monitor lease EOF. A held owner lock
+    /// alone therefore cannot prove that the thread still has a backend.
+    pub(super) async fn reconcile_orphaned_codex_hosts(&self) -> Result<(), StoreError> {
+        let paths = Paths::new(&self.home);
+        for (sid, id) in self.store.codex_backends()? {
+            if self.hosts.launching(&id)
+                || !host::running(&paths, &id)?
+                || !host::codex_backend::unavailable(&paths, &id)
+                || host::codex_backend::owner(&paths, &id).is_some_and(|owner| owner.live())
+            {
+                continue;
+            }
+            if let Some(session) = self.store.session(&sid)?
+                && session.runtime == Runtime::Codex
+                && let Err(error) = self.recover_dead_codex_host(&session).await
+            {
+                tracing::warn!(%error, %id, "could not retire disconnected Codex terminal");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prune_stopped_codex_backends(&self) -> Result<(), StoreError> {
         let Ok(_binding) = self.session_bindings.try_write() else {
             return Ok(());

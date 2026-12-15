@@ -1733,6 +1733,78 @@ mod tests {
 
     /// A hosted Claude session of `agent` on `project`, its host, and the
     /// host's owner lock (held while it runs).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_codex_terminal_loses_its_backend() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let temp = crate::testenv::short_tempdir()?;
+        let home = temp.path();
+        let paths = Paths::new(home);
+        let shared = conference_fixture(home);
+        let id = EventId::new();
+        let dir = crate::host::directory(&paths, &id);
+        std::fs::create_dir_all(&dir)?;
+        let owner = std::fs::File::create(dir.join("owner"))?;
+        owner.lock()?;
+        let control = tokio::net::UnixListener::bind(dir.join("ctl"))?;
+        let project = "project".parse()?;
+        let mut row = conference_session(home, &"codex-123".parse()?, &project);
+        row.runtime = Runtime::Codex;
+        let session = shared.store.register_hosted_session(
+            &row,
+            &id,
+            &project,
+            crate::state::HostedRegistration {
+                review_mode: None,
+                cursor: None,
+                model: &Default::default(),
+                private_codex: true,
+                project: Default::default(),
+            },
+        )?;
+        let rpc = crate::host::codex_backend::socket(&paths, &id);
+        std::fs::create_dir_all(rpc.parent().unwrap())?;
+        let backend = tokio::net::UnixListener::bind(&rpc)?;
+        shared.reconcile_orphaned_codex_hosts().await?;
+        drop(backend);
+        std::fs::remove_file(rpc)?;
+        // The old terminal missed EOF. Even pruning leaves its row live.
+        shared.prune_stopped_codex_backends()?;
+        assert!(
+            shared
+                .store
+                .session(&session.session_id)?
+                .unwrap()
+                .is_live()
+        );
+        let terminal = async {
+            let (mut stream, _) = control.accept().await.unwrap();
+            let mut request = String::new();
+            tokio::io::BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            assert!(request.contains("unconfirmed_audit"));
+            drop(owner);
+            stream.write_all(&[1, 1]).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(shared.reconcile_orphaned_codex_hosts(), terminal);
+            result
+        })
+        .await??;
+        assert!(
+            !shared
+                .store
+                .session(&session.session_id)?
+                .unwrap()
+                .is_live()
+        );
+        assert!(shared.store.codex_backend(&session.session_id)?.is_none());
+        assert!(shared.store.paused(&session.agent)?.is_none());
+        Ok(())
+    }
+
     fn hosted_session(
         home: &Path,
         shared: &Shared,
