@@ -8,24 +8,35 @@ use crate::{
 };
 use host::evidence::{Hook, Program};
 
+#[derive(Clone, Copy)]
+pub(super) enum Trigger<'a> {
+    Manual,
+    Attach(&'a str),
+    Message(&'a str),
+    Secretary(&'a str),
+}
+
 #[derive(Default)]
-pub(super) struct Gates(Mutex<BTreeMap<SenatorName, std::sync::Weak<tokio::sync::Mutex<()>>>>);
+pub(super) struct Gates {
+    by_agent: Mutex<BTreeMap<SenatorName, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    pub(super) closing: AtomicBool,
+}
 
 impl Gates {
+    fn gate(&self, agent: &SenatorName) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = lock(&self.by_agent);
+        gates.retain(|_, g| g.strong_count() > 0);
+        gates
+            .get(agent)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(agent.clone(), Arc::downgrade(&gate));
+                gate
+            })
+    }
     pub(super) async fn enter(&self, agent: &SenatorName) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = {
-            let mut gates = lock(&self.0);
-            gates.retain(|_, g| g.strong_count() > 0);
-            gates
-                .get(agent)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| {
-                    let gate = Arc::new(tokio::sync::Mutex::new(()));
-                    gates.insert(agent.clone(), Arc::downgrade(&gate));
-                    gate
-                })
-        };
-        gate.lock_owned().await
+        self.gate(agent).lock_owned().await
     }
 }
 
@@ -48,6 +59,22 @@ fn resumable(s: &Session) -> Result<(), IpcError> {
 }
 
 impl Shared {
+    fn lifecycle_closing(&self) -> bool {
+        self.sleep_gates.closing.load(Ordering::Acquire)
+            || self.update_draining.load(Ordering::Acquire)
+    }
+
+    fn agy_open(&self, sid: &str) -> Option<bool> {
+        if self.scope_fixture {
+            senate_host::harness::agy::is_open(
+                &self.home.join("fixture-agy-profile"),
+                Runtime::Agy.native_id(sid)?,
+            )
+        } else {
+            session::agy_conversation_open(sid)
+        }
+    }
+
     pub(super) fn stop_dormant(&self, target: &super::hosts::StopTarget) -> Result<bool, IpcError> {
         if self
             .store
@@ -181,7 +208,7 @@ impl Shared {
         {
             return Err(busy());
         }
-        if s.runtime == Runtime::Agy && session::agy_conversation_open(sid) != Some(true) {
+        if s.runtime == Runtime::Agy && self.agy_open(sid) != Some(true) {
             return Err(busy());
         }
         if automatic.is_some()
@@ -189,7 +216,7 @@ impl Shared {
         {
             return Err(busy());
         }
-        if !self.store.begin_hibernation(s, id).map_err(internal)? {
+        if self.lifecycle_closing() || !self.store.begin_hibernation(s, id).map_err(internal)? {
             return Err(busy());
         }
         let pause = self
@@ -210,8 +237,7 @@ impl Shared {
                     || backend
                         .as_ref()
                         .is_some_and(|p| p.liveness() != Some(false))
-                    || (s.runtime == Runtime::Agy
-                        && session::agy_conversation_open(sid) != Some(false))
+                    || (s.runtime == Runtime::Agy && self.agy_open(sid) != Some(false))
                 {
                     poll.tick().await;
                 }
@@ -240,7 +266,7 @@ impl Shared {
 
     pub(super) async fn auto_hibernate(&self) {
         let policy = &self.config.hibernation;
-        if !policy.enabled {
+        if !policy.enabled || self.lifecycle_closing() {
             return;
         }
         let Ok(timeout) = crate::cleanup::parse_duration(&policy.idle_timeout) else {
@@ -273,6 +299,14 @@ impl Shared {
             let (Some(phase), Some(sid)) = (p.phase, &p.sleep_session) else {
                 continue;
             };
+            if !matches!(phase, Phase::Hibernating | Phase::Waking) {
+                continue;
+            }
+            // A cancelled control request has no remaining guard. A host
+            // still awaiting publication gets another look on the next sweep.
+            let Ok(_guard) = self.sleep_gates.gate(&p.agent).try_lock_owned() else {
+                continue;
+            };
             let Some(id) = self.store.session_host(sid)? else {
                 continue;
             };
@@ -282,8 +316,8 @@ impl Shared {
                 }
             } else {
                 self.store.mark_host_gone(sid, &id)?;
-                if matches!(phase, Phase::Hibernating | Phase::Waking) {
-                    self.store.transition_sleep(&p, Some(Phase::Hibernated))?;
+                if self.store.transition_sleep(&p, Some(Phase::Hibernated))? {
+                    self.work.notify_one();
                 }
             }
         }
@@ -293,10 +327,14 @@ impl Shared {
     pub(super) async fn wake(
         &self,
         name: &AliasName,
-        expected: Option<&str>,
-        automatic: bool,
+        trigger: Trigger<'_>,
     ) -> Result<ResumeReply, IpcError> {
-        if expected.is_some() && !automatic && !self.config.hibernation.wake_on_attach {
+        let automatic = matches!(trigger, Trigger::Message(_) | Trigger::Secretary(_));
+        let expected = match trigger {
+            Trigger::Manual => None,
+            Trigger::Attach(id) | Trigger::Message(id) | Trigger::Secretary(id) => Some(id),
+        };
+        if matches!(trigger, Trigger::Attach(_)) && !self.config.hibernation.wake_on_attach {
             return Err(IpcError::bad_request("wake_on_attach is disabled"));
         }
         let target = self.resolve_restore(name, None).await?;
@@ -304,6 +342,19 @@ impl Shared {
         let sid = &s.session_id;
         let _gate = self.sleep_gates.enter(&s.agent).await;
         let changed = || IpcError::bad_request("the hibernated session changed");
+        if matches!(trigger, Trigger::Message(_))
+            && !self
+                .store
+                .pending_for(&s.agent, &target.committee)
+                .map_err(internal)?
+                .iter()
+                .any(|item| {
+                    super::delivery::wake_item(&item.event, &item.agent, &self.people())
+                        && matches!(self.route(item, &[s]), Ok(Route::To(_)))
+                })
+        {
+            return Err(changed());
+        }
         if expected.is_some_and(|id| id != sid) {
             return Err(changed());
         }
@@ -325,7 +376,8 @@ impl Shared {
             }
             return Err(changed());
         };
-        if p.sleep_session.as_ref() != Some(sid)
+        if self.lifecycle_closing()
+            || p.sleep_session.as_ref() != Some(sid)
             || p.committee != target.committee
             || (automatic && p.phase != Some(Phase::Hibernated))
             || !self
@@ -341,7 +393,7 @@ impl Shared {
         };
         let result = async {
             resumable(s)?;
-            if s.runtime == Runtime::Agy && session::agy_conversation_open(sid) != Some(false) {
+            if s.runtime == Runtime::Agy && self.agy_open(sid) != Some(false) {
                 return Err(IpcError::bad_request(
                     "cannot verify that the agy conversation was released",
                 ));

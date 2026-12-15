@@ -235,7 +235,7 @@ pub(super) fn classify(event: &Event, people: &People) -> DeliveryClass {
     }
 }
 
-fn wake_item(event: &Event, agent: &SenatorName, people: &People) -> bool {
+pub(super) fn wake_item(event: &Event, agent: &SenatorName, people: &People) -> bool {
     if event.from == Address::senator(agent)
         || event.meta.contains_key(meta::DELIVERY_CHECK)
         || matches!(classify(event, people), DeliveryClass::Bookkeeping)
@@ -424,9 +424,11 @@ impl Shared {
         let sessions = self.checked_live_sessions()?;
         // Dormant sessions participate in business routing, never in the
         // adapter ladder. Only the next pass, after publication, may claim.
+        let waiting_agents: BTreeSet<_> = pending.iter().map(|item| item.agent.clone()).collect();
         let mut dormant = BTreeMap::new();
         for pause in self.store.all_paused()? {
-            if pause.phase.is_some()
+            if waiting_agents.contains(&pause.agent)
+                && pause.phase.is_some()
                 && let Some(sid) = pause.sleep_session
                 && let Some(s) = self.store.session(&sid)?
                 && s.agent == pause.agent
@@ -588,7 +590,9 @@ impl Shared {
         }
         for (agent, sid) in wakes {
             let name = AliasName::bare(agent.clone());
-            if let Err(error) = on_heap(|| self.wake(&name, Some(&sid), true)).await {
+            if let Err(error) =
+                on_heap(|| self.wake(&name, hibernation::Trigger::Message(&sid))).await
+            {
                 tracing::warn!(%error, %agent, "message left pending after wake failed");
             }
         }

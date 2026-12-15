@@ -139,10 +139,23 @@ impl Shared {
             .filter(|s| self.native_session(s) && self.ladder.can_push(s))
             .map(|s| (s.agent.clone(), s.session_id))
             .collect();
-        if sessions.is_empty() {
+        // The reminder itself remains on the server until a transport
+        // takes it. Never acknowledge it merely because a host started.
+        let mut asleep = BTreeMap::new();
+        if self.config.hibernation.wake_on_message {
+            for p in self.store.all_paused()? {
+                if p.phase == Some(crate::ipc::Hibernation::Hibernated)
+                    && !sessions.contains_key(&p.agent)
+                    && let Some(sid) = p.sleep_session
+                {
+                    asleep.insert(p.agent, sid);
+                }
+            }
+        }
+        if sessions.is_empty() && asleep.is_empty() {
             return Ok(());
         }
-        let agents: Vec<_> = sessions.keys().cloned().collect();
+        let agents: Vec<_> = sessions.keys().chain(asleep.keys()).cloned().collect();
         let Ok(Ok(reminders)) =
             tokio::time::timeout(REMINDER_API_TIMEOUT, self.api.secretary_reminders(&agents)).await
         else {
@@ -151,6 +164,15 @@ impl Shared {
         sent.retain(|item| reminders.contains(item));
         for reminder in reminders {
             if !sent.contains(&reminder) {
+                if let Some(sid) = asleep.remove(&reminder.to) {
+                    let name = AliasName::bare(reminder.to.clone());
+                    if let Err(error) =
+                        on_heap(|| self.wake(&name, hibernation::Trigger::Secretary(&sid))).await
+                    {
+                        tracing::warn!(%error,"secretary assignment retained after failed wake");
+                    }
+                    continue;
+                }
                 let Some(sid) = sessions.get(&reminder.to) else {
                     continue;
                 };

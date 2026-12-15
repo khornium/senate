@@ -13,8 +13,11 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let stopped=tx.execute("DELETE FROM hosted_paused WHERE agent=?1 AND sleep_host=?2 AND phase IN ('hibernated','failed')",
-            params![agent_text(agent),host.to_string()])?==1;
+        let stopped = tx.execute(
+            "DELETE FROM hosted_paused WHERE agent=?1 AND sleep_host=?2
+             AND phase IN ('hibernated','failed')",
+            params![agent_text(agent), host.to_string()],
+        )? == 1;
         if stopped {
             tx.execute(
                 "INSERT OR REPLACE INTO hosted_stopped(agent, stopped_at) VALUES (?1,?2)",

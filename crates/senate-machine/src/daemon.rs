@@ -934,6 +934,9 @@ impl DaemonHandle {
 
     /// Stop every task, report final cursors, remove the socket.
     pub async fn shutdown(self) {
+        for shared in self.front.senates().iter() {
+            shared.sleep_gates.closing.store(true, Ordering::Release);
+        }
         // An error means every receiver is already gone, which is the goal.
         let _ = self.shutdown.send(true);
         self.front.relay().stop_all();
@@ -2737,6 +2740,21 @@ impl Front {
         device_verified: bool,
     ) -> anyhow::Result<local::Stream> {
         let shared = self.primary();
+        // Only a paired device with both writable attach and Speaker
+        // authority that verified the person can request a cold launch here.
+        if attach
+            && device_verified
+            && let Some(seat) = shared.store.session(session)?
+            && shared
+                .store
+                .paused(&seat.agent)?
+                .is_some_and(|p| p.sleep_session.as_deref() == Some(session))
+        {
+            let name = AliasName::bare(seat.agent);
+            on_heap(|| shared.wake(&name, hibernation::Trigger::Attach(session)))
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        }
         // The input is a native session ID. Resolve the host exclusively
         // through this daemon's local session table.
         let id = shared
@@ -2976,6 +2994,9 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             _ = tick.tick() => {
                 if let Err(error) = shared.reconcile_orphaned_codex_hosts().await {
                     tracing::warn!(%error, "checking dedicated Codex terminals");
+                }
+                if let Err(error)=shared.recover_hibernation(){
+                    tracing::warn!(%error,"recovering interrupted hibernation");
                 }
                 shared.sweep_once();
                 shared.auto_hibernate().await;

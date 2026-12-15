@@ -360,7 +360,9 @@ impl Shared {
         let primary = target.session.agent.clone();
         let paused = self.store.paused(&primary).map_err(internal)?;
         if paused.as_ref().is_some_and(|p| p.phase.is_some()) {
-            return self.wake(&AliasName::bare(primary), None, false).await;
+            return self
+                .wake(&AliasName::bare(primary), hibernation::Trigger::Manual)
+                .await;
         }
         let selector = SessionSelector::default();
         let reply = self
@@ -417,6 +419,7 @@ impl Shared {
     /// says). One whose pause has not finished by then is recorded paused
     /// all the same (its terminal ends with the daemon or is stopped later).
     pub(super) async fn pause_all_within(self: &Arc<Self>, cap: Duration) {
+        self.sleep_gates.closing.store(true, Ordering::Release);
         let deadline = Instant::now() + cap;
         let rows = match self.on_sessions(false).await {
             Ok(reply) => reply.rows,
@@ -425,7 +428,10 @@ impl Shared {
                 return;
             }
         };
-        let running: Vec<_> = rows.into_iter().filter(|r| r.is_running()).collect();
+        let running: Vec<_> = rows
+            .into_iter()
+            .filter(|r| r.is_running() && r.hibernation.is_none())
+            .collect();
         if running.is_empty() {
             return;
         }

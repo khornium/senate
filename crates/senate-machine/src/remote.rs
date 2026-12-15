@@ -14,7 +14,7 @@
 //! of a session it does not run (`Call::NodeTerminal`); version 12 a
 //! compute node's multiplexed connection (`Call::NodeApiMux`): its event
 //! streams and its own requests share one connection, each response gzipped
-//! when that saves anything.
+//! when that saves anything. Version 13 adds hibernation to session listings.
 //! A call is sent at its own version, so an older machine still serves the
 //! calls it has.
 mod app;

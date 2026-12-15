@@ -1218,8 +1218,7 @@ impl Shared {
         {
             self.wake(
                 &AliasName::bare(session.agent.clone()),
-                Some(&session.session_id),
-                false,
+                hibernation::Trigger::Attach(&session.session_id),
             )
             .await?;
         }
@@ -1404,17 +1403,10 @@ impl Shared {
         } else {
             None
         };
-        let paused = tty.is_none()
-            && self
-                .store
-                .paused(&session.agent)
-                .map_err(internal)?
-                .is_some();
+        let pause = self.store.paused(&session.agent).map_err(internal)?;
+        let paused = tty.is_none() && pause.as_ref().is_some_and(|p| p.phase.is_none());
         Ok(Some(crate::ipc::AttachInfo {
-            hibernation: self
-                .store
-                .paused(&session.agent)
-                .map_err(internal)?
+            hibernation: pause
                 .filter(|p| p.sleep_session.as_ref() == Some(&session.session_id))
                 .and_then(|p| p.phase),
             host_health: tty.as_ref().and_then(|_| host::health(&paths, &id)),
