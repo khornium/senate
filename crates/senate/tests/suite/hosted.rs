@@ -1372,6 +1372,18 @@ impl HostedClaude {
     }
 
     async fn launch_with(companion: bool, limit: usize, model: HostedModel) -> Self {
+        let (h, project) = Self::setup(companion, limit).await;
+        let seat = Self::spawn(&h, &project, "seat-fixture", model).await;
+        let terminal = call(&h, &Self::attach_request()).await;
+        Self {
+            h,
+            seat,
+            project,
+            terminal,
+        }
+    }
+
+    async fn setup(companion: bool, limit: usize) -> (Harness, PathBuf) {
         let mut h = Harness::new().await;
         h.config.hosted_session_limit = Some(limit);
         // As installed: only the hosted seat's own hooks are served.
@@ -1409,6 +1421,9 @@ case "$1" in
     --session-id=*) ;;
     *) exit 1 ;;
 esac
+if [ -f "$output/report-idle" ]; then
+    printf '\033]7501;idle\007'
+fi
 {RECORD_HOSTED_ARGV}
 while :; do
     IFS= read -r line || continue
@@ -1437,8 +1452,16 @@ done
         .unwrap();
         h.server.state.inner.lock().unwrap().triaged = false;
         start(&mut h).await;
-        let seat = call(
-            &h,
+        (h, project)
+    }
+    async fn spawn(
+        h: &Harness,
+        project: &std::path::Path,
+        alias: &str,
+        model: HostedModel,
+    ) -> SpawnReply {
+        call(
+            h,
             &Request::Spawn {
                 remote_caller: None,
                 attempt_id: None,
@@ -1446,9 +1469,9 @@ done
                 runtime: Some(HostedRuntime::Claude),
                 profile: None,
                 committee: committee(),
-                alias: Some(path("seat-fixture")),
+                alias: Some(path(alias)),
                 duty: None,
-                cwd: project.clone().into(),
+                cwd: project.to_path_buf().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -1456,14 +1479,39 @@ done
                 machine: None,
             },
         )
-        .await;
-        let terminal = call(&h, &Self::attach_request()).await;
-        Self {
+        .await
+    }
+    async fn sleep(&self) -> (String, u32, PathBuf) {
+        use senate_bridge::ipc::{Hibernation, HookEvent, HookReply, SessionsReply};
+        let h = &self.h;
+        let sid = self.seat.session_id.clone();
+        let transcript = self.project.join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let old = self.pid();
+        let started = self.hook(
+            &sid,
+            HookEvent::SessionStart,
+            Some("startup"),
+            Some(old),
+            &[old],
+        );
+        let _: HookReply = call(h, &started).await;
+        let senator = path("seat-fixture");
+        let _: () = call(
             h,
-            seat,
-            project,
-            terminal,
-        }
+            &Request::Hibernate {
+                senator: senator.clone().into(),
+            },
+        )
+        .await;
+        assert!(!self.terminal.exists());
+        assert!(!senate_bridge::session::pid_alive(old));
+        let list: SessionsReply = call(h, &Request::Sessions).await;
+        assert_eq!(list.rows[0].hibernation, Some(Hibernation::Hibernated));
+        assert!(!list.rows[0].paused);
+        assert!(list.rows[0].is_active());
+        assert!(!h.dir.path().join("typed").exists());
+        (sid, old, transcript)
     }
 
     fn attach_request() -> Request {
@@ -8471,4 +8519,349 @@ async fn agy_bootstrap_preserves_the_queue_across_restart_and_ends_without_conti
         "[senate] new messages\n"
     );
     h.stop().await;
+}
+
+#[tokio::test]
+async fn hibernation_releases_terminal_and_wakes_for_a_routed_question() {
+    use senate_bridge::ipc::{HookEvent, HookReply};
+    use senate_core::{Address, Kind, NewEvent};
+    let mut fixture = HostedClaude::launch(false).await;
+    let (sid, old, transcript) = fixture.sleep().await;
+    let h = &fixture.h;
+    let first_message = std::time::Instant::now();
+    let body = "please inspect this after sleep";
+    h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::senior(&h.config.person),
+            body,
+        )
+        .to(Address::senator(&fixture.seat.senator)),
+    );
+    eventually("same conversation launched", TIMEOUT, || {
+        h.store().session(&sid).unwrap().filter(|s| s.is_live())
+    })
+    .await;
+    fixture.terminal = call(h, &HostedClaude::attach_request()).await;
+    let pid = fixture.pid();
+    assert_ne!(old, pid);
+    let inbox = common::FakeInbox::bind(h.dir.path().join("fresh.sock"));
+    let mut resume = fixture.hook(
+        &sid,
+        HookEvent::SessionStart,
+        Some("resume"),
+        Some(pid),
+        &[pid],
+    );
+    let Request::SessionHook(r) = &mut resume else {
+        unreachable!()
+    };
+    r.socket = Some(inbox.path.clone());
+    let _: HookReply = call(h, &resume).await;
+    eventually("question pushed", TIMEOUT, || {
+        inbox.messages().into_iter().find(|m| m.contains(body))
+    })
+    .await;
+    println!("first_message_ms={}", first_message.elapsed().as_millis());
+    assert_eq!(inbox.messages().len(), 1);
+    assert_eq!(std::fs::read_to_string(transcript).unwrap(), "{}\n");
+}
+
+/// Always exercise one complete release and resume. Opt into the large
+/// matrix and Darwin accounting explicitly on an isolated test host.
+#[tokio::test]
+async fn hibernation_resource_matrix() {
+    use std::time::Instant;
+    let measure =
+        cfg!(target_os = "macos") && std::env::var_os("SENATE_HIBERNATION_BENCH").is_some();
+    let counts: &[usize] = if measure { &[0, 1, 5, 20, 30] } else { &[1] };
+    for &count in counts {
+        let (mut h, project) = HostedClaude::setup(false, count).await;
+        let sample = |stage: &str| {
+            if measure {
+                let home = h.paths.home();
+                let mut pids = vec![std::process::id().to_string()];
+                for dir in std::fs::read_dir(home.join("hosts"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if !dir.path().join("host-process").exists() {
+                        continue;
+                    }
+                    for file in ["host-process", "actor"] {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(dir.path().join(file)).unwrap())
+                                .unwrap();
+                        pids.push(v["pid"].as_u64().unwrap().to_string());
+                    }
+                }
+                let sqlite: u64 = std::fs::read_dir(home)
+                    .unwrap()
+                    .flatten()
+                    .filter(|f| f.file_name().to_string_lossy().starts_with("state.db"))
+                    .map(|f| f.metadata().unwrap().len())
+                    .sum();
+                let output = std::process::Command::new(
+                    std::env::var_os("SENATE_HIBERNATION_BENCH").unwrap(),
+                )
+                .args(&pids)
+                .output()
+                .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                println!(
+                    "sample {count} {stage} sqlite={sqlite} processes={} {}",
+                    pids.len(),
+                    String::from_utf8_lossy(&output.stdout).trim()
+                );
+            }
+        };
+        let mut seats = vec![];
+        for i in 0..count {
+            let seat =
+                HostedClaude::spawn(&h, &project, &format!("bench-{i}"), HostedModel::default())
+                    .await;
+            let tty: PathBuf = call(
+                &h,
+                &Request::Attach {
+                    senator: seat.senator.clone().into(),
+                },
+            )
+            .await;
+            let pid: u32 = std::fs::read_to_string(tty.with_file_name("owner"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let transcript = project.join(format!("{}.jsonl", seat.session_id));
+            std::fs::write(&transcript, "{}\n").unwrap();
+            let report = serde_json::from_value(serde_json::json!({
+                "event":"session_start","runtime":"claude","session_id":seat.session_id,"cwd":project,
+                "source":"startup","claude_pid":pid,"ancestor_pids":[pid],"transcript_path":transcript,
+            })).unwrap();
+            let _: ipc::HookReply = call(&h, &Request::SessionHook(report)).await;
+            seats.push((seat, pid));
+        }
+        sample("resident");
+        for (seat, pid) in &seats {
+            let _: () = call(
+                &h,
+                &Request::Hibernate {
+                    senator: seat.senator.clone().into(),
+                },
+            )
+            .await;
+            assert!(!senate_bridge::session::pid_alive(*pid));
+        }
+        sample("hibernated");
+        let start = Instant::now();
+        let latencies = futures::future::join_all(seats.iter().map(|(seat, _)| async {
+            let reply: ipc::ResumeReply = ipc::request(
+                &h.socket(),
+                &Request::Wake {
+                    senator: seat.senator.clone().into(),
+                    attach: None,
+                },
+                TIMEOUT,
+                senate_bridge::host::REQUEST_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.session_id.as_ref(), Some(&seat.session_id));
+            assert!(reply.note.is_none());
+            start.elapsed().as_millis()
+        }))
+        .await;
+        println!("wake_ms {count} {latencies:?}");
+        sample("restored");
+        assert!(!h.dir.path().join("typed").exists());
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn hibernation_survives_restart_and_coalesces_attach_resume_and_mail() {
+    use senate_core::{Address, Kind, NewEvent};
+    let mut fixture = HostedClaude::launch_with_limit(false, 1).await;
+    let (sid, _, _) = fixture.sleep().await;
+    let h = &mut fixture.h;
+    h.stop().await;
+    start(h).await;
+    let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(list.rows[0].hibernation, Some(ipc::Hibernation::Hibernated));
+    let initial = h.store().session(&sid).unwrap().unwrap().incarnation;
+    let h = &fixture.h;
+    let gate = tokio::sync::Barrier::new(104);
+    let senator = fixture.seat.senator.clone();
+    let calls = (0..104).map(|n| {
+        let senator = senator.clone();
+        let barrier = &gate;
+        async move {
+            barrier.wait().await;
+            if n < 100 {
+                h.server.append(
+                    NewEvent::new(
+                        committee(),
+                        Kind::Question,
+                        Address::senior(&h.config.person),
+                        format!("concurrent {n}"),
+                    )
+                    .to(Address::senator(&senator)),
+                );
+            } else if n < 103 {
+                let _: PathBuf = call(
+                    h,
+                    &Request::Attach {
+                        senator: senator.into(),
+                    },
+                )
+                .await;
+            } else {
+                let _: ipc::ResumeReply = call(
+                    h,
+                    &Request::Resume {
+                        senator: senator.into(),
+                    },
+                )
+                .await;
+            }
+        }
+    });
+    futures::future::join_all(calls).await;
+    let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(list.rows.len(), 1);
+    assert!(list.rows[0].is_running());
+    assert!(list.orphans.is_empty());
+    assert_eq!(
+        h.store().session(&sid).unwrap().unwrap().incarnation,
+        initial + 1
+    );
+    assert_eq!(
+        std::fs::read_dir(&fixture.project)
+            .unwrap()
+            .flatten()
+            .filter(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".fixture-argv-"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn hibernation_missing_transcript_keeps_queue_and_stop_blocks_wake() {
+    use senate_core::{Address, Kind, NewEvent};
+    let fixture = HostedClaude::launch(false).await;
+    let (sid, _, transcript) = fixture.sleep().await;
+    let h = &fixture.h;
+    let agent = &fixture.seat.senator;
+    std::fs::remove_file(transcript).unwrap();
+    let event = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::senior(&h.config.person),
+            "pending",
+        )
+        .to(Address::senator(agent)),
+    );
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+            if list.rows[0].hibernation == Some(ipc::Hibernation::Failed) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = || {
+        h.store()
+            .item(agent, &committee(), event.seq)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    assert_eq!(pending(), senate_bridge::state::ItemStatus::Pending);
+    let _: ipc::StopReply = call(
+        h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: agent.clone().into(),
+            force: true,
+            cleanup_worktree: false,
+        },
+    )
+    .await;
+    let reply = ipc::request::<ipc::ResumeReply>(
+        &h.socket(),
+        &Request::Wake {
+            senator: agent.clone().into(),
+            attach: None,
+        },
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await;
+    assert!(reply.is_err());
+    assert!(!h.store().session(&sid).unwrap().unwrap().is_live());
+    assert_eq!(pending(), senate_bridge::state::ItemStatus::Pending);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn hibernation_automatic_is_opt_in_and_never_requests_a_checkpoint_turn() {
+    let (mut h, project) = HostedClaude::setup(false, 1).await;
+    h.stop().await;
+    h.config.hibernation.enabled = true;
+    h.config.hibernation.idle_timeout = "1s".into();
+    h.config.auto_checkpoint = true;
+    std::fs::write(h.dir.path().join("report-idle"), "").unwrap();
+    start(&mut h).await;
+    let seat = HostedClaude::spawn(&h, &project, "seat-fixture", HostedModel::default()).await;
+    let terminal = call(&h, &HostedClaude::attach_request()).await;
+    let fixture = HostedClaude {
+        h,
+        project,
+        seat,
+        terminal,
+    };
+    let sid = &fixture.seat.session_id;
+    let pid = fixture.pid();
+    std::fs::write(fixture.project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    let _: ipc::HookReply = call(
+        &fixture.h,
+        &fixture.hook(
+            sid,
+            ipc::HookEvent::SessionStart,
+            Some("startup"),
+            Some(pid),
+            &[pid],
+        ),
+    )
+    .await;
+    eventually("automatic idle release", TIMEOUT, || {
+        (!senate_bridge::session::pid_alive(pid)).then_some(())
+    })
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let rows: ipc::SessionsReply = call(&fixture.h, &Request::Sessions).await;
+            if rows.rows[0].hibernation == Some(ipc::Hibernation::Hibernated) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!fixture.h.dir.path().join("typed").exists());
+    assert!(fixture.h.store().pending().unwrap().is_empty());
 }
