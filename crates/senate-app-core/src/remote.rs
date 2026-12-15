@@ -676,6 +676,9 @@ mod tests {
             trusted_repos: Vec::new(),
             session_count: 2,
             hardware: (name == "studio").then(|| "macstudio".into()),
+            update_capable: false,
+            update_available: None,
+            update_phase: None,
         }
     }
 

@@ -130,6 +130,7 @@ pub mod terminal_use;
 pub mod testenv;
 mod timeline;
 pub mod transfer;
+pub mod update;
 #[cfg(windows)]
 use senate_ipc::win;
 #[cfg(any(windows, test))]

@@ -969,6 +969,9 @@ pub const LEGACY_APP_IDENTIFIER: &str = "dev.senate.app";
 /// The signing identifier of `senated`.
 pub const DAEMON_IDENTIFIER: &str = "dev.senate.daemon";
 
+/// The signing identifier of the `senate` command in a release.
+pub const CLI_IDENTIFIER: &str = "dev.senate.cli";
+
 /// Whether this build checks code identity at all. Every release build does
 /// (`cargo install` included, with no feature or variable), as do a
 /// `self-built` build and one with `SENATE_PERSON_TEAM_ID`. A debug build
@@ -1846,11 +1849,24 @@ pub mod macos {
 
     /// After `senate update` synced `<home>/bin/senated` to `daemon`: pin
     /// its CDHash in place of the old one, keeping the app pin and the
-    /// Touch ID policy. The old CDHash stays accepted (`prior_daemon`) so
-    /// the daemon still running proves `senate setup service restart`.
-    /// Nothing changes when nothing is pinned, or the build checks no code
-    /// identity.
+    /// Touch ID policy. The CDHash of the daemon still running stays
+    /// accepted (`prior_daemon`) so it proves `senate setup service
+    /// restart`. Nothing changes when nothing is pinned, or the build
+    /// checks no code identity.
+    ///
+    /// The running daemon is not known here: see
+    /// [`refresh_daemon_pin_for`] and [`next_daemon_pins`].
     pub fn refresh_daemon_pin(home: &Path, daemon: &Path) -> anyhow::Result<bool> {
+        refresh_daemon_pin_for(home, daemon, None)
+    }
+
+    /// [`refresh_daemon_pin`], given the CDHash of the daemon running now
+    /// (`running`: the daemon itself passes its own) when it is known.
+    pub fn refresh_daemon_pin_for(
+        home: &Path,
+        daemon: &Path,
+        running: Option<[u8; 20]>,
+    ) -> anyhow::Result<bool> {
         use anyhow::Context as _;
         unsafe_mixed_app_at(home);
         if !code_identity() || identifier_only() {
@@ -1863,18 +1879,153 @@ pub mod macos {
         let hash = hash_path(daemon, &rule).with_context(|| {
             format!("{} is not signed as {DAEMON_IDENTIFIER}", daemon.display())
         })?;
-        if hash == code.daemon {
+        let Some(next) = next_daemon_pins(&code, hash, running) else {
+            return Ok(false);
+        };
+        write_install(home, &next)?;
+        Ok(true)
+    }
+
+    /// The pins once `<home>/bin/senated` has CDHash `staged`, with the
+    /// daemon still running at `running` (when known): `None` when nothing
+    /// changes.
+    ///
+    /// `prior_daemon` is the one slot for the daemon that keeps running
+    /// until the service restarts, so it must always be that daemon, never
+    /// whatever was pinned last. Staging twice before a restart (v1 runs,
+    /// v2 then v3 are staged) keeps v1, so the daemon running still proves
+    /// itself. With `running` unknown, a prior pin not yet settled is the
+    /// daemon still running (a daemon drops it as it starts,
+    /// [`settle_daemon_pin`]); else the current pin is.
+    pub(crate) fn next_daemon_pins(
+        code: &InstalledCode,
+        staged: [u8; 20],
+        running: Option<[u8; 20]>,
+    ) -> Option<InstalledCode> {
+        let live = running.unwrap_or_else(|| match code.prior_daemon {
+            Some(prior) if prior != code.daemon => prior,
+            _ => code.daemon,
+        });
+        let next = InstalledCode {
+            daemon: staged,
+            prior_daemon: (live != staged).then_some(live),
+            ..code.clone()
+        };
+        (next != *code).then_some(next)
+    }
+
+    /// The pinned CDHash of the daemon still running after a swap (hex):
+    /// what [`next_daemon_pins`] keeps as `prior_daemon`.
+    pub fn prior_daemon_cdhash(home: &Path) -> Option<String> {
+        accepted(home)
+            .and_then(|code| code.prior_daemon)
+            .map(hex::encode)
+    }
+
+    /// The CDHash of this process, as `dev.senate.daemon` (the daemon
+    /// passes its own to [`refresh_daemon_pin_for`]).
+    pub fn own_daemon_cdhash() -> Option<[u8; 20]> {
+        requirement(DAEMON_IDENTIFIER).and_then(|rule| guest_hash(None, std::process::id(), &rule))
+    }
+
+    /// After a verified upgrade replaced the `Senate.app` at `app` (the
+    /// path that is pinned): pin the new app's CDHash in its place, keeping
+    /// the daemon pins and the Touch ID policy. Only an official app
+    /// (Developer ID, team `C9389K29F8`) replacing an official app already
+    /// pinned at that path is re-pinned; anything else changes nothing and
+    /// returns `false`. An app installed by hand still needs `senate setup
+    /// service install --app`.
+    pub fn refresh_app_pin(home: &Path, app: &Path) -> anyhow::Result<bool> {
+        use anyhow::Context as _;
+        unsafe_mixed_app_at(home);
+        if !code_identity() || identifier_only() {
+            return Ok(false);
+        }
+        let Some(code) = accepted(home) else {
+            return Ok(false);
+        };
+        let Some((pinned_path, pinned_hash)) = code.app.clone() else {
+            return Ok(false);
+        };
+        let app = app
+            .canonicalize()
+            .with_context(|| format!("locating {}", app.display()))?;
+        if pinned_path != app {
+            return Ok(false);
+        }
+        verify_developer_id(&app, APP_IDENTIFIER)?;
+        let rule = requirement(APP_IDENTIFIER).context("Invalid app signing requirement")?;
+        let hash = hash_path(&app, &rule)
+            .with_context(|| format!("{} is not the official Senate.app", app.display()))?;
+        if hash == pinned_hash {
             return Ok(false);
         }
         write_install(
             home,
             &InstalledCode {
-                prior_daemon: Some(code.daemon),
-                daemon: hash,
+                app: Some((app, hash)),
                 ..code
             },
         )?;
         Ok(true)
+    }
+
+    /// The Developer ID requirement an official release meets for
+    /// `identifier`: Apple's anchor, the identifier, and Senate's team
+    /// (`C9389K29F8`), whatever this build was compiled to trust.
+    pub fn developer_id_requirement(identifier: &str) -> String {
+        format!(
+            "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{OFFICIAL_APP_TEAM_ID}\""
+        )
+    }
+
+    /// Check the program or `.app` bundle at `path` on disk against
+    /// [`developer_id_requirement`] for `identifier`, strictly: a bundle
+    /// with every nested piece of code too. Returns its CDHash.
+    pub fn verify_developer_id(path: &Path, identifier: &str) -> anyhow::Result<[u8; 20]> {
+        let text = developer_id_requirement(identifier);
+        let rule = CString::new(text.clone())?;
+        let hash = hash_path(path, &rule).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is not signed with Senate's Developer ID as {identifier} (team {OFFICIAL_APP_TEAM_ID}); nothing installed was changed",
+                path.display()
+            )
+        })?;
+        if path.is_dir() {
+            let out = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep"])
+                .arg(format!("-R={text}"))
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|error| anyhow::anyhow!("running /usr/bin/codesign: {error}"))?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{} failed strict verification as {identifier}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(hash)
+    }
+
+    /// Whether the program or bundle at `path` is signed with Senate's
+    /// Developer ID as `identifier`.
+    pub fn is_developer_id(path: &Path, identifier: &str) -> bool {
+        CString::new(developer_id_requirement(identifier))
+            .ok()
+            .is_some_and(|rule| hash_path(path, &rule).is_some())
+    }
+
+    /// Whether this process is an official Senate program: signed with
+    /// Senate's Developer ID as the command, the daemon or the app.
+    pub fn running_developer_id() -> bool {
+        let text = format!(
+            "anchor apple generic and certificate leaf[subject.OU] = \"{OFFICIAL_APP_TEAM_ID}\" and (identifier \"{CLI_IDENTIFIER}\" or identifier \"{DAEMON_IDENTIFIER}\" or identifier \"{APP_IDENTIFIER}\")"
+        );
+        CString::new(text)
+            .ok()
+            .is_some_and(|rule| guest_hash(None, std::process::id(), &rule).is_some())
     }
 
     /// As the pinned daemon starts: drop the prior CDHash a `senate
@@ -2380,6 +2531,99 @@ pub mod macos {
                 "mixed {id}"
             );
         }
+    }
+
+    /// Trap 7: `prior_daemon` is one slot, for the daemon still running.
+    /// Staging v2 then v3 before the service restarts keeps v1 (running)
+    /// accepted; it never becomes whatever was pinned last.
+    #[cfg(test)]
+    #[test]
+    fn staging_twice_before_a_restart_keeps_the_running_daemon_pinned() {
+        let (v1, v2, v3) = ([1; 20], [2; 20], [3; 20]);
+        let code = |daemon, prior_daemon| InstalledCode {
+            app: Some((PathBuf::from("/Applications/Senate.app"), [9; 20])),
+            daemon,
+            approval_touch_id: true,
+            prior_daemon,
+        };
+        let settled = code(v1, None);
+        let first = next_daemon_pins(&settled, v2, None).unwrap();
+        assert_eq!(first, code(v2, Some(v1)));
+        // Again before a restart: v1 still runs and stays accepted.
+        let second = next_daemon_pins(&first, v3, None).unwrap();
+        assert_eq!(second, code(v3, Some(v1)));
+        assert!(
+            daemon_pin_matches(Some(v1), &second),
+            "running v1 proves itself"
+        );
+        assert!(daemon_pin_matches(Some(v3), &second));
+        assert!(!daemon_pin_matches(Some(v2), &second));
+        // The daemon names itself when it knows: the same answer.
+        assert_eq!(next_daemon_pins(&first, v3, Some(v1)), Some(second.clone()));
+        // Nothing to change: the same staged copy again.
+        assert_eq!(next_daemon_pins(&second, v3, None), None);
+        // v2 restarted (it passes its own hash): v2 is the one kept.
+        assert_eq!(
+            next_daemon_pins(&code(v2, None), v3, Some(v2)),
+            Some(code(v3, Some(v2)))
+        );
+        // Staging the running daemon's own copy leaves no prior pin.
+        assert_eq!(
+            next_daemon_pins(&code(v2, Some(v1)), v1, Some(v1)),
+            Some(code(v1, None))
+        );
+        // App pin and Touch ID policy are kept throughout.
+        assert!(second.approval_touch_id);
+        assert_eq!(second.app, settled.app);
+    }
+
+    /// Release code is checked against Senate's Developer ID requirement:
+    /// Apple's anchor, the exact identifier, and team `C9389K29F8`. Ad hoc
+    /// code with the right identifier, Apple's own code, and unsigned files
+    /// are all refused.
+    #[cfg(test)]
+    #[test]
+    fn release_code_must_meet_senates_developer_id_requirement() {
+        assert_eq!(
+            developer_id_requirement(DAEMON_IDENTIFIER),
+            "anchor apple generic and identifier \"dev.senate.daemon\" and certificate leaf[subject.OU] = \"C9389K29F8\""
+        );
+        assert!(developer_id_requirement(CLI_IDENTIFIER).contains("\"dev.senate.cli\""));
+        assert!(developer_id_requirement(APP_IDENTIFIER).contains("\"ai.elata.senate.macos\""));
+        let dir = tempfile::tempdir().unwrap();
+        // Ad hoc, with the daemon's identifier.
+        let daemon = unsigned_daemon_copy(dir.path(), "senated");
+        ensure_daemon_code_identity(&daemon).unwrap();
+        assert!(has_daemon_code_identity(&daemon));
+        assert!(!is_developer_id(&daemon, DAEMON_IDENTIFIER));
+        let error = verify_developer_id(&daemon, DAEMON_IDENTIFIER).unwrap_err();
+        assert!(error.to_string().contains("C9389K29F8"), "{error}");
+        // Ad hoc, with the command's identifier.
+        let cli = dir.path().join("senate");
+        std::fs::copy("/usr/bin/true", &cli).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", CLI_IDENTIFIER])
+                .arg(&cli)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(verify_developer_id(&cli, CLI_IDENTIFIER).is_err());
+        // Apple-anchored, but Apple's: the wrong team and identifier.
+        assert!(!is_developer_id(Path::new("/usr/bin/true"), CLI_IDENTIFIER));
+        let terminal = Path::new("/System/Applications/Utilities/Terminal.app");
+        if terminal.is_dir() {
+            assert!(verify_developer_id(terminal, APP_IDENTIFIER).is_err());
+        }
+        // Not code at all.
+        let text = dir.path().join("not-code");
+        std::fs::write(&text, b"#!/bin/sh\necho hi\n").unwrap();
+        assert!(verify_developer_id(&text, DAEMON_IDENTIFIER).is_err());
+        assert!(verify_developer_id(&dir.path().join("missing"), DAEMON_IDENTIFIER).is_err());
+        // A test binary is not an official Senate program.
+        assert!(!running_developer_id());
     }
 
     /// A self-built build knows code by its signing identifier alone, ad hoc

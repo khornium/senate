@@ -1323,6 +1323,9 @@ macro_rules! request_selector {
             | Request::Schedule { .. }
             | Request::DeskWorker { .. }
             | Request::VerifyHostOperator
+            | Request::UpdateStatus
+            | Request::UpdateApply { .. }
+            | Request::UpdatePolicyConfirm { .. }
             | Request::CallerSession
             | Request::ServerHealth
             | Request::Ping

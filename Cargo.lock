@@ -2999,6 +2999,7 @@ dependencies = [
  "rustix",
  "rustls",
  "security-framework",
+ "semver",
  "senate-a2a",
  "senate-acp",
  "senate-core",
@@ -3029,6 +3030,7 @@ dependencies = [
  "uuid",
  "vt100",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

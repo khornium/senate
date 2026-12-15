@@ -218,6 +218,13 @@ pub struct BridgeConfig {
     /// Startup-only security preferences (`[security]`, never mutable via agent IPC).
     #[serde(default, skip_serializing_if = "SecurityConfig::is_empty")]
     pub security: SecurityConfig,
+    /// `[update]`: whether this machine looks for, or installs, Senate
+    /// releases on its own, and whether it obeys its control plane's
+    /// update request. Off unless set. What is in force is never above the
+    /// policy a local person last confirmed ([`crate::update::policy`]);
+    /// the daemon reads the table again each time ([`UpdateConfig::at`]).
+    #[serde(default, skip_serializing_if = "UpdateConfig::is_off")]
+    pub update: UpdateConfig,
     /// Which sessions the installed runtime hooks serve (`[hooks]`).
     #[serde(default, skip_serializing_if = "HooksConfig::is_empty")]
     pub hooks: HooksConfig,
@@ -470,6 +477,110 @@ pub struct TrustedTerminal {
     /// (for ad-hoc or unsigned terminals such as Alacritty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
+}
+
+/// `[update] mode`: how far this machine goes on its own with a new
+/// Senate release. Ordered `Off < Notify < Auto`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Never: no network request and no timer.
+    #[default]
+    Off,
+    /// Look for a release once a day and say so; download nothing.
+    Notify,
+    /// Look, wait out the soak window, verify, install, and restart when
+    /// idle. Official Developer ID signed macOS installs only.
+    Auto,
+}
+
+impl UpdateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Notify => "notify",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl fmt::Display for UpdateMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `[update]` in `senate.toml`. Absent, or empty: `mode = "off"`,
+/// `remote = false`. There is deliberately no source, mirror, version or
+/// force key: an unattended or remote update only ever reads Senate's own
+/// releases.
+///
+/// ```toml
+/// [update]
+/// mode = "off"     # off | notify | auto
+/// remote = false   # obey this machine's paired control plane's update request
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfig {
+    #[serde(default)]
+    pub mode: UpdateMode,
+    #[serde(default)]
+    pub remote: bool,
+}
+
+impl UpdateConfig {
+    /// `off`, no remote: the default, and what is in force when nothing
+    /// was ever confirmed.
+    pub const OFF: Self = Self {
+        mode: UpdateMode::Off,
+        remote: false,
+    };
+
+    pub fn is_off(&self) -> bool {
+        *self == Self::OFF
+    }
+
+    /// Each setting at the lower of the two: what `self` allows that
+    /// `other` allows too.
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            mode: self.mode.min(other.mode),
+            remote: self.remote && other.remote,
+        }
+    }
+
+    /// Whether `self` allows anything `other` does not.
+    pub fn exceeds(self, other: Self) -> bool {
+        self.mode > other.mode || (self.remote && !other.remote)
+    }
+
+    /// The `[update]` table the file at `path` has now: [`Self::OFF`] when
+    /// there is no file or no table. Only that table is read, so a person
+    /// lowering the policy needs no restart. A table that does not parse
+    /// is an error, never a default that allows more.
+    pub fn at(path: &Path) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            update: Option<toml::Value>,
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::OFF),
+            Err(error) => return Err(format!("reading {}: {error}", path.display())),
+        };
+        let file: File =
+            toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        match file.update {
+            None => Ok(Self::OFF),
+            Some(table) => table
+                .try_into()
+                .map_err(|error| format!("{} [update]: {error}", path.display())),
+        }
+    }
 }
 
 /// `[security]` in `senate.toml`: startup-only user-presence authentication
@@ -742,6 +853,7 @@ impl fmt::Debug for BridgeConfig {
             .field("review_mode", &self.review_mode)
             .field("desk", &self.desk)
             .field("security", &self.security)
+            .field("update", &self.update)
             .field("hooks", &self.hooks)
             .field("profiles", &self.profiles)
             .field("uplink", &self.uplink)
@@ -1355,6 +1467,7 @@ impl BridgeConfig {
             review_mode: ReviewModes::default(),
             desk: DeskConfig::default(),
             security: SecurityConfig::default(),
+            update: UpdateConfig::default(),
             hooks: HooksConfig::default(),
             managed: Default::default(),
             a2a_secretaries: Vec::new(),

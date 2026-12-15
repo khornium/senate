@@ -425,6 +425,9 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Schedule { .. }
         | Request::DeskWorker { .. }
         | Request::VerifyHostOperator
+        | Request::UpdateStatus
+        | Request::UpdateApply { .. }
+        | Request::UpdatePolicyConfirm { .. }
         | Request::CallerSession
         | Request::ServerHealth
         | Request::Ping
