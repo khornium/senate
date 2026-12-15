@@ -16,7 +16,9 @@ use tokio::{
 };
 pub mod client;
 mod config;
-pub use config::{SessionConfig, command_hash};
+pub use config::{
+    ExpectedHook, ExpectedHookSource, SessionConfig, command_hash, session_flags_source_path,
+};
 pub mod ws;
 
 pub fn native_program(program: PathBuf) -> PathBuf {

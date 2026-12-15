@@ -12,6 +12,7 @@ pub struct StdioServer<'a> {
     pub name: &'a str,
     pub command: &'a str,
     pub args: &'a [&'a str],
+    pub env: &'a [(&'a str, &'a str)],
 }
 
 /// Common terminal and environment defaults for a new agent, including

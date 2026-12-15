@@ -1,6 +1,7 @@
 //! App-server session overrides. Trust is specific to the exact command,
 //! event, timeout and position in Codex's synthetic session-flags layer.
 use crate::harness::StdioServer;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -8,6 +9,37 @@ use sha2::{Digest, Sha256};
 const FLAGS_PATH: &str = r"C:\<session-flags>\config.toml";
 #[cfg(not(windows))]
 const FLAGS_PATH: &str = "/<session-flags>/config.toml";
+
+/// Where an expected Codex lifecycle hook comes from at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpectedHookSource {
+    SessionFlags,
+    User,
+}
+
+/// Non-secret expectation for one required Codex lifecycle hook, persisted
+/// before RPC readiness so post-launch diagnostics compare against the exact
+/// launch decision rather than re-reading mutable user configuration on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedHook {
+    /// PascalCase TOML / camelCase wire event name (`SessionStart`, `UserPromptSubmit`, `Stop`).
+    pub event: String,
+    pub source: ExpectedHookSource,
+    /// Expected `key` reported by `hooks/list` (`<sourcePath>:<label>:<group>:<index>`), if pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Expected normalized declaration `sha256:...` (`command_hash`).
+    pub expected_hash: String,
+    /// Expected synchronous command timeout in seconds.
+    pub timeout_sec: u64,
+}
+
+/// Synthetic `sourcePath` Codex reports for `-c hooks.*` overrides.
+pub const fn session_flags_source_path() -> &'static str {
+    FLAGS_PATH
+}
 
 /// Codex hashes the normalized single-handler group as sorted compact JSON.
 /// `label` is the snake_case event key, e.g. `user_prompt_submit`.
@@ -39,6 +71,13 @@ impl SessionConfig {
             "args".into(),
             toml::Value::Array(server.args.iter().map(|arg| (*arg).into()).collect()),
         );
+        if !server.env.is_empty() {
+            let mut env_table = toml::Table::new();
+            for (k, v) in server.env {
+                env_table.insert((*k).into(), (*v).into());
+            }
+            entry.insert("env".into(), toml::Value::Table(env_table));
+        }
         self.servers.insert(server.name.into(), entry.into());
     }
 
@@ -83,6 +122,7 @@ mod tests {
                 name: "example",
                 command: "example",
                 args: &["mcp", "--runtime", "codex"],
+                env: &[],
             },
             "approve",
         );

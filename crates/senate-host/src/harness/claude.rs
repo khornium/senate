@@ -26,6 +26,7 @@ pub fn session(
             accept_inbound: false,
             lifecycle: &[],
             timeout: 10,
+            env: &[],
             server: None,
         },
     )
@@ -38,6 +39,8 @@ pub struct SessionConfig<'a> {
     pub accept_inbound: bool,
     pub lifecycle: &'a [(&'a str, String)],
     pub timeout: u64,
+    /// Per-session settings environment overrides (for example `SENATE_HOME`).
+    pub env: &'a [(&'a str, &'a str)],
     pub server: Option<super::StdioServer<'a>>,
 }
 
@@ -66,6 +69,13 @@ pub fn session_with_config(
     if config.accept_inbound {
         overlay["crossSessionInbound"] = "accept".into();
     }
+    if !config.env.is_empty() {
+        let mut env_map = serde_json::Map::new();
+        for (k, v) in config.env {
+            env_map.insert((*k).to_owned(), Value::String((*v).to_owned()));
+        }
+        overlay["env"] = Value::Object(env_map);
+    }
     for (event, command) in config.lifecycle {
         overlay["hooks"][event] = serde_json::json!([{"hooks": [{
             "type":"command", "command":command, "timeout":config.timeout
@@ -79,10 +89,21 @@ pub fn session_with_config(
         .arg(settings);
     if let Some(server) = config.server {
         let path = dir.join("claude-mcp.json");
+        let mut server_obj = serde_json::json!({
+            "command": server.command,
+            "args": server.args,
+        });
+        if !server.env.is_empty() {
+            let mut env_map = serde_json::Map::new();
+            for (k, v) in server.env {
+                env_map.insert((*k).to_owned(), Value::String((*v).to_owned()));
+            }
+            server_obj["env"] = Value::Object(env_map);
+        }
         super::settings(
             &path,
             serde_json::json!({"mcpServers": {
-                (server.name): {"command":server.command, "args":server.args}
+                (server.name): server_obj
             }}),
         )?;
         cmd = cmd.arg("--mcp-config").arg(path);

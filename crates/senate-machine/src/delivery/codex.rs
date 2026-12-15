@@ -389,7 +389,14 @@ impl AppServer {
 
     /// A short-lived, unsubscribed connection keeps diagnostics off the
     /// thread's approval stream and out of the launch critical path.
-    pub(crate) async fn check_session_hooks(transport: Transport) {
+    pub(crate) async fn check_session_hooks(
+        _paths: crate::Paths,
+        _host_id: senate_core::EventId,
+        transport: Transport,
+        _thread_id: String,
+        _cwd: PathBuf,
+        _locale: senate_core::Locale,
+    ) {
         let probe = async {
             let mut server = Self::connect(&transport).await?;
             server

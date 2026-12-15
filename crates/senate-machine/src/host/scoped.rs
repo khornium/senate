@@ -279,6 +279,7 @@ pub(super) fn claude_session(
         name: SERVER_NAME,
         command: exe,
         args: &["mcp"],
+        env: &[],
     });
     Ok(claude::session_with_config(
         cmd,
@@ -290,12 +291,21 @@ pub(super) fn claude_session(
             accept_inbound: true,
             lifecycle: &lifecycle,
             timeout: install::HOOK_TIMEOUT_SECS,
+            env: &[],
             server,
         },
     )?)
 }
 
 pub(super) fn codex_config(exe: &Path, path: &Path) -> Result<codex::SessionConfig> {
+    Ok(codex_config_for_home(exe, path, None)?.0)
+}
+
+pub(super) fn codex_config_for_home(
+    exe: &Path,
+    path: &Path,
+    _senate_home: Option<&Path>,
+) -> Result<(codex::SessionConfig, Vec<codex::ExpectedHook>)> {
     let user = codex_user(path)?;
     let installed = registered_bridge(&user["mcp_servers"][SERVER_NAME], exe, CODEX_ARGS);
     let exe = exe.to_str().context("non-UTF-8 Codex bridge path")?;
@@ -305,26 +315,51 @@ pub(super) fn codex_config(exe: &Path, path: &Path) -> Result<codex::SessionConf
             name: SERVER_NAME,
             command: exe,
             args: CODEX_ARGS,
+            env: &[],
         },
         "approve",
     );
+    let mut expected = Vec::new();
     for (event, sub) in hosted_codex_hooks() {
+        let label = sub.replace('-', "_");
+        let timeout = install::codex::timeout_for(event);
+        let timeout_sec = u64::try_from(timeout.max(1)).unwrap_or(10);
         let command = install::codex::hook_command(exe, sub);
         let matches = |cmd: &str| codex_installed(&user["hooks"], event, sub, cmd, path);
-        if !matches(&command)
-            && !installed.is_some_and(|other| {
-                other != exe && matches(&install::codex::hook_command(other, sub))
-            })
+        if matches(&command) {
+            expected.push(codex::ExpectedHook {
+                event: event.to_owned(),
+                source: codex::ExpectedHookSource::User,
+                key: None,
+                expected_hash: codex::command_hash(&label, &command, timeout),
+                timeout_sec,
+            });
+        } else if let Some(other) = installed
+            .filter(|other| *other != exe && matches(&install::codex::hook_command(other, sub)))
         {
-            config.hook(
-                event,
-                &sub.replace('-', "_"),
-                &command,
-                install::codex::timeout_for(event),
-            );
+            let other_cmd = install::codex::hook_command(other, sub);
+            expected.push(codex::ExpectedHook {
+                event: event.to_owned(),
+                source: codex::ExpectedHookSource::User,
+                key: None,
+                expected_hash: codex::command_hash(&label, &other_cmd, timeout),
+                timeout_sec,
+            });
+        } else {
+            config.hook(event, &label, &command, timeout);
+            expected.push(codex::ExpectedHook {
+                event: event.to_owned(),
+                source: codex::ExpectedHookSource::SessionFlags,
+                key: Some(format!(
+                    "{}:{label}:0:0",
+                    codex::session_flags_source_path()
+                )),
+                expected_hash: codex::command_hash(&label, &command, timeout),
+                timeout_sec,
+            });
         }
     }
-    Ok(config)
+    Ok((config, expected))
 }
 
 #[cfg(test)]

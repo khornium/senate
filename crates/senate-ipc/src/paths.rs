@@ -36,6 +36,10 @@ pub fn without_verbatim(path: &Path) -> PathBuf {
 /// Environment variable that replaces `~/.senate`.
 pub const HOME_ENV: &str = "SENATE_HOME";
 
+/// Canonical Senate home of the owning hosted session helper, used to prevent
+/// an ambient or global hook from delivering into a foreign Senate instance.
+pub const HOSTED_HOME_ENV: &str = "SENATE_HOSTED_HOME";
+
 /// The directory under `senates/` of the Senate a machine hosts
 /// (`[local]`).
 pub const HOSTED_KEY: &str = "top";

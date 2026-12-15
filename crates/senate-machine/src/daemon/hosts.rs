@@ -1840,6 +1840,7 @@ impl Shared {
         let mut alias_may_have_landed = false;
         let mut staged = None;
         let mut recorded_model = model.clone();
+        let check_cwd = cwd.clone();
         let result: Result<(), IpcError> = async {
             if unnamed {
                 // A new agy names its conversation only once it runs: start
@@ -2096,7 +2097,12 @@ impl Shared {
             self.reconcile_approvals();
             if codex_backend.is_some() {
                 tokio::spawn(crate::delivery::codex::AppServer::check_session_hooks(
+                    paths.clone(),
+                    id.clone(),
                     codex_transport,
+                    session_id.clone(),
+                    check_cwd,
+                    self.locale,
                 ));
             }
         }
