@@ -162,6 +162,27 @@ if [ -n "$SENATE_HOSTED_CLAUDE" ]; then
 fi
 "#;
 
+/// Native agy still reads these two files. Leave its settings absent so
+/// the hosted grant must come from the per-session file.
+#[cfg(unix)]
+pub fn native_agy_profile(h: &Harness) {
+    let dir = h.paths.home().join("fixture-agy-profile/.gemini");
+    let plan = senate_bridge::install::agy::plan(&dir, env!("CARGO_BIN_EXE_senate")).unwrap();
+    for file in [plan.mcp, plan.hooks] {
+        std::fs::create_dir_all(file.path.parent().unwrap()).unwrap();
+        std::fs::write(file.path, file.after.to_string()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+pub fn shared_codex_profile(h: &Harness) {
+    let dir = h.paths.home().join("fixture-codex-profile");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.canonicalize().unwrap().join("config.toml");
+    let plan = senate_bridge::install::codex::plan(&path, env!("CARGO_BIN_EXE_senate")).unwrap();
+    std::fs::write(path, plan.after).unwrap();
+}
+
 /// A stand-in for agy: it records its argv, then does what agy does on its
 /// first prompt, running Senate's SessionStart hook with the conversation
 /// it picked, and records what the hook printed.

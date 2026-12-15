@@ -160,19 +160,19 @@ pub struct UninstallPlan {
 }
 
 impl ClaudeRemoval {
-    fn found(&self) -> bool {
+    pub(crate) fn found(&self) -> bool {
         !self.settings.removed.is_empty() || self.mcp.is_ours() || self.command.is_ours()
     }
 }
 
 impl CodexRemoval {
-    fn found(&self) -> bool {
+    pub(crate) fn found(&self) -> bool {
         !self.removed.is_empty()
     }
 }
 
 impl AgyRemoval {
-    fn found(&self) -> bool {
+    pub(crate) fn found(&self) -> bool {
         self.files().iter().any(|f| !f.removed.is_empty())
     }
 }
@@ -1012,7 +1012,7 @@ pub fn statuses(opts: &InstallOptions) -> Vec<HarnessStatus> {
                 Ok(HarnessState::of(
                     true,
                     !removal.foreign.is_empty(),
-                    install.changes() == 0,
+                    install.hooks.changes.is_empty() && install.mcp.changes.is_empty(),
                     removal.found(),
                 ))
             })()

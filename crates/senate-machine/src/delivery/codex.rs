@@ -132,6 +132,11 @@ struct ConfigFile {
 }
 
 impl CodexConfig {
+    /// Only explicit shared mode opts into managing a shared app-server.
+    pub fn uses_shared_server(path: &Path) -> bool {
+        Self::load(path).is_ok_and(|cfg| cfg.hosted_app_server == HostedAppServer::Shared)
+    }
+
     /// The `[codex]` table of the bridge config at `path`; the defaults when
     /// the file or the table is missing.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -380,6 +385,27 @@ impl AppServer {
             client,
             _child: child,
         })
+    }
+
+    /// A short-lived, unsubscribed connection keeps diagnostics off the
+    /// thread's approval stream and out of the launch critical path.
+    pub(crate) async fn check_session_hooks(transport: Transport) {
+        let probe = async {
+            let mut server = Self::connect(&transport).await?;
+            server
+                .client
+                .session_hooks_trusted()
+                .await
+                .map_err(CodexError::from)
+        };
+        match tokio::time::timeout(Duration::from_secs(3), probe).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                tracing::warn!(%transport, "Codex reports a disabled or untrusted session hook. Check the session-flags declaration hashes")
+            }
+            // Never log server responses, which can contain commands or secrets.
+            _ => tracing::debug!(%transport, "Codex session hook check unavailable"),
+        }
     }
 
     pub async fn has_loaded_threads(&mut self) -> Result<bool, CodexError> {

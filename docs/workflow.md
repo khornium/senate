@@ -429,7 +429,7 @@ When something does not arrive or a session sits idle, start with:
 ```sh
 senate setup doctor          # check this machine; each problem with its fix
 senate setup doctor --json   # JSON output: {checks: [...], summary}
-senate setup doctor --fix    # repair harness config, hooks, and managed harness daemons
+senate setup doctor --fix    # start the managed shared Codex daemon
 ```
 
 | Check | Fails or warns when | Fix |
@@ -437,11 +437,12 @@ senate setup doctor --fix    # repair harness config, hooks, and managed harness
 | `service.file`, `service.running` | Service file is stale or service is not running (e.g. `OS_REASON_CODESIGNING`) | `senate setup service install --yes` |
 | `service.binary` | Copy in `~/.senate/bin` is older than installed `senated` | `senate setup service install --yes` |
 | `service.program.*` | Daemon cannot find `claude`, `codex`, or `agy` on service `PATH`, or points to a Windows program in WSL | `senate setup service install --yes` |
-| `install.*` | Runtime is not registered as `setup install` expects | `senate setup install --yes` |
-| `install.codex.approval`, `install.agy.grant` | Missing auto-approval for `senate` MCP tools | `senate setup install --yes` |
+| `install.*` | Opt-in global registration is stale or incomplete | `senate setup install --yes` |
+| `install.codex.approval` | Opt-in global Codex registration lacks auto-approval | `senate setup install --yes` |
+| `install.agy.grant` | Optional global agy grant | Hosted agy supplies its own grant |
 | `leftovers.*` | Another bridge or old Senate still has hooks or MCP registered | Remove via `claude mcp remove` / `codex mcp remove` or edit named hook file |
 | `daemon`, `daemon.version` | Daemon is down or runs a different version than `senate` | `senate setup service install --yes` |
-| `codex.app_server` | A stopped daemon warns in dedicated mode (native remote sessions need it) and fails in shared mode (hosted sessions also need it) | `senate setup doctor --fix` for a managed daemon, or start the configured `codex.listen` endpoint |
+| `codex.app_server` | A stopped managed daemon is optional in dedicated mode and fails in shared mode | `senate setup doctor --fix` for a managed daemon, or start the configured `codex.listen` endpoint |
 | `sessions.git.*` | Hosted Codex worktree's shared `.git` is outside `workspace-write` sandbox | Add path to `[sandbox_workspace_write] writable_roots` as shown |
 | `sessions.*` | Orphan hosted terminals (`senate session prune`), or waiting permission prompt / screen choice (`senate attach <name>`) | As shown |
 | `uplink.*` | Parent Senate unreachable, refused registration, or runs a newer minor release | `senate update` or `cargo install senate senated` |
@@ -450,7 +451,7 @@ senate setup doctor --fix    # repair harness config, hooks, and managed harness
 | `wsl.*` | systemd or linger is off, or service `PATH` includes `/mnt/<drive>` | As shown |
 | `model` (server doctor) | Model tier fails self-check, triage deadline too short, or no model configured | Check endpoint/key/tool support or adjust `triage_deadline_secs` |
 
-Doctor repairs use the same session-aware restart policy as setup. Senate login-service repairs and `senated` restarts require a separate `senate setup service install --yes`.
+Doctor leaves global hooks and MCP configuration unchanged. Senate login-service repairs and `senated` restarts require a separate `senate setup service install --yes`.
 
 For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to verify config, read-only log health, listener, `[chat_gateway]`, and Speaker models.
 

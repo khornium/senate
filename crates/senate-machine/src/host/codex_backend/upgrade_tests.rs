@@ -14,6 +14,8 @@ fn command(program: &Path, paths: &Paths, id: &EventId, role: &str) -> Command {
     command
         .args(["--exact", FIXTURE, "--nocapture"])
         .env(ROLE, role)
+        .env("HOME", paths.home())
+        .env("CODEX_HOME", paths.home().join(".codex"))
         .env(crate::paths::HOME_ENV, paths.home())
         .env("SENATE_CODEX_UPGRADE_HOST", id.to_string());
     command
@@ -65,11 +67,12 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         // A test TCP peer speaks the first WebSocket response. The fake Codex
         // process reports the port to the real supervisor over its startup pipe.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::create_dir(paths.home().join(".codex")).unwrap();
         let program = paths.home().join("codex");
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf 'listening on: ws://{}\\n' >&2\nexec /bin/sleep 120\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nprintf 'listening on: ws://{}\\n' >&2\nexec /bin/sleep 120\n",
                 upstream.local_addr().unwrap()
             ),
         )
@@ -85,6 +88,26 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         let (mut terminal_lease, _) = terminal.accept().await.unwrap();
         let mut tui_connection = accept_upgrade(&upstream).await;
         let backend = until(|| owner(&paths, &id)).await;
+        let args = std::fs::read_to_string(paths.home().join("args")).unwrap();
+        let flags: toml::Table = toml::from_str(&args.lines()
+            .filter(|s| s.starts_with("hooks=") || s.starts_with("mcp_servers="))
+            .collect::<Vec<_>>().join("\n")).unwrap();
+        let server = &flags["mcp_servers"]["senate"];
+        assert_eq!(server["command"].as_str(), daemon.to_str());
+        assert_eq!(server["args"][2].as_str(), Some("codex"));
+        assert_eq!(server["default_tools_approval_mode"].as_str(), Some("approve"));
+        let hooks = &flags["hooks"];
+        assert!(hooks.get("SessionEnd").is_none());
+        for (event, sub) in crate::install::HOOKS {
+            if event == "SessionEnd" {continue;}
+            let label = sub.replace('-', "_");
+            let command = crate::install::codex::hook_command(daemon.to_str().unwrap(), sub);
+            assert_eq!(hooks[event][0]["hooks"][0]["command"].as_str(), Some(command.as_str()));
+            let key = format!("/<session-flags>/config.toml:{label}:0:0");
+            let hash = senate_host::harness::codex::command_hash(&label, &command, 10);
+            assert_eq!(hooks["state"][&key]["trusted_hash"].as_str(), Some(hash.as_str()));
+        }
+        assert!(!paths.home().join(".codex/config.toml").exists());
         let supervisor = pid(kernel_process::inspect(backend.pid).unwrap().parent_pid);
         assert_eq!(getpgid(Some(old_pid)).unwrap(), old_pid);
 

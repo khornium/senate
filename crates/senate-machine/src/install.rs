@@ -1,9 +1,9 @@
-//! `senate setup install [--yes]`: wire the bridge into Claude Code.
+//! `senate setup install [--yes]`: opt in to user-wide integration for bare terminals.
 //!
 //! 1. Register the MCP server `senate` at user scope through the `claude`
 //!    CLI (`claude mcp add --scope user senate -- <abs exe> mcp`).
 //! 2. Merge four hooks into `<claude config dir>/settings.json`
-//!    (SessionStart, UserPromptSubmit, SessionEnd → `<abs exe> hook …`),
+//!    (SessionStart, UserPromptSubmit, SessionEnd, Stop → `<abs exe> hook …`),
 //!    keeping every other key and hook.
 //! 3. Set `"crossSessionInbound": "accept"` in the same file.
 //! 4. Write the `/senate` slash command to `<claude config dir>/commands/senate.md`
@@ -184,10 +184,13 @@ pub enum Choice {
 }
 
 impl Choice {
-    /// An explicitly configured executable also identifies Codex off PATH.
+    /// A configured executable or shared server also identifies Codex off PATH.
     pub fn including_configured_codex(self, path: &Path) -> Self {
         if self == Self::Auto
-            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| cfg.bin.is_some())
+            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| {
+                cfg.bin.is_some()
+                    || cfg.hosted_app_server == crate::delivery::codex::HostedAppServer::Shared
+            })
         {
             Self::Yes
         } else {
@@ -278,7 +281,7 @@ impl InstallOptions {
         Ok(opts)
     }
 
-    fn resolve_claude(
+    pub(crate) fn resolve_claude(
         exe: PathBuf,
         claude_dir: Option<PathBuf>,
         claude_bin: Option<PathBuf>,
@@ -495,6 +498,13 @@ pub enum McpPlan {
     },
 }
 
+pub(crate) fn claude_mcp_matches(entry: &Value, exe: &Path) -> bool {
+    entry["command"]
+        .as_str()
+        .is_some_and(|cmd| Some(cmd) == exe.to_str())
+        && entry["args"] == json!(["mcp"])
+}
+
 fn mcp_plan(opts: &InstallOptions) -> McpPlan {
     let Some(entry) = std::fs::read_to_string(&opts.user_config)
         .ok()
@@ -509,7 +519,7 @@ fn mcp_plan(opts: &InstallOptions) -> McpPlan {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if command == opts.exe_str() && args == ["mcp"] {
+    if claude_mcp_matches(&entry, &opts.exe) {
         McpPlan::Present
     } else {
         McpPlan::Replace {
@@ -1035,25 +1045,6 @@ impl InstallPlan {
             config,
             yes,
             force,
-            report,
-        )
-        .await
-    }
-}
-
-impl InstallPlan<Option<ClaudePlan>> {
-    pub async fn setup_detected(
-        &self,
-        opts: &InstallOptions,
-        config: &Path,
-        report: impl FnMut(String),
-    ) -> anyhow::Result<()> {
-        setup_clients(
-            self.harnesses(self.claude.as_ref()),
-            opts,
-            config,
-            true,
-            false,
             report,
         )
         .await

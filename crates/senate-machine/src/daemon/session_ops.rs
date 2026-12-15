@@ -621,9 +621,8 @@ impl Shared {
         })
     }
 
-    /// Whether Senate serves the session a hook reports. The hooks are
-    /// installed for the whole machine and fire in every `claude`, `codex`
-    /// and `agy` session; Senate serves the ones it hosts and the ones on
+    /// Whether Senate serves the session a hook reports. Optional global
+    /// hooks also fire in bare terminals. Senate serves hosted sessions and those on
     /// record (an explicit `join` puts one there). Any other is served only
     /// under `[hooks] auto_register_unmanaged`.
     pub(super) fn serves_hook(&self, report: &HookReport) -> Result<bool, IpcError> {

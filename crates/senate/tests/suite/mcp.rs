@@ -257,6 +257,7 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
         root: None,
         trusted_repos: vec![project.clone()],
     });
+    native_agy_profile(&h);
     let fixture = agy_fixture(h.dir.path(), "8b135e59-a160-4ed4-a0e9-105ed957be07");
     // The daemon starts with no profile: they are added while it runs.
     let config = format!(

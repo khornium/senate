@@ -443,8 +443,7 @@ impl DeskConfig {
 /// `[hooks]` in `senate.toml`: which sessions the installed `claude` /
 /// `codex` / `agy` hooks serve.
 ///
-/// The hooks are installed for the whole machine, so they fire in every
-/// session of those runtimes. Senate serves the ones it hosts and the ones
+/// Opt-in global hooks fire in bare terminals too. Senate serves hosted sessions and those
 /// that asked to join (`mcp__senate__join`); a hook from any other session
 /// is answered with nothing and records nothing.
 ///

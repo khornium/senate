@@ -713,7 +713,7 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
     checks
 }
 
-/// Hosted Codex sessions start and resume through the app-server daemon.
+/// Only shared mode requires the app-server daemon.
 fn codex_check(codex: &Result<(), CodexProbe>, l: Locale) -> Check {
     match codex {
         Ok(()) => Check::ok(
@@ -731,6 +731,10 @@ fn codex_check(codex: &Result<(), CodexProbe>, l: Locale) -> Check {
                     format!("共享 Codex app-server 未运行，托管会话无法启动或恢复：{text}"),
                     format!("The shared Codex app-server is down. Hosted sessions cannot start or restore: {text}")
                 ), fix),
+                HostedAppServer::Dedicated if *managed => Check::info("codex.app_server", l.pick(
+                    "托管 Codex 使用专用 app-server，无需启动共享守护进程。",
+                    "Hosted Codex uses dedicated app-servers. The shared daemon is optional."
+                )),
                 HostedAppServer::Dedicated => Check::warn("codex.app_server", l.pick(
                     format!("Codex app-server 未运行（{text}）。只有原生 `codex --remote unix://` 会话需要它；托管会话使用各自的 app-server。"),
                     format!("The Codex app-server is down ({text}). Only native `codex --remote unix://` sessions need it. Hosted sessions use dedicated app-servers.")

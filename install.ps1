@@ -183,7 +183,6 @@ try {
     Write-Host ""
     Write-Host "Next steps:"
     Write-Host "  senate setup init --local --person <you>"
-    Write-Host "  senate setup install --yes"
     Write-Host "  senated --machine"
 } finally {
     Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue

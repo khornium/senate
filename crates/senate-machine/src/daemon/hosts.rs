@@ -1500,19 +1500,23 @@ impl Shared {
             // `senate acp` runs the agent it is given.
             HostedRuntime::Acp => self.host_binary.clone(),
         };
-        #[cfg(unix)]
-        let runnable = self.host_binary.is_file()
-            && rustix::fs::access(&self.host_binary, rustix::fs::Access::EXEC_OK).is_ok();
-        #[cfg(windows)]
-        let runnable = std::fs::metadata(&self.host_binary)
-            .is_ok_and(|meta| crate::fsmode::runnable(&self.host_binary, &meta));
-        if !runnable {
+        if !host::executable(&self.host_binary) {
             return Err(IpcError::internal(format!(
                 "Senate CLI executable not found: {}",
                 self.host_binary.display()
             )));
         }
         let program = host::preflight(&paths, &id, &executable).map_err(IpcError::internal)?;
+        let warning = host::scoped::preflight(
+            runtime,
+            codex_config.hosted_app_server,
+            &self.host_binary,
+            &program,
+            self.scope_fixture.then_some(paths.home()),
+            self.locale,
+        )
+        .map_err(|error| IpcError::bad_request(error.to_string()))?;
+        fallbacks.extend(warning);
 
         // The TUI shows the senator's alias as its own name. A restored
         // seat is named by its alias on this committee; not finding one
@@ -2090,6 +2094,11 @@ impl Shared {
         self.work.notify_one();
         if runtime == HostedRuntime::Codex {
             self.reconcile_approvals();
+            if codex_backend.is_some() {
+                tokio::spawn(crate::delivery::codex::AppServer::check_session_hooks(
+                    codex_transport,
+                ));
+            }
         }
         Ok(HostedLaunch {
             reply,

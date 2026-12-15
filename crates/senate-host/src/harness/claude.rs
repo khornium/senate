@@ -16,27 +16,78 @@ pub fn session(
     dir: &Path,
     hook_cmd: &str,
 ) -> std::io::Result<Launch> {
+    session_with_config(
+        cmd,
+        id,
+        resume,
+        dir,
+        SessionConfig {
+            observer: hook_cmd,
+            accept_inbound: false,
+            lifecycle: &[],
+            timeout: 10,
+            server: None,
+        },
+    )
+}
+
+/// The caller supplies only lifecycle events and servers missing from user settings.
+pub struct SessionConfig<'a> {
+    pub observer: &'a str,
+    /// Accept authenticated messages on Claude's native inbox socket.
+    pub accept_inbound: bool,
+    pub lifecycle: &'a [(&'a str, String)],
+    pub timeout: u64,
+    pub server: Option<super::StdioServer<'a>>,
+}
+
+pub fn session_with_config(
+    cmd: Launch,
+    id: &str,
+    resume: bool,
+    dir: &Path,
+    config: SessionConfig<'_>,
+) -> std::io::Result<Launch> {
     let settings = dir.join("approval-hooks.json");
     let hook = |matcher: &str| {
         serde_json::json!([{
             "matcher": matcher, "hooks": [{
                 "type": "command", "timeout": 4,
-                "command": hook_cmd
+                "command": config.observer
             }]
         }])
     };
-    let overlay = serde_json::json!({"hooks": {
+    let mut overlay = serde_json::json!({"hooks": {
         "PermissionRequest": hook("*"),
         "Notification": hook("permission_prompt"),
         "PostToolUse": hook("*"),
         "PostToolUseFailure": hook("*"),
     }});
+    if config.accept_inbound {
+        overlay["crossSessionInbound"] = "accept".into();
+    }
+    for (event, command) in config.lifecycle {
+        overlay["hooks"][event] = serde_json::json!([{"hooks": [{
+            "type":"command", "command":command, "timeout":config.timeout
+        }]}]);
+    }
     super::settings(&settings, overlay)?;
     let flag = if resume { "--resume" } else { "--session-id" };
-    Ok(cmd
+    let mut cmd = cmd
         .arg(format!("{flag}={id}"))
         .arg("--settings")
-        .arg(settings))
+        .arg(settings);
+    if let Some(server) = config.server {
+        let path = dir.join("claude-mcp.json");
+        super::settings(
+            &path,
+            serde_json::json!({"mcpServers": {
+                (server.name): {"command":server.command, "args":server.args}
+            }}),
+        )?;
+        cmd = cmd.arg("--mcp-config").arg(path);
+    }
+    Ok(cmd)
 }
 
 /// One bounded log line. Runtime tool arguments are untrusted text.

@@ -101,9 +101,9 @@ pub(super) enum SetupCmd {
         #[arg(long)]
         no_user_presence_auth: bool,
     },
-    /// Set up Claude Code, Codex and agy. Dry run without --yes.
+    /// Opt in to global hooks and MCP for bare terminals and native agy. Dry run without --yes.
     ///
-    /// Registers the MCP server and the session hooks. Codex and the
+    /// Hosted Claude Code and dedicated Codex need no install. Codex and the
     /// Antigravity CLI are each set up when they are on PATH. Without --yes it prints what it would change and
     /// writes nothing.
     #[command(after_help = "Examples:
@@ -143,7 +143,7 @@ pub(super) enum SetupCmd {
         #[arg(long, value_name = "PATH")]
         claude_bin: Option<PathBuf>,
     },
-    /// Remove Senate's MCP servers and hooks from Claude Code, Codex and agy. Dry run without --yes.
+    /// Remove Senate's optional global MCP servers and hooks from Claude Code, Codex and agy. Dry run without --yes.
     ///
     /// Takes out exactly what `setup install` writes: Senate's hooks, the
     /// `senate` MCP server when it runs Senate, Senate's `/senate` command,
@@ -201,8 +201,8 @@ pub(super) enum SetupCmd {
     ///
     /// Each check prints ok, warn or fail, what it found and, where one
     /// command fixes it, that command: the daemon and its service file;
-    /// whether the daemon finds claude, codex and agy; the MCP server and
-    /// hooks of Claude Code, Codex and agy; hooks and MCP servers other
+    /// whether the daemon finds claude, codex and agy; any opt-in global MCP
+    /// servers and hooks for Claude Code, Codex and agy; hooks and MCP servers other
     /// bridges left behind; the Senate this machine talks to and the one
     /// above it (reachable, registered, version, log epoch, cursors); the
     /// worktree bindings; hosted sessions; and, in WSL, systemd and linger.
@@ -212,8 +212,8 @@ pub(super) enum SetupCmd {
   senate setup doctor --json")]
     Doctor {
         #[arg(long, help = cli_help::locale().pick(
-            "修复客户端配置、钩子和托管的客户端守护进程。",
-            "Repair harness configuration, hooks, and managed harness daemons."
+            "仅在 shared 模式下启动托管的 Codex 守护进程，保留现有钩子和 MCP 配置。",
+            "Start the managed Codex daemon only in shared mode. Leave hooks and MCP configuration unchanged."
         ))]
         fix: bool,
         /// Print JSON: {checks: [{id, status, found, fix?}], summary}.
@@ -324,19 +324,21 @@ pub(super) fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
         .map(|p| crate::paths::without_verbatim(&p))
         .context("locating this binary")?;
     let install = detected_install_options(&exe, &paths, locale).map_err(|e| format!("{e:#}"));
-    if fix && let Ok(opts) = &install {
-        let repairs = install::detected_plan(opts).and_then(|plan| {
-            runtime(false)?
-                .block_on(plan.setup_detected(opts, &paths.config(), |line| eprintln!("{line}")))
-        });
-        if let Err(e) = repairs {
-            eprintln!(
-                "{} {e:#}",
-                locale.pick(
-                    "警告：客户端修复未完成。",
-                    "Warning: harness repairs were incomplete."
-                )
-            );
+    if fix
+        && crate::delivery::codex::CodexConfig::uses_shared_server(&paths.config())
+        && let Ok(opts) = &install
+        && let Some(path) = &opts.codex_config
+    {
+        let daemon = install::runtime::HarnessRuntime::Codex {
+            home: path.parent(),
+        };
+        if let Some(line) = runtime(false)?.block_on(daemon.ensure(
+            &paths.config(),
+            install::runtime::ConfigUpdate::Unchanged,
+            true,
+            locale,
+        )) {
+            eprintln!("{line}");
         }
     }
     let spec = service_spec().ok().map(|(spec, _)| spec);
@@ -426,12 +428,12 @@ fn harness_rows(opts: &install::InstallOptions, l: Locale) -> Vec<crate::doctor:
                     let meaning = match state {
                         HarnessState::Current => l.pick("与此 senate 一致", "matches this senate"),
                         HarnessState::Outdated => l.pick(
-                            "与此 senate 不一致：运行 senate setup install --yes",
-                            "differs from this senate: run senate setup install --yes",
+                            "更新或移除全局配置：senate setup install --yes 或 senate setup uninstall --yes",
+                            "refresh with senate setup install --yes or remove with senate setup uninstall --yes",
                         ),
                         HarnessState::Missing => l.pick(
-                            "没有 Senate 的条目：运行 senate setup install --yes",
-                            "no Senate entries: run senate setup install --yes",
+                            "未启用可选的全局集成",
+                            "optional global integration is off",
                         ),
                         HarnessState::Foreign => l.pick(
                             "名为 senate 的条目不运行 Senate",
@@ -672,16 +674,19 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                 "{}",
                 service::render_install(&plan, spec.platform, yes, locale)
             );
-            let rt = runtime(false)?;
-            for program in &plan.programs {
-                let harness = install::runtime::HarnessRuntime::for_service(program);
-                if let Some(line) = rt.block_on(harness.ensure(
-                    &spec.config,
-                    install::runtime::ConfigUpdate::Unchanged,
-                    yes,
-                    locale,
-                )) {
-                    println!("{line}");
+            // Dedicated sessions bootstrap their own server when launched.
+            if crate::delivery::codex::CodexConfig::uses_shared_server(&spec.config) {
+                let rt = runtime(false)?;
+                for program in &plan.programs {
+                    let harness = install::runtime::HarnessRuntime::for_service(program);
+                    if let Some(line) = rt.block_on(harness.ensure(
+                        &spec.config,
+                        install::runtime::ConfigUpdate::Unchanged,
+                        yes,
+                        locale,
+                    )) {
+                        println!("{line}");
+                    }
                 }
             }
             if let Some(distro) = crate::wsl::distro() {

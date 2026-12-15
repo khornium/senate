@@ -13,8 +13,8 @@
 //!   turn. agy has no hook for the end of a conversation.
 //! - `antigravity-cli/settings.json` gains `mcp(senate/*)` in
 //!   `permissions.allow`: Senate's own tools run unasked, the way Codex's
-//!   `default_tools_approval_mode = "approve"` does it, so a hosted agy with
-//!   nobody at its terminal does not block on its first Senate tool call.
+//!   `default_tools_approval_mode = "approve"` does it. Hosted agy receives
+//!   this grant in its own settings regardless of the installed grant.
 //!   `mcp(senate)` alone does not match a tool; `mcp(senate/*)` does.
 //!
 //! Every other key, server, hook and grant is kept, in its order; each file

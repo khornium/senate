@@ -7,7 +7,7 @@ import Foundation
 /// The binaries are copied to `~/Library/Application Support/ai.elata.senate.macos/bin`
 /// (a path that outlives app updates, which the service points at). The
 /// Senate home is the default `~/.senate`, the one place every client
-/// already looks: the CLI, and the MCP server and hooks `senate setup`
+/// already looks: the CLI, and the MCP server and hooks `senate setup install`
 /// writes for Claude Code, Codex and agy, carry no `SENATE_HOME`, so a home
 /// anywhere else would leave them talking to no daemon.
 ///
@@ -145,9 +145,8 @@ nonisolated struct ManagedDaemon: Sendable {
     }
 
     /// Install and start: copy the binaries, mark the home, run
-    /// `senate setup --local --yes` (the profile, the harness integrations,
-    /// the service), record the version, and link the CLI into
-    /// `~/.local/bin` where nothing is. Also how an app-managed daemon that
+    /// `senate setup --local --yes` (the profile and service), record the
+    /// version, and link the CLI into `~/.local/bin` where nothing is. Also how an app-managed daemon that
     /// stopped is started again: setup changes only what is missing.
     func install(path: String, person: String) throws {
         try copyHelpers()

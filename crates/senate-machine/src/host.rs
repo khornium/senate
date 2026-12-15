@@ -98,6 +98,7 @@ use tokio::sync::broadcast;
 use crate::host_approval::observed_at;
 use crate::ipc::{self, HostedModel, HostedRuntime, Request};
 pub mod codex_backend;
+pub(crate) mod scoped;
 
 #[cfg(unix)]
 use crate::paths::SOCKET_PATH_LIMIT;
@@ -746,6 +747,13 @@ pub const AGY_SEED: &str = "You are a senator in Senate, started by Senate in a 
 Read your Senate inbox now (the senate MCP server's inbox tool) and act on what it asks; \
 answer each request in its thread.";
 
+pub(crate) fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    return path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok();
+    #[cfg(windows)]
+    return std::fs::metadata(path).is_ok_and(|meta| crate::fsmode::runnable(path, &meta));
+}
+
 pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::Result<PathBuf> {
     let dir = directory(paths, id);
     let socket = socket(paths, id);
@@ -778,14 +786,6 @@ pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::
         Err(e) => return Err(e.into()),
     }
 
-    #[cfg(unix)]
-    let executable = |path: &Path| {
-        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    };
-    #[cfg(windows)]
-    let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|meta| crate::fsmode::runnable(path, &meta))
-    };
     let found =
         if program.components().count() == 1 && program.file_name() == Some(program.as_os_str()) {
             std::env::var_os("PATH")
@@ -837,6 +837,16 @@ pub(crate) fn start(
         .stdout(Stdio::piped());
     if let Some(owner) = session.test_owner {
         command.env(crate::testenv::OWNER_ENV, owner.to_string());
+        // An in-process fixture daemon inherits the developer's profile.
+        // Never read its hooks or MCP servers in fixture launches.
+        if runtime == HostedRuntime::Claude {
+            command.env(
+                "CLAUDE_CONFIG_DIR",
+                paths.home().join("fixture-claude-profile"),
+            );
+        } else if runtime == HostedRuntime::Agy {
+            command.env("HOME", paths.home().join("fixture-agy-profile"));
+        }
     }
     if session.resume {
         command.arg("--resume");
@@ -1187,8 +1197,12 @@ pub async fn run(
     pump.abort();
     #[cfg(target_os = "macos")]
     appearance.abort();
-    // The runtime's normal SessionEnd hook usually gets there first. A
-    // crash or stop without that hook must also retire this session.
+    // The dedicated backend has no SessionEnd hook. Sync the final branch
+    // before the daemon takes the last checkpoint, as the native hook does.
+    if backend_lease.is_some() {
+        crate::session::gather_synced(paths, cwd, crate::hook::HookTimeouts::default().git).await;
+    }
+    // Retire the session even on crash or stop without a runtime hook.
     let end = Request::HostedSessionEnd {
         session_id: session.session_id.to_owned(),
         host_id: id.clone(),
@@ -1514,7 +1528,7 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
         codex_override,
         scheme,
     } = *ctx;
-    use senate_host::harness::{self, agy, claude, codex};
+    use senate_host::harness::{self, agy, codex};
     let program = match runtime {
         HostedRuntime::Codex => codex::native_program(session.program.to_path_buf()),
         _ => session.program.to_path_buf(),
@@ -1544,22 +1558,15 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
             )
         }
         HostedRuntime::Claude => {
-            // Seed Claude Code's per-project workspace trust in ~/.claude.json
-            // so hosted sessions in trusted repos/worktrees do not stall on the
-            // interactive "Quick safety check" dialog. Best-effort; never blocks
-            // launch if the file is unavailable or outside test confinement.
-            if let Err(err) = ensure_claude_workspace_trusted(cwd) {
-                tracing::debug!(error = %err, cwd = %cwd.display(), "skipped Claude workspace trust pre-seeding");
-            }
-            // Claude merges this overlay with its other settings. Only a
-            // Senate-hosted Claude session runs these observer hooks.
-            let exe = std::env::current_exe()?;
-            let hook_cmd = crate::install::hook_command(&exe.to_string_lossy(), "hosted-approval");
-            #[cfg(unix)]
-            let hook_cmd = format!("{hook_cmd} >/dev/null 2>&1 || :");
-            let command = claude::session(cmd, session.session_id, session.resume, dir, &hook_cmd)?
-                .args(session.model.runtime_args(runtime))
-                .args(review_args(session, runtime));
+            let opts = crate::install::InstallOptions::resolve_claude(
+                crate::paths::without_verbatim(&std::env::current_exe()?),
+                None,
+                Some(program),
+            )?;
+            let command =
+                scoped::claude_session(cmd, session.session_id, session.resume, dir, &opts)?
+                    .args(session.model.runtime_args(runtime))
+                    .args(review_args(session, runtime));
             // Claude Code shows this in its prompt and the window title, so
             // an attached terminal says which senator it is.
             match session.name {
@@ -1575,7 +1582,8 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
                 Some(id) if session.resume => agy::Start::Resume(id),
                 _ => agy::Start::Prompt(AGY_SEED),
             };
-            agy::session(cmd, cwd, dir, start)?
+            let permissions = scoped::agy_permissions(&scoped::gemini_dir(None)?)?;
+            agy::session_with_permissions(cmd, cwd, dir, start, permissions)?
                 .args(session.model.runtime_args(runtime))
                 .args(review_args(session, runtime))
         }
@@ -1617,92 +1625,6 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
             .env_remove(HOSTED_AGY_ENV),
     };
     Ok(command)
-}
-
-/// Resolve Claude Code's user config file (`$CLAUDE_CONFIG_DIR/.claude.json`
-/// or `~/.claude.json`).
-fn claude_user_config_path() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !dir.trim().is_empty()
-    {
-        return Some(PathBuf::from(dir).join(".claude.json"));
-    }
-    dirs::home_dir().map(|h| h.join(".claude.json"))
-}
-
-/// Mark `cwd` (and its canonical real path, if different) as trusted in
-/// Claude Code's `.claude.json` (`projects.<path>.hasTrustDialogAccepted = true`),
-/// preserving all other keys and writing atomically under an advisory lock.
-fn ensure_claude_workspace_trusted(cwd: &Path) -> anyhow::Result<()> {
-    let Some(path) = claude_user_config_path() else {
-        return Ok(());
-    };
-    if !crate::testenv::confined(&path) {
-        return Ok(());
-    }
-    ensure_claude_workspace_trusted_at(&path, cwd)
-}
-
-fn ensure_claude_workspace_trusted_at(path: &Path, cwd: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let lock_path = path.with_extension("json.senate.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    lock_file.lock()?;
-    let result = (|| -> anyhow::Result<()> {
-        let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
-            Ok(_) => serde_json::json!({}),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-            Err(e) => return Err(e.into()),
-        };
-        let Some(root_obj) = root.as_object_mut() else {
-            return Ok(());
-        };
-        let projects = root_obj
-            .entry("projects")
-            .or_insert_with(|| serde_json::json!({}));
-        let Some(projects_obj) = projects.as_object_mut() else {
-            return Ok(());
-        };
-        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-        let mut keys = vec![canonical.to_string_lossy().into_owned()];
-        let raw = cwd.to_string_lossy().into_owned();
-        if !keys.contains(&raw) {
-            keys.push(raw);
-        }
-        let mut changed = false;
-        for key in keys {
-            let entry = projects_obj
-                .entry(key)
-                .or_insert_with(|| serde_json::json!({}));
-            if let Some(obj) = entry.as_object_mut()
-                && obj.get("hasTrustDialogAccepted").and_then(|v| v.as_bool()) != Some(true)
-            {
-                obj.insert(
-                    "hasTrustDialogAccepted".to_owned(),
-                    serde_json::Value::Bool(true),
-                );
-                changed = true;
-            }
-        }
-        if !changed {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec_pretty(&root)?;
-        let tmp = path.with_extension(format!("json.senate.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    let _ = lock_file.unlock();
-    result
 }
 
 /// How often a host checks that its directory is still there.
@@ -3626,31 +3548,6 @@ mod relay_tests {
                 .environment(CODEX_WS_TOKEN_ENV)
                 .and_then(|v| v.to_str()),
             Some("ws-secret")
-        );
-    }
-
-    #[test]
-    fn claude_workspace_trust_seeds_and_preserves_existing_claude_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join(".claude.json");
-        let repo = dir.path().join("vellux");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(
-            &config,
-            r#"{"theme":"dark","projects":{"/existing":{"allowedTools":["Bash"]}}}"#,
-        )
-        .unwrap();
-
-        ensure_claude_workspace_trusted_at(&config, &repo).unwrap();
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        assert_eq!(parsed["theme"], "dark");
-        assert_eq!(parsed["projects"]["/existing"]["allowedTools"][0], "Bash");
-        let canonical = std::fs::canonicalize(&repo).unwrap();
-        assert_eq!(
-            parsed["projects"][canonical.to_string_lossy().as_ref()]["hasTrustDialogAccepted"],
-            true
         );
     }
 

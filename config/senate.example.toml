@@ -1,7 +1,7 @@
 # A developer machine under a team's Senate. Copy to ~/.senate/senate.toml
 # (or $SENATE_HOME/senate.toml) and keep it private: chmod 600. Then:
 #
-#   senate setup install --yes     # once: the MCP server and hooks for Claude Code / Codex
+#   senate setup install           # preview optional integration for bare terminals and native agy
 #   senated --machine        # the daemon
 #   senate status
 #
@@ -140,7 +140,7 @@ person = "alice"
 # desktop = false   # default true
 
 # Optional: which sessions the installed `claude` / `codex` / `agy` hooks
-# serve. The hooks fire in every session of those runtimes on this machine.
+# serve. Opt-in global hooks also fire in bare terminals.
 # By default Senate serves the sessions it hosts (`senate spawn`) and the
 # ones that ask to join (the `join` tool); any other session's hooks print
 # nothing and record nothing. Set this to register every session whose

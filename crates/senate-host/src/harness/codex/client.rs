@@ -173,6 +173,18 @@ impl Review {
     }
 }
 
+pub(super) fn session_hooks_trusted(result: &Value) -> Result<bool, RpcError> {
+    let hooks = result["data"][0]["hooks"]
+        .as_array()
+        .ok_or_else(|| RpcError::Protocol("missing hooks in hooks/list response".into()))?;
+    // All events may be supplied by the user layer. In that case there
+    // are no session declarations to validate.
+    Ok(hooks
+        .iter()
+        .filter(|hook| hook["source"] == "sessionFlags")
+        .all(|hook| hook["enabled"] == true && hook["trustStatus"] == "trusted"))
+}
+
 pub struct Client {
     ws: WebSocket,
     next_id: u64,
@@ -230,6 +242,11 @@ impl Client {
             }
             return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// Inspect only the process-scoped hooks in the server's startup directory.
+    pub async fn session_hooks_trusted(&mut self) -> Result<bool, RpcError> {
+        session_hooks_trusted(&self.request("hooks/list", "", json!({})).await?)
     }
 
     /// The first page suffices: a continuation also rules out a proven idle daemon.
@@ -477,6 +494,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_trust_probe_ignores_project_hooks_and_reports_disabled_or_modified_flags() {
+        let mut list = json!({"data":[{"hooks":[
+            {"source":"project","enabled":true,"trustStatus":"untrusted"},
+            {"source":"sessionFlags","enabled":true,"trustStatus":"trusted"}
+        ]}]});
+        assert!(session_hooks_trusted(&list).unwrap());
+        list["data"][0]["hooks"][1]["enabled"] = false.into();
+        assert!(!session_hooks_trusted(&list).unwrap());
+        list["data"][0]["hooks"][1]["enabled"] = true.into();
+        list["data"][0]["hooks"][1]["trustStatus"] = "modified".into();
+        assert!(!session_hooks_trusted(&list).unwrap());
+        assert!(session_hooks_trusted(&json!({})).is_err());
+    }
+
     #[test]
     fn a_model_list_row_gives_its_efforts_and_speed_tiers() {
         let row = json!({

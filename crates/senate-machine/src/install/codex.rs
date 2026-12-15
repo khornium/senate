@@ -17,8 +17,8 @@
 //! and the same for UserPromptSubmit, SessionEnd and Stop. The file is edited with
 //! `toml_edit`, so every other table, key and comment stays as it was; keys
 //! the user added to `[mcp_servers.senate]` are kept. Senate's own tools are
-//! approved up front: a hosted Codex has nobody at its terminal to answer
-//! an approval prompt, and would block on its first Senate tool call. The
+//! approved up front. Dedicated hosted sessions pass their own server and
+//! approval mode to the app-server at startup. The
 //! hosted TUI cannot set this for itself: `codex resume --remote` does not
 //! pass `mcp_servers.*` overrides on to the app-server, where the tools
 //! run. Codex runs a hook only once it is trusted in `/hooks`; `install`
@@ -28,7 +28,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use senate_core::Locale;
@@ -95,7 +94,7 @@ fn scan_group(group_hooks: Option<&mut Item>, sub: &str, want: &str, previous_ex
 /// `hook session-end` needs about one.
 const SESSION_END_TIMEOUT_SECS: u64 = 3;
 
-fn timeout_for(event: &str) -> i64 {
+pub(crate) fn timeout_for(event: &str) -> i64 {
     let secs = if event == "SessionEnd" {
         SESSION_END_TIMEOUT_SECS
     } else {
@@ -273,19 +272,13 @@ fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::R
         // using Codex's normalized identity. Both inline and table arrays
         // deserialize to the same group.
         let groups: Vec<serde_json::Value> = parsed["hooks"][event].clone().try_into()?;
-        for (index, group) in groups
+        for (index, _) in groups
             .iter()
             .enumerate()
             .filter(|(_, group)| *group == &expected)
         {
-            let mut identity = group.clone();
-            identity["hooks"][0]["async"] = false.into();
-            identity["event_name"] = label.clone().into();
-            identity.sort_all_objects();
-            let hash = format!(
-                "sha256:{:x}",
-                Sha256::digest(serde_json::to_vec(&identity)?)
-            );
+            let hash =
+                senate_host::harness::codex::command_hash(&label, &command, timeout_for(event));
             let key = format!("{}:{label}:{index}:0", path.display());
             let states = hooks
                 .entry("state")

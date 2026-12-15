@@ -10,8 +10,7 @@ The command is published as the [`senate`](https://crates.io/crates/senate) pack
 
 ```sh
 cargo install senate senated
-senate setup install --yes          # register Senate with Claude Code, Codex and agy
-senate setup service install --yes  # keep the daemon running, from login
+senate setup                        # local profile and daemon service
 senate join                         # in each repository: bind it to a committee
 ```
 
