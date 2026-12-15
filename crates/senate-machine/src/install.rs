@@ -495,6 +495,13 @@ pub enum McpPlan {
     },
 }
 
+pub(crate) fn claude_mcp_matches(entry: &Value, exe: &Path) -> bool {
+    entry["command"]
+        .as_str()
+        .is_some_and(|cmd| Some(cmd) == exe.to_str())
+        && entry["args"] == json!(["mcp"])
+}
+
 fn mcp_plan(opts: &InstallOptions) -> McpPlan {
     let Some(entry) = std::fs::read_to_string(&opts.user_config)
         .ok()
@@ -509,7 +516,7 @@ fn mcp_plan(opts: &InstallOptions) -> McpPlan {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if command == opts.exe_str() && args == ["mcp"] {
+    if claude_mcp_matches(&entry, &opts.exe) {
         McpPlan::Present
     } else {
         McpPlan::Replace {
