@@ -161,7 +161,7 @@ import SenateCore
         let picture = pasteboard()
         picture.writeObjects([NSImage(data: png(8, 8))!])
         let items = TerminalDrops.dropped(on: picture, at: Date(timeIntervalSince1970: 0))
-        guard case let .picture(name, data)? = items.first, items.count == 1 else {
+        guard case let .bytes(name, data)? = items.first, items.count == 1 else {
             Issue.record("a picture: \(items)")
             return
         }
@@ -233,7 +233,7 @@ import SenateCore
             // ⌃⇧⌘4 to the clipboard: a picture alone.
             let shot = pasteboard()
             shot.writeObjects([NSImage(data: png(8, 8))!])
-            guard case let .picture(name, data)? = TerminalDrops.pasted(on: shot) else {
+            guard case let .bytes(name, data)? = TerminalDrops.pasted(on: shot) else {
                 Issue.record("a screenshot")
                 return
             }
@@ -305,7 +305,7 @@ import SenateCore
 
         typed.text = ""
         let shot = png(6, 6)
-        drops.send([.picture(name: "paste-1.png", png: shot)])
+        drops.send([.bytes(name: "paste-1.png", data: shot)])
         for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
         #expect(core.calls.contains("dropTerminal s-claude paste-1.png \(shot.count)"))
         #expect(typed.text == "\u{1b}[200~/tmp/senate-fake/drops/s-claude/d2/paste-1.png\u{1b}[201~ ")
@@ -325,6 +325,180 @@ import SenateCore
         #expect(!drops.takeDrop(files))
         #expect(!drops.takePaste(files))
         #expect(!drops.accepts(files))
+    }
+
+    // MARK: A system drag's temporary file
+
+    /// The screenshot thumbnail's file (⇧⌘4, ⇧⌘5), as `screencaptureui`
+    /// drags it: in `TemporaryItems/NSIRD_screencaptureui_…`, which only
+    /// the app it was dropped on may read, and which goes seconds later.
+    private func screenshotDrop() throws -> (file: URL, dir: URL, png: Data) {
+        let dir = try folder()
+            .appendingPathComponent("TemporaryItems/NSIRD_screencaptureui_\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("Screenshot 2026-12-15 at 1.33.38 PM.png")
+        let data = png(30, 20)
+        try data.write(to: file)
+        return (file, dir, data)
+    }
+
+    /// `TemporaryItems` and `NSIRD_…` mark a system drag's temporary file,
+    /// case ignored, links followed or not; anything else is a file.
+    @Test func aSystemDragsTemporaryFileIsKnown() throws {
+        let paths = [
+            "/var/folders/bs/x1y2z3/T/TemporaryItems/NSIRD_screencaptureui_UbYO2C/Screenshot 2026-12-15 at 1.33.38 PM.png",
+            "/private/var/folders/bs/x1y2z3/T/TemporaryItems/shot.png",
+            "/var/folders/bs/x1y2z3/T/temporaryitems/nsird_screencaptureui_abc/a.png",
+            "/var/folders/bs/x1y2z3/T/NSIRD_Preview_abc/a.png",
+        ]
+        for path in paths {
+            #expect(Attachment.isEphemeralSystemDrop(URL(fileURLWithPath: path)), "\(path)")
+        }
+        for path in ["/Users/wendell/Desktop/Screenshot.png", "/tmp/notes.txt", "/Users/a/TemporaryItemsX/a.png",
+                     "/Users/a/MY_NSIRD/a.png"] {
+            #expect(!Attachment.isEphemeralSystemDrop(URL(fileURLWithPath: path)), "\(path)")
+        }
+        #expect(!Attachment.isEphemeralSystemDrop(URL(string: "https://x/TemporaryItems/a.png")!))
+
+        // Through a link: the link's own path says nothing, its target does.
+        let (file, _, _) = try screenshotDrop()
+        let link = try folder().appendingPathComponent("shot.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        #expect(Attachment.isEphemeralSystemDrop(link))
+        #expect(!Attachment.isEphemeralSystemDrop(try folder().appendingPathComponent("plain.png")))
+    }
+
+    /// The composer reads a system drag's temporary file at once: bytes,
+    /// under its own name, with a small picture, still sent whole after
+    /// `screencaptureui` has removed its folder. An ordinary file is kept
+    /// by its URL still.
+    @Test func aScreenshotThumbnailDropIsReadIntoTheComposer() async throws {
+        let (file, dir, data) = try screenshotDrop()
+        let a = try Attachment.file(file)
+        #expect(a.name == "Screenshot 2026-12-15 at 1.33.38 PM.png")
+        #expect(a.data == data && a.fileURL == nil && a.size == data.count && !a.isFolder)
+        #expect(a.thumbnail != nil)
+        try FileManager.default.removeItem(at: dir)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        let store = CoreStore(makeCore: { [core] in core }, defaults: UserDefaults(suiteName: "senate-tests-\(UUID())")!,
+                              notifications: false)
+        let paths = try await store.stage([a], sessionId: "s-claude", core: core)
+        #expect(paths == ["/tmp/senate-fake/drops/fixture/Screenshot 2026-12-15 at 1.33.38 PM.png"])
+        #expect(core.calls.contains("drop s-claude Screenshot 2026-12-15 at 1.33.38 PM.png \(data.count)"))
+        #expect(core.calls.filter { $0.hasPrefix("dropPath ") }.isEmpty)
+
+        // Read as the drop came (the provider's callback): taken from those
+        // bytes, though the file is gone.
+        let early = try Attachment.file(file, read: data)
+        #expect(early.data == data && early.name == "Screenshot 2026-12-15 at 1.33.38 PM.png")
+        // Gone before it was read: refused, not kept by a path no one can open.
+        #expect(throws: Attachment.Refusal.unreadable("Screenshot 2026-12-15 at 1.33.38 PM.png")) {
+            try Attachment.file(file)
+        }
+        #expect(throws: Attachment.Refusal.tooLarge("big.png")) {
+            let (_, again, _) = try screenshotDrop()
+            let big = again.appendingPathComponent("big.png")
+            try Data(count: 64).write(to: big)
+            _ = try Attachment.ephemeralBytes(big, limit: 63)
+        }
+        #expect(try Attachment.ephemeralBytes(try folder().appendingPathComponent("plain.png")) == nil)
+    }
+
+    /// A screenshot thumbnail dropped on a terminal of a session on this
+    /// Mac: its path is never typed (the agent may not open it); it is read
+    /// as it is dropped, staged as terminal bytes under its own name, even
+    /// though its folder is gone at once, and the staged path is typed.
+    @Test func aScreenshotThumbnailDropOnThisMacIsStaged() async throws {
+        let (file, dir, data) = try screenshotDrop()
+        let (_, drops, typed) = terminal(uploadsFiles: false)
+        let start = core.calls.count
+        var calls: [String] { Array(core.calls.dropFirst(start)) }
+
+        let shot = pasteboard()
+        shot.writeObjects([file as NSURL])
+        #expect(TerminalDrops.dropped(on: shot) == [.bytes(name: file.lastPathComponent, data: data)])
+        #expect(drops.takeDrop(shot))
+        try FileManager.default.removeItem(at: dir)
+        for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(calls == ["dropTerminal s-claude Screenshot 2026-12-15 at 1.33.38 PM.png \(data.count)"])
+        #expect(typed.text == "\u{1b}[200~'/tmp/senate-fake/drops/s-claude/d2/Screenshot 2026-12-15 at 1.33.38 PM.png'\u{1b}[201~ ")
+        #expect(!typed.text.contains("NSIRD_") && !typed.text.contains("TemporaryItems"))
+        #expect(Thumbnails.has("/tmp/senate-fake/drops/s-claude/d2/Screenshot 2026-12-15 at 1.33.38 PM.png"))
+    }
+
+    /// An ordinary file and a screenshot thumbnail dropped together on this
+    /// Mac's session: the file's own path (not uploaded), the screenshot
+    /// staged, typed in the drop's order. For another machine's session
+    /// both are uploaded, in order.
+    @Test func aMixedDropKeepsItsOrder() async throws {
+        let (shotFile, _, data) = try screenshotDrop()
+        let dir = try folder()
+        let file = dir.appendingPathComponent("my log.txt")
+        try Data("hello".utf8).write(to: file)
+        let staged = "'/tmp/senate-fake/drops/s-claude/d2/Screenshot 2026-12-15 at 1.33.38 PM.png'"
+
+        let (_, local, localTyped) = terminal(uploadsFiles: false)
+        var start = core.calls.count
+        let both = pasteboard()
+        both.writeObjects([shotFile as NSURL, file as NSURL])
+        #expect(local.takeDrop(both))
+        for _ in 0..<200 where local.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(Array(core.calls.dropFirst(start)) == ["dropTerminal s-claude Screenshot 2026-12-15 at 1.33.38 PM.png \(data.count)"])
+        #expect(localTyped.text == "\u{1b}[200~\(staged) \(Attachment.shellQuoted(file.path))\u{1b}[201~ ")
+        #expect(local.upload == nil)
+
+        localTyped.text = ""
+        start = core.calls.count
+        let reversed = pasteboard()
+        reversed.writeObjects([file as NSURL, shotFile as NSURL])
+        #expect(local.takeDrop(reversed))
+        for _ in 0..<200 where local.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(localTyped.text == "\u{1b}[200~\(Attachment.shellQuoted(file.path)) \(staged)\u{1b}[201~ ")
+        #expect(core.calls.dropFirst(start).filter { $0.hasPrefix("dropPath ") }.isEmpty)
+
+        let (_, remote, remoteTyped) = terminal(uploadsFiles: true)
+        start = core.calls.count
+        let again = pasteboard()
+        again.writeObjects([file as NSURL, shotFile as NSURL])
+        #expect(remote.takeDrop(again))
+        for _ in 0..<200 where remote.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(Array(core.calls.dropFirst(start)) == [
+            "dropPath s-claude my log.txt terminal=true",
+            "dropTerminal s-claude Screenshot 2026-12-15 at 1.33.38 PM.png \(data.count)",
+        ])
+        #expect(remoteTyped.text == "\u{1b}[200~'/tmp/senate-fake/drops/s-claude/d1/my log.txt' \(staged)\u{1b}[201~ ")
+    }
+
+    /// On this Mac an ordinary file is still typed as its own path, nothing
+    /// sent; a screenshot thumbnail that could not be read is refused, its
+    /// path not typed.
+    @Test func anOrdinaryDropOnThisMacIsTypedAndAnUnreadableThumbnailRefused() async throws {
+        let dir = try folder()
+        let file = dir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: file)
+        let (_, drops, typed) = terminal(uploadsFiles: false)
+        let start = core.calls.count
+        var calls: [String] { Array(core.calls.dropFirst(start)) }
+
+        let plain = pasteboard()
+        plain.writeObjects([file as NSURL])
+        #expect(drops.takeDrop(plain))
+        #expect(!drops.busy)
+        #expect(typed.text == "\u{1b}[200~\(file.path)\u{1b}[201~ ")
+        #expect(calls.isEmpty, "nothing sent")
+
+        typed.text = ""
+        let (shotFile, shotDir, _) = try screenshotDrop()
+        try FileManager.default.removeItem(at: shotDir)
+        let gone = pasteboard()
+        gone.writeObjects([shotFile as NSURL])
+        #expect(TerminalDrops.dropped(on: gone) == [.file(shotFile)])
+        #expect(drops.takeDrop(gone))
+        for _ in 0..<200 where drops.busy { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(typed.text.isEmpty)
+        #expect(calls.isEmpty)
+        #expect(drops.upload?.failed?.contains("Screenshot 2026-12-15 at 1.33.38 PM.png") == true)
     }
 
     // MARK: A remote file:// link

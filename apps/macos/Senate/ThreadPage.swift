@@ -930,7 +930,11 @@ struct AttachmentIntake {
                 took = true
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
-                    Task { @MainActor in takeFiles([url]) }
+                    // A system drag's temporary file (the screenshot
+                    // thumbnail's) is read here, as soon as it comes: it
+                    // may be gone by the time the main actor gets to it.
+                    let read = try? Attachment.ephemeralBytes(url)
+                    Task { @MainActor in takeFile(url, read: read) }
                 }
             } else if provider.canLoadObject(ofClass: NSImage.self) {
                 took = true
@@ -944,12 +948,15 @@ struct AttachmentIntake {
     }
 
     func takeFiles(_ urls: [URL]) {
-        for url in urls {
-            do {
-                attachments.wrappedValue.append(try Attachment.file(url))
-            } catch {
-                refused?(describe(error))
-            }
+        for url in urls { takeFile(url) }
+    }
+
+    /// One file, `read` its bytes when they were read as it was dropped.
+    func takeFile(_ url: URL, read: Data? = nil) {
+        do {
+            attachments.wrappedValue.append(try Attachment.file(url, read: read))
+        } catch {
+            refused?(describe(error))
         }
     }
 

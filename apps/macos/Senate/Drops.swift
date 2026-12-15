@@ -100,7 +100,10 @@ extension CoreStore {
 /// A drop of files and folders types their own paths when the session runs
 /// on this Mac (`uploadsFiles` false: it reads them where they are), and
 /// uploads them to the session's drops first when it runs elsewhere. A
-/// dropped picture with no file is always staged.
+/// dropped picture with no file is always staged, and so is a file the
+/// system lends the app for the drag only (the screenshot thumbnail's,
+/// `Attachment.isEphemeralSystemDrop`): it is read as it is dropped, since
+/// no other process may open it and it is soon removed.
 @Observable
 @MainActor
 final class TerminalDrops {
@@ -130,16 +133,27 @@ final class TerminalDrops {
 
     /// One thing to send.
     enum Item: Equatable {
+        /// A file or folder on this Mac, by its URL.
         case file(URL)
-        case picture(name: String, png: Data)
+        /// Bytes in memory, under a file name: a picture pasted or dropped
+        /// with no file, or a system drag's temporary file, read.
+        case bytes(name: String, data: Data)
     }
 
     /// What a drop holds for the session: files by their URL; else a
     /// picture alone (no text with it); else nothing of ours.
+    ///
+    /// A system drag's temporary file (`Attachment.isEphemeralSystemDrop`)
+    /// is read now, while the drop is being performed, and comes as its
+    /// bytes under its own name; one that cannot be read (or is too large)
+    /// stays a URL, for `send` to say why.
     nonisolated static func dropped(on pasteboard: NSPasteboard, at date: Date = Date()) -> [Item] {
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
-            return urls.map(Item.file)
+            return urls.map { url in
+                guard let data = try? Attachment.ephemeralBytes(url) else { return .file(url) }
+                return .bytes(name: url.lastPathComponent, data: data)
+            }
         }
         return picture(on: pasteboard, at: date).map { [$0] } ?? []
     }
@@ -158,7 +172,7 @@ final class TerminalDrops {
               let images = pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
               let image = images.first, let png = Attachment.pngData(image)
         else { return nil }
-        return .picture(name: Attachment.pastedName(at: date), png: png)
+        return .bytes(name: Attachment.pastedName(at: date), data: png)
     }
 
     var busy: Bool { running != nil }
@@ -179,21 +193,30 @@ final class TerminalDrops {
     }
 
     /// A drop: files typed as their own paths on this Mac, uploaded and
-    /// typed as their staged paths for another machine; a picture staged.
+    /// typed as their staged paths for another machine; a picture, and a
+    /// system drag's temporary file, staged.
+    ///
+    /// On this Mac, a drop of files only types their paths at once, nothing
+    /// copied; one with bytes in it (or a temporary file that could not be
+    /// read) goes through `send`, which stages those and keeps the other
+    /// files' own paths, all typed in the drop's order.
     @discardableResult
     func takeDrop(_ pasteboard: NSPasteboard) -> Bool {
         guard sessionId != nil, accepting() else { return false }
-        let items = Self.dropped(on: pasteboard)
+        var items = Self.dropped(on: pasteboard)
         guard !items.isEmpty else { return false }
         if !uploadsFiles {
+            items = items.filter { item in
+                guard case let .file(url) = item, !Attachment.isEphemeralSystemDrop(url) else { return true }
+                return FileManager.default.fileExists(atPath: url.path)
+            }
+            guard !items.isEmpty else { return false }
             let paths = items.compactMap { item -> String? in
-                guard case let .file(url) = item else { return nil }
+                guard case let .file(url) = item, !Attachment.isEphemeralSystemDrop(url) else { return nil }
                 return url.path
             }
-            if !paths.isEmpty {
-                let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
-                guard !existing.isEmpty else { return false }
-                type(existing)
+            if paths.count == items.count {
+                type(paths)
                 return true
             }
         }
@@ -209,43 +232,68 @@ final class TerminalDrops {
         return true
     }
 
+    /// What `send` does with one item.
+    private enum Step {
+        /// A file this Mac's session reads where it is: its path, typed.
+        case local(String)
+        /// A file or folder streamed from disk to the session's drops.
+        case upload(URL)
+        /// Bytes sent to the session's drops.
+        case bytes(name: String, data: Data)
+    }
+
     /// Send each item, in order, then type their paths in; nothing is
-    /// typed when one fails.
+    /// typed when one fails. For a session on this Mac (`uploadsFiles`
+    /// false) a file is not sent: its own path is typed in its place. A
+    /// system drag's temporary file is always sent, as bytes.
     func send(_ items: [Item]) {
         guard let sessionId, let core = core(), running == nil else { return }
         clearing?.cancel()
         // Checked here first: a folder too large is refused before a byte.
-        var checked: [(name: String, size: Int, item: Item)] = []
+        var checked: [(name: String, size: Int, step: Step)] = []
         for item in items {
             switch item {
+            case let .file(url) where !uploadsFiles && !Attachment.isEphemeralSystemDrop(url):
+                checked.append((url.lastPathComponent, 0, .local(url.path)))
             case let .file(url):
                 do {
                     let a = try Attachment.file(url)
-                    checked.append((a.name, a.size, .file(a.fileURL ?? url)))
+                    switch a.content {
+                    case let .file(file): checked.append((a.name, a.size, .upload(file)))
+                    case let .bytes(data): checked.append((a.name, a.size, .bytes(name: a.name, data: data)))
+                    }
                 } catch {
                     fail(describe(error), name: url.lastPathComponent)
                     return
                 }
-            case let .picture(name, png):
-                checked.append((name, png.count, item))
+            case let .bytes(name, data):
+                checked.append((name, data.count, .bytes(name: name, data: data)))
             }
         }
+        let uploads = checked.filter { if case .local = $0.step { false } else { true } }.count
         running = Task { [weak self] in
             var paths: [String] = []
             do {
-                for (i, entry) in checked.enumerated() {
-                    let index = i + 1
-                    self?.upload = Upload(progress: DropProgress(name: entry.name, index: index, count: checked.count,
+                var index = 0
+                for entry in checked {
+                    if case let .local(path) = entry.step {
+                        paths.append(path)
+                        continue
+                    }
+                    index += 1
+                    self?.upload = Upload(progress: DropProgress(name: entry.name, index: index, count: uploads,
                                                                  total: UInt64(max(0, entry.size))))
                     guard let listener = self?.progress(of: index) else { return }
-                    switch entry.item {
-                    case let .file(url):
+                    switch entry.step {
+                    case .local:
+                        break // typed as it is, above
+                    case let .upload(url):
                         paths.append(try await core.sessionDropPath(sessionId: sessionId, localPath: url.path,
                                                                     fromTerminal: true, listener: listener))
-                    case let .picture(name, png):
+                    case let .bytes(name, data):
                         let path = try await core.sessionDropTerminalBytes(sessionId: sessionId, name: name,
-                                                                           bytes: png, listener: listener)
-                        Thumbnails.remember(path: path, data: png)
+                                                                           bytes: data, listener: listener)
+                        Thumbnails.remember(path: path, data: data)
                         paths.append(path)
                     }
                     // Let go (`cancel`): nothing more is sent or typed.

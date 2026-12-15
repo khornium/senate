@@ -9,7 +9,10 @@ import UniformTypeIdentifiers
 ///
 /// A file or folder on disk is kept by its URL and streamed from disk when
 /// sent (`sessionDropPath`), never read whole into memory here; a picture
-/// pasted or picked from Photos has only its bytes (`sessionDrop`).
+/// pasted or picked from Photos has only its bytes (`sessionDrop`). A file
+/// the system lends the app for a drag only (`isEphemeralSystemDrop`, such
+/// as the screenshot thumbnail's) is read into memory at once and sent as
+/// bytes under its own name.
 struct Attachment: Identifiable, Equatable {
     enum Content: Equatable {
         /// Bytes in memory: a pasted screenshot, a photo.
@@ -84,9 +87,19 @@ struct Attachment: Identifiable, Equatable {
     /// A file or folder dropped, chosen or pasted by its URL: kept by its
     /// URL (nothing is read but a small picture of an image), its size
     /// checked now. A link is taken for what it points to.
-    static func file(_ url: URL) throws -> Attachment {
+    ///
+    /// A system drag's temporary file (`isEphemeralSystemDrop`) is read
+    /// now instead and kept as bytes under its own name: only this app may
+    /// read it, and not for long (see there). `read` is its bytes when they
+    /// were already read, as soon as the drop came.
+    static func file(_ url: URL, read: Data? = nil) throws -> Attachment {
+        let original = url
         let url = url.standardizedFileURL.resolvingSymlinksInPath()
         let name = url.lastPathComponent
+        if let data = try read ?? ephemeralBytes(original) {
+            let isImage = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) ?? false
+            return Attachment(name: name, data: data, thumbnail: isImage ? Thumbnails.image(data) : nil)
+        }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .contentTypeKey]
         guard let values = try? url.resourceValues(forKeys: keys) else { throw Refusal.unreadable(name) }
         if values.isDirectory == true {
@@ -99,6 +112,50 @@ struct Attachment: Identifiable, Equatable {
         let isImage = values.contentType?.conforms(to: .image) ?? false
         return Attachment(name: name, fileURL: url, thumbnail: isImage ? Thumbnails.image(at: url) : nil,
                           isFolder: false, size: size)
+    }
+
+    /// Whether `url` is a file the system lends for one drag: a component
+    /// of its path (as given, or with links followed) is `TemporaryItems`
+    /// or starts with `NSIRD_`, case ignored. The screenshot thumbnail
+    /// (⇧⌘4, ⇧⌘5) drags
+    /// `/var/folders/…/T/TemporaryItems/NSIRD_screencaptureui_XXXXXX/Screenshot ….png`:
+    /// only the process the drag was dropped on may read it (its
+    /// `com.apple.macl`), so neither the daemon nor an agent in a terminal
+    /// can open that path, and `screencaptureui` removes it seconds later.
+    /// Such a file is read by the app at once and sent as bytes.
+    ///
+    /// Any other file, in `/tmp` or anywhere else, is not: it is still
+    /// typed or streamed by its path.
+    nonisolated static func isEphemeralSystemDrop(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        func lent(_ path: String) -> Bool {
+            (path as NSString).pathComponents.contains { part in
+                let part = part.lowercased()
+                return part == "temporaryitems" || part.hasPrefix("nsird_")
+            }
+        }
+        return lent(url.path) || lent(url.standardizedFileURL.resolvingSymlinksInPath().path)
+    }
+
+    /// A system drag's temporary file (`isEphemeralSystemDrop`), read
+    /// whole into memory now, not mapped: it stays whole when the file
+    /// goes. Nil for anything else (a folder too). Refused past 100 MiB,
+    /// or when it cannot be read.
+    nonisolated static func ephemeralBytes(_ url: URL, limit: Int = limit) throws -> Data? {
+        guard isEphemeralSystemDrop(url) else { return nil }
+        let name = url.lastPathComponent
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
+        if values?.isDirectory == true { return nil }
+        if let values {
+            guard values.isRegularFile == true else { throw Refusal.unreadable(name) }
+            guard (values.fileSize ?? 0) <= limit else { throw Refusal.tooLarge(name) }
+        }
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch { throw Refusal.unreadable(name) }
+        guard data.count <= limit else { throw Refusal.tooLarge(name) }
+        return data
     }
 
     /// A folder's files' size together, refused past 100 MiB or 4,096
