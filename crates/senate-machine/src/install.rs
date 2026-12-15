@@ -278,7 +278,7 @@ impl InstallOptions {
         Ok(opts)
     }
 
-    fn resolve_claude(
+    pub(crate) fn resolve_claude(
         exe: PathBuf,
         claude_dir: Option<PathBuf>,
         claude_bin: Option<PathBuf>,

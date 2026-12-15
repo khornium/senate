@@ -559,6 +559,23 @@ done
     let socket: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&socket, &project, TIMEOUT).await;
     assert_eq!(args[0], format!("--session-id={}", launched.session_id));
+    let check_overlays = |args: &[String]| {
+        let read = |flag: &str| {
+            let path = &args[args.iter().position(|arg| arg == flag).unwrap() + 1];
+            let file = std::fs::metadata(path).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let settings = read("--settings");
+        assert_eq!(settings["crossSessionInbound"], "accept");
+        assert_eq!(settings["hooks"].as_object().unwrap().len(), 8);
+        assert_eq!(
+            read("--mcp-config")["mcpServers"]["senate"]["args"][0],
+            "mcp"
+        );
+    };
+    check_overlays(&args);
+    let first = socket.clone();
     // The TUI is told the senator's alias as its own session name.
     assert!(args.contains(&"--name=fixture".to_owned()), "{args:?}");
     attach(&h, launched.senator.as_str(), b"\x1b[93;5u").await;
@@ -566,6 +583,7 @@ done
 
     h.stop().await;
     assert!(socket.exists());
+    check_overlays(&args);
     // Give the conflict attempt a slot beside the surviving host.
     h.config.hosted_session_limit = Some(2);
     start(&mut h).await;
@@ -647,6 +665,9 @@ done
     let socket: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&socket, &project, TIMEOUT).await;
     assert_eq!(args[0], format!("--resume={}", restored.session_id));
+    assert_ne!(first.parent(), socket.parent());
+    assert!(!first.with_file_name("claude-mcp.json").exists());
+    check_overlays(&args);
     // Restored by its primary name, it is still named by its alias.
     assert!(args.contains(&"--name=fixture".to_owned()), "{args:?}");
     attach(&h, restored.senator.as_str(), b"q\r").await;
@@ -680,6 +701,10 @@ async fn host_ready_without_publication_closes_its_tui_group() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, root.path());
+    let home = tempfile::tempdir_in(root.path()).unwrap();
+    let profile = tempfile::tempdir_in(root.path()).unwrap();
+    cmd.env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", profile.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
         .args(["native-id", "--program"])
@@ -716,6 +741,10 @@ async fn host_ready_without_publication_closes_its_tui_group() {
         "xterm-256color truecolor\n"
     );
 
+    assert!(directory.join("approval-hooks.json").is_file());
+    assert!(directory.join("claude-mcp.json").is_file());
+    assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 0);
+    assert!(!home.path().join(".claude.json").exists());
     drop(child.stdin.take()); // The starting daemon stopped before publishing.
     let exit = tokio::time::timeout(TIMEOUT, child.wait())
         .await
@@ -5120,7 +5149,7 @@ fn agy_trusts_only(args: &[String], project: &std::path::Path) {
     let real = std::fs::canonicalize(project).unwrap();
     assert_eq!(
         settings,
-        serde_json::json!({ "trustedWorkspaces": [real] }),
+        serde_json::json!({ "trustedWorkspaces": [real], "permissions":{"allow":["mcp(senate/*)"]} }),
         "{args:?}"
     );
 }

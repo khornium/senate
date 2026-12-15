@@ -402,12 +402,28 @@ async fn claude_prompt_requires_a_notification_and_the_desk_covers_an_away_chair
                 .with_file_name("approval-hooks.json")
                 .to_str()
                 .unwrap(),
+            "--mcp-config",
+            terminal
+                .socket
+                .with_file_name("claude-mcp.json")
+                .to_str()
+                .unwrap(),
             "--name=claude1",
         ]
     );
     let overlay: Value = serde_json::from_slice(&std::fs::read(&args[2]).unwrap()).unwrap();
-    assert_eq!(overlay.as_object().unwrap().len(), 1);
-    assert_eq!(overlay["hooks"].as_object().unwrap().len(), 4);
+    assert_eq!(overlay["crossSessionInbound"], "accept");
+    assert_eq!(overlay["hooks"].as_object().unwrap().len(), 8);
+    for (event, sub) in senate_bridge::install::HOOKS {
+        let groups = overlay["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(
+            groups[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(" hook {sub} --runtime claude"))
+        );
+    }
     for event in [
         "PermissionRequest",
         "Notification",
@@ -2851,4 +2867,111 @@ async fn late_claude_hooks_cannot_reopen_a_finished_turn() {
     assert!(fresh.body.contains("echo fresh"), "{}", fresh.body);
     terminal.stop();
     h.stop().await;
+}
+
+/// Run the generated hook commands under the actual hosted actor. Use
+/// the overlay's stdio server directly for an MCP handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_scoped_hooks_and_mcp_run_without_an_install() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (mut h, project) = fixture(false, Locale::En).await;
+    std::fs::write(
+        h.dir.path().join("tui"),
+        format!(
+            r#"#!/bin/sh
+set -e
+{RECORD_HOSTED_ARGV}
+export CLAUDE_PID=$$
+while IFS= read -r line; do
+    if [ "$line" = run ]; then
+        . ./events
+        touch finished
+    fi
+done
+"#
+        ),
+    )
+    .unwrap();
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Claude).await;
+    let args = hosted_fixture_argv(&terminal.socket, &project, WAIT).await;
+    let config = |flag: &str| -> Value {
+        let path = &args[args.iter().position(|a| a == flag).unwrap() + 1];
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let hooks = &config("--settings")["hooks"];
+    let mut script = String::new();
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PermissionRequest",
+        "Notification",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "Stop",
+        "SessionEnd",
+    ] {
+        let payload = json!({
+            "session_id":launch.session_id,"cwd":project,"hook_event_name":event,
+            "source":"startup","tool_name":"Read","tool_input":{},"notification_type":"permission_prompt"
+        });
+        std::fs::write(project.join(event), payload.to_string()).unwrap();
+        let command = hooks[event][0]["hooks"][0]["command"].as_str().unwrap();
+        script.push_str(&format!("( {command} ) < {event} > {event}.out\n"));
+    }
+    std::fs::write(project.join("events"), script).unwrap();
+    let mut viewer = terminal.viewer().await;
+    viewer.write_all(b"\x02\x00\x04run\r").await.unwrap();
+    eventually("all scoped hooks returned", WAIT, || {
+        project.join("finished").exists().then_some(())
+    })
+    .await;
+    let start: Value =
+        serde_json::from_slice(&std::fs::read(project.join("SessionStart.out")).unwrap()).unwrap();
+    assert_eq!(start["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        std::fs::read(project.join("PermissionRequest.out"))
+            .unwrap()
+            .is_empty()
+    );
+
+    let server = &config("--mcp-config")["mcpServers"]["senate"];
+    let mut command = tokio::process::Command::new(server["command"].as_str().unwrap());
+    testenv::isolate_async(&mut command, h.dir.path());
+    let mut child = command
+        .args(
+            server["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap()),
+        )
+        .current_dir(&project)
+        .env("HOME", h.dir.path())
+        .env("SENATE_HOME", h.paths.home())
+        .env("CLAUDE_CODE_SESSION_ID", &launch.session_id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}
+    }});
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["serverInfo"]["name"], "senate");
+    child.kill().await.unwrap();
 }

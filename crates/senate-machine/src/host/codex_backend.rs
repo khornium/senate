@@ -217,8 +217,14 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
     let token = hex::encode(secret);
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let mut backend =
-        senate_host::harness::codex::Server::start(program, cwd, &digest, READY).await?;
+    let config = super::scoped::codex_config(
+        &crate::paths::without_verbatim(&executable),
+        &crate::install::codex::home(None)?.join("config.toml"),
+    )?;
+    let mut backend = senate_host::harness::codex::Server::start_with_config(
+        program, cwd, &digest, READY, &config,
+    )
+    .await?;
     let owner = backend.owner.clone();
     let upstream = backend.address;
     std::fs::write(dir.join("owner"), serde_json::to_vec(&owner)?)?;
