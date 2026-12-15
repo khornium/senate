@@ -78,7 +78,9 @@ impl Shared {
             .and_then(serde_json::Value::as_str)
             .and_then(|value| value.parse::<senate_core::Locator>().ok())
             .ok_or_else(unsupported)?;
-        if item.kind != Kind::Request
+        // A question goes through the desk as a request does (forward or
+        // refuse); only a request can also carry execution authorization.
+        if !matches!(item.kind, Kind::Request | Kind::Question)
             || item.thread.is_some()
             || !item.to.contains(&Address::Speaker)
         {
@@ -162,11 +164,10 @@ impl Shared {
                 Ok(()) => {
                     let mut actions = Vec::new();
                     if destination.is_ok() {
-                        actions.extend([
-                            DeskAction::ForwardAndAuthorize,
-                            DeskAction::Forward,
-                            DeskAction::Refuse,
-                        ]);
+                        if item.kind == Kind::Request {
+                            actions.push(DeskAction::ForwardAndAuthorize);
+                        }
+                        actions.extend([DeskAction::Forward, DeskAction::Refuse]);
                     }
                     actions.extend([DeskAction::Answer, DeskAction::Close]);
                     (actions, None)
@@ -420,6 +421,13 @@ impl Shared {
                 })
             }
             DeskDecision::Forward | DeskDecision::ForwardAndAuthorize { .. } => {
+                if matches!(decision, DeskDecision::ForwardAndAuthorize { .. })
+                    && item.kind != Kind::Request
+                {
+                    return Err(IpcError::bad_request(
+                        "execution authorization can only be attached to a request",
+                    ));
+                }
                 let auth = match decision {
                     DeskDecision::ForwardAndAuthorize { note } => {
                         let note = note
