@@ -19,8 +19,9 @@
 //!   committee's log and nothing else.
 //! - Two native tools over the [`Hub`], bound to that one committee.
 //!
-//! - Five more read-only native tools for agent mode (`committee_brief`,
-//!   `committee_status`, `presence`, `tasks`, `checkpoint`), registered on
+//! - Seven more read-only native tools for agent mode (`committee_brief`,
+//!   `committee_status`, `presence`, `tasks`, `checkpoint`,
+//!   `committee_seats`, `committee_governance`), registered on
 //!   every workspace but outside its roster: only a `converse` run is
 //!   offered them, through its [`RunProfile`] (roster and persona), so the
 //!   other runs never see them. They answer per agent: a person may
@@ -138,7 +139,10 @@ use crate::brain::{
 use crate::config::SpeakerConfig;
 use crate::external::{ExternalToolProvider, ExternalTools};
 use crate::secretary::{Effective, ModelSettings, SecretaryConfigs, Tier};
-use agent_tools::{Checkpoint, CommitteeBrief, CommitteeStatus, Presence, Tasks};
+use agent_tools::{
+    Checkpoint, CommitteeBrief, CommitteeGovernance, CommitteeSeats, CommitteeStatus, Presence,
+    Tasks,
+};
 pub use probe::{CheckResult, ModelReport, ModelVerdict, QUICK_MEASURE, TierReport};
 use prompt::{
     AgentTurnWire, AgreementWire, CrossingWire, DigestWire, FollowupWire, IntentWire, OfflineWire,
@@ -157,8 +161,12 @@ pub const COMMITTEE_STATUS: &str = "committee_status";
 pub const PRESENCE: &str = "presence";
 pub const TASKS: &str = "tasks";
 pub const CHECKPOINT: &str = "checkpoint";
+/// Every seat on the committee, with the exact names to act on.
+pub const COMMITTEE_SEATS: &str = "committee_seats";
+/// The committee's groups, output level, seat policy and bot seats.
+pub const COMMITTEE_GOVERNANCE: &str = "committee_governance";
 /// Every tool a `converse` run is offered (and the answering tool).
-pub const AGENT_TOOLS: [&str; 8] = [
+pub const AGENT_TOOLS: [&str; 10] = [
     MEMORY_SEARCH,
     LOG_READ,
     LOG_SEARCH,
@@ -167,6 +175,8 @@ pub const AGENT_TOOLS: [&str; 8] = [
     PRESENCE,
     TASKS,
     CHECKPOINT,
+    COMMITTEE_SEATS,
+    COMMITTEE_GOVERNANCE,
 ];
 
 const UNBOUND_WORKSPACE: &str = "_unbound";
@@ -374,6 +384,14 @@ impl BasisBrain {
             .with_tool(Presence::new(Arc::clone(&self.hub), committee.cloned()))
             .with_tool(Tasks::new(Arc::clone(&self.hub), committee.cloned()))
             .with_tool(Checkpoint::new(Arc::clone(&self.hub), committee.cloned()))
+            .with_tool(CommitteeSeats::new(
+                Arc::clone(&self.hub),
+                committee.cloned(),
+            ))
+            .with_tool(CommitteeGovernance::new(
+                Arc::clone(&self.hub),
+                committee.cloned(),
+            ))
             .with_tool(probe::ProbeDigest);
         if let Some(external) = &self.external {
             for def in &external.defs {

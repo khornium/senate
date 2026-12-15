@@ -34,7 +34,8 @@ use crate::basis_brain::prompt::{
     INTENT_DESCRIPTION, PICK_DESCRIPTION, TRIAGE_DESCRIPTION,
 };
 use crate::basis_brain::{
-    AGENT_TOOLS, CHECKPOINT, COMMITTEE_BRIEF, COMMITTEE_STATUS, MAX_CORRECTIONS, PRESENCE, TASKS,
+    AGENT_TOOLS, CHECKPOINT, COMMITTEE_BRIEF, COMMITTEE_GOVERNANCE, COMMITTEE_SEATS,
+    COMMITTEE_STATUS, MAX_CORRECTIONS, PRESENCE, TASKS,
 };
 use crate::{
     AgentCandidate, AgentTurn, BasisBrain, Brain, BrainError, Conversation, GroupRef, Intent,
@@ -2718,4 +2719,204 @@ fn the_duty_rule_relays_a_sequential_task_one_step_at_a_time() {
         "{system}"
     );
     assert!(system.contains("relay only its first step, to the seat whose duty starts it"));
+}
+
+#[tokio::test]
+async fn converse_looks_up_the_seats_and_the_governance_and_is_polite_when_unbound() {
+    const SESSION: &str = "claude-0badc0de-1c2d-4e5f-8a9b-0123456789ab";
+    let both = || {
+        Round::Call(vec![
+            (COMMITTEE_SEATS, json!({})),
+            (COMMITTEE_GOVERNANCE, json!({})),
+        ])
+    };
+    let none = || Round::Answer(json!({ "reply": "", "actions": [], "awaiting_reply": false }));
+    let fixture = fixture(vec![both(), none(), both(), none()]).await;
+    let hub = &fixture.hub;
+    hub.connect(&refund(), &path("copilot"));
+    hub.set_alias_on(&refund(), "reviewer", "copilot");
+    hub.seat(&path(SESSION), "alice");
+    hub.connect(&refund(), &path(SESSION));
+    hub.append(
+        senate_core::ExternalBotSeatChange::Register(senate_core::ExternalBotSeat {
+            platform: "chat".into(),
+            bot_id: "ou_bot".into(),
+            alias: name("ibot"),
+            display_name: Some("iBot".into()),
+            duty: "answers stock questions".into(),
+            group_id: None,
+            registered_by: name("pm"),
+            generation: 0,
+            expires_at: None,
+            actions: Vec::new(),
+            reply_timeout_secs: Some(30),
+        })
+        .event(refund(), senate_core::EventId::new(), String::new()),
+    )
+    .await
+    .expect("bot seat");
+    hub.set_committee_seat_policy(
+        &refund(),
+        senate_core::CommitteeSeatPolicyChange {
+            policy: Some(senate_core::CommitteeSeatPolicy {
+                owners: Some(vec![name("alice")]),
+                max_seats_per_owner: Some(2),
+                duplicate_duty: Some(senate_core::DuplicateDutyPolicy::Reject),
+                default_alias_template: Some("{dir}-{owner}".into()),
+                ..Default::default()
+            }),
+            by: name("pm"),
+        },
+        senate_core::EventId::new(),
+    )
+    .await
+    .expect("seat policy");
+    hub.append(
+        NewEvent::new(refund(), Kind::Note, Address::Speaker, "level")
+            .with_meta(meta::OUTPUT_LEVEL, json!(senate_core::OutputLevel::All)),
+    )
+    .await
+    .expect("output level");
+
+    fixture
+        .brain
+        .converse(conversation(
+            &fixture,
+            "谁在这个委员会？策略是什么？",
+            Vec::new(),
+        ))
+        .await
+        .expect("a turn");
+    let requests = fixture.model.requests();
+    for request in &requests {
+        let offered: BTreeSet<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            offered.contains(COMMITTEE_SEATS) && offered.contains(COMMITTEE_GOVERNANCE),
+            "{offered:?}"
+        );
+        let system = request.system.as_deref().unwrap_or_default();
+        assert!(system.contains("committee_seats"), "{system}");
+        assert!(system.contains("changing the seat policy"), "{system}");
+        assert_senate_vocabulary(system);
+    }
+    let results = tool_results(&requests[1]);
+    assert_eq!(results.len(), 2);
+    for (content, is_error) in &results {
+        assert!(!is_error, "{content}");
+        assert_senate_vocabulary(content);
+    }
+    let seats = &results[0].0;
+    for needle in [
+        "[senator::copilot] · alias reviewer · shown reviewer · owner [senator::bob] · connected",
+        &format!("[senator::{SESSION}] · alias none · shown alice·claude · owner [senator::alice]"),
+        "Child Senate seats: none",
+        "- ibot (iBot) · guest::chat/ou_bot · registered by [senator::pm] · generation 1 · \
+         timeout 30s · query-only · duty answers stock questions",
+    ] {
+        assert!(seats.contains(needle), "{needle} in {seats}");
+    }
+    let governance = &results[1].0;
+    for needle in [
+        "Bound groups:\n- ",
+        "Agent group output level: all",
+        "Seat policy (this committee overrides the defaults)",
+        "- committee owners: [senator::alice]",
+        "- seats per person: 2",
+        "- default alias: {dir}-{owner}",
+        "- duplicate duty: reject",
+        "External bot seats: 1\n- ibot (iBot)",
+    ] {
+        assert!(governance.contains(needle), "{needle} in {governance}");
+    }
+
+    let said = Conversation {
+        utterance: Utterance {
+            committee: None,
+            context: Vec::new(),
+            ..utterance(&fixture, "谁在这里？")
+        },
+        turns: Vec::new(),
+        tool_context: Default::default(),
+    };
+    fixture.brain.converse(said).await.expect("a turn");
+    let results = tool_results(&fixture.model.requests()[3]);
+    assert_eq!(results.len(), 2);
+    for (content, is_error) in &results {
+        assert!(*is_error && content.contains("not bound"), "{content}");
+    }
+}
+
+#[tokio::test]
+async fn converse_fills_policy_and_bot_and_a_broken_one_is_sent_back() {
+    let null_policy = json!({
+        "owners": null, "allowed_principals": null, "allowed_senators": null,
+        "max_seats_per_owner": null, "default_alias_template": null, "duplicate_duty": null
+    });
+    let mut update = null_policy.clone();
+    update["mode"] = json!("update");
+    update["allowed_principals"] = json!(["@alice", "senator::bob"]);
+    update["max_seats_per_owner"] = json!(1);
+    update["default_alias_template"] = json!("{dir}-{owner}");
+    update["duplicate_duty"] = json!("reject");
+    let mut broken = update.clone();
+    broken["duplicate_duty"] = json!("sometimes");
+    let add = json!({
+        "mode": "add", "bot": "@Ad Data Bot", "alias": null, "duty": "负责买量",
+        "timeout_secs": 60, "group_id": null
+    });
+    let remove = json!({
+        "mode": "remove", "bot": "@iBot", "alias": null, "duty": null,
+        "timeout_secs": null, "group_id": null
+    });
+    let fixture = fixture(vec![
+        // A policy the schema does not allow goes back to the model ...
+        Round::Answer(json!({
+            "reply": "",
+            "actions": [action(json!({ "action": "seat_policy", "policy": broken }))],
+            "awaiting_reply": false
+        })),
+        // ... which corrects it.
+        Round::Answer(json!({
+            "reply": "",
+            "actions": [
+                action(json!({ "action": "seat_policy", "policy": update })),
+                action(json!({ "action": "bot_seat", "bot": add })),
+                action(json!({ "action": "bot_seat", "bot": remove })),
+            ],
+            "awaiting_reply": false
+        })),
+    ])
+    .await;
+    let turn = fixture
+        .brain
+        .converse(conversation(
+            &fixture,
+            "只允许 alice 和 bob，每人 1 个；把 @Ad Data Bot 注册进来负责买量；移除 @iBot",
+            Vec::new(),
+        ))
+        .await
+        .expect("a turn");
+    assert_eq!(
+        turn.actions,
+        vec![
+            Intent::SeatPolicy {
+                args: "allow alice,bob max 1 alias {dir}-{owner} duplicate reject".into()
+            },
+            Intent::BotSeat {
+                args: "add \"@Ad Data Bot\" 负责买量 timeout=60".into()
+            },
+            Intent::BotSeat {
+                args: "remove @iBot".into()
+            },
+        ]
+    );
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 2, "one correction");
+    let results = tool_results(&requests[1]);
+    assert!(
+        results
+            .iter()
+            .any(|(c, e)| *e && c.contains("duplicate_duty \"sometimes\"")),
+        "{results:?}"
+    );
 }

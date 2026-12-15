@@ -580,3 +580,76 @@ async fn a_label_matches_only_its_owner_and_a_shared_short_id_matches_nobody() {
     assert!(reply.contains(TWO) && !reply.contains(ONE), "{reply}");
     rig.stop().await;
 }
+
+// ----- #4160: the seat policy asked for in words, through the structured wire ----
+
+#[tokio::test]
+async fn a_seat_policy_in_words_is_restated_checked_and_applied_on_yes() {
+    let wire: crate::basis_brain::prompt::IntentWire = serde_json::from_value(serde_json::json!({
+        "action": "seat_policy",
+        "policy": {
+            "mode": "update", "owners": null, "allowed_principals": ["@alice", "senator::bob"],
+            "allowed_senators": null, "max_seats_per_owner": 1,
+            "default_alias_template": "{dir}-{owner}", "duplicate_duty": "reject"
+        }
+    }))
+    .unwrap();
+    wire.validate(true).unwrap();
+    let intent = wire.into_intent();
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    hub.set_senate_owners(&["pm"]);
+    let brain = ScriptedBrain::new();
+    brain.interprets(Ok(intent.clone())).interprets(Ok(intent));
+    let rig = Rig::start_config(
+        hub.clone(),
+        FakeSurface::new(),
+        brain,
+        config_in(Locale::En),
+    )
+    .await;
+
+    let said = "@Speaker only alice and bob may seat agents, one each";
+    rig.append(mention("alice", said, "m_alice")).await;
+    rig.settle().await;
+    let reply = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(reply.contains("not authorized"), "{reply}");
+
+    let ask = rig.append(mention("pm", said, "m_pm")).await;
+    rig.settle().await;
+    let prompt = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        prompt.markdown.contains("max_seats_per_owner: 1"),
+        "{}",
+        prompt.markdown
+    );
+    let effective = || async {
+        hub.committee_seat_policy(&refund())
+            .await
+            .unwrap()
+            .effective
+    };
+    assert_eq!(effective().await.max_seats_per_owner, None);
+    rig.append(in_thread(
+        "pm",
+        "yes",
+        "m_pm_yes",
+        ask.seq,
+        prompt.thread_ref.clone(),
+        &prompt.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    let policy = effective().await;
+    assert_eq!(
+        policy.allowed_principals,
+        Some(vec![Name::new("alice").unwrap(), Name::new("bob").unwrap()])
+    );
+    assert_eq!(policy.max_seats_per_owner, Some(1));
+    assert_eq!(
+        policy.default_alias_template.as_deref(),
+        Some("{dir}-{owner}")
+    );
+    assert_eq!(policy.duplicate_duty, Some(DuplicateDutyPolicy::Reject));
+    rig.stop().await;
+}

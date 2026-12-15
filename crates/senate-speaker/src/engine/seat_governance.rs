@@ -1051,8 +1051,10 @@ impl Engine {
         chat: &Event,
         targets: &[String],
     ) -> Result<Flow, Stall> {
-        let committee = chat.committee.clone();
-        let l = self.locale(&committee);
+        // After a bind in an agent plan, the plan acts on the new committee;
+        // the chat still reads in its own group's language.
+        let committee = self.acting_committee(chat);
+        let l = self.locale(&chat.committee);
         if chat.is_simulated() {
             return self.say(chat, simulated_seat_governance(l)).await;
         }
@@ -1396,8 +1398,10 @@ impl Engine {
         chat: &Event,
         args: &str,
     ) -> Result<Flow, Stall> {
-        let committee = chat.committee.clone();
-        let l = self.locale(&committee);
+        // After a bind in an agent plan, the plan acts on the new committee;
+        // the chat still reads in its own group's language.
+        let committee = self.acting_committee(chat);
+        let l = self.locale(&chat.committee);
         let cmd = match parse_seat_policy_args(args, l) {
             Ok(cmd) => cmd,
             Err(msg) => return self.say(chat, &msg).await,
@@ -1512,8 +1516,10 @@ impl Engine {
         chat: &Event,
         args: &str,
     ) -> Result<Flow, Stall> {
-        let committee = chat.committee.clone();
-        let l = self.locale(&committee);
+        // After a bind in an agent plan, the plan acts on the new committee;
+        // the chat still reads in its own group's language.
+        let committee = self.acting_committee(chat);
+        let l = self.locale(&chat.committee);
         let mentions = mentioned_guests(
             chat.meta.get(meta::MENTIONS),
             self.surface.platform(),

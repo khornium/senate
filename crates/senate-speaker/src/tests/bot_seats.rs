@@ -893,3 +893,142 @@ async fn with_external_bots_off_a_seated_bot_is_out_of_reach() {
     assert_eq!(rig.surface.posts().len(), before);
     rig.stop().await;
 }
+
+// ----- 7. a bot seat asked for in words, through the structured wire ---------------
+
+/// What the Brain's wire makes of `fields` (validated, as a run would).
+fn wire_intent(fields: serde_json::Value) -> Intent {
+    let wire: crate::basis_brain::prompt::IntentWire = serde_json::from_value(fields).unwrap();
+    wire.validate(true).unwrap();
+    wire.into_intent()
+}
+
+async fn seats_now(hub: &MemoryHub) -> senate_core::ExternalBotSeatFold {
+    hub.external_bot_seats(&refund()).await.unwrap()
+}
+
+fn ad_bot_mentions() -> serde_json::Value {
+    json!([{ "address": "guest::chat/ou_ad", "name": "Ad Data Bot", "is_bot": true }])
+}
+
+#[tokio::test]
+async fn a_bot_seat_in_words_is_restated_checked_and_applied_on_yes() {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    hub.set_senate_owners(&["pm"]);
+    hub.append(register(seat(BOT, ALIAS))).await.unwrap();
+    let rig = start(hub.clone(), ScriptedBrain::new(), enabled_unlisted()).await;
+    let add = || {
+        wire_intent(json!({
+            "action": "bot_seat",
+            "bot": { "mode": "add", "bot": "@Ad Data Bot", "alias": null, "duty": "负责买量",
+                     "timeout_secs": 60, "group_id": null }
+        }))
+    };
+    let said = |from: &str, id: &str| {
+        mention(from, "@Speaker 把 @Ad Data Bot 注册进来，负责买量", id)
+            .with_meta(meta::MENTIONS, ad_bot_mentions())
+    };
+
+    // Not an owner: refused, nothing restated.
+    rig.brain.interprets(Ok(add()));
+    rig.append(said("alice", "m_alice")).await;
+    rig.settle().await;
+    let reply = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(reply.contains("无权"), "{reply}");
+
+    // A seated bot asking for it: a write is never a bot's to ask for.
+    let before = rig.surface.posts().len();
+    rig.brain.interprets(Ok(add()));
+    rig.append(
+        bot_asks("@Speaker 把 @Ad Data Bot 注册进来，负责买量", "b_add")
+            .with_meta(meta::MENTIONS, ad_bot_mentions()),
+    )
+    .await;
+    rig.settle().await;
+    assert!(
+        rig.surface.posts()[before..]
+            .iter()
+            .all(|p| !p.markdown.contains("ad-data-bot")),
+        "{:#?}",
+        rig.surface.posts()
+    );
+    assert!(
+        seats_now(&hub)
+            .await
+            .by_alias("ad-data-bot", chrono::Utc::now())
+            .is_none()
+    );
+
+    // The owner: restated, and seated only once they say yes.
+    rig.brain.interprets(Ok(add()));
+    let ask = rig.append(said("pm", "m_pm")).await;
+    rig.settle().await;
+    let prompt = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        prompt
+            .markdown
+            .contains("`ad-data-bot`（Ad Data Bot，guest::chat/ou_ad"),
+        "{}",
+        prompt.markdown
+    );
+    assert!(
+        seats_now(&hub)
+            .await
+            .by_alias("ad-data-bot", chrono::Utc::now())
+            .is_none()
+    );
+    rig.append(super::rig::in_thread(
+        "pm",
+        "对",
+        "m_pm_yes",
+        ask.seq,
+        prompt.thread_ref.clone(),
+        &prompt.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    let fold = seats_now(&hub).await;
+    let ad = fold.by_alias("ad-data-bot", chrono::Utc::now()).unwrap();
+    assert_eq!(ad.bot_id, "ou_ad");
+    assert_eq!(ad.display_name.as_deref(), Some("Ad Data Bot"));
+    assert_eq!(ad.effective_timeout_secs(), 60);
+    assert_eq!(ad.registered_by, Name::new("pm").unwrap());
+
+    // Removed the same way, by its mention.
+    rig.brain.interprets(Ok(wire_intent(json!({
+        "action": "bot_seat",
+        "bot": { "mode": "remove", "bot": "@Ad Data Bot", "alias": null, "duty": null,
+                 "timeout_secs": null, "group_id": null }
+    }))));
+    let ask = rig
+        .append(
+            mention("pm", "@Speaker 把 @Ad Data Bot 移除", "m_rm")
+                .with_meta(meta::MENTIONS, ad_bot_mentions()),
+        )
+        .await;
+    rig.settle().await;
+    let prompt = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        prompt.markdown.contains("guest::chat/ou_ad"),
+        "{}",
+        prompt.markdown
+    );
+    rig.append(super::rig::in_thread(
+        "pm",
+        "对",
+        "m_rm_yes",
+        ask.seq,
+        prompt.thread_ref.clone(),
+        &prompt.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    assert!(
+        seats_now(&hub)
+            .await
+            .by_alias("ad-data-bot", chrono::Utc::now())
+            .is_none()
+    );
+    rig.stop().await;
+}
