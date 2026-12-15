@@ -24,7 +24,12 @@ final class AppModel {
     @ObservationIgnored private(set) var openWindow: OpenWindowAction?
     @ObservationIgnored private(set) var openSettings: OpenSettingsAction?
 
-    private(set) var state: AppState = .placeholder
+    private(set) var state: AppState = .placeholder {
+        didSet { stateGeneration &+= 1 }
+    }
+    /// Counts the states applied: what a projection of `state` is cached
+    /// by (`CoreStore.sidebarGroups`), compared instead of the state.
+    private(set) var stateGeneration = 0
     /// The core could not start (a bad Senate home); `connect()` retries.
     private(set) var setupError: String?
     /// Keys of rows with an action in flight, in any window.
@@ -223,13 +228,14 @@ final class AppModel {
     func connect() {
         guard core == nil else { return }
         let (stream, continuation) = AsyncStream.makeStream(of: CoreEvent.self)
+        let listener = CoreEvents(continuation)
         do {
             // This Mac's daemon, or the paired Mac chosen instead.
             let machine = machines.selected
             let core = try machine.map(makeRemoteCore) ?? makeCore()
             core.setHidePrivate(hide: hidePrivate)
             state = core.snapshot()
-            try core.start(listener: CoreEvents(continuation))
+            try core.start(listener: listener)
             self.core = core
             remote = machine
             setupError = nil
@@ -261,11 +267,12 @@ final class AppModel {
             Log.app.error("the core could not start: \(self.setupError ?? "", privacy: .public)")
             return
         }
-        // The core's callbacks, in the order it made them, on the main actor.
+        // The core's callbacks, in the order it made them, on the main actor;
+        // of the states, the newest when the main actor gets to one.
         events = Task { [weak self] in
             for await event in stream {
                 guard let self else { return }
-                self.handle(event)
+                self.handle(listener.newest(event))
             }
         }
     }

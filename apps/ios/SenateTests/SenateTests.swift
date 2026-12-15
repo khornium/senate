@@ -137,8 +137,15 @@ struct MachineStoreTests {
         #expect(again.machines.map(\.name) == ["laptop", "studio"])
         #expect(again.selected?.id == first.id)
         #expect(again.matching(pinPrefix: String(repeating: "ef", count: 8))?.name == "laptop")
-        again.moved(first.id, to: "10.0.0.7:9443")
-        #expect(MachineStore(keychain: keychain, defaults: defaults).selected?.at == "10.0.0.7:9443")
+        let paired = first.at
+        again.foundOnLAN(first.id, at: "10.0.0.7:9443")
+        // The LAN address is preferred, the paired one (a mesh address) kept
+        // for when the device roams off the LAN.
+        let read = MachineStore(keychain: keychain, defaults: defaults).selected
+        #expect(read?.lanAt == "10.0.0.7:9443")
+        #expect(read?.at == paired)
+        #expect(read?.candidates == ["10.0.0.7:9443", paired])
+        #expect(read?.config.at == "10.0.0.7:9443")
         again.remove(first.id)
         #expect(again.selected?.id == second.id)
         #expect(keychain.all().count == 1)
@@ -466,7 +473,12 @@ struct SpeakerGateTests {
         store.foreground()
         #expect(store.moved(to: "10.0.0.9:9443"))
         #expect(core.calls == ["restart", "endpoint 10.0.0.9:9443"])
-        #expect(store.machine?.at == "10.0.0.9:9443")
+        #expect(store.endpoint == "10.0.0.9:9443")
+        // A network change reconnects too, and lets the LAN be tried again.
+        store.lanTried = store.pathGeneration
+        store.networkChanged()
+        #expect(core.calls.last == "restart")
+        #expect(store.lanTried == nil && store.pathGeneration == 1)
     }
 
     @Test func startingSecretaryVerifiesUserThenSaysMessage() async {
