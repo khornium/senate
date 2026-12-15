@@ -186,6 +186,7 @@ mod tests {
             reply
         }).await.unwrap();
         child.kill().await.unwrap();
+        assert!(super::super::client::session_hooks_trusted(&reply["result"]).unwrap());
         let result = &reply["result"]["data"][0];
         assert_eq!(result["warnings"], json!([]));
         assert_eq!(result["errors"], json!([]));

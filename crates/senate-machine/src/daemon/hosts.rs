@@ -2093,6 +2093,11 @@ impl Shared {
         self.work.notify_one();
         if runtime == HostedRuntime::Codex {
             self.reconcile_approvals();
+            if codex_backend.is_some() {
+                tokio::spawn(crate::delivery::codex::AppServer::check_session_hooks(
+                    codex_transport,
+                ));
+            }
         }
         Ok(HostedLaunch {
             reply,
