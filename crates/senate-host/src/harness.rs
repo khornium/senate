@@ -7,6 +7,13 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
+/// Caller-selected stdio server. The executable is a path, not a shell command.
+pub struct StdioServer<'a> {
+    pub name: &'a str,
+    pub command: &'a str,
+    pub args: &'a [&'a str],
+}
+
 /// Common terminal and environment defaults for a new agent, including
 /// when a caller launches its own ACP client inside the terminal.
 pub fn command(program: &Path, cwd: &Path, scheme: Scheme) -> Launch {

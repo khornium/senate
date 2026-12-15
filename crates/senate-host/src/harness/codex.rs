@@ -15,6 +15,8 @@ use tokio::{
     process::{Child, Command},
 };
 pub mod client;
+mod config;
+pub use config::{SessionConfig, command_hash};
 pub mod ws;
 
 pub fn native_program(program: PathBuf) -> PathBuf {
@@ -181,10 +183,25 @@ impl Server {
         digest: &str,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::start_with_config(program, cwd, digest, timeout, &SessionConfig::default()).await
+    }
+
+    pub async fn start_with_config(
+        program: &Path,
+        cwd: &Path,
+        digest: &str,
+        timeout: Duration,
+        config: &SessionConfig,
+    ) -> Result<Self> {
         let program = native_program(program.to_path_buf());
         let launch_cwd = canonical_plain_path(cwd);
         let mut backend = background_command(&program)
             .args(app_server_args(digest, cwd))
+            .args(
+                config
+                    .overrides()
+                    .flat_map(|value| ["-c".to_owned(), value]),
+            )
             .current_dir(&launch_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

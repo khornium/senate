@@ -33,12 +33,19 @@ Start with `harness::command` for interactive agents. It clears inherited
 native session markers. Give `claude::session` or `agy::session` a fresh,
 private directory for each launch. The caller keeps files available for
 the whole session and removes the directory on failure or completion.
-Claude takes a fully quoted observer command. The caller approves the
+Use `claude::session_with_config` for an observer, additional lifecycle
+commands, inbox acceptance and a stdio MCP server. Quote hook commands
+for the runtime shell and omit any already installed handlers.
+`agy::session_with_grants` accepts per-session permission rules.
+The caller approves the
 workspace before invoking the Codex project trust or agy workspace helpers.
 These helpers write no global configuration.
 
 Use `harness::codex::Server` to own a dedicated local server. Supply the
-authentication digest and keep the token in your broker. Use the WebSocket
+authentication digest and keep the token in your broker.
+`Server::start_with_config` accepts a `codex::SessionConfig` for scoped
+MCP servers and exact command hook trust. Only supply trusted commands.
+Use the WebSocket
 client on a trusted local stream only. The embedding application is
 responsible for authenticating peers, setting timeouts, interpreting
 events, granting approvals and choosing when to resume a thread. An ACP
