@@ -8,8 +8,8 @@
 # Address the HTTP API binds.
 listen = "0.0.0.0:7878"
 
-# Where the log is kept: "memory:" (lost on exit), "sqlite:<path>" (one file,
-# for a developer machine) or a postgres:// URL (for a server).
+# Where the log is kept: "memory:" (lost on exit) or "sqlite:<path>" (one
+# file, created if missing).
 database_url = "sqlite:data/senate.db"
 
 # The language text for people is rendered in ("zh" or "en").

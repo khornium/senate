@@ -16,7 +16,7 @@
 //! An assembled daemon is:
 //!
 //! - **the log and the server** (`senate-log`, `senate-server`): the store
-//!   `database_url` names (`memory:`, `sqlite:<path>`, `postgres://…`), the
+//!   `database_url` names (`memory:` or `sqlite:<path>`), the
 //!   HTTP/SSE API bridges connect to, authentication ([`Authenticate`],
 //!   default static tokens from `[[tokens]]`) and the roster (default
 //!   `[roster]`, with agents seated as they connect);

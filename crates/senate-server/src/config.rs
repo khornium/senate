@@ -77,7 +77,7 @@ pub struct ServerConfig {
     pub parent: Option<SenatePath>,
     /// Address the HTTP API binds, e.g. `"0.0.0.0:7878"` or `"127.0.0.1:0"`.
     pub listen: String,
-    /// `"memory:"`, a `postgres://` URL, or `"sqlite:<path>"`.
+    /// `"memory:"` or `"sqlite:<path>"`.
     pub database_url: String,
     /// The language text for people is rendered in where the server renders
     /// any (see [`ServerHub::locale`](crate::ServerHub::locale)). Defaults to
@@ -447,7 +447,8 @@ impl fmt::Debug for TokenConfig {
     }
 }
 
-/// `postgres://user:secret@host/db` → `postgres://user:***@host/db`.
+/// Hides the password in a URL's user info:
+/// `scheme://user:secret@host/path` → `scheme://user:***@host/path`.
 pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();

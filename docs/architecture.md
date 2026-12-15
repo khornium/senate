@@ -666,10 +666,6 @@ its `state.db`) keeps working with no edit by its owner. On the first start:
 - `senate.toml` is read as it is: the Senate gets its default name, and
   `[local] speaker = "claude"` is read as described above.
 
-A Postgres log is converted only when asked: `senated flatten-log
---database-url postgres://…` (each table is copied to
-`<table>_pre_flat_names` first).
-
 `senate join` with no name derives the committee from where it is run, with
 read-only git commands, and prints how:
 
@@ -744,7 +740,7 @@ Chinese and English are both first-class.
 | Crate | Role |
 | --- | --- |
 | `senate-core` | Contracts: ids, flat senator names, Senate paths, addresses, qualified names (`Locator`), senator ids, mentions, the roster (principals, the Speaker's office, secretaries), chairs, the event envelope, wire types, the in-process log seam, the chat-surface seam, briefs, continuity, tasks, and the one-time conversion of what was stored with paths. |
-| `senate-log` | The log store: in memory, Postgres, and an embedded on-disk store for developer machines; the registry kept beside the log; converting a log written with paths. |
+| `senate-log` | The log store: in memory, and an embedded on-disk SQLite store; the registry kept beside the log; converting a log written with paths. |
 | `senate-server` | The supervision tree over the log, the HTTP/SSE API, authentication, seating, the boundary rule, name resolution, chairs, secretaries and child Senates. |
 | `senate-speaker` | The built-in session: the engine on a model that works the Speaker's desk as its secretary (or is the Speaker of an unattended root). |
 | `senate-work` | The Speaker's hands: coding work on request, in a container, delivered as a branch or PR. |
@@ -769,7 +765,7 @@ any gateway reach the log only through the `Hub` seam in `senate-core`. Only
  │              │ machine side    │        │    supervision)        │  gateway*  │
  │              │ (senate-machine)│        │        │               └─ other     │
  │              │   │             │        │   senate-log           session     │
- │   the machine's Senate:        │        │ (memory / SQLite / Postgres)        │
+ │   the machine's Senate:        │        │ (memory / SQLite)                   │
  │   senate-server + SQLite,      │        └─────────────────────────────────────┘
  │   loopback                     │               * mounted by a private layer
  └────────────────────────────────┘
@@ -783,7 +779,7 @@ any gateway reach the log only through the `Hub` seam in `senate-core`. Only
 | Chat gateway | `senated::ChatGateway` (`Inbound`, `deliver`) | The platform-neutral half of a gateway: senders to senators or guests, messages in bound groups to `chat` events, unbound mentions, bind = join (a 3-second grace before a release, bounded retries, reconciliation from the log after a restart; `MembershipPolicy`). A layer writes only the platform's transport. |
 | Hub | `senate_core::Hub` | Appending to and observing the log in process. |
 | Brain | `senate_speaker::Brain` | The Speaker's model. Default `BasisBrain`. |
-| Log store | `senate_log::LogStore` | Where the log is kept: `memory:`, `sqlite:<path>`, `postgres://…`. |
+| Log store | `senate_log::LogStore` | Where the log is kept: `memory:` or `sqlite:<path>`. |
 | Runner, Forge | `senate_work::Runner`, `senate_work::Forge` | Doing coding work and opening a PR. Defaults from `[work]`: `DockerRunner`, `GhForge`. |
 | Authentication | `senate_server::Authenticate` | Bearer token to person. Default `StaticTokens` from `[[tokens]]`. |
 | Speaker's office | `senate_core::Office`, from the roster (`speaker`, `secretaries`) and `ServerBuilder::built_in_session` | Who the Speaker is (a senator id, and its kind) and who works its desk, in order. A layer that runs its own engine on the Hub names it as the built-in session. |

@@ -1,20 +1,17 @@
 //! Telling a database Senate made from one it did not.
 //!
-//! Senate's Postgres migrations are numbered with the same versions as some
-//! other schemas (another application's, say) while holding different SQL, so
-//! pointing Senate at such a database ends, left to sqlx, in a checksum
-//! mismatch that says nothing a person can act on. Before any migration runs,
-//! [`PgStore::migrate`](crate::PgStore::migrate) and
-//! [`SqliteStore::open`](crate::SqliteStore::open) look at what the database
-//! holds, reading only, and refuse with [`LogError::ForeignDatabase`] when it
-//! is not Senate's.
+//! Pointing Senate at a SQLite file some other program made would otherwise
+//! end in a migration or query error that says nothing a person can act on.
+//! Before any migration runs, [`SqliteStore::open`](crate::SqliteStore::open)
+//! looks at what the file holds, reading only, and refuses with
+//! [`LogError::ForeignDatabase`] when it is not Senate's.
 //!
-//! The judgement itself is pure ([`pg_refusal`], [`sqlite_refusal`]) so it is
-//! tested without a server.
+//! The judgement itself is pure ([`sqlite_refusal`]) so it is tested without
+//! a database.
 
 use crate::error::LogError;
 
-/// The columns of `events` that Senate's schema defines, in both stores.
+/// The columns of `events` that Senate's schema defines.
 pub(crate) const EVENT_COLUMNS: &[&str] = &[
     "committee",
     "seq",
@@ -26,40 +23,6 @@ pub(crate) const EVENT_COLUMNS: &[&str] = &[
     "envelope",
 ];
 
-/// Every table Senate's schema creates, in both stores.
-pub(crate) const SENATE_TABLES: &[&str] = &[
-    "log_meta",
-    "committee_heads",
-    "events",
-    "cursors",
-    "mirrors",
-    "heartbeats",
-];
-
-/// The migrations table sqlx keeps.
-pub(crate) const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
-
-/// What sqlx's migrations table holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Recorded {
-    /// There is no such table.
-    Absent,
-    /// There is a table of that name, but not one sqlx would keep.
-    Odd,
-    /// `(version, checksum)` of each recorded migration.
-    Rows(Vec<(i64, Vec<u8>)>),
-}
-
-/// What a Postgres database holds, as far as Senate's schema is concerned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PgFound {
-    pub recorded: Recorded,
-    /// The columns of `events`, when there is such a table.
-    pub events: Option<Vec<String>>,
-    /// Which of [`SENATE_TABLES`] exist.
-    pub tables: Vec<String>,
-}
-
 pub(crate) fn foreign(detail: impl Into<String>) -> LogError {
     LogError::ForeignDatabase(detail.into())
 }
@@ -70,58 +33,6 @@ fn missing_event_columns(events: &[String]) -> Vec<&'static str> {
         .copied()
         .filter(|c| !events.iter().any(|have| have == c))
         .collect()
-}
-
-/// Why this Postgres database is not Senate's, or `None` when it is Senate's
-/// (any version Senate can carry on from) or holds none of Senate's tables
-/// yet. `ours` is `(version, checksum)` of each embedded migration.
-pub(crate) fn pg_refusal(found: &PgFound, ours: &[(i64, Vec<u8>)]) -> Option<String> {
-    match &found.recorded {
-        Recorded::Odd => {
-            return Some(format!(
-                "its `{MIGRATIONS_TABLE}` table is not the one Senate's migrations keep"
-            ));
-        }
-        Recorded::Rows(rows) => {
-            for (version, checksum) in rows {
-                match ours.iter().find(|(v, _)| v == version) {
-                    None => {
-                        return Some(format!(
-                            "it records migration {version}, which this Senate does not have"
-                        ));
-                    }
-                    Some((_, expected)) if expected != checksum => {
-                        return Some(format!(
-                            "its record of migration {version} is for different SQL than Senate's"
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        Recorded::Absent => {
-            // Without a record of Senate's migrations, none of Senate's
-            // tables should be there: they are someone else's.
-            if !found.tables.is_empty() {
-                return Some(format!(
-                    "it has tables Senate creates ({}) and no record of Senate's migrations",
-                    found.tables.join(", ")
-                ));
-            }
-        }
-    }
-    let events = found.events.as_deref()?;
-    let missing = missing_event_columns(events);
-    (!missing.is_empty()).then(|| {
-        format!(
-            "its `events` table has no column {}",
-            missing
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })
 }
 
 /// Why this SQLite file is not a Senate log, or `None`. `user_version` counts
@@ -169,111 +80,12 @@ pub(crate) fn sqlite_refusal(
 mod tests {
     use super::*;
 
-    fn ours() -> Vec<(i64, Vec<u8>)> {
-        vec![(1, vec![1, 1]), (2, vec![2, 2])]
-    }
-
     fn cols(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_owned()).collect()
     }
 
     fn senate_events() -> Vec<String> {
         cols(EVENT_COLUMNS)
-    }
-
-    fn found(recorded: Recorded, events: Option<Vec<String>>, tables: &[&str]) -> PgFound {
-        PgFound {
-            recorded,
-            events,
-            tables: cols(tables),
-        }
-    }
-
-    #[test]
-    fn a_database_with_nothing_of_senates_is_fresh() {
-        assert_eq!(
-            pg_refusal(&found(Recorded::Absent, None, &[]), &ours()),
-            None
-        );
-    }
-
-    #[test]
-    fn a_database_senate_made_is_its_own_at_any_point_of_its_migrations() {
-        let events = Some(senate_events());
-        for rows in [
-            vec![],
-            vec![(1, vec![1, 1])],
-            vec![(1, vec![1, 1]), (2, vec![2, 2])],
-        ] {
-            assert_eq!(
-                pg_refusal(
-                    &found(
-                        Recorded::Rows(rows),
-                        events.clone(),
-                        &["events", "log_meta"]
-                    ),
-                    &ours()
-                ),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn a_recorded_version_with_another_checksum_is_foreign() {
-        let reason = pg_refusal(
-            &found(
-                Recorded::Rows(vec![(1, vec![9, 9])]),
-                Some(senate_events()),
-                &[],
-            ),
-            &ours(),
-        )
-        .unwrap();
-        assert!(reason.contains("migration 1"), "{reason}");
-        assert!(reason.contains("different SQL"), "{reason}");
-    }
-
-    #[test]
-    fn a_recorded_version_senate_does_not_have_is_foreign() {
-        let reason = pg_refusal(
-            &found(
-                Recorded::Rows(vec![(1, vec![1, 1]), (7, vec![7])]),
-                None,
-                &[],
-            ),
-            &ours(),
-        )
-        .unwrap();
-        assert!(reason.contains("migration 7"), "{reason}");
-        assert!(reason.contains("does not have"), "{reason}");
-    }
-
-    #[test]
-    fn an_events_table_without_senates_columns_is_foreign() {
-        let theirs = cols(&["topic", "seq", "id", "ts", "kind", "from_addr", "envelope"]);
-        let reason = pg_refusal(
-            &found(Recorded::Rows(vec![(1, vec![1, 1])]), Some(theirs), &[]),
-            &ours(),
-        )
-        .unwrap();
-        assert!(reason.contains("`committee`"), "{reason}");
-        assert!(reason.contains("`thread`"), "{reason}");
-    }
-
-    #[test]
-    fn senates_tables_with_no_record_of_its_migrations_are_foreign() {
-        let reason = pg_refusal(
-            &found(Recorded::Absent, Some(senate_events()), &["events"]),
-            &ours(),
-        )
-        .unwrap();
-        assert!(reason.contains("no record"), "{reason}");
-    }
-
-    #[test]
-    fn a_migrations_table_of_another_shape_is_foreign() {
-        assert!(pg_refusal(&found(Recorded::Odd, None, &[]), &ours()).is_some());
     }
 
     #[test]

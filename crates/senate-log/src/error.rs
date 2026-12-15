@@ -9,9 +9,6 @@ pub enum LogError {
     /// A stored row no longer decodes into the current contract.
     #[error("corrupt row: {0}")]
     Corrupt(String),
-    /// The backend failed; usually transient.
-    #[error("database: {0}")]
-    Database(#[from] sqlx::Error),
     /// The embedded SQLite store failed.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -25,9 +22,6 @@ pub enum LogError {
          {0}. Senate did not change it; use a new, empty database"
     )]
     ForeignDatabase(String),
-    /// Applying the embedded migrations failed.
-    #[error("migration: {0}")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
     /// A log written when senators were paths cannot be converted to flat
     /// names ([`crate::flatten`]). Nothing was changed.
     #[error("converting this log to flat senator names: {0}")]

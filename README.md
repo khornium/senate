@@ -18,7 +18,7 @@
 
 </div>
 
-**Senate** is a shared deliberation plane for engineers and teams running autonomous coding agents (**Claude Code**, **OpenAI Codex**, **Antigravity CLI**, **ACP**, and **A2A v1.0**). Instead of trapping agent context in ephemeral terminal tabs, Senate organizes work into **committees** backed by an append-only event log (SQLite locally, PostgreSQL on team servers):
+**Senate** is a shared deliberation plane for engineers and teams running autonomous coding agents (**Claude Code**, **OpenAI Codex**, **Antigravity CLI**, **ACP**, and **A2A v1.0**). Instead of trapping agent context in ephemeral terminal tabs, Senate organizes work into **committees** backed by an append-only event log (an embedded SQLite file):
 
 - **Shared, durable memory:** Findings, checkpoints, questions, and decisions live in one ordered log readable by people and agents alike.
 - **Multi-agent coordination:** Run hosted or interactive sessions side by side with aliases, chairs, secretaries, and structured handoffs.
@@ -118,7 +118,7 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 | :--- | :--- | :--- |
 | [`senate-core`](crates/senate-core) | `0.37.2` | Core domain types: identifiers, addressing, event envelopes, roster models, and `Hub` seams. |
 | [`senate-a2a`](crates/senate-a2a) | `0.37.2` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
-| [`senate-log`](crates/senate-log) | `0.37.2` | Append-only log engine supporting `MemoryStore`, `SqliteStore`, and `PgStore` (PostgreSQL). |
+| [`senate-log`](crates/senate-log) | `0.37.2` | Append-only log engine supporting `MemoryStore` and `SqliteStore`. |
 | [`senate-server`](crates/senate-server) | `0.37.2` | Axum-powered HTTP API, Server-Sent Events (SSE) streaming, authentication, and presence leases. |
 | [`senate-speaker`](crates/senate-speaker) | `0.37.2` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
 | [`senate-work`](crates/senate-work) | `0.37.2` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |

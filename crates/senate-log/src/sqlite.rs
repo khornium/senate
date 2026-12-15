@@ -2,8 +2,7 @@
 //!
 //! A [`SqliteStore`] is one SQLite file (`sqlite:<path>` in
 //! [`connect`](crate::connect)), bundled with the crate so a developer needs
-//! no database server. It keeps the same tables as the Postgres store, with
-//! the whole stored [`Event`] as a JSON `envelope` next to the scalar columns
+//! no database server. It keeps the whole stored [`Event`] as a JSON `envelope` next to the scalar columns
 //! that are keyed or indexed.
 //!
 //! # Blocking calls
@@ -18,8 +17,7 @@
 //! Search is a plain substring match, not an index: the committee's events
 //! are scanned newest first and kept when every term of the query occurs in
 //! the body, compared exactly as [`matches_terms`] does (case-insensitive,
-//! any language). There are no near matches. That is fine for a developer's
-//! log; use Postgres for a log people search heavily.
+//! any language). There are no near matches.
 //!
 //! # Schema versions
 //!

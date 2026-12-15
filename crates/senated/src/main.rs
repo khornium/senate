@@ -4,7 +4,6 @@
 //! senated --config senated.toml     # a Senate server
 //! senated --machine                 # a developer machine: $SENATE_HOME/senate.toml
 //! senated --node                    # a compute node of a control plane ([node] hub)
-//! senated flatten-log --database-url postgres://…   # convert an old Postgres log, once
 //! senated secretary show [--config senated.toml | --home DIR] [--committee ID]
 //! senated check-model [--config senated.toml | --home DIR] [--committee ID] [--json]
 //! ```
@@ -38,11 +37,9 @@
 //! over the node's paired mutually authenticated connection, which the
 //! control plane also uses to reach the sessions here.
 //!
-//! `flatten-log` converts a log written when senators were paths
-//! (`senator::alice/claude`) to flat names, once, keeping a copy of each
-//! table ([`senate_log::PgStore::flatten_names`]). An embedded (SQLite)
-//! log is converted on its own when it is opened; a Postgres one only by
-//! this command.
+//! A log written when senators were paths (`senator::alice/claude`) is
+//! converted to flat names on its own when senated opens it (an embedded
+//! SQLite log, migrated in place after a copy is kept beside it).
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -129,13 +126,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Convert a Postgres log written when senators were paths to flat
-    /// names, once, keeping a copy of each table as <table>_pre_flat_names.
-    FlattenLog {
-        /// The log's database URL (postgres://…).
-        #[arg(long, env = "SENATE_DATABASE_URL")]
-        database_url: String,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -177,7 +167,6 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
-        Some(Command::FlattenLog { database_url }) => return flatten_log(&database_url).await,
         Some(Command::Doctor {
             config,
             json,
@@ -273,35 +262,6 @@ async fn doctor(config: &std::path::Path, json: bool, no_model: bool) -> anyhow:
     }
     if report.failed() {
         std::process::exit(1);
-    }
-    Ok(())
-}
-
-/// `senated flatten-log`: convert a Postgres log, once, and say what was
-/// done.
-async fn flatten_log(database_url: &str) -> anyhow::Result<()> {
-    if !database_url.starts_with("postgres") {
-        anyhow::bail!(
-            "flatten-log converts a Postgres log; an embedded (sqlite:) log is converted when \
-             senated opens it"
-        );
-    }
-    let store = senate_log::PgStore::connect(database_url)
-        .await
-        .with_context(|| format!("connecting to {}", senate_server::redact_url(database_url)))?;
-    match store.flatten_names().await? {
-        senate_log::FlattenOutcome::AlreadyFlat => {
-            println!("the log already uses flat senator names; nothing to do");
-        }
-        senate_log::FlattenOutcome::Converted { events, agents } => {
-            println!(
-                "converted {events} event(s) to flat senator names; a copy of each table is kept \
-                 as <table>_pre_flat_names"
-            );
-            for (agent, person) in agents {
-                println!("  {person}/{agent} -> {agent} (run by {person})");
-            }
-        }
     }
     Ok(())
 }

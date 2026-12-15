@@ -47,10 +47,7 @@ impl LogStore for Faulty {
         let result = self.inner.append(event).await;
         match self.fault.swap(NO_FAULT, Ordering::SeqCst) {
             CRASH_AFTER_COMMIT => panic!("injected crash after commit"),
-            LOSE_ACK_AFTER_COMMIT => Err(LogError::Database(sqlx::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "injected lost ack",
-            )))),
+            LOSE_ACK_AFTER_COMMIT => Err(LogError::Task("lost ack after commit".into())),
             _ => result,
         }
     }

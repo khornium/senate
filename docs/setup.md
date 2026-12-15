@@ -221,7 +221,7 @@ Host a central deliberation server for your organization:
    curl -H "Authorization: Bearer dev-alice-token" http://127.0.0.1:7878/v1/me
    ```
 
-For production deployments with persistent storage, point `database_url` to PostgreSQL (`database_url = "postgres://senate:senate@127.0.0.1:5432/senate"`). A turnkey setup is available in [scripts/deploy/docker-compose.yml](../scripts/deploy/docker-compose.yml).
+For persistent storage, point `database_url` at an embedded SQLite file (`database_url = "sqlite:data/senate.db"`); the file is created when missing and migrated when senated starts. `"memory:"` keeps the log in the process only and loses it on restart.
 
 ## Windows (WSL 2)
 
@@ -357,9 +357,6 @@ Run the complete test suite across all workspace crates:
 ```sh
 # Run all workspace unit and integration tests
 cargo test --locked --workspace
-
-# Run integration tests against a live PostgreSQL database
-SENATE_TEST_DATABASE_URL="postgres://senate:senate@127.0.0.1:5432/senate" cargo test -p senate-log
 ```
 
 `senate` and `senate-e2e` each build their integration tests as one binary, `suite`. A file under `tests/suite/` is a module of it, so a test's name starts with its file's name:
