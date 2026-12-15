@@ -23,9 +23,9 @@
 use senate_core::api::CommitteeSeatPolicyInfo;
 use senate_core::external_bot_seat::is_reserved_alias;
 use senate_core::{
-    Address, CommitteeId, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
-    CommitteeSeatPolicyChange, DuplicateDutyPolicy, Event, ExternalBotSeat, ExternalBotSeatChange,
-    HubError, Locale, Name, SenatorName, meta,
+    Address, AgentPresence, CommitteeId, CommitteeSeatAction, CommitteeSeatChange,
+    CommitteeSeatPolicy, CommitteeSeatPolicyChange, DuplicateDutyPolicy, Event, ExternalBotSeat,
+    ExternalBotSeatChange, HubError, Locale, Name, SenatorName, meta,
 };
 use sha2::{Digest, Sha256};
 
@@ -734,6 +734,136 @@ pub(super) fn describe_bot_seat(
     }
 }
 
+/// `/unseat`'s target without what copying it may bring along: brackets,
+/// a leading `@`, `senator::`.
+fn unseat_target(raw: &str) -> &str {
+    let target = raw.trim();
+    let target = target
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(target)
+        .trim()
+        .trim_start_matches('@');
+    target.strip_prefix("senator::").unwrap_or(target).trim()
+}
+
+/// A short session id as written: six hex digits or more, hyphens allowed
+/// (a UUID's start), lowercased.
+fn short_id(text: &str) -> Option<String> {
+    let text = text.trim();
+    let digits = text.bytes().filter(u8::is_ascii_hexdigit).count();
+    (digits >= 6
+        && !text.starts_with('-')
+        && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+    .then(|| text.to_ascii_lowercase())
+}
+
+/// A seat's label as a chat shows an unaliased session seat
+/// (`alice·claude(fa627f4a)`, `alice·claude`, `claude-fa627f4a`), or a
+/// part of it (`claude(fa627f4a)`, `(fa627f4a)`, `fa627f4a`).
+#[derive(Debug, PartialEq, Eq)]
+struct SeatLabel {
+    owner: Option<String>,
+    runtime: Option<String>,
+    short: Option<String>,
+}
+
+impl SeatLabel {
+    fn parse(target: &str) -> Option<Self> {
+        let target = target.trim();
+        // A trailing `(<short id>)`, ASCII or full-width.
+        let (head, short) =
+            match [('(', ')'), ('（', '）')]
+                .into_iter()
+                .find_map(|(open, close)| {
+                    let inner = target.strip_suffix(close)?;
+                    let at = inner.rfind(open)?;
+                    Some((&inner[..at], &inner[at + open.len_utf8()..]))
+                }) {
+                Some((head, inner)) => (head.trim(), Some(short_id(inner)?)),
+                None => (target, None),
+            };
+        let owned = head
+            .split_once(['·', '・', '•'])
+            .or_else(|| short.as_ref().and_then(|_| head.rsplit_once('.')));
+        if let Some((owner, runtime)) = owned {
+            let (owner, runtime) = (owner.trim(), runtime.trim());
+            if owner.is_empty() || !is_runtime(runtime) {
+                return None;
+            }
+            return Some(Self {
+                owner: Some(owner.to_owned()),
+                runtime: Some(runtime.to_owned()),
+                short,
+            });
+        }
+        if short.is_some() {
+            return match head {
+                "" => Some(Self {
+                    owner: None,
+                    runtime: None,
+                    short,
+                }),
+                runtime if is_runtime(runtime) => Some(Self {
+                    owner: None,
+                    runtime: Some(runtime.to_owned()),
+                    short,
+                }),
+                _ => None,
+            };
+        }
+        if let Some((runtime, id)) = head.split_once('-')
+            && is_runtime(runtime)
+            && let Some(short) = short_id(id.strip_prefix("h-").unwrap_or(id))
+        {
+            return Some(Self {
+                owner: None,
+                runtime: Some(runtime.to_owned()),
+                short: Some(short),
+            });
+        }
+        short_id(head).map(|short| Self {
+            owner: None,
+            runtime: None,
+            short: Some(short),
+        })
+    }
+
+    /// Whether `agent` (run by `owner`) is the seat this labels; `is_owner`
+    /// says whether a person is the owner as written.
+    fn matches(
+        &self,
+        agent: &SenatorName,
+        is_owner: impl Fn(&Name, &str) -> bool,
+        owner: Option<&Name>,
+    ) -> bool {
+        let Some((runtime, id)) = agent
+            .is_session_name()
+            .then(|| agent.as_str().split_once('-'))
+            .flatten()
+        else {
+            return false;
+        };
+        let id = id.strip_prefix("h-").unwrap_or(id).to_ascii_lowercase();
+        self.owner
+            .as_deref()
+            .is_none_or(|said| owner.is_some_and(|owner| is_owner(owner, said)))
+            && self
+                .runtime
+                .as_deref()
+                .is_none_or(|said| said.eq_ignore_ascii_case(runtime))
+            && self
+                .short
+                .as_deref()
+                .is_none_or(|short| id.starts_with(short))
+    }
+}
+
+/// A runtime as a seat's label names it: `claude`, `codex`.
+fn is_runtime(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 impl Engine {
     pub(super) fn human_person(&self, from: &Address) -> Option<Name> {
         let Address::Senator(senator) = from else {
@@ -745,40 +875,175 @@ impl Engine {
             .map(|p| p.handle.clone())
     }
 
+    /// The agent `/unseat <raw>` names on `committee`, as copied from
+    /// `/status` or a Speaker message: an alias or primary name, either
+    /// one qualified `<committee>::` (only this committee's), or a seat's
+    /// label (`alice·claude(fa627f4a)`, `claude-fa627f4a`, a bare short id)
+    /// matched among `candidates`, the agents on this committee, alone.
+    /// A label two of them share names neither.
     fn resolve_direct_unseat_target(
         &self,
         aliases: &senate_core::alias::CommitteeAliases,
         committee: &CommitteeId,
         raw: &str,
+        candidates: &[SenatorName],
+        presence: &[AgentPresence],
         l: Locale,
     ) -> Result<Option<SenatorName>, String> {
-        let Ok(parsed) = raw.parse::<SenatorName>() else {
-            return Ok(None);
+        let person = || {
+            l.pick(
+                format!("`{raw}` 是人类成员，不能被除席。"),
+                format!("`{raw}` is a person and cannot be unseated."),
+            )
         };
-        match aliases.resolve_bare(&parsed, Some(committee)) {
-            senate_core::alias::AliasMatch::One(primary)
-            | senate_core::alias::AliasMatch::Ambiguous {
-                own: Some(primary), ..
-            } => Ok(Some(primary)),
-            senate_core::alias::AliasMatch::Ambiguous { own: None, .. } => Err(l.pick(
-                format!("`{raw}` 对应多个不同委员会的别名，请改用完整的 Agent 名称。"),
-                format!(
-                    "`{raw}` matches aliases on multiple committees; use the agent's primary name."
-                ),
-            )),
-            senate_core::alias::AliasMatch::NotAlias => {
-                if self.roster.is_agent(&parsed) {
-                    Ok(Some(parsed))
-                } else if self.roster.is_person(&parsed) {
-                    Err(l.pick(
-                        format!("`{raw}` 是人类成员，不能被除席。"),
-                        format!("`{raw}` is a person and cannot be unseated."),
-                    ))
-                } else {
-                    Ok(None)
+        let target = unseat_target(raw);
+        let (scoped, target) = match target.split_once("::") {
+            Some((prefix, rest)) => {
+                let rest = rest.strip_prefix("senator::").unwrap_or(rest).trim();
+                if prefix.trim().is_empty() || rest.is_empty() || rest.contains("::") {
+                    return Err(l.pick(
+                        format!("`{raw}` 不是有效的 Agent 名称。"),
+                        format!("`{raw}` is not an agent name."),
+                    ));
+                }
+                let prefix = prefix.trim();
+                if prefix != committee.as_str() {
+                    return Err(l.pick(
+                        format!(
+                            "`{raw}` 指向其他委员会 `{prefix}`，当前群绑定的是 `{committee}`，不能跨委员会除席。"
+                        ),
+                        format!(
+                            "`{raw}` names another committee `{prefix}`; `/unseat` here only affects `{committee}`."
+                        ),
+                    ));
+                }
+                (true, rest)
+            }
+            None => (false, target),
+        };
+        if let Ok(parsed) = target.parse::<SenatorName>() {
+            if scoped {
+                if let Some(primary) = aliases.get(committee, &parsed) {
+                    return Ok(Some(primary.clone()));
+                }
+            } else {
+                match aliases.resolve_bare(&parsed, Some(committee)) {
+                    senate_core::alias::AliasMatch::One(primary)
+                    | senate_core::alias::AliasMatch::Ambiguous {
+                        own: Some(primary), ..
+                    } => return Ok(Some(primary)),
+                    senate_core::alias::AliasMatch::Ambiguous { own: None, .. } => {
+                        return Err(l.pick(
+                            format!("`{raw}` 对应多个不同委员会的别名，请改用完整的 Agent 名称。"),
+                            format!(
+                                "`{raw}` matches aliases on multiple committees; use the agent's primary name."
+                            ),
+                        ));
+                    }
+                    senate_core::alias::AliasMatch::NotAlias => {}
                 }
             }
+            if self.roster.is_agent(&parsed) {
+                return Ok(Some(parsed));
+            }
+            if self.roster.is_person(&parsed) {
+                return Err(person());
+            }
         }
+        let matched = self.unseat_label_matches(committee, target, candidates, presence);
+        match matched.as_slice() {
+            [one] => Ok(Some(one.clone())),
+            [] if scoped || SeatLabel::parse(target).is_some() => Err(l.pick(
+                format!("在委员会 `{committee}` 里找不到可移除的 Agent `{raw}`。"),
+                format!("Could not find an agent `{raw}` to unseat on `{committee}`."),
+            )),
+            [] => Ok(None),
+            several => {
+                let names = several
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(l.pick(
+                    format!("`{raw}` 匹配本委员会多个 Agent（{names}），请改用完整主名。"),
+                    format!(
+                        "`{raw}` matches multiple agents on `{committee}` ({names}); use the full agent name."
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// The agents on `committee` (`/unseat` may name no other): those
+    /// seated or present there and those with an alias there; never the
+    /// Speaker, its built-in session, or a person.
+    async fn unseat_candidates(
+        &self,
+        aliases: &senate_core::alias::CommitteeAliases,
+        committee: &CommitteeId,
+    ) -> (Vec<SenatorName>, Vec<AgentPresence>) {
+        let presence = match self.hub.presence(committee).await {
+            Ok(page) => page.agents,
+            Err(_) => Vec::new(),
+        };
+        let mut candidates: Vec<SenatorName> = Vec::new();
+        let all = self
+            .hub
+            .committee_agents(committee)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .chain(presence.iter().map(|p| p.agent.clone()))
+            .chain(
+                aliases
+                    .iter()
+                    .filter(|q| q.committee == *committee)
+                    .map(|q| q.primary),
+            );
+        for agent in all {
+            if agent == self.me
+                || self.roster.built_in() == Some(&agent)
+                || self.roster.is_person(&agent)
+                || candidates.contains(&agent)
+            {
+                continue;
+            }
+            candidates.push(agent);
+        }
+        (candidates, presence)
+    }
+
+    /// The `candidates` whose seat `target` labels: as a chat shows it
+    /// on `committee`, or by owner, runtime and short id.
+    fn unseat_label_matches(
+        &self,
+        committee: &CommitteeId,
+        target: &str,
+        candidates: &[SenatorName],
+        presence: &[AgentPresence],
+    ) -> Vec<SenatorName> {
+        let names = self.seat_names().with_presence(committee, presence);
+        let shown = target.to_lowercase();
+        let label = SeatLabel::parse(target);
+        candidates
+            .iter()
+            .filter(|agent| {
+                names.agent(committee, agent).to_lowercase() == shown
+                    || label.as_ref().is_some_and(|label| {
+                        label.matches(
+                            agent,
+                            |owner, said| {
+                                owner.as_str().eq_ignore_ascii_case(said)
+                                    || names
+                                        .person(owner)
+                                        .is_some_and(|p| p.to_lowercase() == said.to_lowercase())
+                            },
+                            self.roster.owner_of(agent),
+                        )
+                    })
+            })
+            .cloned()
+            .collect()
     }
 
     pub(super) async fn request_unseat(
@@ -824,11 +1089,19 @@ impl Engine {
 
         let aliases = self.hub.aliases().await.unwrap_or_default();
         let may_govern = self.hub.may_govern_committee(&person, &committee).await?;
+        let (candidates, presence) = self.unseat_candidates(&aliases, &committee).await;
 
         // Single target: preserve interactive `settle` fallback for fuzzy/owner names.
         if cleaned.len() == 1 {
             let raw = &cleaned[0];
-            let senator = match self.resolve_direct_unseat_target(&aliases, &committee, raw, l) {
+            let senator = match self.resolve_direct_unseat_target(
+                &aliases,
+                &committee,
+                raw,
+                &candidates,
+                &presence,
+                l,
+            ) {
                 Ok(Some(agent)) => agent,
                 Err(msg) => return self.say(chat, &msg).await,
                 Ok(None) => {
@@ -909,7 +1182,14 @@ impl Engine {
         let mut labels = Vec::new();
         let mut skipped = Vec::new();
         for raw in &cleaned {
-            let resolved = match self.resolve_direct_unseat_target(&aliases, &committee, raw, l) {
+            let resolved = match self.resolve_direct_unseat_target(
+                &aliases,
+                &committee,
+                raw,
+                &candidates,
+                &presence,
+                l,
+            ) {
                 Ok(Some(agent)) => agent,
                 Ok(None) => {
                     skipped.push(l.pick(
