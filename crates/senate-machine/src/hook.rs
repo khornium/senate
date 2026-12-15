@@ -35,7 +35,7 @@
 //! is recognised by its rollout transcript ([`detect_runtime`]).
 //!
 //! agy runs `hook session-start|user-prompt-submit --runtime agy` as its
-//! SessionStart and PreInvocation hooks (`~/.gemini/config/hooks.json`):
+//! SessionStart and PreInvocation hooks (scoped or globally installed):
 //! camelCase input naming the root `conversationId`, and `injectSteps` for
 //! output ([`agy_output`]). It takes what is waiting for it there, before
 //! each model call. A Senate-hosted agy's hook also names its host
@@ -111,12 +111,17 @@ pub struct HookInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgyHookInput {
+    last_user_input: Option<String>,
+    invocation_num: Option<u64>,
+    root_conversation_id: Option<String>,
     conversation_id: String,
     cwd: Option<PathBuf>,
     transcript_path: Option<String>,
     #[serde(default)]
     workspace_paths: Vec<PathBuf>,
 }
+
+pub(crate) const AGY_BOOTSTRAP_INPUT: &str = "agy-bootstrap-input";
 
 impl AgyHookInput {
     /// The input as Claude Code's. `cwd` is `None` when agy gave none:
@@ -133,6 +138,13 @@ impl AgyHookInput {
         }
         Some(HookInput {
             session_id: Some(session::agy_session_key(&self.conversation_id)?),
+            source: (self.last_user_input.as_deref() == Some(" ")
+                && self.invocation_num == Some(0)
+                && self
+                    .root_conversation_id
+                    .as_ref()
+                    .is_none_or(|id| id == &self.conversation_id))
+            .then(|| AGY_BOOTSTRAP_INPUT.to_owned()),
             cwd,
             transcript_path: self.transcript_path,
             ..HookInput::default()
@@ -313,6 +325,11 @@ pub fn output_for(kind: HookKind, context: &str) -> String {
 /// `userMessage` step, already framed as peer input, the way agy's own
 /// `send-message` would put it.
 fn agy_output(kind: HookKind, reply: &HookReply) -> Option<String> {
+    if kind == HookKind::UserPromptSubmit
+        && reply.agy_bootstrap == Some(ipc::AgyBootstrap::Terminate)
+    {
+        return Some(json!({"terminationBehavior":"terminate"}).to_string());
+    }
     let mut steps = Vec::new();
     if kind == HookKind::SessionStart
         && let Some(committee) = reply.session.committee()

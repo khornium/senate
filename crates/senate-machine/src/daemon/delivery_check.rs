@@ -651,6 +651,10 @@ impl Shared {
         nudge_at: &mut Option<Instant>,
     ) -> anyhow::Result<Option<Instant>> {
         let sid = session.session_id.as_str();
+        if self.agy_bootstrapping(session)? {
+            // Stop notifies work. Recheck the deadline even if it was lost.
+            return Ok(Some(Instant::now() + Duration::from_secs(30)));
+        }
         let timing = self.timing.check;
         let now = Instant::now();
         let (held, mut injected): (Vec<Tracked>, Vec<Tracked>) = rows

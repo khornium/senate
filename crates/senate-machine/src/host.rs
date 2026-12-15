@@ -97,6 +97,7 @@ use tokio::sync::broadcast;
 
 use crate::host_approval::observed_at;
 use crate::ipc::{self, HostedModel, HostedRuntime, Request};
+mod agy_scope;
 pub mod codex_backend;
 pub(crate) mod scoped;
 
@@ -256,13 +257,13 @@ fn open_regular(path: impl AsRef<Path>) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_metadata(path: impl AsRef<Path>) -> io::Result<String> {
+pub(crate) fn read_metadata(path: impl AsRef<Path>) -> io::Result<String> {
     std::io::read_to_string(open_regular(path)?)
 }
 
 // Stage privately (0600 on Unix) in the same directory. Replacing a
 // marker never follows a previous marker's symlink or exposes partial data.
-fn write_metadata(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+pub(crate) fn write_metadata(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
     let path = path.as_ref();
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
@@ -365,6 +366,7 @@ fn remove_if_ended(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    agy_scope::cleanup(path);
     match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -756,12 +758,6 @@ pub const HOSTED_CLAUDE_ENV: &str = "SENATE_HOSTED_CLAUDE";
 /// conversation ID once it starts, and its first SessionStart hook names
 /// it to the daemon with this host ID.
 pub const HOSTED_AGY_ENV: &str = "SENATE_HOSTED_AGY";
-/// A new hosted agy starts with this prompt. It is Senate's own fixed text:
-/// what the senator is asked to do comes as a Senate request, delivered by
-/// its hooks before the model call.
-pub const AGY_SEED: &str = "You are a senator in Senate, started by Senate in a terminal of its own. \
-Read your Senate inbox now (the senate MCP server's inbox tool) and act on what it asks; \
-answer each request in its thread.";
 
 pub(crate) fn executable(path: &Path) -> bool {
     #[cfg(unix)]
@@ -951,6 +947,7 @@ struct RemoveDirectory(PathBuf);
 
 impl Drop for RemoveDirectory {
     fn drop(&mut self) {
+        agy_scope::cleanup(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -1107,6 +1104,19 @@ pub async fn run(
     };
 
     let command = configure_runtime_command(&launch)?;
+    let command = if runtime == HostedRuntime::Agy {
+        let bridge = crate::paths::without_verbatim(&std::env::current_exe()?);
+        scoped::check_agy_flags(session.program, cwd).await?;
+        let plan = scoped::agy_plan(&scoped::gemini_dir(None)?, &bridge, paths.home())?;
+        let scope = agy_scope::install(cwd, &dir, id, plan).context(
+            "cannot create private agy workspace configuration / 无法创建 agy 工作区配置",
+        )?;
+        senate_host::harness::agy::add_directory(command, &scope)?
+            .env(HOME_ENV, paths.home())
+            .env(crate::paths::HOSTED_HOME_ENV, paths.home())
+    } else {
+        command
+    };
     #[cfg(windows)]
     let command = command.job(crate::win_scope::host_job_name(
         paths.home(),
@@ -1597,12 +1607,12 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
             }
         }
         // agy has no flag that names a new conversation: a new one starts
-        // from Senate's seed prompt and names itself to the daemon through
+        // with an empty bootstrap turn and names itself to the daemon through
         // its first hook; a restored one resumes by its ID.
         HostedRuntime::Agy => {
             let start = match crate::session::Runtime::Agy.native_id(session.session_id) {
                 Some(id) if session.resume => agy::Start::Resume(id),
-                _ => agy::Start::Prompt(AGY_SEED),
+                _ => agy::Start::Prompt(" "),
             };
             let permissions = scoped::agy_permissions(&scoped::gemini_dir(None)?)?;
             agy::session_with_permissions(cmd, cwd, dir, start, permissions)?

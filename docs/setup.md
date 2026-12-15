@@ -161,11 +161,10 @@ again. For an individual step, use `setup init`,
 `setup service`, or `setup doctor`. `senate update`
 checks for a new Senate release.
 
-Hosted Claude Code and dedicated Codex receive hooks and the Senate MCP server
+Hosted Claude Code, native agy and dedicated Codex receive hooks and the Senate MCP server
 on launch and restore. They need no global registration. Claude may ask for
 workspace trust on first use. Attach with `senate attach <alias>` to review
-the prompt. Senate leaves that choice to you. For Antigravity without global
-configuration use `senate acp agy`.
+the prompt. Senate leaves that choice to you.
 
 Bind any git repository and start working:
 
@@ -180,13 +179,14 @@ senate spawn codex --alias review --attach   # start Codex and open its terminal
 
 To use Senate from bare `claude`, `codex` or `agy` terminals, preview
 `senate setup install` and apply it with `senate setup install --yes`.
-Two hosted modes also need these registrations and check them before launch.
+Native `senate spawn agy` preserves your login, working directory and user
+profile. It supplies missing hooks and MCP per host in
+`.senate/runtime/agy/<host-id>/.agents/`. Session settings keep existing
+permissions and add `mcp(senate/*)`. If a global Senate registration is
+disabled or conflicts with this installation, resolve that entry before
+launching. See [native agy startup](host-runtime.md#antigravity) for
+startup and restore behavior.
 
-* The native agy TUI needs `~/.gemini/config/hooks.json` and
-  `~/.gemini/config/mcp_config.json`. Its private `--settings` file keeps
-  existing permission rules and adds `mcp(senate/*)` for the session.
-  You can leave the global grant absent or use `senate acp agy` to avoid
-  all global registration.
 * With `[codex] hosted_app_server = "shared"`, enable Senate MCP and the
   trusted hooks in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`).
   Switch to the default `dedicated` mode to avoid global registration.

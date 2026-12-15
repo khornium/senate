@@ -57,6 +57,15 @@ pub fn session_with_permissions(
     Ok(command.arg("--settings").arg(path))
 }
 
+/// agy silently ignores relative workspace additions. Do not change the
+/// process working directory or extend its trustedWorkspaces setting.
+pub fn add_directory(cmd: Launch, scope: &Path) -> std::io::Result<Launch> {
+    if !scope.is_absolute() || scope.to_str().is_none() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(cmd.arg("--add-dir").arg(scope))
+}
+
 pub fn valid_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| {

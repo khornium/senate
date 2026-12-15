@@ -101,9 +101,9 @@ pub(super) enum SetupCmd {
         #[arg(long)]
         no_user_presence_auth: bool,
     },
-    /// Opt in to global hooks and MCP for bare terminals and native agy. Dry run without --yes.
+    /// Opt in to global hooks and MCP for bare terminals. Dry run without --yes.
     ///
-    /// Hosted Claude Code and dedicated Codex need no install. Codex and the
+    /// Hosted Claude Code, native agy and dedicated Codex need no install. Codex and the
     /// Antigravity CLI are each set up when they are on PATH. Without --yes it prints what it would change and
     /// writes nothing.
     #[command(after_help = "Examples:

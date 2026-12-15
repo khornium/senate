@@ -75,8 +75,8 @@ pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
         );
     }
     println!("{}", locale.pick(
-        "托管的 Claude Code 和专用 Codex 仅使用会话配置。裸终端和原生 agy 可用 senate setup install 选择全局集成。",
-        "Hosted Claude Code and dedicated Codex use session settings. For bare terminals or native agy, preview optional global integration with senate setup install."
+        "托管的 Claude Code、原生 agy 和专用 Codex 使用会话配置。裸终端可用 senate setup install 选择全局集成。",
+        "Hosted Claude Code, native agy and dedicated Codex use session settings. For bare terminals, preview optional global integration with senate setup install."
     ));
     println!(
         "{}",

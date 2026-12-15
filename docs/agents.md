@@ -49,7 +49,7 @@ For supervision trees, monotonic log sequencing, presence leases, and parent/chi
 
 ## MCP Tool Catalog
 
-Run `senate setup` to configure the machine. Hosted Claude Code and dedicated Codex receive the MCP server and hooks at launch. For bare terminals or the native agy TUI, opt in to global registration with `senate setup install --yes`.
+Run `senate setup` to configure the machine. Hosted Claude Code, native agy and dedicated Codex receive the MCP server and hooks at launch. For bare terminals, opt in to global registration with `senate setup install --yes`.
 
 After global registration the hooks run in every `claude`, `codex`, and `agy` session. Senate serves the sessions it hosts (`senate spawn`) and the sessions that ask to join: in any other session the hooks print nothing and record nothing, and the session does not appear in Senate. A session you started yourself joins by calling `join` with a committee; from then on its hooks work like a hosted session's. To register every session whose worktree has `.senate/committee` instead, set `auto_register_unmanaged = true` under `[hooks]` in `senate.toml`.
 
@@ -105,7 +105,7 @@ senate attach triage
 senate session resume triage       # resumes the same agy conversation
 ```
 
-A hosted `agy` starts from Senate's fixed seed prompt and receives `--prompt` as an ordinary Senate request. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. For a session without global registration, use `senate acp agy`. Hosted native `agy` passes session-only `--settings` granting `mcp(senate/*)` and trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).
+A new hosted `agy` registers through a single-space startup turn that Senate ends before model generation. It receives `--prompt` once as an ordinary Senate request on a fresh turn. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. Native hosts load missing hooks and MCP from a private directory under `.senate/runtime/agy/` via `--add-dir`. Restores keep the original conversation and omit the startup turn. On agy 1.5.30, Senate tools can be absent from the first resumed turn and become available on the next one. Hosted native `agy` passes session-only `--settings` granting `mcp(senate/*)` and trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).
 
 ## ACP & A2A v1.0 Agents
 

@@ -71,7 +71,7 @@ impl LocalProfile {
             r#"# Senate alone on this machine, written by `senate setup init --local`.
 #
 #   senated --machine           # the daemon: this Senate, and your sessions' side
-#   senate setup install        # preview optional integration for bare terminals and native agy
+#   senate setup install        # preview optional integration for bare terminals
 #   senate status
 #
 # In each repository you work in (everything Senate keeps there is the

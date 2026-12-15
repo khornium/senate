@@ -229,6 +229,7 @@ pub fn local(m: &Local<'_>) -> Vec<Check> {
                 l,
                 install::detected_plan(opts),
                 shared,
+                Some(m.paths),
             ));
             checks.extend(leftovers::checks(opts, l));
         }
@@ -636,7 +637,7 @@ pub fn install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
         codex: p.codex,
         agy: p.agy,
     });
-    registration_checks(opts, l, plan, false)
+    registration_checks(opts, l, plan, false, None)
 }
 
 fn registration_checks(
@@ -644,6 +645,7 @@ fn registration_checks(
     l: Locale,
     plan: anyhow::Result<install::InstallPlan<Option<install::ClaudePlan>>>,
     shared: bool,
+    machine: Option<&Paths>,
 ) -> Vec<Check> {
     // Use the same ownership rules as uninstall, including legacy paths.
     let (plan, existing) = match plan.and_then(|plan| {
@@ -774,12 +776,23 @@ fn registration_checks(
                 .chain(&agy.hooks.changes)
                 .cloned()
                 .collect();
-            if existing.agy.is_some_and(|a| a.found()) {
+            // A matching command can still be disabled or pinned to a
+            // different instance. Reinstalling will preserve those fields.
+            if let (Some(paths), Some(gemini)) = (machine, &opts.gemini_dir)
+                && let Err(error) =
+                    crate::host::scoped::native_agy_ready(gemini, &opts.exe, paths.home())
+            {
+                checks.push(Check::fail(
+                    "install.agy",
+                    error.to_string(),
+                    None::<String>,
+                ));
+            } else if existing.agy.is_some_and(|a| a.found()) {
                 checks.push(drift("install.agy", "agy", &rest, l));
             } else {
                 checks.push(Check::info("install.agy", l.pick(
-                    "原生 agy TUI 仍需 ~/.gemini/config/{hooks,mcp_config}.json，senate acp agy 无需全局配置",
-                    "Native agy TUI uses ~/.gemini/config/{hooks,mcp_config}.json. senate acp agy needs no global configuration."
+                    "托管的原生 agy TUI 在启动时加载钩子和 MCP，无需全局配置",
+                    "Hosted native agy loads hooks and MCP at launch. Global registration is optional."
                 )));
             }
             checks.push(if agy.settings.changes.is_empty() {

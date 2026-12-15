@@ -1290,7 +1290,7 @@ fn hosted_defaults_are_healthy_and_opt_in_stale_paths_are_reported() {
     assert!(
         by_id(&checks, "install.agy")
             .found
-            .contains("senate acp agy")
+            .contains("Global registration is optional")
     );
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     installed(&opts);
@@ -1301,4 +1301,28 @@ fn hosted_defaults_are_healthy_and_opt_in_stale_paths_are_reported() {
         assert_eq!(stale.status, Status::Fail, "{stale:?}");
         assert_eq!(stale.fix.as_deref(), Some(INSTALL));
     }
+}
+
+#[test]
+fn doctor_flags_an_exact_but_disabled_agy_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path().join(".senate"));
+    let mut opts = options(tmp.path());
+    opts.exe = std::env::current_exe().unwrap();
+    let gemini = opts.gemini_dir.as_ref().unwrap();
+    let plan = install::agy::plan(gemini, opts.exe.to_str().unwrap()).unwrap();
+    let mut json = plan.mcp.after;
+    json["mcpServers"]["senate"]["disabled"] = true.into();
+    write_json(&plan.mcp.path, &json);
+    let checks = registration_checks(
+        &opts,
+        EN,
+        install::detected_plan(&opts),
+        false,
+        Some(&paths),
+    );
+    let agy = by_id(&checks, "install.agy");
+    assert_eq!(agy.status, Status::Fail);
+    assert!(agy.found.contains("mcpServers.senate"));
+    assert!(agy.fix.is_none());
 }

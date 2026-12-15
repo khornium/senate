@@ -197,6 +197,7 @@ pub fn agy_fixture(dir: &std::path::Path, conversation: &str) -> PathBuf {
             r#"#!/bin/sh
 case "$1" in
     models) printf 'gemini-3.8-flash-low\tGemini Flash (low)\ngemini-3.8-flash-high\tGemini Flash (high)\n'; exit ;;
+    --help) echo '--settings --add-dir --prompt-interactive --conversation'; exit ;;
     --prompt-interactive=?*) conversation={conversation} ;;
     --conversation=?*) conversation="${{1#--conversation=}}" ;;
     *) exit 64 ;;
@@ -206,6 +207,11 @@ printf '%s\n' "$@" > "$argv.tmp" && mv "$argv.tmp" "$argv" || exit 1
 printf '{{"conversationId":"%s","cwd":"%s"}}' "$conversation" "$PWD" \
     | {BIN:?} hook session-start --runtime agy > ".fixture-hook.tmp" \
     && mv .fixture-hook.tmp .fixture-hook
+case "$1" in
+    --prompt-interactive=*)
+        printf '{{"conversationId":"%s","cwd":"%s","lastUserInput":" ","invocationNum":0}}' "$conversation" "$PWD" | {BIN:?} hook user-prompt-submit --runtime agy > .fixture-terminate
+        printf '{{"conversationId":"%s","cwd":"%s","terminationReason":"TERMINAL_CUSTOM_HOOK"}}' "$conversation" "$PWD" | {BIN:?} hook stop --runtime agy > .fixture-end.tmp && mv .fixture-end.tmp .fixture-ended ;;
+esac
 while IFS= read -r line; do
     case "$line" in
         paint) printf 'fixture TUI\n' ;;

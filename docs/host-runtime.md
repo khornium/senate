@@ -353,20 +353,32 @@ alongside the canonical workspace. The local agy binary applies session
 settings via `CliSetting.Effective` and `CopySetting`, which assigns the
 settings field. The host preserves the user's complete `permissions` object
 and adds the grant once to `allow`. Other settings, including workspace
-trust, stay out of that copy. The daemon checks the global hooks and MCP
-files under `~/.gemini/config` before launching the TUI. The ACP adapter
-passes servers per session and requires no global integration.
+trust, stay out of that copy.
 
-#### Native agy home isolation
+The native TUI keeps the original `HOME`, login, user configuration and
+working directory. Senate checks the user profile for existing registrations
+and supplies missing events and MCP via an absolute `--add-dir` under
+`.senate/runtime/agy/<host-id>/.agents/`. Each command pins the Senate home.
+A disabled or conflicting global server blocks launch. The workspace files
+contain no credentials. The host removes those files on exit and dead-host
+pruning handles interrupted cleanup. The directory stays in place across a
+daemon restart. Bare terminals still use optional global setup. ACP keeps
+its existing session configuration.
 
-In tests with agy 1.5.30, the native TUI ignored `GEMINI_HOME`, always
-read `$HOME/.gemini` and rejected `--gemini-dir`, `--app-data-dir` and
-`--process-per-session`. Replacing `HOME` would break access to user
-credentials and toolchains, so native launches keep the global preflight.
+On agy 1.5.30 the first prompt can snapshot tools before MCP initialization
+finishes. A new host submits one ASCII space. After verified registration,
+`SessionStart` adds only Senate’s identity so the TUI can settle. The first
+`PreInvocation` terminates that startup turn before generation. Its `Stop`
+records readiness and wakes normal delivery. The first real turn receives
+orientation and queued messages, including any spawn request. The private
+host directory holds the bootstrap phase and native conversation ID until
+that turn. A missing hook expires after 30 seconds.
 
-`agy acp` honored all three flags, matching the ACP adapter in
-`stablyai/orca`. Use `senate acp agy` for an isolated session that needs
-no global configuration changes.
+Restores use only `--conversation=<id>` with the same scoped configuration.
+Adding a bootstrap prompt to a saved conversation appended a blank user
+entry and left the 1.5.30 TUI generating. On a restore, MCP may first appear
+on the second real turn. The terminal sandbox may block CLI access to the
+daemon socket. Senate leaves sandbox policy unchanged.
 
 ## Verification record
 

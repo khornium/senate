@@ -370,7 +370,8 @@ pub struct HookReport {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
-    /// SessionStart's `source`: `startup`, `resume`, `clear`, `compact`.
+    /// SessionStart's `source` or a native agy bootstrap input hint.
+    /// Only the daemon's verified host binding can authorize termination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3798,11 +3799,21 @@ pub struct Pong {
     pub self_built: bool,
 }
 
+/// Only the verified native launch can arm this gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgyBootstrap {
+    Hold,
+    Terminate,
+    FirstTurn,
+}
+
 /// What a hook is answered with for a session Senate serves. The hook of
 /// any other session (not hosted, never joined, and no `[hooks]
 /// auto_register_unmanaged`) gets `null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_bootstrap: Option<AgyBootstrap>,
     pub session: Session,
     /// Text for `hookSpecificOutput.additionalContext`, if any.
     #[serde(default)]

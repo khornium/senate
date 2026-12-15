@@ -515,42 +515,151 @@ pub(crate) fn shared_codex_ready(path: &Path, bridge: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Fail before submitting a space to a CLI that cannot load the scope.
+pub(super) async fn check_agy_flags(program: &Path, cwd: &Path) -> Result<()> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .arg("--help")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let help = tokio::time::timeout(std::time::Duration::from_secs(3), command.output()).await;
+    let compatible = if let Ok(Ok(output)) = help {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let words = stdout.split_whitespace().chain(stderr.split_whitespace());
+        output.status.success()
+            && [
+                "--settings",
+                "--add-dir",
+                "--prompt-interactive",
+                "--conversation",
+            ]
+            .iter()
+            .all(|flag| words.clone().any(|word| word == *flag))
+    } else {
+        false
+    };
+    anyhow::ensure!(
+        compatible,
+        "Native agy requires --add-dir, --settings, --prompt-interactive and --conversation (tested on 1.5.30). Check agy --help. / 原生 agy 需要工作区和交互启动参数，请检查 agy --help（已验证 1.5.30）。"
+    );
+    Ok(())
+}
+
+/// Only generate missing handlers. Never copy user JSON (including env or
+/// credentials) into the workspace.
+pub(super) struct AgyPlan {
+    pub hooks: Option<Value>,
+    pub mcp: Option<Value>,
+}
+
+pub(super) fn agy_plan(gemini: &Path, bridge: &Path, home: &Path) -> Result<AgyPlan> {
+    let config = gemini.join("config");
+    let profile = |file: &str| -> Result<Value> {
+        let data = read(&config.join(file))?;
+        if data.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&data)
+            .with_context(|| format!("Invalid agy {file} / agy {file} 格式错误"))
+    };
+    let servers = profile("mcp_config.json")?;
+    let hooks = profile("hooks.json")?;
+    let exe = bridge.to_str().context("non-UTF-8 Senate executable")?;
+    let dir = home.to_str().context("non-UTF-8 Senate home")?;
+    // The host supplies the actor ID at launch. An override can route the
+    // hook to a different actor or make skip_hook silently discard it.
+    let inherits_host = |env: &Value| {
+        env_matches(env, home)
+            && env.get(super::HOSTED_AGY_ENV).is_none()
+            && env.get(crate::companion::ENV_COMPANION).is_none()
+            && env.get(crate::paths::HOSTED_HOME_ENV).is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| crate::paths::same_home(Path::new(s), home))
+            })
+    };
+    let mcp = if let Some(server) = servers["mcpServers"].get(SERVER_NAME) {
+        anyhow::ensure!(
+            registered_bridge(server, bridge, &install::agy::mcp_args(), home, true)
+                && inherits_host(&server["env"]),
+            "Disabled or conflicting agy mcpServers.senate in ~/.gemini/config/mcp_config.json. Check executable and SENATE_HOME. / agy 全局 mcpServers.senate 已禁用或冲突，请检查程序路径与 SENATE_HOME。"
+        );
+        None
+    } else {
+        Some(serde_json::json!({"mcpServers":{"senate":{
+            "command":exe, "args":["--home",dir,"mcp","--runtime","agy"],
+            "env":{"SENATE_HOME":dir}
+        }}}))
+    };
+    let mut missing = install::agy::hook_entry(exe);
+    for (event, sub) in install::agy::HOOKS {
+        let mut found = false;
+        for group in hooks
+            .as_object()
+            .into_iter()
+            .flat_map(|groups| groups.values())
+        {
+            for handler in group[event].as_array().into_iter().flatten() {
+                let Some(cmd) = handler["command"].as_str() else {
+                    continue;
+                };
+                let words = install::command_words(cmd).unwrap_or_default();
+                let Some(program) = words.first() else {
+                    continue;
+                };
+                let exact = equivalent(bridge, Path::new(program), home);
+                if !exact && !install::senate_name(program) {
+                    continue;
+                }
+                let args: Vec<_> = words[1..].iter().map(String::as_str).collect();
+                let (pin, rest) = split_home(&args);
+                if !rest.starts_with(&["hook", sub])
+                    || !rest
+                        .iter()
+                        .any(|s| matches!(*s, "agy" | "--agy" | "--runtime=agy"))
+                {
+                    continue;
+                }
+                anyhow::ensure!(
+                    !found
+                        && exact
+                        && handler["type"] == "command"
+                        && !disabled(group)
+                        && !disabled(handler)
+                        && handler["async"] != true
+                        && handler.get("matcher").is_none()
+                        && handler.get("timeout").is_none_or(|n| n
+                            .as_u64()
+                            .is_some_and(|t| t >= if event == "SessionStart" { 10 } else { 5 }))
+                        && inherits_host(&group["env"])
+                        && inherits_host(&handler["env"])
+                        && pin.is_none_or(|p| crate::paths::same_home(p, home))
+                        && rest == ["hook", sub, "--runtime", "agy"],
+                    "Disabled, duplicate or conflicting agy {event} hook in ~/.gemini/config/hooks.json / agy 全局 {event} 钩子已禁用、重复或冲突"
+                );
+                found = true;
+            }
+        }
+        if found {
+            missing
+                .as_object_mut()
+                .context("agy hook map")?
+                .remove(event);
+        } else {
+            missing[event][0]["command"] =
+                format!("{} --runtime agy", scoped_command(exe, dir, sub)).into();
+        }
+    }
+    let hooks = (!missing.as_object().is_none_or(|m| m.is_empty()))
+        .then(|| serde_json::json!({"senate_host":missing}));
+    Ok(AgyPlan { hooks, mcp })
+}
+
 /// Report native hook and MCP readiness independently, in that order.
 pub fn native_agy_ready(gemini: &Path, bridge: &Path, home: &Path) -> Result<(bool, bool)> {
-    let config = gemini.join("config");
-    let servers = json(&config.join("mcp_config.json"))?;
-    let mcp = registered_bridge(
-        &servers["mcpServers"][SERVER_NAME],
-        bridge,
-        &install::agy::mcp_args(),
-        home,
-        true,
-    );
-    let hooks = json(&config.join("hooks.json"))?;
-    let target = &hooks[SERVER_NAME];
-    let ready = !disabled(target)
-        && env_matches(&target["env"], home)
-        && install::agy::HOOKS.into_iter().all(|(event, sub)| {
-            target[event].as_array().is_some_and(|handlers| {
-                handlers.iter().any(|h| {
-                    let Some(cmd) = h["command"].as_str() else {
-                        return false;
-                    };
-                    let Some(words) = install::command_words(cmd) else {
-                        return false;
-                    };
-                    let Some(exe) = words.first() else {
-                        return false;
-                    };
-                    h["type"] == "command"
-                        && !disabled(h)
-                        && env_matches(&h["env"], home)
-                        && equivalent(bridge, Path::new(exe), home)
-                        && cmd == install::runtime_hook_command(exe, sub, "agy")
-                })
-            })
-        });
-    Ok((ready, mcp))
+    let plan = agy_plan(gemini, bridge, home)?;
+    Ok((plan.hooks.is_none(), plan.mcp.is_none()))
 }
 
 /// Run in the daemon before spawning a backend, opening a thread or
@@ -574,20 +683,12 @@ pub(crate) fn preflight(
             return Ok(claude_plan(&opts, crate::Paths::from_env()?.home())?.warning);
         }
         HostedRuntime::Agy => {
-            let (hooks, mcp) = native_agy_ready(
+            let paths = crate::Paths::from_env()?;
+            agy_plan(
                 &gemini_dir(fixture)?,
                 bridge,
-                crate::Paths::from_env()?.home(),
+                fixture.unwrap_or(paths.home()),
             )?;
-            let missing = match (hooks, mcp) {
-                (true, true) => return Ok(None),
-                (false, true) => "hooks.json",
-                (true, false) => "mcp_config.json",
-                _ => "hooks.json + mcp_config.json",
-            };
-            anyhow::bail!("{}",locale.pick(
-                format!("原生 agy 的 {missing} 缺失、无效或目录冲突。全局设置无法隔离多个 SENATE_HOME，请运行 senate setup install --yes 或 senate acp agy。"),
-                format!("Native agy {missing} missing, invalid or conflicting. Global agy cannot isolate multiple SENATE_HOME instances. Run senate setup install --yes or use senate acp agy.")));
         }
         HostedRuntime::Codex => {
             let home =
@@ -878,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn native_agy_requires_both_registrations_but_acp_does_not() -> Result<()> {
+    fn native_agy_supplies_missing_registrations_but_refuses_conflicts() -> Result<()> {
         let root = tempfile::tempdir()?;
         let exe = std::env::current_exe()?;
         let check = |runtime| {
@@ -892,19 +993,64 @@ mod tests {
             )
         };
         assert!(check(HostedRuntime::Acp)?.is_none());
-        let err = check(HostedRuntime::Agy).unwrap_err().to_string();
-        assert!(err.contains("原生 agy") && err.contains("senate acp agy"));
+        assert!(check(HostedRuntime::Agy)?.is_none());
         let gemini = gemini_dir(Some(root.path()))?;
         let plan = install::agy::plan(&gemini, exe.to_str().unwrap())?;
         fs::create_dir_all(gemini.join("config"))?;
         fs::write(&plan.mcp.path, plan.mcp.after.to_string())?;
-        let error = check(HostedRuntime::Agy).unwrap_err().to_string();
-        assert!(error.contains("hooks.json") && !error.contains("mcp_config.json"));
-        fs::write(&plan.hooks.path, plan.hooks.after.to_string())?;
         assert!(check(HostedRuntime::Agy)?.is_none());
-        fs::write(&plan.mcp.path, "{}")?;
-        let error = check(HostedRuntime::Agy).unwrap_err().to_string();
-        assert!(error.contains("mcp_config.json") && !error.contains("hooks.json"));
+        let mut hooks = plan.hooks.after.clone();
+        hooks["senate"].as_object_mut().unwrap().remove("Stop");
+        fs::write(&plan.hooks.path, hooks.to_string())?;
+        let partial = agy_plan(&gemini, &exe, root.path())?;
+        assert!(partial.mcp.is_none());
+        let missing = partial.hooks.unwrap();
+        assert_eq!(missing["senate_host"].as_object().unwrap().len(), 1);
+        assert!(
+            missing["senate_host"]["Stop"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--home")
+        );
+        fs::write(&plan.hooks.path, plan.hooks.after.to_string())?;
+        assert_eq!(native_agy_ready(&gemini, &exe, root.path())?, (true, true));
+        for field in [
+            serde_json::json!({"disabled":true}),
+            serde_json::json!({"env":{"SENATE_HOSTED_HOME":"/elsewhere"}}),
+            serde_json::json!({"env":{"SENATE_HOSTED_AGY":"wrong-actor"}}),
+        ] {
+            let mut hooks = plan.hooks.after.clone();
+            hooks["senate"]["PreInvocation"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(field.as_object().unwrap().clone());
+            fs::write(&plan.hooks.path, hooks.to_string())?;
+            assert!(
+                check(HostedRuntime::Agy)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PreInvocation")
+            );
+        }
+        fs::write(&plan.hooks.path, plan.hooks.after.to_string())?;
+        for field in [
+            serde_json::json!({"disabled":true}),
+            serde_json::json!({"command":"/foreign"}),
+            serde_json::json!({"env":{"SENATE_HOME":"/elsewhere"}}),
+        ] {
+            let mut mcp = plan.mcp.after.clone();
+            mcp["mcpServers"]["senate"]
+                .as_object_mut()
+                .unwrap()
+                .extend(field.as_object().unwrap().clone());
+            fs::write(&plan.mcp.path, mcp.to_string())?;
+            assert!(
+                check(HostedRuntime::Agy)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mcpServers.senate")
+            );
+        }
         assert!(!plan.settings.path.exists());
         Ok(())
     }

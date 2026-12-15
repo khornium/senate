@@ -5269,15 +5269,6 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         model: HostedModel::new(Some("flash".into()), Some("high".into()), None),
         machine: None,
     };
-    let missing = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        missing.contains("senate setup install --yes") && missing.contains("senate acp agy"),
-        "{missing}"
-    );
-    common::native_agy_profile(&h);
     let seat: SpawnReply = call(&h, &request).await;
     let key = Runtime::Agy.session_key(conversation);
     assert_eq!(seat.session_id, key);
@@ -5290,10 +5281,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     };
     let terminal: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&terminal, &project, TIMEOUT).await;
-    assert!(
-        args[0].starts_with("--prompt-interactive=You are a senator in Senate"),
-        "{args:?}"
-    );
+    assert!(args[0] == "--prompt-interactive= ", "{args:?}");
     assert!(
         args.contains(&"--model=gemini-3.8-flash-high".to_owned()),
         "{args:?}"
@@ -5304,7 +5292,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     );
     agy_trusts_only(&args, &project);
     // The hook waited for the launch to publish, then answered as agy
-    // takes it: Senate's identity line, then the orientation.
+    // takes it: the identity alone. Orientation waits for the real turn.
     let hook = eventually("the fixture's hook output", TIMEOUT, || {
         std::fs::read_to_string(project.join(".fixture-hook")).ok()
     })
@@ -5317,12 +5305,29 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         identity,
         format!("[senate] {} · [senator::agy-{conversation}]", committee())
     );
-    assert!(
-        hook["injectSteps"][1]["userMessage"]
-            .as_str()
+    assert_eq!(hook["injectSteps"].as_array().unwrap().len(), 1);
+    let scope = PathBuf::from(&args[args.iter().position(|a| a == "--add-dir").unwrap() + 1]);
+    assert!(scope.starts_with(project.canonicalize().unwrap().join(".senate/runtime/agy")));
+    for name in ["hooks.json", "mcp_config.json"] {
+        let data = std::fs::read_to_string(scope.join(".agents").join(name)).unwrap();
+        assert!(
+            data.contains("--home") && data.contains(h.paths.home().to_str().unwrap()),
+            "{data}"
+        );
+    }
+    eventually("terminate and stop bootstrap", TIMEOUT, || {
+        project.join(".fixture-ended").exists().then_some(())
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(project.join(".fixture-terminate"))
             .unwrap()
-            .contains("This session is joined"),
-        "{hook}"
+            .trim(),
+        r#"{"terminationBehavior":"terminate"}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".fixture-ended")).unwrap(),
+        ""
     );
 
     let _: StopReply = call(
@@ -5335,6 +5340,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         },
     )
     .await;
+    assert!(!scope.exists());
     let restored: SpawnReply = call(
         &h,
         &Request::Restore {
@@ -5365,9 +5371,10 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("agy-silent", None);
+    let scope_parent = project.join(".senate/runtime");
     // agy without Senate's hooks: it runs, but no hook names it.
     let fixture = h.dir.path().join("silent-agy");
-    std::fs::write(&fixture, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+    std::fs::write(&fixture, "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '--settings --add-dir --prompt-interactive --conversation'; exit; fi\nwhile IFS= read -r line; do :; done\n").unwrap();
     std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         h.paths.config(),
@@ -5400,7 +5407,9 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     .await
     .unwrap_err();
     assert!(
-        error.to_string().contains("senate setup install"),
+        error
+            .to_string()
+            .contains("no verified agy conversation ID"),
         "{error}"
     );
     assert!(h.store().all_sessions().unwrap().is_empty());
@@ -5411,6 +5420,7 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
             .then_some(())
     })
     .await;
+    assert!(!scope_parent.exists());
     h.stop().await;
 }
 
@@ -5430,6 +5440,7 @@ fn agy_turn_fixture(dir: &std::path::Path, conversation: &str) -> PathBuf {
         format!(
             r#"#!/bin/sh
 case "$1" in
+    --help) echo '--settings --add-dir --prompt-interactive --conversation'; exit ;;
     --prompt-interactive=?*) conversation={conversation} ;;
     --conversation=?*) conversation="${{1#--conversation=}}" ;;
     *) exit 64 ;;
@@ -5455,7 +5466,11 @@ case "$1" in
 esac
 input | {BIN:?} hook session-start --runtime agy > /dev/null
 case "$1" in
-    --prompt-interactive=*) stop > /dev/null; printf 'stop\n' >> .fixture-stops ;;
+    --prompt-interactive=*)
+        while [ -e .hold-pre ]; do sleep 0.02; done
+        printf '{{"conversationId":"%s","cwd":"%s","lastUserInput":" ","invocationNum":0}}' "$conversation" "$PWD" | {BIN:?} hook user-prompt-submit --runtime agy > .fixture-bootstrap
+        while [ -e .hold-stop ]; do sleep 0.02; done
+        stop > .bootstrap-stop; printf 'stop\n' >> .fixture-stops ;;
 esac
 while IFS= read -r line; do
     case "$line" in
@@ -5783,14 +5798,22 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
 const CHECKED: Duration = Duration::from_secs(25);
 
 /// A hosted stand-in agy (`agy_turn_fixture`) on a daemon of its own, its
-/// seed turn over: the harness, its seat and its directory.
+/// bootstrap over: the harness, its seat and its directory.
 async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
+    start_agy_turns(alias, false).await
+}
+async fn start_agy_turns(alias: &str, hold: bool) -> (Harness, SpawnReply, PathBuf) {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(1);
     h.dir = tempfile::tempdir_in("/tmp").unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("agy-idle", None);
+    if hold {
+        for file in [".hold-pre", ".hold-stop"] {
+            std::fs::write(project.join(file), "").unwrap();
+        }
+    }
     let conversation = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
     let fixture = agy_turn_fixture(h.dir.path(), conversation);
     std::fs::write(
@@ -5820,7 +5843,10 @@ async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
         },
     )
     .await;
-    eventually("the seed turn ended", TIMEOUT, || {
+    if hold {
+        return (h, seat, project);
+    }
+    eventually("the bootstrap ended", TIMEOUT, || {
         std::fs::read_to_string(project.join(".fixture-stops"))
             .is_ok_and(|stops| !stops.is_empty())
             .then_some(())
@@ -8191,5 +8217,69 @@ async fn managed_worktree_cli_stop_and_cleanup() {
     .await;
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(!base_dir.join("dirty").exists() && !base_dir.join("ahead").exists());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_bootstrap_preserves_the_queue_across_restart_and_ends_without_continuation() {
+    use senate_bridge::{ipc::AttentionTier, state::ItemStatus};
+    let (mut h, seat, project) = start_agy_turns("pending", true).await;
+    let note = note_to(&h, &seat, "during registration");
+    let queued = |h: &Harness, seq: u64| {
+        h.item_of(seat.senator.as_str(), seq)
+            .is_some_and(|i| i.status == ItemStatus::Queued)
+    };
+    eventually("queued before PreInvocation", TIMEOUT, || {
+        queued(&h, note.seq.0).then_some(())
+    })
+    .await;
+    std::fs::remove_file(project.join(".hold-pre")).unwrap();
+    eventually("terminated without a handoff", TIMEOUT, || {
+        let text = std::fs::read_to_string(project.join(".fixture-bootstrap")).ok()?;
+        (text.trim() == r#"{"terminationBehavior":"terminate"}"#).then_some(())
+    })
+    .await;
+    assert!(queued(&h, note.seq.0));
+    h.stop().await;
+    start(&mut h).await;
+    let other = note_to(&h, &seat, "during termination");
+    eventually("queued before Stop", TIMEOUT, || {
+        queued(&h, other.seq.0).then_some(())
+    })
+    .await;
+    assert!(!project.join(".fixture-typed").exists());
+    std::fs::remove_file(project.join(".hold-stop")).unwrap();
+    eventually("bootstrap Stop", TIMEOUT, || {
+        project.join(".fixture-stops").exists().then_some(())
+    })
+    .await;
+    assert!(
+        std::fs::read(project.join(".bootstrap-stop"))
+            .unwrap()
+            .is_empty()
+    );
+    let list: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let row = list
+        .rows
+        .iter()
+        .find(|r| r.session_id == seat.session_id)
+        .unwrap();
+    assert_ne!(row.attention_tier, AttentionTier::DoneUnread);
+    let text = eventually("first real turn", CHECKED, || {
+        let text = std::fs::read_to_string(project.join(".fixture-prompts")).ok()?;
+        (!text.trim().is_empty()).then_some(text)
+    })
+    .await;
+    for body in [
+        "during registration",
+        "during termination",
+        "This session is joined",
+    ] {
+        assert_eq!(text.matches(body).count(), 1, "{text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.join(".fixture-typed")).unwrap(),
+        "[senate] new messages\n"
+    );
     h.stop().await;
 }

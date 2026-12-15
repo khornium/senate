@@ -1114,6 +1114,11 @@ impl Front {
         let Some(mut reply) = target.on_hook(report, native).await? else {
             return Ok(None);
         };
+        let event = match reply.agy_bootstrap {
+            Some(ipc::AgyBootstrap::FirstTurn) => HookEvent::SessionStart,
+            Some(_) => return Ok(Some(reply)),
+            None => event,
+        };
         if codex {
             target.reconcile_approvals();
         }

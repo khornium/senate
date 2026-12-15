@@ -171,6 +171,7 @@ use crate::stream::{self, CommitteeWorker};
 mod a2a_secretaries;
 mod acp_approvals;
 mod activity;
+mod agy_bootstrap;
 pub mod approval_guard;
 mod auto_resume;
 mod batch;

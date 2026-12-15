@@ -782,11 +782,6 @@ impl Shared {
                 .await
                 .map_err(|_| IpcError::bad_request("the hosted launch was rolled back"))?;
         }
-        // A prompt hook is the session taking a turn: it answered whatever
-        // woke it. (A resumed agy can send SessionStart without one.)
-        if report.event == HookEvent::UserPromptSubmit {
-            self.checks.alive(&report.session_id);
-        }
         let (_binding, switched) =
             if native && matches!(report.runtime, Runtime::Claude | Runtime::Agy) {
                 self.bind_hosted_hook(&report, &mut upsert).await?
@@ -829,6 +824,7 @@ impl Shared {
                 None => {}
             }
         }
+        let bootstrap = self.agy_hook(&report, host.as_ref())?;
         let changed_host_context = switched.is_some();
         let (session, context_event) = match switched {
             Some(session) => (session, HookEvent::SessionStart),
@@ -843,6 +839,25 @@ impl Shared {
             // so role-aware displays can refresh their view.
             self.publish(WatchEvent::Roles);
         }
+        // Bootstrap only establishes identity. No delivery, reminders,
+        // approval settlement or business-turn observations until real input.
+        let first_turn = bootstrap == Some(ipc::AgyBootstrap::FirstTurn);
+        if bootstrap.is_some() && !first_turn {
+            return Ok(HookReply {
+                agy_bootstrap: bootstrap,
+                session,
+                context: None,
+                delivered: 0,
+            });
+        }
+        if report.event == HookEvent::UserPromptSubmit {
+            self.checks.alive(&report.session_id);
+        }
+        let context_event = if first_turn {
+            HookEvent::SessionStart
+        } else {
+            context_event
+        };
         if before.as_ref().is_some_and(|b| b.agent != session.agent) {
             let released = self
                 .store
@@ -897,6 +912,7 @@ impl Shared {
         }
         if !hand_over {
             return Ok(HookReply {
+                agy_bootstrap: None,
                 session,
                 context: None,
                 delivered: 0,
@@ -931,6 +947,7 @@ impl Shared {
             .hook_context(
                 &session,
                 context_event,
+                first_turn,
                 brief.as_ref(),
                 chair.as_ref(),
                 reserved,
@@ -1032,6 +1049,7 @@ impl Shared {
             self.on_host_hook_processed(id, began);
         }
         Ok(HookReply {
+            agy_bootstrap: bootstrap,
             session,
             context,
             delivered,
@@ -1149,6 +1167,14 @@ impl Shared {
         let stopped_at = chrono::Utc::now().timestamp_millis();
         let turn = lock(&self.working_sessions).get(session_id).copied();
         let session = self.store.session(session_id).map_err(internal)?;
+        if let Some(session) = &session
+            && self.agy_stop(session)?
+        {
+            return Ok(ipc::WaitingReply {
+                waiting: 0,
+                unanswered: Vec::new(),
+            });
+        }
         // Asked by the Stop hook: the turn ended, so no dialog waits.
         if let Err(error) = self.on_claude_turn_end(session_id).await {
             tracing::warn!(%error, session_id, "settling hosted approvals at turn end");
@@ -1230,6 +1256,7 @@ impl Shared {
         &self,
         session: &Session,
         event: HookEvent,
+        first_turn: bool,
         brief: Option<&Brief>,
         chair: Option<&SenatorName>,
         reserved: usize,
@@ -1245,7 +1272,8 @@ impl Shared {
         };
         let sid = session.session_id.as_str();
         let agent = &session.agent;
-        let hosted_start = event == HookEvent::SessionStart
+        let hosted_start = !first_turn
+            && event == HookEvent::SessionStart
             && self.store.session_host(sid).map_err(internal)?.is_some();
         let items = if hosted_start {
             Vec::new()

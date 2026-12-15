@@ -1877,9 +1877,10 @@ impl Shared {
                 };
                 let named = tokio::time::timeout(AGY_NAMING_TIMEOUT, wait)
                     .await
-                    .map_err(|_| IpcError::new(codes::SERVER, "no verified agy conversation ID arrived within 15 seconds; check hooks with senate setup doctor and repair missing hooks with senate setup install"))?
+                    .map_err(|_| IpcError::new(codes::SERVER, self.locale.pick("15 秒内未收到已验证的 agy 会话 ID，请检查工作区钩子和 agy 版本（已验证 1.5.30）。","no verified agy conversation ID arrived within 15 seconds. Check workspace hooks and agy version (tested with 1.5.30).")))?
                     .map_err(IpcError::internal)?
                     .ok_or_else(|| IpcError::internal("agy named no conversation"))?;
+                super::agy_bootstrap::register(&paths,&id,&named).map_err(IpcError::internal)?;
                 session_id = named;
                 reply.session_id = session_id.clone();
                 reply.senator = agent::session_name(session_runtime, &session_id);
