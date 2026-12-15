@@ -468,16 +468,16 @@ done
     let user = profile.join(".claude.json");
     std::fs::write(
         &user,
-        r#"{"mcpServers":{"senate":{"command":"/missing/senate","args":["mcp"]}}}"#,
+        r#"{"mcpServers":{"senate":{"command":"/usr/bin/foreign-mcp","args":["serve"]}}}"#,
     )
     .unwrap();
-    let stale = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+    let foreign = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
         .await
         .unwrap_err()
         .to_string();
     assert!(
-        stale.contains("mcpServers.senate") && stale.contains("senate setup uninstall --yes"),
-        "{stale}"
+        foreign.contains("mcpServers.senate") && foreign.contains("another server"),
+        "{foreign}"
     );
     assert!(h.store().all_sessions().unwrap().is_empty());
     std::fs::remove_file(user).unwrap();
@@ -587,10 +587,9 @@ done
         let settings = read("--settings");
         assert_eq!(settings["crossSessionInbound"], "accept");
         assert_eq!(settings["hooks"].as_object().unwrap().len(), 8);
-        assert_eq!(
-            read("--mcp-config")["mcpServers"]["senate"]["args"][0],
-            "mcp"
-        );
+        let mcp = read("--mcp-config");
+        assert_eq!(mcp["mcpServers"]["senate"]["args"][0], "--home");
+        assert_eq!(mcp["mcpServers"]["senate"]["args"][2], "mcp");
     };
     check_overlays(&args);
     let first = socket.clone();

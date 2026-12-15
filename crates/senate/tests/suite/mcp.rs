@@ -1651,8 +1651,8 @@ async fn a_codex_tool_call_is_resolved_by_the_thread_in_its_meta() {
     let above = std::os::unix::process::parent_id();
     assert!(h.store().sessions_below(above).unwrap().is_empty());
 
-    // The shim's own selector points elsewhere; the call's _meta wins.
-    let mut mcp = McpClient::start(
+    // The shim's own selector points elsewhere; the Codex call's _meta wins.
+    let mut mcp = McpClient::start_codex(
         h.socket(),
         SessionSelector {
             session_id: Some("claude-session".into()),

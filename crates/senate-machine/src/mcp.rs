@@ -4698,12 +4698,19 @@ impl SenateMcp {
     fn for_request(&self, context: &RequestContext<RoleServer>) -> Option<Self> {
         let (runtime, session_id) = match self.runtime {
             // Before --runtime codex the shared shim relied on the client's
-            // initialize handshake. A threadId alone never changes runtime.
+            // initialize handshake (or MCP 2026-07-28 stateless discovery
+            // clientInfo). A threadId alone never changes runtime.
             Runtime::Claude
                 if std::env::var_os(crate::host::HOSTED_CLAUDE_ENV).is_none()
-                    && context.peer.peer_info().is_some_and(|info| {
+                    && (context.peer.peer_info().is_some_and(|info| {
                         info.client_info.name.to_ascii_lowercase().contains("codex")
-                    }) =>
+                    }) || (context.peer.peer_info().is_none()
+                        && context
+                            .meta
+                            .get("io.modelcontextprotocol/clientInfo")
+                            .and_then(|info| info.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| name.to_ascii_lowercase().contains("codex")))) =>
             {
                 // A legacy client can still use an explicitly pinned
                 // selector when the request has no thread metadata.
