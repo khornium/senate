@@ -10,7 +10,7 @@
 
 /// One key with its modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Key {
+pub struct Key {
     base: Base,
     shift: bool,
     alt: bool,
@@ -33,7 +33,7 @@ enum Base {
 }
 
 /// The names `key` takes, for an error that has to list them.
-pub(crate) const NAMES: &str = "enter, tab, esc, space, backspace, delete, insert, up, down, left, \
+pub const NAMES: &str = "enter, tab, esc, space, backspace, delete, insert, up, down, left, \
      right, home, end, pageup, pagedown, f1 to f12, or one character; with ctrl-, alt- or shift- \
      in front";
 
@@ -150,7 +150,7 @@ fn parse_one(token: &str) -> Result<Key, String> {
 }
 
 /// The keys in `keys`, in order.
-pub(crate) fn parse(keys: &str) -> Result<Vec<Key>, String> {
+pub fn parse(keys: &str) -> Result<Vec<Key>, String> {
     let parsed = keys
         .split_whitespace()
         .map(parse_one)
@@ -171,7 +171,7 @@ impl Key {
     /// Append what a terminal sends for this key. `application_cursor` is
     /// whether the program asked for application cursor keys (DECCKM).
     #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn encode(self, application_cursor: bool, out: &mut Vec<u8>) {
+    pub fn encode(self, application_cursor: bool, out: &mut Vec<u8>) {
         let modifier = self.modifier();
         match self.base {
             Base::Char(c) => {
@@ -234,7 +234,7 @@ impl Key {
 
 /// The bytes typing `text` sends: each line end is Enter.
 #[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn text_bytes(text: &str) -> Vec<u8> {
+pub fn text_bytes(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 

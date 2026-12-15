@@ -23,21 +23,10 @@ dirs = { workspace = true }
 
 # The named pipe's name and the Windows security layer (`win`).
 [target.'cfg(windows)'.dependencies]
+senate-host.workspace = true
 sha2 = { workspace = true }
 hex = { workspace = true }
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_JobObjects",
-    "Win32_System_Performance",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
-] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 flate2 = { workspace = true }

@@ -68,9 +68,10 @@ git push origin main v0.14.0
 cargo publish --workspace --exclude senate-e2e --exclude senate-app-core
 ```
 
-Cargo orders the crates by their dependencies (`senate-remote-admin` and
-`senate-ipc` before `senate-machine`, that before `senate-bridge`, and that
-before `senate`, the package that builds the `senate` command).
+Cargo orders the crates by their dependencies. Publish `senate-host` before
+`senate-ipc` (Windows process primitives). Both come before `senate-machine`,
+as does `senate-remote-admin`. Then publish `senate-bridge` before `senate`,
+the package that builds the `senate` command.
 
 A published version cannot be replaced. If something is wrong after this
 step, the fix is the next patch version.

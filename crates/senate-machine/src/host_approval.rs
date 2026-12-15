@@ -3,71 +3,9 @@
 use senate_core::{Address, CommitteeId, EventId, SenatorName, Seq};
 use serde::{Deserialize, Serialize};
 
-/// An observation time shared by the host, hooks and daemon on this machine.
-/// A host ID never survives a reboot, so different boots cannot mix times.
-#[cfg(unix)]
-pub(crate) fn observed_at() -> u64 {
-    use rustix::time::{ClockId, clock_gettime};
-    let now = clock_gettime(ClockId::Monotonic);
-    (now.tv_sec as u64) * 1_000_000_000 + now.tv_nsec as u64
-}
+pub(crate) use senate_host::terminal::observed_at;
 
-/// The performance counter is one system-wide monotonic clock on Windows.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-pub(crate) fn observed_at() -> u64 {
-    use windows_sys::Win32::System::Performance::{
-        QueryPerformanceCounter, QueryPerformanceFrequency,
-    };
-    let (mut count, mut frequency) = (0i64, 0i64);
-    // SAFETY: two writable integers; both calls cannot fail on XP and later.
-    unsafe {
-        QueryPerformanceCounter(&mut count);
-        QueryPerformanceFrequency(&mut frequency);
-    }
-    (i128::from(count) * 1_000_000_000 / i128::from(frequency.max(1))) as u64
-}
-
-/// One bounded log line. Runtime tool arguments are untrusted text.
-pub fn tool_label(tool: &str) -> String {
-    let mut chars = tool.chars().filter_map(|c| match c {
-        '\u{00ad}'
-        | '\u{034f}'
-        | '\u{061c}'
-        | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}'
-        | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0000}'..='\u{e0fff}' => None,
-        '\u{2028}' | '\u{2029}' => Some(' '),
-        c if c.is_control() => Some(' '),
-        c => Some(c),
-    });
-    let mut label: String = chars.by_ref().take(600).collect();
-    if chars.next().is_some() {
-        label.push('…');
-    }
-    label
-}
-
-/// The native approval hook's observations for a hosted Claude session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum ClaudeApprovalSignal {
-    Requested {
-        tool: String,
-        fingerprint: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        confirmation_label: Option<String>,
-    },
-    Pending,
-    Finished {
-        fingerprint: String,
-    },
-}
+pub use senate_host::harness::claude::{ClaudeApprovalSignal, tool_label};
 
 /// One permission request currently confirmed by the Codex connection.
 #[derive(Clone)]

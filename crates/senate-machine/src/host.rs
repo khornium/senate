@@ -2,15 +2,14 @@
 //! only this process holds the master PTY and its child.
 
 pub(crate) mod activity;
-pub(crate) mod conpty;
+
 pub(crate) mod control;
 pub mod diagnostics;
 pub(crate) mod dnd;
-mod emulation;
+
 pub(crate) mod evidence;
-mod input;
-mod keyboard;
-pub(crate) mod keys;
+
+pub(crate) use senate_host::terminal::keys;
 pub(crate) mod look;
 #[cfg(unix)]
 pub(crate) mod paste;
@@ -55,8 +54,9 @@ pub(crate) mod paste {
 }
 mod picker;
 pub mod prompt;
+use senate_host::terminal::{emulation, input, keyboard, scroll};
 pub mod scratch;
-mod scroll;
+
 mod terminal;
 
 /// What a terminal sends on for `bytes` typed or pasted into it, for a
@@ -67,12 +67,12 @@ pub(crate) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
 }
 pub(crate) mod title;
 pub mod view;
-mod vt;
+
 pub(crate) mod watch;
 
 use crate::fsmode::{DirBuilderExt, OpenOptionsExt};
 #[cfg(unix)]
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -80,15 +80,14 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::time::Instant;
 
 use crate::local::{Listener as UnixListener, Stream as UnixStream};
 use anyhow::{Context, bail, ensure};
-#[cfg(unix)]
-use pty_process::{OwnedWritePty, Size};
+
 use senate_core::EventId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -104,7 +103,7 @@ pub mod codex_backend;
 use crate::paths::SOCKET_PATH_LIMIT;
 use crate::paths::{HOME_ENV, Paths};
 
-use emulation::{Colors, Emulation, Scheme};
+use emulation::{Colors, Scheme};
 pub use picker::{Choice, pick, pick_in, pick_session};
 pub use terminal::{Busy, attach};
 pub use terminal::{
@@ -149,190 +148,11 @@ pub(crate) const FOCUS: u8 = 4;
 /// focus-out (`CSI O`) so unfocused attachments yield the write lock.
 const ENABLE_FOCUS_REPORTING: &[u8] = b"\x1b[?1004h";
 
-pub(in crate::host) struct PtyWriter {
-    kind: PtyWriterKind,
-}
+use senate_host::pty::Launch;
+#[cfg(test)]
+use senate_host::pty::PtyWriter;
 
-enum PtyWriterKind {
-    #[cfg(unix)]
-    Unix(OwnedWritePty),
-    #[cfg(windows)]
-    Windows(conpty::WriteHalf),
-    #[cfg(test)]
-    Test(Arc<Mutex<Vec<u8>>>),
-}
-
-#[cfg(unix)]
-impl From<OwnedWritePty> for PtyWriter {
-    fn from(inner: OwnedWritePty) -> Self {
-        Self {
-            kind: PtyWriterKind::Unix(inner),
-        }
-    }
-}
-
-#[cfg(windows)]
-impl From<conpty::WriteHalf> for PtyWriter {
-    fn from(inner: conpty::WriteHalf) -> Self {
-        Self {
-            kind: PtyWriterKind::Windows(inner),
-        }
-    }
-}
-
-impl PtyWriter {
-    #[cfg(test)]
-    fn test_sink() -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                kind: PtyWriterKind::Test(Arc::clone(&buf)),
-            },
-            buf,
-        )
-    }
-
-    async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.kind {
-            #[cfg(unix)]
-            PtyWriterKind::Unix(inner) => inner.write_all(bytes).await,
-            #[cfg(windows)]
-            PtyWriterKind::Windows(inner) => inner.write_all(bytes).await,
-            #[cfg(test)]
-            PtyWriterKind::Test(buf) => {
-                buf.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(bytes);
-                Ok(())
-            }
-        }
-    }
-
-    fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
-        match &self.kind {
-            #[cfg(unix)]
-            PtyWriterKind::Unix(inner) => {
-                inner.resize(Size::new(rows, cols))?;
-                Ok(())
-            }
-            #[cfg(windows)]
-            PtyWriterKind::Windows(inner) => {
-                inner.resize(rows, cols)?;
-                Ok(())
-            }
-            #[cfg(test)]
-            PtyWriterKind::Test(_) => Ok(()),
-        }
-    }
-}
-
-/// The TUI's side of the PTY, shared by the output pump, which answers for
-/// an absent viewer, and the relay of an attached one.
-struct Tty {
-    write: tokio::sync::Mutex<PtyWriter>,
-    emulation: Mutex<Emulation>,
-    output_gate: tokio::sync::Mutex<()>,
-    attached: AtomicBool,
-    /// The screen as watchers are shown it, at the PTY's size.
-    screen: Arc<watch::Screen>,
-    /// Someone looks for the attached terminal: it rings and flashes its
-    /// title ([`title::FLASH_ON`]).
-    find: tokio::sync::Notify,
-}
-
-impl Tty {
-    fn new(write: impl Into<PtyWriter>, scheme: Scheme, rows: u16, cols: u16) -> Self {
-        Self {
-            write: tokio::sync::Mutex::new(write.into()),
-            emulation: Mutex::new(Emulation::new(scheme)),
-            output_gate: tokio::sync::Mutex::new(()),
-            attached: AtomicBool::new(false),
-            screen: Arc::new(watch::Screen::new(rows, cols)),
-            find: tokio::sync::Notify::new(),
-        }
-    }
-
-    #[cfg(unix)]
-    async fn output(&self, bytes: &[u8]) -> Vec<u8> {
-        self.process_output(bytes, false).await
-    }
-
-    async fn process_output(&self, bytes: &[u8], batch: bool) -> Vec<u8> {
-        let _gate = self.output_gate.lock().await;
-        let (answer, display, program) = {
-            let mut emulation = self.emulation();
-            let (answer, display) = emulation.route(bytes);
-            (answer, display, emulation.take_program())
-        };
-        if let Some(status) = program {
-            tracing::debug!(state = ?status.as_ref().map(|s| s.state), kind = ?status.as_ref().and_then(|s| s.kind.as_deref()), "program status");
-            self.screen.report_program(status.map(|s| s.state));
-        }
-        if !answer.is_empty() {
-            self.screen.flush_output();
-            // A native terminal may answer DA as soon as the viewer sees
-            // it. Send virtual replies first so DA still closes the probe.
-            let write = async { self.write.lock().await.write_all(&answer).await };
-            match tokio::time::timeout(Duration::from_millis(250), write).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::debug!(%error, "answering a coding TUI terminal query"),
-                Err(_) => tracing::debug!("the coding TUI did not take its terminal's answer"),
-            }
-        }
-        if !display.is_empty() {
-            self.screen
-                .process_output(&display, batch.then(tokio::time::Instant::now));
-        }
-        display
-    }
-
-    /// Set the PTY's size, the viewer's doing or a watcher's fit; watchers
-    /// are told.
-    async fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
-        let write = self.write.lock().await;
-        if self.screen.size() != (rows, cols) {
-            write.resize(rows, cols)?;
-            self.screen.resize(rows, cols);
-        }
-        Ok(())
-    }
-
-    /// Fit the PTY to what watchers last asked, whenever that may be due,
-    /// as long as no viewer is attached: an attached viewer's size wins.
-    async fn fit(&self) -> anyhow::Result<()> {
-        loop {
-            self.screen.fit_due().await;
-            if self.attached.load(Ordering::Acquire) {
-                continue;
-            }
-            if let Some((rows, cols)) = self.screen.wanted_fit()
-                && (rows, cols) != self.screen.size()
-            {
-                self.resize(rows, cols).await?;
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn follow_appearance(&self) {
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let scheme = emulation::system_scheme().await;
-            let mut write = self.write.lock().await;
-            let report = self.emulation().system(scheme);
-            if !report.is_empty() {
-                let _ = tokio::time::timeout(Duration::from_millis(250), write.write_all(&report))
-                    .await;
-            }
-        }
-    }
-
-    fn emulation(&self) -> MutexGuard<'_, Emulation> {
-        self.emulation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-}
+use senate_host::terminal::Tty;
 
 pub(crate) fn directory(paths: &Paths, id: &EventId) -> PathBuf {
     hosts(paths).join(id.to_string())
@@ -1116,52 +936,6 @@ impl StdinPublication {
     }
 }
 
-struct HostedChild {
-    #[cfg(unix)]
-    inner: Child,
-    #[cfg(unix)]
-    pid: Pid,
-    #[cfg(windows)]
-    inner: conpty::Child,
-}
-
-impl HostedChild {
-    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        self.inner.try_wait()
-    }
-
-    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        self.inner.wait().await
-    }
-
-    async fn stop_group(&mut self) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            stop_group(&mut self.inner, self.pid).await
-        }
-        #[cfg(windows)]
-        {
-            self.inner
-                .terminate_group()
-                .await
-                .context("stop the coding TUI job")
-        }
-    }
-}
-
-struct PtyReader {
-    #[cfg(unix)]
-    inner: pty_process::OwnedReadPty,
-    #[cfg(windows)]
-    inner: conpty::ReadHalf,
-}
-
-impl PtyReader {
-    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf).await
-    }
-}
-
 #[cfg(unix)]
 async fn shutdown_signal() -> anyhow::Result<tokio::sync::mpsc::Receiver<()>> {
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -1284,46 +1058,18 @@ pub async fn run(
         scheme,
     };
 
-    #[cfg(unix)]
-    let (mut child, mut pty_read, pty_write, pid_raw) = {
-        let (pty, pts) = pty_process::open()?;
-        pty.resize(Size::new(rows, cols))?;
-        let child = runtime_command(&launch)?
-            .spawn(pts)
-            .context("start coding TUI on its PTY")?;
-        let pid_raw = child.id().context("the coding TUI has no process ID")?;
-        let pid = i32::try_from(pid_raw)
-            .ok()
-            .and_then(Pid::from_raw)
-            .context("the coding TUI has an invalid process ID")?;
-        let (pty_read, pty_write) = pty.into_split();
-        (
-            HostedChild { inner: child, pid },
-            PtyReader { inner: pty_read },
-            PtyWriter::from(pty_write),
-            pid_raw,
-        )
-    };
+    let command = configure_runtime_command(&launch)?;
     #[cfg(windows)]
-    let (mut child, mut pty_read, pty_write, pid_raw) = {
-        let program = match runtime {
-            HostedRuntime::Codex => {
-                crate::delivery::codex::native_program(session.program.to_path_buf())
-            }
-            _ => session.program.to_path_buf(),
-        };
-        let cmd = configure_runtime_command(conpty::Command::new(&program), &launch)?;
-        let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
-        let (pty_read, pty_write, child) = conpty::spawn(&cmd, rows, cols, Some(&job_name))
-            .context("start coding TUI on its ConPTY")?;
-        let pid_raw = child.id().context("the coding TUI has no process ID")?;
-        (
-            HostedChild { inner: child },
-            PtyReader { inner: pty_read },
-            PtyWriter::from(pty_write),
-            pid_raw,
-        )
-    };
+    let command = command.job(crate::win_scope::host_job_name(
+        paths.home(),
+        &id.to_string(),
+    ));
+    let senate_host::pty::Session {
+        mut child,
+        reader: pty_read,
+        writer: pty_write,
+    } = command.spawn(rows, cols)?;
+    let pid_raw = child.id();
 
     if let Some(lease) = &mut backend_lease {
         lease
@@ -1331,9 +1077,7 @@ pub async fn run(
             .await
             .context("register the dedicated Codex TUI")?;
     }
-    if let Ok(owner) = crate::kernel_process::inspect(pid_raw)
-        .and_then(|process| crate::kernel_process::BoundProcess::capture(process.identity))
-    {
+    if let Ok(owner) = child.identity() {
         std::fs::write(dir.join("actor"), serde_json::to_vec(&owner)?)
             .context("record the terminal actor's process identity")?;
     }
@@ -1349,34 +1093,7 @@ pub async fn run(
     // A slow or disconnected viewer must never stop the PTY being drained.
     let (output, _) = broadcast::channel(64);
     let mut startup_output = output.subscribe();
-    let feed = output.clone();
-    let pump = tokio::spawn({
-        let tty = tty.clone();
-        async move {
-            let mut buf = [0; IO_CHUNK];
-            loop {
-                let deadline = tty.screen.output_deadline();
-                let result = tokio::select! {
-                    biased;
-                    () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                        tty.screen.flush_output();
-                        continue;
-                    }
-                    result = pty_read.read(&mut buf) => result,
-                };
-                let Ok(n @ 1..) = result else {
-                    break;
-                };
-                // A TUI asks its terminal for its colours as it starts,
-                // before anyone can have attached to answer.
-                let display = tty.process_output(&buf[..n], true).await;
-                if !display.is_empty() {
-                    let _ = feed.send(display);
-                }
-            }
-            tty.screen.flush_output();
-        }
-    });
+    let pump = tokio::spawn(tty.clone().drain(pty_read, output));
 
     // Catch early argument/bootstrap exits without storing terminal data on disk.
     tokio::select! {
@@ -1391,6 +1108,10 @@ pub async fn run(
             }
             let detail: String = String::from_utf8_lossy(&detail).chars()
                 .filter(|ch| !ch.is_control() || *ch == '\n').collect();
+            let detail = match codex_override {
+                Some((_, token)) if !token.is_empty() => detail.replace(token, "[redacted]"),
+                _ => detail,
+            };
             bail!("the coding TUI exited during startup ({}): {}", status?, detail.trim());
         }
         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -1761,71 +1482,6 @@ impl HostedModel {
     }
 }
 
-trait HostCommand: Sized {
-    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self;
-    fn args<I, S>(self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>;
-    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self;
-    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self;
-    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self;
-}
-
-#[cfg(unix)]
-impl HostCommand for pty_process::Command {
-    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self {
-        Self::arg(self, arg)
-    }
-
-    fn args<I, S>(self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        Self::args(self, args)
-    }
-
-    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self {
-        Self::current_dir(self, dir)
-    }
-
-    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self {
-        Self::env(self, key, val)
-    }
-
-    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self {
-        Self::env_remove(self, key)
-    }
-}
-
-#[cfg(windows)]
-impl HostCommand for conpty::Command {
-    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self {
-        Self::arg(self, arg)
-    }
-
-    fn args<I, S>(self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        Self::args(self, args)
-    }
-
-    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self {
-        Self::current_dir(self, dir)
-    }
-
-    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self {
-        Self::env(self, key, val)
-    }
-
-    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self {
-        Self::env_remove(self, key)
-    }
-}
-
 const CODEX_WS_TOKEN_ENV: &str = "SENATE_CODEX_WS_TOKEN";
 
 struct LaunchContext<'a> {
@@ -1848,7 +1504,7 @@ fn review_args(session: &SessionCommand<'_>, runtime: HostedRuntime) -> Vec<Stri
         .unwrap_or_default()
 }
 
-fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) -> anyhow::Result<C> {
+fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> {
     let LaunchContext {
         runtime,
         cwd,
@@ -1858,6 +1514,16 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
         codex_override,
         scheme,
     } = *ctx;
+    use senate_host::harness::{self, agy, claude, codex};
+    let program = match runtime {
+        HostedRuntime::Codex => codex::native_program(session.program.to_path_buf()),
+        _ => session.program.to_path_buf(),
+    };
+    let cmd = harness::command(&program, cwd, scheme)
+        .env_remove(CODEX_WS_TOKEN_ENV)
+        .env_remove(crate::agent::AGENT_ENV)
+        .env_remove(crate::companion::ENV_COMPANION)
+        .env_remove(crate::companion::ENV_SESSION);
     let command = match runtime {
         HostedRuntime::Codex => {
             let (remote, token) = match codex_override {
@@ -1869,22 +1535,13 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
                     None,
                 ),
             };
-            let canonical_cwd = codex_backend::canonical_plain_path(cwd);
-            let cmd = cmd.args(["resume", "--remote", remote]);
-            let cmd = match token {
-                Some(token) => cmd
-                    .args(["--remote-auth-token-env", CODEX_WS_TOKEN_ENV])
-                    .env(CODEX_WS_TOKEN_ENV, token),
-                None => cmd,
-            };
-            cmd.args(["-c", "check_for_update_on_startup=false"])
-                .arg("-c")
-                .arg(codex_backend::projects_trust_override(cwd))
-                .arg("--cd")
-                .arg(&canonical_cwd)
-                .args(session.model.runtime_args(runtime))
-                .arg("--")
-                .arg(session.session_id)
+            codex::resume(
+                cmd,
+                cwd,
+                remote,
+                session.session_id,
+                token.map(|value| (CODEX_WS_TOKEN_ENV, value)),
+            )
         }
         HostedRuntime::Claude => {
             // Seed Claude Code's per-project workspace trust in ~/.claude.json
@@ -1896,35 +1553,11 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
             }
             // Claude merges this overlay with its other settings. Only a
             // Senate-hosted Claude session runs these observer hooks.
-            let settings = dir.join("approval-hooks.json");
             let exe = std::env::current_exe()?;
             let hook_cmd = crate::install::hook_command(&exe.to_string_lossy(), "hosted-approval");
             #[cfg(unix)]
             let hook_cmd = format!("{hook_cmd} >/dev/null 2>&1 || :");
-            let hook = |matcher: &str| {
-                serde_json::json!([{
-                    "matcher": matcher, "hooks": [{
-                        "type": "command", "timeout": 4,
-                        "command": hook_cmd
-                    }]
-                }])
-            };
-            let overlay = serde_json::json!({"hooks": {
-                "PermissionRequest": hook("*"),
-                "Notification": hook("permission_prompt"),
-                "PostToolUse": hook("*"),
-                "PostToolUseFailure": hook("*"),
-            }});
-            std::fs::write(&settings, serde_json::to_vec(&overlay)?)?;
-            let flag = if session.resume {
-                "--resume"
-            } else {
-                "--session-id"
-            };
-            let command = cmd
-                .arg(format!("{flag}={}", session.session_id))
-                .arg("--settings")
-                .arg(settings)
+            let command = claude::session(cmd, session.session_id, session.resume, dir, &hook_cmd)?
                 .args(session.model.runtime_args(runtime))
                 .args(review_args(session, runtime));
             // Claude Code shows this in its prompt and the window title, so
@@ -1938,17 +1571,11 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
         // from Senate's seed prompt and names itself to the daemon through
         // its first hook; a restored one resumes by its ID.
         HostedRuntime::Agy => {
-            let command = match crate::session::Runtime::Agy.native_id(session.session_id) {
-                Some(conversation) if session.resume => {
-                    cmd.arg(format!("--conversation={conversation}"))
-                }
-                _ => cmd.arg(format!("--prompt-interactive={AGY_SEED}")),
+            let start = match crate::session::Runtime::Agy.native_id(session.session_id) {
+                Some(id) if session.resume => agy::Start::Resume(id),
+                _ => agy::Start::Prompt(AGY_SEED),
             };
-            let settings = dir.join("agy-settings.json");
-            std::fs::write(&settings, serde_json::to_vec(&agy_settings(cwd))?)?;
-            command
-                .arg("--settings")
-                .arg(settings)
+            agy::session(cmd, cwd, dir, start)?
                 .args(session.model.runtime_args(runtime))
                 .args(review_args(session, runtime))
         }
@@ -1989,64 +1616,7 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
             .env_remove(HOSTED_CLAUDE_ENV)
             .env_remove(HOSTED_AGY_ENV),
     };
-    let command = command
-        .current_dir(cwd)
-        .env("TERM", "xterm-256color")
-        // The daemon's own environment has no terminal in it (launchd gives
-        // it none), and no viewer exists yet to ask. The PTY relays bytes
-        // unchanged, so advertise 24-bit colour: without it the TUIs fall
-        // back to the 256-colour palette and their themes look wrong.
-        .env("COLORTERM", "truecolor")
-        // Advertise dark/light background via COLORFGBG too: syntax highlighters
-        // inside hosted TUIs (such as agy) often read it once at startup and
-        // fall back to a light palette on a dark terminal when it is absent.
-        .env("COLORFGBG", scheme.colorfgbg())
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("CLAUDE_CODE_MESSAGING_SOCKET")
-        .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")
-        .env_remove("CLAUDE_PID")
-        .env_remove("CODEX_THREAD_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env_remove(crate::agent::AGENT_ENV)
-        .env_remove(crate::companion::ENV_COMPANION)
-        .env_remove(crate::companion::ENV_SESSION);
-    Ok(ensure_utf8_locale(command))
-}
-
-/// Under macOS `launchd` (and minimal service managers), `LANG` / `LC_CTYPE`
-/// are unset, leaving hosted TUIs in the `C` locale where macOS `pbcopy`
-/// decodes UTF-8 as MacRoman. Default to UTF-8 when no locale var is set.
-#[allow(unused_mut)]
-fn ensure_utf8_locale<C: HostCommand>(mut command: C) -> C {
-    #[cfg(unix)]
-    {
-        let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-        if !has_locale {
-            command = command.env("LANG", "en_US.UTF-8").env("LC_CTYPE", "UTF-8");
-        }
-    }
-    command
-}
-
-#[cfg(unix)]
-fn runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<pty_process::Command> {
-    let command = configure_runtime_command(pty_process::Command::new(ctx.session.program), ctx)?;
-    Ok(command.kill_on_drop(true))
-}
-
-/// A hosted agy's settings for its session only, never saved by agy: the
-/// directory it was spawned in is a trusted workspace, so agy does not stop
-/// at its trust question with nobody at the terminal. agy takes each key
-/// of these in place of its global one, so inside this session only this
-/// directory is trusted. agy matches the real path (`/private/tmp/…`, not
-/// `/tmp/…`).
-fn agy_settings(cwd: &Path) -> serde_json::Value {
-    let dir = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    serde_json::json!({ "trustedWorkspaces": [dir] })
+    Ok(command)
 }
 
 /// Resolve Claude Code's user config file (`$CLAUDE_CONFIG_DIR/.claude.json`
@@ -2161,36 +1731,6 @@ async fn vanished(dir: &Path) {
             return;
         }
     }
-}
-
-#[cfg(unix)]
-async fn stop_group(child: &mut Child, pid: Pid) -> anyhow::Result<()> {
-    fn send(pid: Pid, signal: Signal) -> rustix::io::Result<()> {
-        match kill_process_group(pid, signal) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-    // pty-process creates the TUI's own session and process group.
-    // Keep the leader unreaped until both signals have gone to that group.
-    let signals = async {
-        send(pid, Signal::TERM)?;
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        send(pid, Signal::KILL)
-    }
-    .await;
-    if let Err(error) = signals {
-        // macOS can return EPERM for a group containing only the unreaped
-        // leader. Reap it and confirm the group is gone before accepting it.
-        if error != rustix::io::Errno::PERM
-            || child.try_wait()?.is_none()
-            || test_kill_process_group(pid) != Err(rustix::io::Errno::SRCH)
-        {
-            return Err(error).context("signal the coding TUI group");
-        }
-    }
-    child.wait().await.context("stop the coding TUI group")?;
-    Ok(())
 }
 
 pub(crate) fn actor_owner(
@@ -2837,14 +2377,7 @@ async fn relay_shared(
         }
         // Subscribe alongside the snapshot and the modes, between complete
         // output batches and their virtual replies.
-        let (mirror, output, modes, keyboard) = {
-            let _gate = tty.output_gate.lock().await;
-            let mut emulation = tty.emulation();
-            let (mirror, output) = tty.screen.join();
-            let modes = emulation.attach();
-            let keyboard = emulation.keyboard_preamble();
-            (mirror, output, modes, keyboard)
-        };
+        let (mirror, output, modes, keyboard) = tty.join(false).await;
         let initial_screen = async {
             stream.write_all(&modes).await?;
             stream.write_all(&mirror.attach_snapshot()).await?;
@@ -2993,14 +2526,7 @@ async fn relay_shared(
                     titles = title::TitleFilter::default();
                     *cursor.lock().unwrap_or_else(|error| error.into_inner()) =
                         input::CursorQueries::default();
-                    let (mirror, fresh, modes, keyboard) = {
-                        let _gate = tty.output_gate.lock().await;
-                        let mut emulation = tty.emulation();
-                        let (mirror, output) = tty.screen.join();
-                        let modes = emulation.resync();
-                        let keyboard = emulation.keyboard_preamble();
-                        (mirror, output, modes, keyboard)
-                    };
+                    let (mirror, fresh, modes, keyboard) = tty.join(true).await;
                     output = fresh;
                     let snapshot = mirror.resync_snapshot();
                     tokio::time::timeout(Duration::from_secs(3), async {
@@ -3667,7 +3193,7 @@ mod tests {
         let (host, mut client) = UnixStream::pair()?;
         // Prevent the initial replay from starting until the viewer has
         // sent a complete key frame and disconnected.
-        let replay_gate = tty.output_gate.lock().await;
+        let replay_gate = tty.block_output().await;
         let detach = async {
             begin_viewer(&mut client, 3, 40).await;
             client.write_all(&[KEYS, 0, 1, b'x']).await?;
@@ -3998,52 +3524,11 @@ mod relay_tests {
         res.unwrap();
     }
 
-    #[derive(Default)]
-    struct RecordedCommand {
-        args: Vec<String>,
-        current_dir: Option<PathBuf>,
-        envs: std::collections::BTreeMap<String, Option<String>>,
-    }
-
-    impl HostCommand for RecordedCommand {
-        fn arg<S: AsRef<std::ffi::OsStr>>(mut self, arg: S) -> Self {
-            self.args.push(arg.as_ref().to_string_lossy().into_owned());
-            self
-        }
-
-        fn args<I, S>(mut self, args: I) -> Self
-        where
-            I: IntoIterator<Item = S>,
-            S: AsRef<std::ffi::OsStr>,
-        {
-            for arg in args {
-                self.args.push(arg.as_ref().to_string_lossy().into_owned());
-            }
-            self
-        }
-
-        fn current_dir<P: AsRef<Path>>(mut self, dir: P) -> Self {
-            self.current_dir = Some(dir.as_ref().to_path_buf());
-            self
-        }
-
-        fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
-            mut self,
-            key: K,
-            val: V,
-        ) -> Self {
-            self.envs.insert(
-                key.as_ref().to_string_lossy().into_owned(),
-                Some(val.as_ref().to_string_lossy().into_owned()),
-            );
-            self
-        }
-
-        fn env_remove<K: AsRef<std::ffi::OsStr>>(mut self, key: K) -> Self {
-            self.envs
-                .insert(key.as_ref().to_string_lossy().into_owned(), None);
-            self
-        }
+    fn arguments(cmd: &Launch) -> Vec<String> {
+        cmd.arguments()
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -4068,26 +3553,23 @@ mod relay_tests {
         let id = EventId::new();
 
         // Unix PTY path (socket remote, no bearer token override)
-        let unix_cmd = configure_runtime_command(
-            RecordedCommand::default(),
-            &LaunchContext {
-                runtime: HostedRuntime::Codex,
-                cwd: &dir,
-                session: &session,
-                id: &id,
-                dir: temp.path(),
-                codex_override: None,
-                scheme: Scheme::Dark,
-            },
-        )
+        let unix_cmd = configure_runtime_command(&LaunchContext {
+            runtime: HostedRuntime::Codex,
+            cwd: &dir,
+            session: &session,
+            id: &id,
+            dir: temp.path(),
+            codex_override: None,
+            scheme: Scheme::Dark,
+        })
         .unwrap();
         assert_eq!(
-            unix_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
+            unix_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
             Some("15;0")
         );
         let unix_trust = codex_backend::projects_trust_override(&dir);
         assert_eq!(
-            unix_cmd.args,
+            arguments(&unix_cmd),
             vec![
                 "resume",
                 "--remote",
@@ -4105,27 +3587,24 @@ mod relay_tests {
 
         // Windows ConPTY path (ws:// remote + bearer token env + verbatim \\?\ prefix stripped)
         let win_raw = Path::new(r"\\?\C:\Users\alice\.senate");
-        let win_cmd = configure_runtime_command(
-            RecordedCommand::default(),
-            &LaunchContext {
-                runtime: HostedRuntime::Codex,
-                cwd: win_raw,
-                session: &session,
-                id: &id,
-                dir: temp.path(),
-                codex_override: Some(("ws://127.0.0.1:45700", "ws-secret")),
-                scheme: Scheme::Light,
-            },
-        )
+        let win_cmd = configure_runtime_command(&LaunchContext {
+            runtime: HostedRuntime::Codex,
+            cwd: win_raw,
+            session: &session,
+            id: &id,
+            dir: temp.path(),
+            codex_override: Some(("ws://127.0.0.1:45700", "ws-secret")),
+            scheme: Scheme::Light,
+        })
         .unwrap();
         assert_eq!(
-            win_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
+            win_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
             Some("0;15")
         );
         let win_trust =
             codex_backend::projects_trust_override(Path::new(r"\\?\C:\Users\alice\.senate"));
         assert_eq!(
-            win_cmd.args,
+            arguments(&win_cmd),
             vec![
                 "resume",
                 "--remote",
@@ -4144,9 +3623,8 @@ mod relay_tests {
         );
         assert_eq!(
             win_cmd
-                .envs
-                .get(CODEX_WS_TOKEN_ENV)
-                .and_then(Option::as_deref),
+                .environment(CODEX_WS_TOKEN_ENV)
+                .and_then(|v| v.to_str()),
             Some("ws-secret")
         );
     }
@@ -4199,21 +3677,18 @@ mod relay_tests {
             test_owner: None,
         };
         let id = EventId::new();
-        let cmd = configure_runtime_command(
-            RecordedCommand::default(),
-            &LaunchContext {
-                runtime: HostedRuntime::Codex,
-                cwd: &link,
-                session: &session,
-                id: &id,
-                dir: temp.path(),
-                codex_override: None,
-                scheme: Scheme::Dark,
-            },
-        )
+        let cmd = configure_runtime_command(&LaunchContext {
+            runtime: HostedRuntime::Codex,
+            cwd: &link,
+            session: &session,
+            id: &id,
+            dir: temp.path(),
+            codex_override: None,
+            scheme: Scheme::Dark,
+        })
         .unwrap();
-        let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
-        assert_eq!(cmd.args[cd_pos + 1], canonical.to_string_lossy());
+        let cd_pos = cmd.arguments().iter().position(|a| a == "--cd").unwrap();
+        assert_eq!(cmd.arguments()[cd_pos + 1], canonical.as_os_str());
     }
 
     /// Every review mode on every runtime, new and resumed: Claude and agy
@@ -4227,6 +3702,12 @@ mod relay_tests {
         let model = HostedModel::default();
         let id = EventId::new();
         let args = |runtime: HostedRuntime, review_mode: Option<ReviewMode>, resume: bool| {
+            // A fresh directory at the same path keeps the argument diff meaningful.
+            let session_dir = tempfile::Builder::new()
+                .prefix("launch")
+                .rand_bytes(0)
+                .tempdir_in(temp.path())
+                .unwrap();
             let session = SessionCommand {
                 program: Path::new("tui"),
                 // A restored agy is named by its conversation.
@@ -4240,20 +3721,18 @@ mod relay_tests {
                 prompt_quiet: Duration::from_secs(1),
                 test_owner: None,
             };
-            configure_runtime_command(
-                RecordedCommand::default(),
-                &LaunchContext {
+            arguments(
+                &configure_runtime_command(&LaunchContext {
                     runtime,
                     cwd: temp.path(),
                     session: &session,
                     id: &id,
-                    dir: temp.path(),
+                    dir: session_dir.path(),
                     codex_override: None,
                     scheme: Scheme::Dark,
-                },
+                })
+                .unwrap(),
             )
-            .unwrap()
-            .args
         };
         let expected: [(HostedRuntime, ReviewMode, Option<&str>); 12] = [
             (HostedRuntime::Claude, Plan, Some("--permission-mode=plan")),

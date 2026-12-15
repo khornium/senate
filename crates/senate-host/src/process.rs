@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// `QueryFullProcessImageNameW` returns plain drive paths (`C:\...`) while
 /// `Path::canonicalize` returns verbatim paths (`\\?\C:\...`) and paths are
 /// case-insensitive.
-pub(crate) fn same_executable(actual: &Path, expected: &Path) -> bool {
+pub fn same_executable(actual: &Path, expected: &Path) -> bool {
     #[cfg(windows)]
     {
         same_windows_executable(actual, expected)
@@ -22,9 +22,15 @@ pub(crate) fn same_executable(actual: &Path, expected: &Path) -> bool {
 fn same_windows_executable(actual: &Path, expected: &Path) -> bool {
     let normalize = |path: &Path| {
         let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let plain = crate::paths::without_verbatim(&resolved)
-            .to_string_lossy()
-            .replace('/', "\\");
+        let plain = {
+            #[cfg(windows)]
+            let path = crate::win::without_verbatim(&resolved);
+            #[cfg(not(windows))]
+            let path = resolved;
+            path
+        }
+        .to_string_lossy()
+        .replace('/', "\\");
         if let Some(unc) = plain.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
         } else if let Some(disk) = plain.strip_prefix(r"\\?\") {
@@ -39,7 +45,7 @@ fn same_windows_executable(actual: &Path, expected: &Path) -> bool {
 /// Whether a kernel-reported process name belongs to `runtime` (for example
 /// `"codex"` or the official Windows target-triple binary name
 /// `"codex-x86_64-pc-windows-msvc"` that `winget` symlinks from `codex.exe`).
-pub(crate) fn matches_runtime_name(process_name: &str, runtime: &str) -> bool {
+pub fn matches_runtime_name(process_name: &str, runtime: &str) -> bool {
     #[cfg(windows)]
     {
         process_name == runtime || matches_windows_runtime_name(process_name, runtime)
@@ -65,23 +71,23 @@ fn matches_windows_runtime_name(process_name: &str, runtime: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ProcessIdentity {
+pub struct ProcessIdentity {
     pub pid: u32,
     pub birth: u64,
 }
 
 /// A persisted process instance. PID and start identity are scoped to one boot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BoundProcess {
+pub struct BoundProcess {
     boot: String,
-    pub(crate) pid: u32,
+    pub pid: u32,
     birth: u64,
 }
 
 /// This boot's kernel identity, which scopes a PID and its start identity.
-fn boot_id() -> io::Result<String> {
+pub fn boot_id() -> io::Result<String> {
     #[cfg(target_os = "macos")]
-    let boot = crate::mac_scope::boot_id()?;
+    let boot = mac_boot_id()?;
     #[cfg(target_os = "linux")]
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
@@ -97,7 +103,7 @@ fn boot_id() -> io::Result<String> {
 }
 
 impl BoundProcess {
-    pub(crate) fn capture(process: ProcessIdentity) -> io::Result<Self> {
+    pub fn capture(process: ProcessIdentity) -> io::Result<Self> {
         Ok(Self {
             boot: boot_id()?,
             pid: process.pid,
@@ -105,8 +111,8 @@ impl BoundProcess {
         })
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn from_parts(boot: &str, pid: u32, birth: u64) -> Self {
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    pub fn from_parts(boot: &str, pid: u32, birth: u64) -> Self {
         Self {
             boot: boot.into(),
             pid,
@@ -119,7 +125,7 @@ impl BoundProcess {
     /// born later), `None` when that cannot be told now (the boot identity
     /// or the process could not be read), which a caller must not take
     /// for an ended process.
-    pub(crate) fn liveness(&self) -> Option<bool> {
+    pub fn liveness(&self) -> Option<bool> {
         self.liveness_given(boot_id(), || {
             inspect(self.pid).map(|process| process.identity)
         })
@@ -135,19 +141,19 @@ impl BoundProcess {
         }
         match process() {
             Ok(current) => Some(current.pid == self.pid && current.birth == self.birth),
-            Err(_) if !crate::session::pid_alive(self.pid) => Some(false),
+            Err(_) if !pid_alive(self.pid) => Some(false),
             Err(_) => None,
         }
     }
 
-    pub(crate) fn live(&self) -> bool {
+    pub fn live(&self) -> bool {
         inspect(self.pid)
             .ok()
             .and_then(|process| Self::capture(process.identity).ok())
             .is_some_and(|current| current == *self)
     }
 
-    pub(crate) fn contains(&self, caller: u32, limit: usize) -> bool {
+    pub fn contains(&self, caller: u32, limit: usize) -> bool {
         self.live()
             && (caller == self.pid
                 || ancestors(caller, limit).is_ok_and(|ancestors| {
@@ -160,7 +166,7 @@ impl BoundProcess {
 }
 
 #[derive(Debug)]
-pub(crate) struct Process {
+pub struct Process {
     pub identity: ProcessIdentity,
     pub parent_pid: u32,
     pub parent_birth: Option<u64>,
@@ -169,7 +175,7 @@ pub(crate) struct Process {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn inspect(pid: u32) -> io::Result<Process> {
+pub fn inspect(pid: u32) -> io::Result<Process> {
     // PROC_PIDT_BSDINFOWITHUNIQID puts the BSD and process generation data in
     // one kernel snapshot. In particular p_puniqueid survives reparenting.
     const PROC_PIDT_BSDINFOWITHUNIQID: libc::c_int = 18;
@@ -204,7 +210,7 @@ pub(crate) fn inspect(pid: u32) -> io::Result<Process> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn inspect(pid: u32) -> io::Result<Process> {
+pub fn inspect(pid: u32) -> io::Result<Process> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid process stat");
     let start = stat
@@ -241,7 +247,7 @@ pub(crate) fn inspect(pid: u32) -> io::Result<Process> {
 /// is not its parent, and the chain ends there. The name is the image's
 /// without `.exe`, as the runtimes are named on Unix (`codex`).
 #[cfg(windows)]
-pub(crate) fn inspect(pid: u32) -> io::Result<Process> {
+pub fn inspect(pid: u32) -> io::Result<Process> {
     let birth = crate::win::birth(pid)?;
     let entry = crate::win::processes()?
         .into_iter()
@@ -269,7 +275,7 @@ pub(crate) fn inspect(pid: u32) -> io::Result<Process> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub(crate) fn inspect(_pid: u32) -> io::Result<Process> {
+pub fn inspect(_pid: u32) -> io::Result<Process> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "process generations are unavailable",
@@ -308,7 +314,7 @@ fn mac_path_bytes(chars: impl IntoIterator<Item = libc::c_char>) -> Vec<u8> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn executable(pid: u32) -> io::Result<PathBuf> {
+pub fn executable(pid: u32) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let pid = libc::pid_t::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process ID"))?;
@@ -322,37 +328,34 @@ pub(crate) fn executable(pid: u32) -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn executable(pid: u32) -> io::Result<PathBuf> {
+pub fn executable(pid: u32) -> io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe"))
 }
 
 #[cfg(windows)]
-pub(crate) fn executable(pid: u32) -> io::Result<PathBuf> {
+pub fn executable(pid: u32) -> io::Result<PathBuf> {
     crate::win::executable(pid)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) fn executable(_pid: u32) -> io::Result<PathBuf> {
+pub fn executable(_pid: u32) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "process executable unavailable",
     ))
 }
 
+/// Process start time in whole Unix seconds, when available for display.
+/// For identity checks use [`BoundProcess`] and the kernel birth identifier.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn started_at(pid: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn started_at(pid: u32) -> Option<i64> {
     let info = unsafe { mac_info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) }.ok()?;
-    chrono::DateTime::from_timestamp(
-        info.pbi_start_tvsec.try_into().ok()?,
-        u32::try_from(info.pbi_start_tvusec)
-            .ok()?
-            .checked_mul(1_000)?,
-    )
+    info.pbi_start_tvsec.try_into().ok()
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn started_at(_pid: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn started_at(_pid: u32) -> Option<i64> {
     None
 }
 
@@ -372,7 +375,7 @@ pub fn running_pids() -> Vec<u32> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn terminal_foreground(pid: u32) -> Option<bool> {
+pub fn terminal_foreground(pid: u32) -> Option<bool> {
     let process = unsafe { mac_info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) }.ok()?;
     let foreground = i32::try_from(process.e_tpgid)
         .ok()
@@ -383,7 +386,7 @@ pub(crate) fn terminal_foreground(pid: u32) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn terminal(pid: u32) -> Option<String> {
+pub fn terminal(pid: u32) -> Option<String> {
     use std::ffi::{CStr, c_char};
     unsafe extern "C" {
         fn devname_r(
@@ -406,7 +409,7 @@ pub(crate) fn terminal(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn cwd(pid: u32) -> io::Result<PathBuf> {
+pub fn cwd(pid: u32) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     // proc_vnodepathinfo is the integer-only layout for this kernel flavor.
     let info = unsafe { mac_info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO) }?;
@@ -415,12 +418,12 @@ pub(crate) fn cwd(pid: u32) -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn cwd(pid: u32) -> io::Result<PathBuf> {
+pub fn cwd(pid: u32) -> io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn cwd(_pid: u32) -> io::Result<PathBuf> {
+pub fn cwd(_pid: u32) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "process working directories are unavailable",
@@ -428,7 +431,7 @@ pub(crate) fn cwd(_pid: u32) -> io::Result<PathBuf> {
 }
 
 /// The pid of the process that started this one.
-pub(crate) fn parent_id() -> u32 {
+pub fn parent_id() -> u32 {
     #[cfg(unix)]
     return std::os::unix::process::parent_id();
     #[cfg(windows)]
@@ -440,13 +443,13 @@ pub(crate) fn parent_id() -> u32 {
 /// (Ghostty, Terminal, iTerm2 by default) and SSH under a root sshd, and
 /// macOS answers EPERM for them: the user's own chain ends there.
 #[cfg(unix)]
-pub(crate) fn foreign(error: &io::Error) -> bool {
+pub fn foreign(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EPERM)
 }
 
 /// On Windows: access denied, for a process of another user or the system.
 #[cfg(windows)]
-pub(crate) fn foreign(error: &io::Error) -> bool {
+pub fn foreign(error: &io::Error) -> bool {
     crate::win::foreign(error)
 }
 
@@ -454,7 +457,7 @@ pub(crate) fn foreign(error: &io::Error) -> bool {
 /// process has no link to its former parent through this lookup, and the
 /// chain ends below a parent owned by another user ([`foreign`]): neither
 /// is something an agent can do without already being able to detach.
-pub(crate) fn ancestors(peer: u32, limit: usize) -> io::Result<Vec<ProcessIdentity>> {
+pub fn ancestors(peer: u32, limit: usize) -> io::Result<Vec<ProcessIdentity>> {
     let mut child = inspect(peer)?;
     let origin = child.identity;
     let mut ancestors = Vec::new();
@@ -495,6 +498,55 @@ pub(crate) fn ancestors(peer: u32, limit: usize) -> io::Result<Vec<ProcessIdenti
         ));
     }
     Ok(ancestors)
+}
+
+/// Whether a process with this pid exists (it may belong to another user).
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    crate::win::alive(pid)
+}
+
+/// Whether a process with this pid exists (it may belong to another user).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(2) with signal 0 sends nothing; it only checks that the
+    // process exists and may be signalled. It reads and writes no memory of
+    // ours, so there is no invariant for Rust to uphold.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn mac_boot_id() -> std::io::Result<String> {
+    let mut bytes = [0_u8; 64];
+    let mut len = bytes.len();
+    // sysctl updates len and writes at most the supplied buffer size.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(bytes.get(..len).unwrap_or_default())
+        .ok()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| std::io::Error::other("invalid kernel boot identity"))?;
+    Ok(text.to_owned())
 }
 
 #[cfg(test)]

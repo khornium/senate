@@ -124,6 +124,7 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 | [`senate-work`](crates/senate-work) | `0.37.2` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
 | [`senate-markdown`](crates/senate-markdown) | `0.37.2` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
 | [`senate-remote-admin`](crates/senate-remote-admin) | `0.37.2` | Root-owned administrator helper for remote machine authorization (experimental). |
+| [`senate-host`](crates/senate-host) | `0.37.2` | Standalone agent processes, PTY/ConPTY, screen state and native harness adapters. No Senate domain dependencies. |
 | [`senate-ipc`](crates/senate-ipc) | `0.37.2` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
 | [`senate-machine`](crates/senate-machine) | `0.37.2` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
 | [`senate-bridge`](crates/senate-bridge) | `0.37.2` | The library behind the `senate` CLI. |

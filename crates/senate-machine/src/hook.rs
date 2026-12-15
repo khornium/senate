@@ -50,9 +50,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use senate_host::harness::claude::approval_signal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::host_approval::observed_at;
 use crate::ipc::{self, ClaudeApprovalSignal, HookEvent, HookReply, HookReport, Request};
@@ -578,39 +578,6 @@ pub async fn prepare(
         HookKind::HostedApproval | HookKind::Stop => return None,
     };
     Some(request)
-}
-
-// Claude 2.1.327 supplies tool_name and tool_input on PermissionRequest,
-// with no tool_use_id. Its later result can be matched by the same input.
-fn approval_signal(hook: &Value) -> Option<ClaudeApprovalSignal> {
-    let event = hook.get("hook_event_name")?.as_str()?;
-    if event == "Notification" {
-        return (hook.get("notification_type")?.as_str()? == "permission_prompt")
-            .then_some(ClaudeApprovalSignal::Pending);
-    }
-    let tool = hook.get("tool_name")?.as_str()?;
-    let input = hook.get("tool_input")?;
-    let fingerprint = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(tool, input)).ok()?)
-    );
-    match event {
-        "PermissionRequest" => {
-            let command = input.get("command").and_then(Value::as_str);
-            let description = command
-                .and_then(|command| command.lines().next())
-                .map_or_else(|| tool.to_owned(), |line| format!("{tool}: {line}"));
-            Some(ClaudeApprovalSignal::Requested {
-                tool: crate::host_approval::tool_label(command.unwrap_or(tool)),
-                fingerprint,
-                confirmation_label: Some(crate::host_approval::tool_label(&description)),
-            })
-        }
-        "PostToolUse" | "PostToolUseFailure" => {
-            Some(ClaudeApprovalSignal::Finished { fingerprint })
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

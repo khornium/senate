@@ -3,9 +3,9 @@
 
 const STACK_LIMIT: usize = 32;
 
-pub(super) const RESET_MODIFY_OTHER_KEYS: &[u8] = b"\x1b[>4;0m";
-pub(super) const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
-pub(super) const XTERM_SHIFT_ENTER: &[u8] = b"\x1b[27;2;13~";
+pub const RESET_MODIFY_OTHER_KEYS: &[u8] = b"\x1b[>4;0m";
+pub const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
+pub const XTERM_SHIFT_ENTER: &[u8] = b"\x1b[27;2;13~";
 
 #[derive(Default)]
 struct Screen {
@@ -123,7 +123,7 @@ fn parameters(params: &[u8]) -> Option<(Option<u16>, Option<u16>)> {
     split.next().is_none().then_some((first, second))
 }
 
-pub(super) fn set_flags(out: &mut Vec<u8>, flags: u16) {
+pub fn set_flags(out: &mut Vec<u8>, flags: u16) {
     out.extend_from_slice(format!("\x1b[={flags}u").as_bytes());
 }
 
@@ -137,7 +137,7 @@ pub(super) fn set_flags(out: &mut Vec<u8>, flags: u16) {
 /// ; mods[:event] [; text] u` with Ctrl or Alt held, a non-ASCII `code` and
 /// an ASCII `base`, this is `CSI base ; mods[:event] u`. Anything else is
 /// `None`: typing text is left alone.
-pub(super) fn base_layout_key(key: &[u8]) -> Option<Vec<u8>> {
+pub fn base_layout_key(key: &[u8]) -> Option<Vec<u8>> {
     let params = key.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?;
     let params = std::str::from_utf8(params).ok()?;
     let mut fields = params.split(';');

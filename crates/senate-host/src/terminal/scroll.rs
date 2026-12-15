@@ -1,18 +1,18 @@
 //! Local navigation of a hosted terminal's main screen.
 
-pub(super) const MOUSE_ON: &[u8] = b"\x1b[?1002;1006h";
-pub(super) const MOUSE_OFF: &[u8] = b"\x1b[?1002;1006l";
-pub(super) const STEP: usize = 3;
+pub const MOUSE_ON: &[u8] = b"\x1b[?1002;1006h";
+pub const MOUSE_OFF: &[u8] = b"\x1b[?1002;1006l";
+pub const STEP: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Button {
+pub enum Button {
     Press,
     Drag,
     Release,
 }
 
 /// A complete input event, or a prefix to hold until the next read.
-pub(super) enum Mouse {
+pub enum Mouse {
     Button {
         len: usize,
         event: Button,
@@ -27,7 +27,7 @@ pub(super) enum Mouse {
     },
 }
 
-pub(super) fn mouse(bytes: &[u8]) -> Mouse {
+pub fn mouse(bytes: &[u8]) -> Mouse {
     const START: &[u8] = b"\x1b[<";
     if bytes.len() < START.len() {
         return if START.starts_with(bytes) {
@@ -86,7 +86,7 @@ pub(super) fn mouse(bytes: &[u8]) -> Mouse {
     }
 }
 
-pub(super) fn move_by(screen: &mut vt100::Screen, rows: isize) -> bool {
+pub fn move_by(screen: &mut vt100::Screen, rows: isize) -> bool {
     let before = screen.scrollback();
     screen.set_scrollback(before.saturating_add_signed(rows));
     screen.scrollback() != before
