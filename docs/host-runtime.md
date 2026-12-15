@@ -172,8 +172,15 @@ for the external consumer.
 | senate-machine | 48 → 48 | 186 → 187 | 234 → 235 | 8 → 9 |
 | senate | 1 → 1 | 268 → 269 | 269 → 270 | 12 → 13 |
 | senated | 23 → 23 | 281 → 282 | 304 → 305 | 13 → 14 |
-| senate-host | 14 | 40 | 54 | 0 |
-| independent-consumer | 3 | 55 | 58 | 1 |
+| senate-host | 13 | 39 | 52 | 0 |
+| independent-consumer | 3 | 53 | 56 | 1 |
+
+The review follow-up removed `chrono` and its transitive `num-traits` from
+both standalone graphs. On macOS `process::started_at` now returns whole
+Unix seconds for display. Machine converts that value to UTC for the same
+IPC field. Process ownership still uses the full kernel birth identifier.
+On Windows, IPC requests only `Win32_Foundation` directly and Host no longer
+requests `Win32_Storage_FileSystem`.
 
 Machine replaces its normal direct `pty-process` edge with the host library
 and keeps a Unix test dependency. All three existing roots added just one
@@ -183,8 +190,9 @@ There is no Basis, MCP framework, clap, SQLite, HTTP/SSE client, Observe
 service or Senate domain crate in the consumer's normal dependency graph.
 The small new graph is a benefit for independent consumers.
 
-Two clean target directories were used for the baseline and final
-`cargo build --locked --release -p senate -p senated`. Both used ThinLTO,
+The following sizes and timings compare the baseline with the extraction
+at `3593c26f`, before the dependency cleanup. Both builds used clean target
+directories and `cargo build --locked --release -p senate -p senated`, ThinLTO,
 one codegen unit, opt-level `s` and stripped symbols.
 
 | Executable | Before (bytes) | After (bytes) | Difference |
@@ -309,8 +317,9 @@ used local process access with the same temporary homes.
   and environment handling, a bound PID, resize, terminal I/O, normal stop,
   an exit code of 23, a nonexistent executable, dropping a provisional
   session, exclusive overlays and a workspace that cannot be encoded as UTF-8.
-* The locked workspace run with four test threads and no fail-fast passed
-  3,567 tests, failed 17, ignored 12 and explicitly filtered one. Counts use
+* At `3593c26f` the locked workspace run used four test threads and no
+  fail-fast. It passed 3,567 tests, failed 17, ignored 12 and explicitly
+  filtered one. Counts use
   each test executable's final result so nested fixture subprocesses do not
   count twice. Machine passed 1,063, Bridge 174, the app core 175, IPC 18,
   ACP 20, senated 125 and end-to-end 133. All failures were in the CLI suite.
@@ -339,11 +348,19 @@ used local process access with the same temporary homes.
   and failed. It was excluded from subsequent runs to avoid a real key store.
 * Rust checked Host and Machine with all targets for x86_64 Windows GNU and
   x86_64 Linux GNU using Zig for C dependencies, plus Host for aarch64 Linux
-  GNU. The minimal Windows feature configuration also checked. The Windows
-  Machine test build warned about an unused Unix-only test helper in
-  `host/view/relist.rs`. Neither Windows ConPTY nor Linux containment was
+  GNU. The minimal Windows feature configuration also checked.
+  Neither Windows ConPTY nor Linux containment was
   executed on its native OS. Native GUI, signing, installed service upgrades,
   production credentials and live model calls were outside these tests.
+
+After review, strict all-target Clippy passed on the macOS workspace and on
+the Windows GNU x86_64 target for Host, IPC and Machine. The Windows pass
+includes the test modules and the Unix-only listing helper is now gated.
+All 82 Host tests and the six packaged consumer tests passed again. Six
+targeted Machine tests passed for listing updates and process binding.
+The offline script removed both temporary homes and the consumer workspace on
+success and on a forced missing-package error. CI now checks the normal
+Host dependency tree on every platform and fails on another Senate package.
 
 To reproduce the independent check from a clean working tree and a Cargo
 cache populated by the workspace build, run the following under the isolated

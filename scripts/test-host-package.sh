@@ -4,9 +4,15 @@
 set -eu
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 unset SENATE_HOSTED_AGY SENATE_HOSTED_CLAUDE SENATE_HOSTED_CODEX
-export HOME="$(mktemp -d)" SENATE_HOME="$(mktemp -d)"
+tmp_home=$(mktemp -d)
+tmp_senate_home=
+dir=
+trap 'rm -rf -- "$tmp_home" "$tmp_senate_home" "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+tmp_senate_home=$(mktemp -d)
+export HOME="$tmp_home" SENATE_HOME="$tmp_senate_home"
 target=${CARGO_TARGET_DIR:-target}
-version=$(cargo pkgid --locked -p senate-host)
+version=$(cargo pkgid --locked --offline -p senate-host)
 package="senate-host-${version##*#}"
 dir=$(mktemp -d "$target/package/consumer.XXXXXXXX")
 mkdir "$dir/tests"
@@ -32,11 +38,11 @@ MANIFEST
 
 # Resolve just the new consumer against the versions packaged above.
 cargo tree --offline --manifest-path "$dir/Cargo.toml" -e normal >/dev/null
-cargo tree --locked --manifest-path "$dir/Cargo.toml" -p independent-consumer \
+cargo tree --locked --offline --color never --manifest-path "$dir/Cargo.toml" -p independent-consumer \
     -e normal --prefix none --format '{p}' >"$dir/tree.txt"
 cat "$dir/tree.txt"
-if grep -E '^senate(d|-.*)? ' "$dir/tree.txt" | grep -v '^senate-host '; then
+if grep '^senate' "$dir/tree.txt" | grep -v '^senate-host '; then
     echo "unexpected Senate dependency" >&2
     exit 1
 fi
-cargo test --locked --manifest-path "$dir/Cargo.toml" --test standalone
+cargo test --locked --offline --manifest-path "$dir/Cargo.toml" --test standalone

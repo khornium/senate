@@ -310,6 +310,7 @@ mod tests {
         accepted
     }
 
+    #[cfg(unix)]
     async fn within<F: std::future::Future>(what: &str, future: F) -> F::Output {
         tokio::time::timeout(Duration::from_secs(5), future)
             .await

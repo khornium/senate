@@ -2786,7 +2786,6 @@ name = "senate-host"
 version = "0.37.2"
 dependencies = [
  "anyhow",
- "chrono",
  "libc",
  "pty-process",
  "rustix",

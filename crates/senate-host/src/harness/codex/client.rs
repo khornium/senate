@@ -514,8 +514,6 @@ mod tests {
         assert!(CodexModel::from_row(&json!({"name": "no id"})).is_none());
     }
 
-    /// npm's `codex.cmd` starts the platform package's `codex.exe`: that
-    /// is the program. Any other path is kept as it is.
     #[test]
     fn thread_states() {
         assert_eq!(

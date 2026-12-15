@@ -1038,6 +1038,36 @@ pub fn terminate_pid(pid: u32, exit_code: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// `path` without Windows' verbatim prefix: `\\?\C:\x` is `C:\x`, and
+/// `\\?\UNC\server\share\x` is `\\server\share\x`. `canonicalize`
+/// returns the verbatim form, which no shell and no coding agent writes:
+/// a hook command or a config path compared against Codex's own carries
+/// the plain one. Anything else is returned as it is.
+pub fn without_verbatim(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    if let Some(Component::Prefix(prefix)) = parts.next() {
+        let plain = match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => Some(format!("{}:", char::from(drive))),
+            Prefix::VerbatimUNC(server, share) => Some(format!(
+                r"\\{}\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            )),
+            _ => None,
+        };
+        if let Some(plain) = plain {
+            let mut out = PathBuf::from(plain);
+            out.push(std::path::MAIN_SEPARATOR_STR);
+            for part in parts.filter(|part| !matches!(part, Component::RootDir)) {
+                out.push(part);
+            }
+            return out;
+        }
+    }
+    path.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,36 +1197,4 @@ mod tests {
         assert!(!status.success() || !alive(child.id()));
         Ok(())
     }
-}
-
-/// `path` without Windows' verbatim prefix: `\\?\C:\x` is `C:\x`, and
-/// `\\?\UNC\server\share\x` is `\\server\share\x`. `canonicalize`
-/// returns the verbatim form, which no shell and no coding agent writes:
-/// a hook command or a config path compared against Codex's own carries
-/// the plain one. Anything else is returned as it is.
-pub fn without_verbatim(path: &Path) -> PathBuf {
-    {
-        use std::path::{Component, Prefix};
-        let mut parts = path.components();
-        if let Some(Component::Prefix(prefix)) = parts.next() {
-            let plain = match prefix.kind() {
-                Prefix::VerbatimDisk(drive) => Some(format!("{}:", char::from(drive))),
-                Prefix::VerbatimUNC(server, share) => Some(format!(
-                    r"\\{}\{}",
-                    server.to_string_lossy(),
-                    share.to_string_lossy()
-                )),
-                _ => None,
-            };
-            if let Some(plain) = plain {
-                let mut out = PathBuf::from(plain);
-                out.push(std::path::MAIN_SEPARATOR_STR);
-                for part in parts.filter(|part| !matches!(part, Component::RootDir)) {
-                    out.push(part);
-                }
-                return out;
-            }
-        }
-    }
-    path.to_path_buf()
 }

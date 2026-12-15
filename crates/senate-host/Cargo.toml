@@ -11,13 +11,12 @@ description = "Local agent harnesses, process supervision and virtual terminals 
 # Windows IPC clients share only the native handle and process primitives.
 default = ["runtime"]
 test-support = ["runtime"]
-runtime = ["dep:anyhow", "dep:chrono", "dep:libc", "dep:pty-process", "dep:rustix",
+runtime = ["dep:anyhow", "dep:libc", "dep:pty-process", "dep:rustix",
            "dep:sha2", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:toml",
            "dep:unicode-width", "dep:vt100", "dep:tracing"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
-chrono = { version = "0.4", default-features = false, optional = true }
 sha2 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -39,7 +38,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",

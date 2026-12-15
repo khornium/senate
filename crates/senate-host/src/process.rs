@@ -345,20 +345,17 @@ pub fn executable(_pid: u32) -> io::Result<PathBuf> {
     ))
 }
 
+/// Process start time in whole Unix seconds, when available for display.
+/// For identity checks use [`BoundProcess`] and the kernel birth identifier.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub fn started_at(pid: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn started_at(pid: u32) -> Option<i64> {
     let info = unsafe { mac_info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) }.ok()?;
-    chrono::DateTime::from_timestamp(
-        info.pbi_start_tvsec.try_into().ok()?,
-        u32::try_from(info.pbi_start_tvusec)
-            .ok()?
-            .checked_mul(1_000)?,
-    )
+    info.pbi_start_tvsec.try_into().ok()
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn started_at(_pid: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn started_at(_pid: u32) -> Option<i64> {
     None
 }
 

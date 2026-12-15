@@ -442,7 +442,8 @@ impl Front {
             signing_team,
             cwd: kernel_process::cwd(pid).ok(),
             hosted,
-            started_at: kernel_process::started_at(pid),
+            started_at: kernel_process::started_at(pid)
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)),
         };
         Ok(store
             .pending_native_process(session_id)
