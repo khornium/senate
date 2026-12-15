@@ -39,7 +39,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::{
     ATTACH_HANDSHAKE, Call, Client, HANDSHAKE, MAX_REPLY, Pipe, Reply, pack, read_message, send,
-    session,
+    session, telemetry,
 };
 use crate::ipc::{self, LocalSessionRow, NodeProfile, Request, SessionRow};
 
@@ -62,6 +62,10 @@ pub(crate) const MAX_NODE_CALLS: usize = 16;
 pub(crate) const MAX_NODE_STREAMS: usize = 32;
 /// A tunnel that stayed up this long starts the backoff over.
 const STABLE: Duration = Duration::from_secs(30);
+/// How long a node gathers its sessions' changes before it lists them
+/// again: a burst of hooks from many sessions at once is one listing, and
+/// a busy node lists at most four times a second.
+pub(crate) const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// A frame from the node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +207,17 @@ pub enum NodeStreamTarget {
 }
 
 impl NodeStreamTarget {
+    /// Its name in the log.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::TimelineWatch { .. } => "timeline_watch",
+            Self::Attach { .. } => "attach",
+            Self::Watch { .. } => "watch",
+            Self::SessionDrop { .. } => "session_drop",
+            Self::SessionFileRead { .. } => "session_file_read",
+        }
+    }
+
     /// The session it is of.
     pub fn session(&self) -> &str {
         match self {
@@ -684,71 +699,133 @@ async fn serve_tunnel<H: NodeHandler>(
     let keepalive = frame(&NodeUp::Keepalive {})?;
     let calls = Arc::new(Semaphore::new(MAX_NODE_CALLS));
     let streams = Arc::new(Semaphore::new(MAX_NODE_STREAMS));
+    // The control plane's frames are read on their own: a frame is never
+    // cut off half read when the node's sessions change, and the silence
+    // is counted from the last frame, not the last change.
+    let (frames_tx, mut frames) = mpsc::channel::<anyhow::Result<NodeDown>>(MAX_NODE_CALLS);
+    let _reader = {
+        let binary = binary.clone();
+        let mut silence = session::Silence::new(silence);
+        AbortOnDrop(tokio::spawn(async move {
+            let mut reader = Pipe::new(reader);
+            loop {
+                let next = tokio::time::timeout(
+                    silence.limit(),
+                    read_tunnel_frame::<NodeDown, _>(&mut reader, binary.load(Ordering::SeqCst)),
+                )
+                .await;
+                let frame = match next {
+                    Ok(Ok((frame, _))) => frame,
+                    Ok(Err(error)) => {
+                        let _ = frames_tx.send(Err(error)).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let silent = anyhow::anyhow!("the control plane went silent");
+                        let _ = frames_tx.send(Err(silent)).await;
+                        return;
+                    }
+                };
+                silence.heard(matches!(frame, NodeDown::Keepalive {}));
+                // Said before the next frame is read: it may come gzipped.
+                if matches!(frame, NodeDown::EnableBinaryPack {}) {
+                    binary.store(true, Ordering::SeqCst);
+                }
+                if frames_tx.send(Ok(frame)).await.is_err() {
+                    return;
+                }
+            }
+        }))
+    };
     let reading = async {
-        let mut reader = Pipe::new(reader);
+        // Since when changes wait to be listed.
+        let mut dirty: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
-                next = tokio::time::timeout(
-                    silence,
-                    read_tunnel_frame::<NodeDown, _>(&mut reader, binary.load(Ordering::SeqCst)),
-                ) => {
-                    match next.map(|read| read.map(|(frame, _)| frame)) {
-                        Ok(Ok(NodeDown::Call { id, request, user_verified, caller_is_agent })) => {
-                            let Ok(permit) = calls.clone().try_acquire_owned() else {
-                                let busy = NodeUp::Refused {
+                next = frames.recv() => match next {
+                    Some(Ok(NodeDown::Call { id, request, user_verified, caller_is_agent })) => {
+                        let Ok(permit) = calls.clone().try_acquire_owned() else {
+                            let busy = NodeUp::Refused {
+                                id,
+                                message: "too many calls at once on this compute node".into(),
+                            };
+                            if let Ok(bytes) = frame(&busy) {
+                                let _ = up.send(bytes).await;
+                            }
+                            continue;
+                        };
+                        let (handler, up, binary) = (handler.clone(), up.clone(), binary.clone());
+                        tokio::spawn(async move {
+                            let started = tokio::time::Instant::now();
+                            let op = super::app::kind(&request);
+                            let outcome = handler.call(*request, user_verified, caller_is_agent).await;
+                            let answer = match outcome {
+                                Ok(reply) => NodeUp::Reply { id, reply },
+                                Err(message) => NodeUp::Refused { id, message },
+                            };
+                            let bytes = tunnel_frame(&answer, binary.load(Ordering::SeqCst))
+                                .or_else(|_| frame(&NodeUp::Refused {
                                     id,
-                                    message: "too many calls at once on this compute node".into(),
-                                };
-                                if let Ok(bytes) = frame(&busy) {
-                                    let _ = up.send(bytes).await;
-                                }
-                                continue;
-                            };
-                            let (handler, up, binary) = (handler.clone(), up.clone(), binary.clone());
-                            tokio::spawn(async move {
-                                let outcome = handler.call(*request, user_verified, caller_is_agent).await;
-                                let answer = match outcome {
-                                    Ok(reply) => NodeUp::Reply { id, reply },
-                                    Err(message) => NodeUp::Refused { id, message },
-                                };
-                                let bytes = tunnel_frame(&answer, binary.load(Ordering::SeqCst))
-                                    .or_else(|_| frame(&NodeUp::Refused {
-                                        id,
-                                        message: "the reply is too large for the node tunnel".into(),
-                                    }));
-                                if let Ok(bytes) = bytes {
-                                    let _ = up.send(bytes).await;
-                                }
-                                drop(permit);
-                            });
-                        }
-                        Ok(Ok(NodeDown::OpenStream { stream_id, target })) => {
-                            let Ok(permit) = streams.clone().try_acquire_owned() else {
-                                tracing::warn!("too many reverse streams open; one was not opened");
-                                continue;
-                            };
-                            let (client, handler) = (client.clone(), handler.clone());
-                            tokio::spawn(async move {
-                                open_stream(&client, &*handler, stream_id, target).await;
-                                drop(permit);
-                            });
-                        }
-                        Ok(Ok(NodeDown::PackSessions {})) => packing = true,
-                        Ok(Ok(NodeDown::EnableBinaryPack {})) => binary.store(true, Ordering::SeqCst),
-                        Ok(Ok(NodeDown::Keepalive {})) => {}
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => anyhow::bail!("the control plane went silent"),
+                                    message: "the reply is too large for the node tunnel".into(),
+                                }));
+                            let total = started.elapsed();
+                            let bytes_wire = bytes.as_ref().map_or(0, Vec::len);
+                            if total > telemetry::SLOW {
+                                tracing::warn!(target: telemetry::TARGET, op, total_ms = telemetry::ms(total), bytes_wire, via_node = true, "rpc");
+                            } else {
+                                tracing::debug!(target: telemetry::TARGET, op, total_ms = telemetry::ms(total), bytes_wire, via_node = true, "rpc");
+                            }
+                            if let Ok(bytes) = bytes {
+                                let _ = up.send(bytes).await;
+                            }
+                            drop(permit);
+                        });
                     }
-                }
+                    Some(Ok(NodeDown::OpenStream { stream_id, target })) => {
+                        let Ok(permit) = streams.clone().try_acquire_owned() else {
+                            tracing::warn!("too many reverse streams open; one was not opened");
+                            continue;
+                        };
+                        let (client, handler) = (client.clone(), handler.clone());
+                        tokio::spawn(async move {
+                            open_stream(&client, &*handler, stream_id, target).await;
+                            drop(permit);
+                        });
+                    }
+                    Some(Ok(NodeDown::PackSessions {})) => packing = true,
+                    // The reader took it already.
+                    Some(Ok(NodeDown::EnableBinaryPack {} | NodeDown::Keepalive {})) => {}
+                    Some(Err(error)) => return Err(error),
+                    None => return Ok(()),
+                },
+                // Changes that come while one waits are listed with it.
                 () = handler.changed() => {
+                    dirty.get_or_insert_with(tokio::time::Instant::now);
+                }
+                () = async {
+                    match dirty {
+                        Some(since) => tokio::time::sleep_until(since + SESSIONS_DEBOUNCE).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    dirty = None;
+                    let started = tokio::time::Instant::now();
                     let now = handler.sessions().await;
+                    let build = started.elapsed();
                     // An idle node's listing differs only in how long ago
                     // someone typed: nothing to send.
-                    if !now.unchanged_since(&last, last_at.elapsed()) {
+                    let changed = !now.unchanged_since(&last, last_at.elapsed());
+                    let mut bytes_raw = 0;
+                    if changed {
                         let binary = binary.load(Ordering::SeqCst);
-                        if up.send(sessions_frame(&now, packing, binary)?).await.is_err() {
+                        let bytes = sessions_frame(&now, packing, binary)?;
+                        bytes_raw = bytes.len();
+                        if up.send(bytes).await.is_err() {
                             return Ok(());
                         }
+                    }
+                    log_fanout(&now, build, bytes_raw, changed);
+                    if changed {
                         last = now;
                         last_at = tokio::time::Instant::now();
                     }
@@ -766,6 +843,32 @@ async fn serve_tunnel<H: NodeHandler>(
             }
         }),
         () = writing => Ok(()),
+    }
+}
+
+/// Aborts its task when dropped: a tunnel's reader ends with the tunnel.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Log a node's listing: how many rows, how many running, how long it
+/// took to build and how large it went (nothing when unchanged).
+fn log_fanout(sessions: &NodeSessions, build: Duration, bytes_raw: usize, changed: bool) {
+    let rows = sessions.sessions.len() + sessions.local_sessions.len();
+    let running = sessions
+        .sessions
+        .iter()
+        .filter(|row| row.is_running())
+        .count();
+    let build_ms = telemetry::ms(build);
+    if build > telemetry::SLOW_FANOUT {
+        tracing::warn!(target: telemetry::TARGET, rows, running, build_ms, bytes_raw, changed, "sessions_fanout");
+    } else {
+        tracing::debug!(target: telemetry::TARGET, rows, running, build_ms, bytes_raw, changed, "sessions_fanout");
     }
 }
 
@@ -802,10 +905,17 @@ async fn open_stream<H: NodeHandler>(
     stream_id: String,
     target: NodeStreamTarget,
 ) {
-    match client
+    let started = tokio::time::Instant::now();
+    let opened = client
         .call(Call::NodeStream { stream_id }, false, HANDSHAKE)
-        .await
-    {
+        .await;
+    let (kind, open_ms) = (target.kind(), telemetry::ms(started.elapsed()));
+    if opened.is_err() || started.elapsed() > telemetry::SLOW {
+        tracing::warn!(target: telemetry::TARGET, kind, via_node = true, open_ms, ok = opened.is_ok(), "stream_open");
+    } else {
+        tracing::debug!(target: telemetry::TARGET, kind, via_node = true, open_ms, "stream_open");
+    }
+    match opened {
         Ok((stream, Reply::Stream)) => {
             handler
                 .stream(target, NodeStreamConn::new(Box::new(stream)))

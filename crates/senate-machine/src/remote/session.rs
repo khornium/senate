@@ -10,8 +10,11 @@
 //! Either side writes a `keepalive` frame after [`KEEPALIVE`] without
 //! writing anything else, and calls the connection dead after
 //! [`SILENCE_LIMIT`] without reading anything: a phone moving from Wi-Fi to
-//! cellular, or a NAT or proxy that drops idle flows, is found out within a
-//! minute instead of when a request times out. A v6 client's long streams
+//! cellular, or a NAT or proxy that drops idle flows, is found out within
+//! half a minute instead of when a request times out. A peer from before
+//! 0.37.2 keeps alive every 25 seconds: a reader allows it
+//! [`LEGACY_SILENCE_LIMIT`] until it has seen the peer keep the faster
+//! cadence ([`Silence`]). Nothing on the wire changed for that. A v6 client's long streams
 //! (`app_watch`, `timeline_watch`, `activity_watch`) get the machine's half
 //! of that as blank lines between whole lines ([`relay`]).
 //!
@@ -39,6 +42,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{mpsc, oneshot};
 
 use super::pack::{pack_line, unpack_line};
+use super::telemetry::{self, LinkMetricsSnapshot, SLOW, SLOW_TURN, TARGET};
 use super::{
     Client, Closed, HANDSHAKE, MAX_APP_REQUEST, MAX_REPLY, Pipe, locked, read_line, read_message,
     refused,
@@ -47,15 +51,67 @@ use crate::ipc::{self, Request};
 
 /// How long either side of a session, or the machine on a v6 stream, stays
 /// quiet before it writes a keepalive.
-pub const KEEPALIVE: Duration = Duration::from_secs(25);
+pub const KEEPALIVE: Duration = Duration::from_secs(10);
 /// How long a session or v6 stream may stay silent before its reader
 /// calls the connection dead: two keepalives missed, and a margin.
-pub const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(25);
+/// The silence a reader allows a peer from before 0.37.2, which keeps
+/// alive every 25 seconds: what [`SILENCE_LIMIT`] was. A reader with the
+/// default timing allows it until the peer is seen keeping [`KEEPALIVE`]
+/// ([`Silence`]); a stream's reader that cannot tell should allow it too.
+pub const LEGACY_SILENCE_LIMIT: Duration = Duration::from_secs(60);
+/// A keepalive read sooner than this after the frame before it comes from
+/// a peer keeping [`KEEPALIVE`]: one from before keeps 25 seconds.
+const FAST_CADENCE: Duration = Duration::from_secs(17);
+/// A call that waited this long with nothing read on its connection the
+/// while ends that connection as dead when it times out or is given up:
+/// the next call makes another instead of waiting out the silence.
+pub(super) const CALL_STALL: Duration = Duration::from_secs(5);
 /// The most requests one session runs at once; another is refused.
 pub(super) const MAX_IN_FLIGHT: usize = 16;
 /// How long a machine that closed a v6 call unanswered is taken for an
 /// older one before it is asked again.
 pub(super) const LEGACY_RETRY: Duration = Duration::from_secs(600);
+
+/// How long a reader waits for its peer's next frame: `silence`, or with
+/// the default timing ([`SILENCE_LIMIT`]) a pre-0.37.2 peer's
+/// [`LEGACY_SILENCE_LIMIT`] until that peer is seen keeping [`KEEPALIVE`]:
+/// a keepalive read within [`FAST_CADENCE`] of the frame before it. A peer
+/// writes its keepalive a cadence after its own last write, which is the
+/// reader's last read, so an older peer's never comes that soon.
+pub(crate) struct Silence {
+    strict: Duration,
+    fast: bool,
+    last: tokio::time::Instant,
+}
+
+impl Silence {
+    pub(crate) fn new(silence: Duration) -> Self {
+        Self {
+            strict: silence,
+            fast: silence != SILENCE_LIMIT,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    /// How long the next read may take.
+    pub(crate) fn limit(&self) -> Duration {
+        if self.fast {
+            self.strict
+        } else {
+            LEGACY_SILENCE_LIMIT
+        }
+    }
+
+    /// A frame was read; `keepalive` when it was one.
+    pub(crate) fn heard(&mut self, keepalive: bool) {
+        let now = tokio::time::Instant::now();
+        if keepalive && !self.fast && now.duration_since(self.last) <= FAST_CADENCE {
+            self.fast = true;
+        }
+        self.last = now;
+    }
+}
 
 /// A frame from the device.
 #[derive(Debug, Deserialize, Serialize)]
@@ -164,12 +220,14 @@ pub(super) async fn serve<R, W, H, F>(
     let keepalive = line(&Down::Keepalive {}, MAX_REPLY).unwrap_or_default();
     let reading = async move {
         let mut reader = Pipe::new(reader);
+        let mut silence = Silence::new(silence);
         while let Ok(Ok(frame)) = tokio::time::timeout(
-            silence,
+            silence.limit(),
             read_frame::<Up, _>(&mut reader, MAX_APP_REQUEST, packed),
         )
         .await
         {
+            silence.heard(matches!(frame, Up::Keepalive {}));
             if frames_tx.send(frame).await.is_err() {
                 break;
             }
@@ -296,6 +354,9 @@ struct Conn {
     up: mpsc::Sender<Vec<u8>>,
     pending: Pending,
     closed: Arc<AtomicBool>,
+    /// When it opened, and when it last read a frame (milliseconds after).
+    opened: tokio::time::Instant,
+    heard: Arc<AtomicU64>,
     task: tokio::task::AbortHandle,
 }
 
@@ -310,6 +371,8 @@ enum CallError {
     /// The connection was gone before the call went out: safe to make
     /// again on another one.
     NotSent,
+    /// No answer within the call's time.
+    TimedOut(anyhow::Error),
     Failed(anyhow::Error),
 }
 
@@ -330,11 +393,13 @@ impl Conn {
         let (up, lines) = mpsc::channel(MAX_IN_FLIGHT * 2);
         let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
+        let opened = tokio::time::Instant::now();
+        let heard = Arc::new(AtomicU64::new(0));
         let task = tokio::spawn(drive(
             stream,
             lines,
-            pending.clone(),
-            closed.clone(),
+            (pending.clone(), closed.clone()),
+            (opened, heard.clone()),
             (every, silence, packed),
         ))
         .abort_handle();
@@ -343,6 +408,8 @@ impl Conn {
             up,
             pending,
             closed,
+            opened,
+            heard,
             task,
         }
     }
@@ -351,15 +418,36 @@ impl Conn {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// How long it has read nothing (counted from when it opened).
+    fn quiet_for(&self) -> Duration {
+        let heard = self.opened + Duration::from_millis(self.heard.load(Ordering::Acquire));
+        tokio::time::Instant::now().saturating_duration_since(heard)
+    }
+
+    /// `frame` as it goes on this connection: packed on a v9 one.
+    fn wire(&self, frame: Vec<u8>) -> Vec<u8> {
+        if self.packed { pack_line(frame) } else { frame }
+    }
+
     /// Call `id`, its `frame` a plain line (packed here on a v9
     /// connection).
+    #[cfg(test)]
     async fn call(
         &self,
         id: u64,
         frame: Vec<u8>,
         timeout: Duration,
     ) -> Result<ipc::Reply, CallError> {
-        let frame = if self.packed { pack_line(frame) } else { frame };
+        self.call_wire(id, self.wire(frame), timeout).await
+    }
+
+    /// Call `id`, its `frame` as it goes on this connection ([`Self::wire`]).
+    async fn call_wire(
+        &self,
+        id: u64,
+        frame: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<ipc::Reply, CallError> {
         let (answer, answered) = oneshot::channel();
         locked(&self.pending).insert(id, answer);
         let _waiter = Waiter(&self.pending, id);
@@ -375,7 +463,7 @@ impl Conn {
                 std::io::ErrorKind::ConnectionAborted,
                 "the connection to the remote machine was lost",
             )))),
-            Err(elapsed) => Err(CallError::Failed(
+            Err(elapsed) => Err(CallError::TimedOut(
                 anyhow::Error::new(elapsed).context("the remote machine did not answer in time"),
             )),
         }
@@ -388,8 +476,8 @@ impl Conn {
 async fn drive<S>(
     stream: S,
     lines: mpsc::Receiver<Vec<u8>>,
-    pending: Pending,
-    closed: Arc<AtomicBool>,
+    (pending, closed): (Pending, Arc<AtomicBool>),
+    (opened, heard): (tokio::time::Instant, Arc<AtomicU64>),
     (every, silence, packed): (Duration, Duration, bool),
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -398,12 +486,17 @@ async fn drive<S>(
     let keepalive = line(&Up::Keepalive {}, MAX_APP_REQUEST).unwrap_or_default();
     let reading = async {
         let mut reader = Pipe::new(reader);
+        let mut silence = Silence::new(silence);
         loop {
             let frame = tokio::time::timeout(
-                silence,
+                silence.limit(),
                 read_frame::<Down, _>(&mut reader, MAX_REPLY, packed),
             )
             .await;
+            if let Ok(Ok(frame)) = &frame {
+                silence.heard(matches!(frame, Down::Keepalive {}));
+                heard.store(telemetry::ms(opened.elapsed()), Ordering::Release);
+            }
             let (id, outcome) = match frame {
                 Ok(Ok(Down::Reply { id, reply })) => (id, Ok(reply)),
                 Ok(Ok(Down::Refused { id, message })) => (id, Err(message)),
@@ -517,8 +610,14 @@ impl AppSession {
             return Ok(conn);
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let (stream, packed) = self.client().open_session().await?;
+        // One kept but closed: it died under the session.
+        let lost = locked(&self.conn).is_some();
+        let client = self.client();
+        let (stream, packed) = client.open_session().await?;
         let conn = Arc::new(Conn::start(stream, self.timing.0, self.timing.1, packed));
+        if lost {
+            client.stats().reconnected();
+        }
         if self.epoch.load(Ordering::Acquire) == epoch {
             *locked(&self.conn) = Some(conn.clone());
         }
@@ -548,11 +647,19 @@ impl AppSession {
             MAX_APP_REQUEST,
         )
         .context("the request is too large for the remote machine")?;
+        let asked = tokio::time::Instant::now();
         let _turn = self
             .turns
             .acquire()
             .await
             .context("the remote session is closed")?;
+        let mut rpc = Rpc {
+            wait_turn: asked.elapsed(),
+            bytes_raw: frame.len(),
+            bytes_wire: frame.len(),
+            packed: false,
+            in_flight: self.in_flight(),
+        };
         for _ in 0..2 {
             let conn = match self.connection().await {
                 Ok(conn) => conn,
@@ -561,23 +668,158 @@ impl AppSession {
                     client.mark_legacy();
                     return client.app_call(request, user_verified, timeout).await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.log_rpc(request, &rpc, asked.elapsed(), "connect_failed");
+                    return Err(error);
+                }
             };
-            match conn.call(id, frame.clone(), timeout).await {
-                Ok(reply) => return Ok(reply),
-                Err(CallError::Failed(error)) => return Err(error),
+            let wire = conn.wire(frame.clone());
+            rpc.bytes_wire = wire.len();
+            rpc.packed = conn.packed;
+            let sent = tokio::time::Instant::now();
+            let mut waiting = Stall {
+                session: self,
+                conn: &conn,
+                sent,
+                settled: false,
+            };
+            let outcome = conn.call_wire(id, wire, timeout).await;
+            waiting.settled = true;
+            match outcome {
+                Ok(reply) => {
+                    client.stats().rtt_sample(sent.elapsed());
+                    self.log_rpc(request, &rpc, asked.elapsed(), "ok");
+                    return Ok(reply);
+                }
+                Err(CallError::TimedOut(error)) => {
+                    self.stalled(&conn, sent);
+                    self.log_rpc(request, &rpc, asked.elapsed(), "timeout");
+                    return Err(error);
+                }
+                Err(CallError::Failed(error)) => {
+                    self.log_rpc(request, &rpc, asked.elapsed(), "failed");
+                    return Err(error);
+                }
                 // Lost before it went out: on a new connection.
-                Err(CallError::NotSent) => self.forget(&conn),
+                Err(CallError::NotSent) => {
+                    self.forget(&conn);
+                }
             }
         }
         bail!("the connection to the remote machine was lost")
     }
 
-    /// Drop `conn` if it is still the one kept.
-    fn forget(&self, conn: &Arc<Conn>) {
+    /// Drop `conn` if it is still the one kept: whether it was.
+    fn forget(&self, conn: &Arc<Conn>) -> bool {
         let mut kept = locked(&self.conn);
         if kept.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, conn)) {
             kept.take();
+            return true;
+        }
+        false
+    }
+
+    /// A call `sent` on `conn` ended unanswered: when it waited
+    /// [`CALL_STALL`] and nothing came on the connection that while, the
+    /// connection is taken for dead and the next call makes another. Calls
+    /// already on it finish there.
+    fn stalled(&self, conn: &Arc<Conn>, sent: tokio::time::Instant) {
+        let quiet = conn.quiet_for();
+        if sent.elapsed() < CALL_STALL || quiet < CALL_STALL || !self.forget(conn) {
+            return;
+        }
+        let client = self.client();
+        client.stats().reconnected();
+        tracing::warn!(
+            target: TARGET,
+            addr = %client.at(),
+            quiet_ms = telemetry::ms(quiet),
+            "remote session went quiet under a call; reconnecting"
+        );
+    }
+
+    /// Calls on the session now.
+    fn in_flight(&self) -> usize {
+        MAX_IN_FLIGHT.saturating_sub(self.turns.available_permits())
+    }
+
+    fn log_rpc(&self, request: &Request, rpc: &Rpc, total: Duration, outcome: &'static str) {
+        let slow = total > SLOW || rpc.wait_turn > SLOW_TURN;
+        if slow {
+            self.client().stats().slow_call();
+        }
+        macro_rules! rpc {
+            ($level:ident) => {
+                if tracing::enabled!(target: TARGET, tracing::Level::$level) {
+                    tracing::event!(
+                        target: TARGET,
+                        tracing::Level::$level,
+                        op = %super::app::kind(request),
+                        wait_turn_ms = telemetry::ms(rpc.wait_turn),
+                        total_ms = telemetry::ms(total),
+                        bytes_raw = rpc.bytes_raw,
+                        bytes_wire = rpc.bytes_wire,
+                        packed = rpc.packed,
+                        in_flight = rpc.in_flight,
+                        outcome,
+                        "rpc"
+                    );
+                }
+            };
+        }
+        if slow || outcome != "ok" {
+            rpc!(WARN);
+        } else {
+            rpc!(DEBUG);
+        }
+    }
+
+    /// What the link to the machine is like now.
+    pub fn metrics(&self) -> LinkMetricsSnapshot {
+        let client = self.client();
+        let live = self.live();
+        let mode = match &live {
+            Some(conn) if conn.packed => "v9",
+            Some(_) => "v6",
+            None if client.legacy() => "v5",
+            None => "idle",
+        };
+        let stats = client.stats();
+        LinkMetricsSnapshot {
+            addr: client.reached_at(),
+            connected: live.is_some(),
+            mode,
+            rtt_ewma_ms: stats.rtt_ms(),
+            last_dial_ms: stats.last_dial_ms(),
+            in_flight: self.in_flight(),
+            reconnects: stats.reconnects(),
+            slow_calls: stats.slow_calls(),
+        }
+    }
+}
+
+/// What an [`AppSession::call`] logs of itself.
+struct Rpc {
+    wait_turn: Duration,
+    bytes_raw: usize,
+    bytes_wire: usize,
+    packed: bool,
+    in_flight: usize,
+}
+
+/// A call's wait on its connection: given up unanswered (its future
+/// dropped), it may show the connection dead ([`AppSession::stalled`]).
+struct Stall<'a> {
+    session: &'a AppSession,
+    conn: &'a Arc<Conn>,
+    sent: tokio::time::Instant,
+    settled: bool,
+}
+
+impl Drop for Stall<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.session.stalled(self.conn, self.sent);
         }
     }
 }
@@ -795,7 +1037,7 @@ mod tests {
         let mut buf = vec![0; 4096];
         // 100 s: past the silence limit, which the device's keepalives
         // keep the machine from reaching.
-        for _ in 0..4 {
+        for _ in 0..(100 / KEEPALIVE.as_secs()) {
             tokio::time::sleep(KEEPALIVE).await;
             writer.write_all(&keepalive).await.unwrap();
             while let Ok(Ok(n)) = tokio::time::timeout(
@@ -822,6 +1064,113 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_default_reader_allows_an_older_peers_cadence_until_it_sees_the_faster_one() {
+        let mut silence = Silence::new(SILENCE_LIMIT);
+        assert_eq!(silence.limit(), LEGACY_SILENCE_LIMIT);
+        // A 0.37.1 peer keeps alive every 25 seconds: still allowed.
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        silence.heard(true);
+        assert_eq!(silence.limit(), LEGACY_SILENCE_LIMIT);
+        // A frame that is no keepalive says nothing of the cadence.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        silence.heard(false);
+        assert_eq!(silence.limit(), LEGACY_SILENCE_LIMIT);
+        tokio::time::sleep(KEEPALIVE).await;
+        silence.heard(true);
+        assert_eq!(silence.limit(), SILENCE_LIMIT);
+        // A timing of the caller's own is kept as it is.
+        let custom = Duration::from_secs(3);
+        assert_eq!(Silence::new(custom).limit(), custom);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_machine_seen_keeping_alive_then_silent_is_dead_within_the_limit() {
+        let (device, host) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT, false);
+        let keepalive = line(&Down::Keepalive {}, MAX_REPLY).unwrap();
+        let (_reader, mut writer) = tokio::io::split(host);
+        for _ in 0..2 {
+            tokio::time::sleep(KEEPALIVE).await;
+            writer.write_all(&keepalive).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!conn.closed());
+        let silent = tokio::time::Instant::now();
+        while !conn.closed() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(silent.elapsed() <= SILENCE_LIMIT + Duration::from_secs(1));
+    }
+
+    /// An [`AppSession`] whose connection is `conn`'s device end.
+    async fn session_on(dir: &std::path::Path, device: DuplexStream, packed: bool) -> AppSession {
+        let (service, _listener) = super::super::Service::for_test(&dir.join("remote"))
+            .await
+            .unwrap();
+        let (_, credentials) = service
+            .grant_for_test("phone", super::super::Scopes::default())
+            .unwrap();
+        let session = AppSession::new(Client::from_credentials(&credentials).unwrap());
+        *locked(&session.conn) = Some(Arc::new(Conn::start(
+            device,
+            KEEPALIVE,
+            SILENCE_LIMIT,
+            packed,
+        )));
+        session
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_times_out_on_a_quiet_connection_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, _host) = tokio::io::duplex(1 << 16);
+        let session = session_on(dir.path(), device, false).await;
+        assert!(session.connected());
+        let error = session.call(&status(), false, HANDSHAKE).await.unwrap_err();
+        assert!(format!("{error:#}").contains("did not answer in time"));
+        // The next call makes another connection instead of waiting on it.
+        assert!(!session.connected());
+        let metrics = session.metrics();
+        assert_eq!(metrics.reconnects, 1);
+        assert_eq!(metrics.slow_calls, 1);
+        assert_eq!(metrics.mode, "idle");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_given_up_on_a_quiet_connection_drops_it_and_a_slow_answer_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, _host) = tokio::io::duplex(1 << 16);
+        let session = session_on(dir.path(), device, false).await;
+        // Given up after the stall with nothing read: dropped.
+        let _ = tokio::time::timeout(
+            CALL_STALL + Duration::from_secs(1),
+            session.call(&status(), false, Duration::from_secs(60)),
+        )
+        .await;
+        assert!(!session.connected());
+        assert_eq!(session.metrics().reconnects, 1);
+
+        // A machine that keeps talking is slow, not dead: its connection
+        // is kept when a call is given up.
+        let (device, host) = tokio::io::duplex(1 << 16);
+        let session = session_on(dir.path(), device, false).await;
+        let talking = tokio::spawn(machine(
+            host,
+            (Duration::from_secs(1), SILENCE_LIMIT, false),
+            |_, _| Ok(reply(serde_json::json!({}))),
+            |_| Duration::from_secs(30),
+        ));
+        let _ = tokio::time::timeout(
+            CALL_STALL + Duration::from_secs(1),
+            session.call(&status(), false, Duration::from_secs(60)),
+        )
+        .await;
+        assert!(session.connected());
+        assert_eq!(session.metrics().reconnects, 0);
+        talking.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_silent_machine_is_called_dead_and_its_waiters_fail() {
         let (device, host) = tokio::io::duplex(1 << 16);
         let conn = Conn::start(device, KEEPALIVE, SILENCE_LIMIT, false);
@@ -839,7 +1188,11 @@ mod tests {
         let started = tokio::time::Instant::now();
         let outcome = conn.call(1, frame, Duration::from_secs(300)).await;
         assert!(matches!(outcome, Err(CallError::Failed(_))));
-        assert!(started.elapsed() <= SILENCE_LIMIT + Duration::from_secs(1));
+        // Never seen keeping alive, it is allowed an older machine's
+        // silence; one seen keeping alive is not
+        // (`a_machine_seen_keeping_alive_then_silent_is_dead_within_the_limit`).
+        assert!(started.elapsed() <= LEGACY_SILENCE_LIMIT + Duration::from_secs(1));
+        assert!(started.elapsed() >= SILENCE_LIMIT);
         assert!(conn.closed());
         // A call on a closed connection never went out: safe to retry.
         let again = line(&Up::Keepalive {}, MAX_APP_REQUEST).unwrap();

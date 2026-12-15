@@ -114,11 +114,54 @@ pub(crate) struct FrontNode {
     front: Arc<Front>,
     /// The control plane's name here, for the log.
     hub: String,
+    changes: SessionChanges,
 }
 
 impl FrontNode {
     pub(crate) fn new(front: Arc<Front>, hub: String) -> Self {
-        Self { front, hub }
+        let changes = SessionChanges::new(front.watch().subscribe());
+        Self {
+            front,
+            hub,
+            changes,
+        }
+    }
+}
+
+/// A node's sessions' changes, heard on one subscription for as long as
+/// the node serves: one announced while the node lists its sessions (a
+/// session's last hook as it stops) waits for the next wait instead of
+/// being missed between two subscriptions.
+pub(crate) struct SessionChanges {
+    events: tokio::sync::Mutex<broadcast::Receiver<WatchEvent>>,
+}
+
+impl SessionChanges {
+    pub(crate) fn new(events: broadcast::Receiver<WatchEvent>) -> Self {
+        Self {
+            events: tokio::sync::Mutex::new(events),
+        }
+    }
+
+    /// Returns at the next change of sessions, at once when one came since
+    /// the last wait (or some were missed), and after `refresh` without
+    /// one.
+    pub(crate) async fn next(&self, refresh: Duration) {
+        let mut events = self.events.lock().await;
+        let _ = tokio::time::timeout(refresh, async {
+            loop {
+                match events.recv().await {
+                    Ok(WatchEvent::Sessions) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -168,21 +211,7 @@ impl NodeHandler for FrontNode {
     }
 
     async fn changed(&self) {
-        let mut events = self.front.watch().subscribe();
-        let _ = tokio::time::timeout(node::NODE_REFRESH, async {
-            loop {
-                match events.recv().await {
-                    Ok(WatchEvent::Sessions) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        return;
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Closed) => {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            }
-        })
-        .await;
+        self.changes.next(node::NODE_REFRESH).await;
     }
 
     async fn call(
@@ -652,5 +681,41 @@ impl Front {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session that stops while the node lists its sessions announces
+    /// it between two waits: the one subscription keeps it for the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_announced_between_waits_is_not_missed() {
+        let (watch, events) = broadcast::channel(16);
+        let changes = SessionChanges::new(events);
+        let _ = watch.send(WatchEvent::Sessions);
+        changes.next(node::NODE_REFRESH).await;
+        // Announced while the node was listing, before it waits again.
+        let _ = watch.send(WatchEvent::Sessions);
+        let started = tokio::time::Instant::now();
+        changes.next(node::NODE_REFRESH).await;
+        assert_eq!(started.elapsed(), Duration::ZERO, "the stop was kept");
+        // Nothing since: it waits for the refresh.
+        changes.next(node::NODE_REFRESH).await;
+        assert_eq!(started.elapsed(), node::NODE_REFRESH);
+    }
+
+    /// Missed changes (a lagging subscription) are a change too.
+    #[tokio::test(start_paused = true)]
+    async fn a_lagging_subscription_is_a_change() {
+        let (watch, events) = broadcast::channel(2);
+        let changes = SessionChanges::new(events);
+        for _ in 0..5 {
+            let _ = watch.send(WatchEvent::Sessions);
+        }
+        let started = tokio::time::Instant::now();
+        changes.next(node::NODE_REFRESH).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }
