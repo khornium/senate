@@ -1018,7 +1018,10 @@ async fn attach_where_hosted(
             REPLACE_TIMEOUT,
         )
         .await?;
-        reply.session_id.context("missing restored session ID")?
+        reply.session_id.context(locale.pick(
+            "守护进程未返回唤醒后的会话 ID。",
+            "The daemon did not return the restored session ID.",
+        ))?
     } else if info.paused {
         let reply: ipc::ResumeReply = ipc::request(
             &paths.socket(),

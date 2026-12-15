@@ -131,11 +131,11 @@ pub struct HibernationConfig {
 
 fn idle_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let text = String::deserialize(d)?;
-    if crate::cleanup::parse_duration(&text)
-        .map_err(serde::de::Error::custom)?
-        .is_zero()
-    {
-        return Err(serde::de::Error::custom("idle_timeout must be positive"));
+    // Parsing can fail before the file's locale has been decoded.
+    if !crate::cleanup::parse_duration(&text).is_ok_and(|duration| !duration.is_zero()) {
+        return Err(serde::de::Error::custom(
+            "idle_timeout must be a positive duration such as 6h / idle_timeout 必须为正时长，例如 6h",
+        ));
     }
     Ok(text)
 }

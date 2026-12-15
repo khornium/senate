@@ -40,22 +40,80 @@ impl Gates {
     }
 }
 
-fn resumable(s: &Session) -> Result<(), IpcError> {
-    let native = s.runtime.native_id(&s.session_id);
-    if !s.cwd.is_dir()
-        || native.is_none()
-        || match s.runtime {
-            Runtime::Acp => true,
-            Runtime::Agy => native.and_then(session::agy_session_key).is_none(),
-            Runtime::Claude => !super::hosts::claude_has_transcript(s)?,
-            Runtime::Codex => false,
-        }
-    {
-        return Err(IpcError::bad_request(
-            "a recoverable native conversation and directory are required",
-        ));
+/// Evidence sampled before the conditional SQLite write. The database
+/// checks the host, incarnation, pending and claimed mail again atomically.
+#[derive(Clone, Copy)]
+struct Eligibility {
+    runtime: Runtime,
+    native_id: bool,
+    persisted: bool,
+    registered: bool,
+    binding: bool,
+    launching: bool,
+    replacing: bool,
+    recoverable: bool,
+    delivery_waiting: bool,
+    working: bool,
+    prompt: bool,
+    needs_person: bool,
+    supported_host: bool,
+    running: bool,
+    attached: bool,
+    tier: AttentionTier,
+    hook: Option<Hook>,
+    program: Option<Program>,
+    draft: bool,
+    unique: bool,
+    backend_alive: bool,
+    closing: bool,
+    excluded: bool,
+    childless: bool,
+    last_activity: i64,
+    quiet: Option<Duration>,
+}
+
+impl Eligibility {
+    fn allows(self, now: i64, automatic: Option<Duration>) -> bool {
+        self.runtime != Runtime::Acp
+            && self.native_id
+            && self.persisted
+            && self.registered
+            && self.binding
+            && !self.launching
+            && !self.replacing
+            && self.recoverable
+            && !self.delivery_waiting
+            && !self.working
+            && !self.prompt
+            && !self.needs_person
+            && self.supported_host
+            && self.running
+            && !self.attached
+            && self.tier == AttentionTier::Idle
+            && !matches!(self.hook, Some(Hook::Working | Hook::Conflicting))
+            && !matches!(self.program, Some(Program::Working | Program::Blocked))
+            && !self.draft
+            && self.unique
+            && self.backend_alive
+            && !self.closing
+            && automatic.is_none_or(|timeout| {
+                self.program == Some(Program::Idle)
+                    && !self.excluded
+                    && self.childless
+                    && idle_long_enough(self.last_activity, now, timeout)
+                    && self.quiet.is_some_and(|quiet| quiet >= timeout)
+            })
     }
-    Ok(())
+}
+
+fn native_id(s: &Session) -> bool {
+    s.runtime
+        .native_id(&s.session_id)
+        .is_some_and(|id| s.runtime != Runtime::Agy || session::agy_session_key(id).is_some())
+}
+
+fn persisted(s: &Session) -> Result<bool, IpcError> {
+    Ok(s.runtime != Runtime::Claude || super::hosts::claude_has_transcript(s)?)
 }
 
 impl Shared {
@@ -86,7 +144,10 @@ impl Shared {
             return Ok(true);
         }
         if target.ended_session.is_some() {
-            return Err(IpcError::bad_request("the terminal changed during stop"));
+            return Err(IpcError::bad_request(self.locale.pick(
+                "停止过程中终端已变更，请重新检查会话。",
+                "the terminal changed during stop",
+            )));
         }
         Ok(false)
     }
@@ -116,31 +177,6 @@ impl Shared {
                 "Cannot confirm this session is safe to hibernate.",
             ))
         };
-        if !s.is_live()
-            || s.agent != *agent
-            || s.committee() != Some(&target.committee)
-            || self.hosts.launching(id)
-            || host::awaiting_publication(&paths, id)
-            || host::unverified_switch(&paths, id).is_some()
-            || host::unbound_context(&paths, id).is_some()
-            || self
-                .store
-                .replacements()
-                .map_err(internal)?
-                .iter()
-                .any(|(a, _)| a == agent)
-            || self.store.worktree_removed(sid).map_err(internal)?
-            || self.standings().contains_key(sid)
-            || self.session_working(s)
-            || self.hosted_prompts().contains_key(id)
-            || self
-                .human_attention(std::iter::once(s))
-                .await
-                .contains_key(sid)
-        {
-            return Err(busy());
-        }
-        resumable(s)?;
         restored
             .model
             .check_launch(restored.runtime)
@@ -149,53 +185,13 @@ impl Shared {
             tree.verify(self.locale)
                 .map_err(|e| IpcError::bad_request(e.to_string()))?;
         }
+        let needs_person = self
+            .human_attention(std::iter::once(s))
+            .await
+            .contains_key(sid);
         let facts = host::facts(&paths, id).map_err(IpcError::internal)?;
         let history = self.store.attention_history(s).map_err(internal)?;
         let (_, tier, _) = self.session_attention(s, None, Some(&facts))?;
-        if !host::supports_idle_stop(&paths, id)
-            || !facts.running
-            || facts.attached
-            || tier != AttentionTier::Idle
-            || matches!(history.hook, Some((Hook::Working | Hook::Conflicting, _)))
-            || matches!(
-                facts.program,
-                Some((Program::Working | Program::Blocked, _))
-            )
-            || host::viewer_activity(&paths, id).is_some_and(|v| v.draft)
-            || self
-                .store
-                .live_sessions()
-                .map_err(internal)?
-                .iter()
-                .any(|other| other.agent == *agent && other.session_id != *sid)
-        {
-            return Err(busy());
-        }
-        if let Some(timeout) = automatic {
-            // Silence is not evidence of idleness. Only the program can
-            // positively identify an idle prompt through a long quiet turn.
-            let Some((Program::Idle, since)) = facts.program else {
-                return Err(busy());
-            };
-            let last = [
-                Some(since),
-                facts.input_at,
-                facts.viewed_at,
-                facts.output_at,
-                history.hook.map(|(_, at)| at),
-                facts.started_at.map(|t| t.timestamp_millis()),
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-            .ok_or_else(busy)?;
-            if !idle_long_enough(last, chrono::Utc::now().timestamp_millis(), timeout)
-                || self.config.hibernation.exclude.contains(agent)
-                || facts.quiet_for.is_none_or(|quiet| quiet < timeout)
-            {
-                return Err(busy());
-            }
-        }
         let owner = host::host_owner(&paths, id)
             .filter(|p| p.live())
             .ok_or_else(busy)?;
@@ -203,20 +199,65 @@ impl Shared {
             .filter(|p| p.live())
             .ok_or_else(busy)?;
         let backend = host::codex_backend::owner(&paths, id);
-        if self.store.codex_backend(sid).map_err(internal)?.is_some()
-            && !backend.as_ref().is_some_and(|p| p.live())
+        let last_activity = [
+            facts.program.map(|(_, at)| at),
+            facts.input_at,
+            facts.viewed_at,
+            facts.output_at,
+            history.hook.map(|(_, at)| at),
+            facts.started_at.map(|t| t.timestamp_millis()),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or_default();
+        let evidence = Eligibility {
+            runtime: s.runtime,
+            native_id: native_id(s),
+            persisted: persisted(s)?
+                && (s.runtime != Runtime::Agy || self.agy_open(sid) == Some(true)),
+            registered: s.is_live()
+                && s.agent == *agent
+                && s.committee() == Some(&target.committee),
+            binding: host::unverified_switch(&paths, id).is_none()
+                && host::unbound_context(&paths, id).is_none(),
+            launching: self.hosts.launching(id) || host::awaiting_publication(&paths, id),
+            replacing: self
+                .store
+                .replacements()
+                .map_err(internal)?
+                .iter()
+                .any(|(a, _)| a == agent),
+            recoverable: s.cwd.is_dir() && !self.store.worktree_removed(sid).map_err(internal)?,
+            delivery_waiting: self.standings().contains_key(sid),
+            working: self.session_working(s),
+            prompt: self.hosted_prompts().contains_key(id),
+            needs_person,
+            supported_host: host::supports_idle_stop(&paths, id),
+            running: facts.running && owner.live() && actor.live(),
+            attached: facts.attached,
+            tier,
+            hook: history.hook.map(|(h, _)| h),
+            program: facts.program.map(|(p, _)| p),
+            draft: host::viewer_activity(&paths, id).is_some_and(|v| v.draft),
+            unique: !self
+                .store
+                .live_sessions()
+                .map_err(internal)?
+                .iter()
+                .any(|other| other.agent == *agent && other.session_id != *sid),
+            backend_alive: self.store.codex_backend(sid).map_err(internal)?.is_none()
+                || backend.as_ref().is_some_and(|p| p.live()),
+            closing: self.lifecycle_closing(),
+            excluded: self.config.hibernation.exclude.contains(agent),
+            childless: automatic.is_none()
+                || (actor.childless() && backend.as_ref().is_none_or(|p| p.childless())),
+            last_activity,
+            quiet: facts.quiet_for,
+        };
+        if !evidence.allows(chrono::Utc::now().timestamp_millis(), automatic)
+            || !self.store.begin_hibernation(s, id).map_err(internal)?
         {
-            return Err(busy());
-        }
-        if s.runtime == Runtime::Agy && self.agy_open(sid) != Some(true) {
-            return Err(busy());
-        }
-        if automatic.is_some()
-            && (!actor.childless() || backend.as_ref().is_some_and(|p| !p.childless()))
-        {
-            return Err(busy());
-        }
-        if self.lifecycle_closing() || !self.store.begin_hibernation(s, id).map_err(internal)? {
             return Err(busy());
         }
         let pause = self
@@ -257,9 +298,10 @@ impl Shared {
         self.work.notify_one();
         result?;
         if !changed || !released {
-            return Err(IpcError::internal(
+            return Err(IpcError::internal(self.locale.pick(
+                "尚未确认运行时已休眠。",
                 "the runtime has not confirmed hibernation",
-            ));
+            )));
         }
         Ok(())
     }
@@ -335,13 +377,21 @@ impl Shared {
             Trigger::Attach(id) | Trigger::Message(id) | Trigger::Secretary(id) => Some(id),
         };
         if matches!(trigger, Trigger::Attach(_)) && !self.config.hibernation.wake_on_attach {
-            return Err(IpcError::bad_request("wake_on_attach is disabled"));
+            return Err(IpcError::bad_request(self.locale.pick(
+                "已禁用连接时唤醒（wake_on_attach）。",
+                "wake_on_attach is disabled",
+            )));
         }
         let target = self.resolve_restore(name, None).await?;
         let s = &target.session;
         let sid = &s.session_id;
         let _gate = self.sleep_gates.enter(&s.agent).await;
-        let changed = || IpcError::bad_request("the hibernated session changed");
+        let changed = || {
+            IpcError::bad_request(
+                self.locale
+                    .pick("休眠会话已变更。", "the hibernated session changed"),
+            )
+        };
         if matches!(trigger, Trigger::Message(_))
             && !self
                 .store
@@ -392,11 +442,17 @@ impl Shared {
             ..p
         };
         let result = async {
-            resumable(s)?;
+            if !s.cwd.is_dir() || !native_id(s) || s.runtime == Runtime::Acp || !persisted(s)? {
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "需要可恢复的原生对话和原工作目录。",
+                    "A recoverable native conversation and directory are required.",
+                )));
+            }
             if s.runtime == Runtime::Agy && self.agy_open(sid) != Some(false) {
-                return Err(IpcError::bad_request(
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "无法确认 agy 对话锁已释放。",
                     "cannot verify that the agy conversation was released",
-                ));
+                )));
             }
             self.restore_inner(
                 &SessionSelector::default(),
@@ -429,6 +485,83 @@ fn idle_long_enough(last: i64, now: i64, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hibernation_negative_eligibility_matrix() {
+        let timeout = Duration::from_secs(3600);
+        let now = 3_600_001;
+        let idle = Eligibility {
+            runtime: Runtime::Codex,
+            native_id: true,
+            persisted: true,
+            registered: true,
+            binding: true,
+            launching: false,
+            replacing: false,
+            recoverable: true,
+            delivery_waiting: false,
+            working: false,
+            prompt: false,
+            needs_person: false,
+            supported_host: true,
+            running: true,
+            attached: false,
+            tier: AttentionTier::Idle,
+            hook: Some(Hook::Ready),
+            program: Some(Program::Idle),
+            draft: false,
+            unique: true,
+            backend_alive: true,
+            closing: false,
+            excluded: false,
+            childless: true,
+            last_activity: 1,
+            quiet: Some(timeout),
+        };
+        assert!(idle.allows(now, Some(timeout)));
+        type Mutation = fn(&mut Eligibility);
+        let cases: [(&str, Mutation); 32] = [
+            ("nonpersistent ACP", |e| e.runtime = Runtime::Acp),
+            ("missing ID", |e| e.native_id = false),
+            ("missing history", |e| e.persisted = false),
+            ("unregistered", |e| e.registered = false),
+            ("unverified switch", |e| e.binding = false),
+            ("unpublished launch", |e| e.launching = true),
+            ("handoff", |e| e.replacing = true),
+            ("missing worktree", |e| e.recoverable = false),
+            ("unseen delivery", |e| e.delivery_waiting = true),
+            ("active turn", |e| e.working = true),
+            ("interactive confirmation", |e| e.prompt = true),
+            ("human escalation", |e| e.needs_person = true),
+            ("old host", |e| e.supported_host = false),
+            ("owner gone", |e| e.running = false),
+            ("attached viewer", |e| e.attached = true),
+            ("done unread", |e| e.tier = AttentionTier::DoneUnread),
+            ("waiting for human", |e| e.tier = AttentionTier::NeedsYou),
+            ("quiet working", |e| e.tier = AttentionTier::Working),
+            ("active hook", |e| e.hook = Some(Hook::Working)),
+            ("ambiguous hook", |e| e.hook = Some(Hook::Conflicting)),
+            ("working program", |e| e.program = Some(Program::Working)),
+            ("blocked program", |e| e.program = Some(Program::Blocked)),
+            ("unknown program", |e| e.program = None),
+            ("unsent draft", |e| e.draft = true),
+            ("another binding", |e| e.unique = false),
+            ("backend gone", |e| e.backend_alive = false),
+            ("shutdown", |e| e.closing = true),
+            ("excluded", |e| e.excluded = true),
+            ("tool or background child", |e| e.childless = false),
+            ("recent input", |e| e.last_activity = 2),
+            ("recent output", |e| {
+                e.quiet = Some(timeout - Duration::from_millis(1))
+            }),
+            ("unknown output", |e| e.quiet = None),
+        ];
+        for (reason, change) in cases {
+            let mut case = idle;
+            change(&mut case);
+            assert!(!case.allows(now, Some(timeout)), "accepted {reason}");
+        }
+    }
 
     #[test]
     fn hibernation_requires_evidence_and_an_elapsed_positive_timeout() {

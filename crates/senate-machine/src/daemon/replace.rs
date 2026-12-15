@@ -160,9 +160,10 @@ impl Shared {
                 .map_err(internal)?
                 .is_some_and(|p| p.phase.is_some())
             {
-                return Err(IpcError::bad_request(
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "请先唤醒休眠的席位再进行替换。",
                     "wake the hibernated seat before replacement",
-                ));
+                )));
             }
             self.save(&record)?;
         }

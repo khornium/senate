@@ -8526,7 +8526,31 @@ async fn hibernation_releases_terminal_and_wakes_for_a_routed_question() {
     use senate_bridge::ipc::{HookEvent, HookReply};
     use senate_core::{Address, Kind, NewEvent};
     let mut fixture = HostedClaude::launch(false).await;
+    let repo = fixture.project.clone();
+    git(&repo, &["init", "-q", "-b", "feat/dirty"]);
+    let file = repo.join("source.txt");
+    std::fs::write(&file, "original").unwrap();
+    git(&repo, &["add", "source.txt"]);
+    git(&repo, &["commit", "-qm", "fixture"]);
+    let tip = repo.join(".git/refs/heads/feat/dirty");
+    let before = std::fs::read(&tip).unwrap();
+    std::fs::write(&file, "uncommitted").unwrap();
+    let preserve = || {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "uncommitted");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/HEAD"))
+                .unwrap()
+                .trim(),
+            "ref: refs/heads/feat/dirty"
+        );
+        assert_eq!(std::fs::read(&tip).unwrap(), before);
+        git(
+            &repo,
+            &["diff", "--cached", "--exit-code", "--", "source.txt"],
+        );
+    };
     let (sid, old, transcript) = fixture.sleep().await;
+    preserve();
     let h = &fixture.h;
     let first_message = std::time::Instant::now();
     let body = "please inspect this after sleep";
@@ -8565,6 +8589,7 @@ async fn hibernation_releases_terminal_and_wakes_for_a_routed_question() {
     .await;
     println!("first_message_ms={}", first_message.elapsed().as_millis());
     assert_eq!(inbox.messages().len(), 1);
+    preserve();
     assert_eq!(std::fs::read_to_string(transcript).unwrap(), "{}\n");
 }
 

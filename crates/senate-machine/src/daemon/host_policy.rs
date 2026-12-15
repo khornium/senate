@@ -746,7 +746,10 @@ impl Shared {
                             && p.sleep_session.as_deref() == Some(sid)
                     })
             {
-                return Err(IpcError::bad_request("the wake claim changed"));
+                return Err(IpcError::bad_request(
+                    self.locale
+                        .pick("唤醒请求已变更。", "the wake claim changed"),
+                ));
             }
             None
         } else {
@@ -757,9 +760,10 @@ impl Shared {
                 .map_err(internal)?
                 .is_some_and(|p| p.phase.is_some())
             {
-                return Err(IpcError::bad_request(
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "请使用 senate session wake 恢复休眠的对话。",
                     "use senate session wake to restore a hibernated conversation",
-                ));
+                )));
             }
             Some(guard)
         };
@@ -884,9 +888,10 @@ impl Shared {
             .map_err(internal)?
         {
             if cleanup_worktree {
-                return Err(IpcError::bad_request(
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "清理工作树前，请先停止休眠的席位。",
                     "stop the hibernated seat before cleaning its worktree",
-                ));
+                )));
             }
             if self.stop_dormant(&target)? {
                 return Ok(StopReply {
@@ -899,7 +904,10 @@ impl Shared {
             }
         }
         if target.ended_session.is_some() && !cleanup_worktree {
-            return Err(IpcError::bad_request("the terminal changed during stop"));
+            return Err(IpcError::bad_request(self.locale.pick(
+                "停止过程中终端已变更，请重新检查会话。",
+                "the terminal changed during stop",
+            )));
         }
         let mut reply = if let Some(id) = &target.ended_session {
             StopReply {
