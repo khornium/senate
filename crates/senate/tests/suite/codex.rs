@@ -369,7 +369,12 @@ async fn a_codex_push_is_seen_in_its_rollout_and_an_unseen_one_is_told_once() {
     let through = eventually(
         "the sender is told it was read",
         Duration::from_secs(15),
-        || h.delivery_notes("through").into_iter().next(),
+        || {
+            // The server publishes the note before the daemon clears the
+            // local stuck marker. Observe both parts of the same transition.
+            let note = h.delivery_notes("through").into_iter().next()?;
+            (h.reach_of("codex", second.seq.0)? == ("seen", false)).then_some(note)
+        },
     )
     .await;
     assert_eq!(through.thread, Some(second.seq));
