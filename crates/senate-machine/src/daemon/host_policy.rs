@@ -721,10 +721,48 @@ impl Shared {
         senator: &AliasName,
         model: HostedModel,
     ) -> Result<SpawnReply, IpcError> {
+        self.restore_inner(selector, senator, model, None).await
+    }
+
+    pub(super) async fn restore_inner(
+        &self,
+        selector: &SessionSelector,
+        senator: &AliasName,
+        model: HostedModel,
+        waking: Option<&str>,
+    ) -> Result<SpawnReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
         let target = self
             .resolve_restore(senator, auth.committee_scope.as_ref())
             .await?;
+        let _gate = if let Some(sid) = waking {
+            if target.session.session_id != sid
+                || !self
+                    .store
+                    .paused(&target.session.agent)
+                    .map_err(internal)?
+                    .is_some_and(|p| {
+                        p.phase == Some(crate::ipc::Hibernation::Waking)
+                            && p.sleep_session.as_deref() == Some(sid)
+                    })
+            {
+                return Err(IpcError::bad_request("the wake claim changed"));
+            }
+            None
+        } else {
+            let guard = self.sleep_gates.enter(&target.session.agent).await;
+            if self
+                .store
+                .paused(&target.session.agent)
+                .map_err(internal)?
+                .is_some_and(|p| p.phase.is_some())
+            {
+                return Err(IpcError::bad_request(
+                    "use senate session wake to restore a hibernated conversation",
+                ));
+            }
+            Some(guard)
+        };
         // The record, with what this restore changes of it.
         let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
         target
@@ -740,7 +778,7 @@ impl Shared {
         self.refresh_display_aliases().await;
         let audit_auth = &auth;
         // As for a spawn: a restore from no session is the person's own.
-        let person = auth.caller_session.is_none();
+        let person = waking.is_none() && auth.caller_session.is_none();
         let launch = self
             .on_restore_with(
                 target,
@@ -826,6 +864,7 @@ impl Shared {
             .await?;
         auth.check_target(&target.committee, false)?;
         let primary = &target.senator;
+        let _gate = self.sleep_gates.enter(primary).await;
         if auth.committee_scope.is_some() {
             if auth.sender.as_senator() == Some(primary) {
                 return Err(IpcError::bad_request(format!(
@@ -838,6 +877,29 @@ impl Shared {
                     "that senator is no longer a member of your committee",
                 ));
             }
+        }
+        if self
+            .store
+            .sleeping_host(&target.host_id)
+            .map_err(internal)?
+        {
+            if cleanup_worktree {
+                return Err(IpcError::bad_request(
+                    "stop the hibernated seat before cleaning its worktree",
+                ));
+            }
+            if self.stop_dormant(&target)? {
+                return Ok(StopReply {
+                    senator: primary.clone(),
+                    session_id: target.session_id,
+                    committee: target.committee,
+                    audit_pending: false,
+                    worktree_result: None,
+                });
+            }
+        }
+        if target.ended_session.is_some() && !cleanup_worktree {
+            return Err(IpcError::bad_request("the terminal changed during stop"));
         }
         let mut reply = if let Some(id) = &target.ended_session {
             StopReply {
@@ -897,7 +959,17 @@ impl Shared {
         let actor = auth.actor();
         let who = Address::senator(primary).in_text();
         let committee = &target.committee;
-        let mut body = if paused {
+        let sleeping = paused
+            && self
+                .store
+                .sleeping_host(&target.host_id)
+                .map_err(internal)?;
+        let mut body = if sleeping {
+            self.locale.pick(
+                format!("{actor} 将 {who} 的托管终端置于休眠状态。"),
+                format!("{actor} hibernated the hosted terminal for {who}."),
+            )
+        } else if paused {
             self.locale.pick(
                 format!("{actor} 暂停了委员会 `{committee}` 中 {who} 的托管终端，稍后恢复。"),
                 format!(
@@ -922,7 +994,16 @@ impl Shared {
         let mut unconfirmed = event.clone();
         let event = event.with_meta(
             super::activity::LIFECYCLE,
-            serde_json::json!([if paused { "paused" } else { "stopped" }, primary]),
+            serde_json::json!([
+                if sleeping {
+                    "hibernated"
+                } else if paused {
+                    "paused"
+                } else {
+                    "stopped"
+                },
+                primary
+            ]),
         );
         let verb = if force {
             self.locale.pick("强制停止", "forced stop")

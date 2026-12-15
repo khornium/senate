@@ -538,6 +538,8 @@ const HOST_PROTOCOL: u32 = 1;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct HostProtocol {
+    #[serde(default)]
+    idle_stop: bool,
     version: u32,
     started_by: String,
     daemon: crate::kernel_process::BoundProcess,
@@ -553,6 +555,7 @@ fn write_protocol(
     serde_json::to_writer(
         &mut file,
         &HostProtocol {
+            idle_stop: true,
             version: HOST_PROTOCOL,
             started_by: env!("CARGO_PKG_VERSION").into(),
             daemon: daemon.clone(),
@@ -565,6 +568,10 @@ fn write_protocol(
 fn read_protocol(paths: &Paths, id: &EventId) -> Option<HostProtocol> {
     let bytes = read_metadata(directory(paths, id).join("host-protocol.json")).ok()?;
     serde_json::from_str(&bytes).ok()
+}
+
+pub(crate) fn supports_idle_stop(paths: &Paths, id: &EventId) -> bool {
+    read_protocol(paths, id).is_some_and(|p| p.idle_stop)
 }
 
 pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {

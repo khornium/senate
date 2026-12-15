@@ -166,7 +166,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
             | crate::ipc::ConferenceRequest::Post { .. }
             | crate::ipc::ConferenceRequest::Adjourn { .. },
         )
-        | Request::Pause { .. }
+        | Request::Hibernate { .. } | Request::Wake { .. } | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::Stop { .. }
         | Request::Restore { .. }

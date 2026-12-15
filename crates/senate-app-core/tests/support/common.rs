@@ -69,6 +69,7 @@ pub const SENATE: &str = "alice-desk";
 /// holding the Speaker's seat.
 pub fn status(sessions: Vec<Session>) -> StatusReply {
     StatusReply {
+        hibernation: Default::default(),
         self_built: false,
         unsafe_allow_mixed_app: false,
         managed_senators: vec![],
@@ -1804,6 +1805,7 @@ pub const FAKE_SEAT: &str = "obs-0123456789ab-0123456789abcdef0123456789abcdef";
 /// prompt waiting, and a stopped Codex `reviewer`.
 pub fn hosted_sessions() -> SessionsReply {
     let row = |name: &str, alias: Option<&str>, runtime: Runtime, state: HostState| SessionRow {
+        hibernation: None,
         attention_tier: Default::default(),
         attention_since: None,
         host_health: None,
@@ -2462,6 +2464,7 @@ pub fn session_tree(w: &mut World) {
     let hosted =
         |id: &str, primary: &str, alias: &str, committee: &str, runtime: Runtime, chair: bool| {
             SessionRow {
+                hibernation: None,
                 attention_tier: Default::default(),
                 attention_since: None,
                 host_health: None,
@@ -3346,6 +3349,7 @@ pub fn seat_secretary(w: &mut World, state: senate_machine::ipc::DefaultSecretar
         _ => HostState::Stopped,
     };
     w.sessions.rows.push(SessionRow {
+        hibernation: None,
         attention_tier: Default::default(),
         attention_since: None,
         host_health: None,
@@ -3417,6 +3421,7 @@ fn history_label(r: &senate_machine::ipc::SessionHistoryRow) -> String {
 fn revive(w: &mut World, r: &senate_machine::ipc::SessionHistoryRow) {
     use senate_machine::ipc::LocalSessionRow;
     w.sessions.rows.push(SessionRow {
+        hibernation: None,
         attention_tier: Default::default(),
         attention_since: None,
         host_health: None,

@@ -252,7 +252,7 @@ pub(super) async fn act(
         }
     };
     match action {
-        Action::Restore if s.state == State::Paused => {
+        Action::Restore if matches!(s.state, State::Paused | State::Sleep(_)) => {
             let resumed: ipc::ResumeReply =
                 request(paths, remote, &Request::Resume { senator }).await?;
             Ok(Some(

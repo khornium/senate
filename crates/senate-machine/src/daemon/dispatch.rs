@@ -383,6 +383,8 @@ impl Shared {
                 cleanup_worktree,
                 force,
             } => self.sessions_changed(wrap(on_heap(|| self.on_hosted_stop(&session, &senator, force, cleanup_worktree)).await)),
+            Request::Hibernate { senator } => self.sessions_changed(wrap(on_heap(|| self.hibernate(&senator,None)).await)),
+            Request::Wake { senator,attach } => self.sessions_changed(wrap(on_heap(|| self.wake(&senator,attach.as_deref(),false)).await)),
             Request::Pause {
                 senator,
                 force,

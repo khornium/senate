@@ -53,7 +53,9 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = NODE_MUX;
+/// Version 13 permits the optional sleep phase on strict listing rows.
+const SLEEP_LIST: u8 = 13;
+const VERSION: u8 = SLEEP_LIST;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -484,6 +486,8 @@ impl StreamMode {
 #[serde(deny_unknown_fields)]
 pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<crate::ipc::Hibernation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_tier: Option<crate::ipc::AttentionTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_since: Option<i64>,
@@ -522,6 +526,7 @@ impl Row {
             alias: row.alias.map(|name| name.to_string()),
             primary: row.primary.to_string(),
             runtime: row.runtime.as_str().to_owned(),
+            hibernation: row.hibernation,
             paused: row.paused,
             attached: row.attached,
             machine: row.machine,
@@ -1000,7 +1005,10 @@ fn host_identity(dir: &Path, isolated: bool) -> anyhow::Result<Identity> {
 }
 
 pub(crate) fn prepare_enable(paths: &Paths, at: SocketAddr) -> anyhow::Result<String> {
-    let isolated = test_root(paths)?.is_some();
+    prepare_listener(paths, at, test_root(paths)?.is_some())
+}
+
+fn prepare_listener(paths: &Paths, at: SocketAddr, isolated: bool) -> anyhow::Result<String> {
     ensure!(
         !at.ip().is_unspecified()
             && !at.ip().is_multicast()
@@ -1605,6 +1613,7 @@ pub struct Client {
     legacy: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// Until when this machine is taken for one from before protocol v7
     /// (it closed a v7 call unanswered).
+    before_sleep: Arc<Mutex<Option<tokio::time::Instant>>>,
     before_node: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// Until when this machine is taken for one from before protocol v9
     /// (it closed a packed app session or stream unanswered).
@@ -1671,6 +1680,7 @@ impl Client {
             host: machine.host,
             config,
             legacy: Arc::default(),
+            before_sleep: Arc::default(),
             before_node: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
@@ -1694,6 +1704,7 @@ impl Client {
             host: credentials.host.clone(),
             config,
             legacy: Arc::default(),
+            before_sleep: Arc::default(),
             before_node: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
@@ -1740,6 +1751,7 @@ impl Client {
         Self {
             at,
             legacy: Arc::default(),
+            before_sleep: Arc::default(),
             before_node: Arc::default(),
             before_pack_app: Arc::default(),
             reached: Arc::default(),
@@ -2038,6 +2050,20 @@ impl Client {
     /// The listing, asked at version 7 when the machine speaks it, so its
     /// compute nodes' sessions are in it, each with its machine.
     async fn rows(&self, attention: bool) -> anyhow::Result<Vec<Row>> {
+        if !locked(&self.before_sleep).is_some_and(|until| tokio::time::Instant::now() < until) {
+            match self
+                .call_at(Call::List { attention }, SLEEP_LIST, false, HANDSHAKE)
+                .await
+            {
+                Ok((_, Reply::Rows { rows })) => return Ok(rows),
+                Ok(_) => bail!("unexpected remote reply"),
+                Err(e) if e.is::<Closed>() => {
+                    *locked(&self.before_sleep) =
+                        Some(tokio::time::Instant::now() + session::LEGACY_RETRY)
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let before_node =
             locked(&self.before_node).is_some_and(|until| tokio::time::Instant::now() < until);
         if !before_node {
@@ -2611,6 +2637,7 @@ impl Client {
                 host: machine.host.clone(),
                 config: tls::client(&dir, &machine)?,
                 legacy: Arc::default(),
+                before_sleep: Arc::default(),
                 before_node: Arc::default(),
                 before_pack_app: Arc::default(),
                 fallbacks: Arc::default(),
@@ -2862,9 +2889,16 @@ impl Service {
             Call::List { attention: watch } => {
                 self.audit.record(device, "list", Some(peer), None);
                 // A reader from before version 7 refuses a row's machine.
-                let rows = front
+                let mut rows = front
                     .remote_sessions(watch, watch && device.scopes.watch, version >= NODE)
                     .await?;
+                if version < SLEEP_LIST {
+                    for row in &mut rows {
+                        if row.hibernation.take().is_some() {
+                            row.paused = !row.running;
+                        }
+                    }
+                }
                 return reply(&mut wire, Reply::Rows { rows }).await;
             }
             Call::Watch {
@@ -3762,7 +3796,8 @@ mod tests {
         assert!(parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":13,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":13,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":14,"call":{"op":"list"}}"#)?.supported());
         // A drop or a file read is a v10 call: a v9 envelope does not have it.
         let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
         assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
@@ -3884,7 +3919,7 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, NODE_MUX);
+        assert_eq!(VERSION, SLEEP_LIST);
         Ok(())
     }
 
@@ -4165,7 +4200,8 @@ mod tests {
     fn prepare_enable_creates_private_host_identity_in_custom_home() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = Paths::new(dir.path().join("custom-home"));
-        let req = prepare_enable(&paths, "192.168.1.42:9443".parse()?)?;
+        // This filesystem test must never create a password in the user's Keychain.
+        let req = prepare_listener(&paths, "127.0.0.1:9443".parse()?, true)?;
         assert!(!req.is_empty());
         let host_dir = state_dir(&paths);
         assert!(crate::fsmode::private(

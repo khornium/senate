@@ -592,6 +592,7 @@ fn me(version: Option<&str>, epoch: &str, committees: &[&str]) -> Me {
 
 fn session(label: &str, running: bool, prompt: bool) -> SessionRow {
     SessionRow {
+        hibernation: None,
         attention_tier: Default::default(),
         attention_since: None,
         host_health: None,

@@ -350,6 +350,9 @@ fn auto_resume_note(r: &SessionRow, status: Option<&StatusReply>) -> Option<Stri
 
 /// [`HostedSession::status_detail`] from the facts on the row.
 fn status_detail(r: &SessionRow) -> Option<String> {
+    if let Some(p) = r.hibernation {
+        return Some(p.as_str().into());
+    }
     let detail = match &r.prompt {
         Some(p) if p.screen => "choice",
         Some(_) => "permission",

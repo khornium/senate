@@ -715,7 +715,9 @@ fn label(row: &Row, machine: &Name) -> String {
 }
 
 fn state(row: &Row, locale: Locale) -> &'static str {
-    if row.running && row.attached {
+    if let Some(phase) = row.hibernation {
+        phase.label(locale)
+    } else if row.running && row.attached {
         locale.pick("已连接", "attached")
     } else if row.running {
         locale.pick("运行中", "running")
@@ -734,7 +736,10 @@ pub(super) async fn print_machine(paths: &Paths, machine: &Name, all: bool) -> a
         .list()
         .await
         .with_context(|| format!("{machine} is unreachable"))?;
-    for row in rows.iter().filter(|row| all || row.running || row.paused) {
+    for row in rows
+        .iter()
+        .filter(|row| all || row.running || row.paused || row.hibernation.is_some())
+    {
         println!("  {}  {}", label(row, machine), state(row, locale));
     }
     Ok(())
@@ -808,7 +813,9 @@ fn tile(row: Row) -> Session {
         runtime: row.runtime,
         alias: row.label,
         tty: Default::default(),
-        state: if row.paused {
+        state: if let Some(phase) = row.hibernation {
+            State::Sleep(phase)
+        } else if row.paused {
             State::Paused
         } else if !row.running {
             State::Stopped

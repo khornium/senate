@@ -177,10 +177,14 @@ impl Shared {
         let chairs: BTreeMap<_, _> = self.known_chairs().into_iter().collect();
         let mut rows = Vec::new();
         let mut known = BTreeSet::new();
-        let paused: BTreeSet<SenatorName> = self
-            .active_paused()
-            .await?
+        let pauses = self.active_paused().await?;
+        let sleeping: BTreeMap<_, _> = pauses
+            .iter()
+            .filter_map(|p| Some((p.sleep_session.clone()?, p.phase?)))
+            .collect();
+        let paused: BTreeSet<SenatorName> = pauses
             .into_iter()
+            .filter(|p| p.phase.is_none())
             .map(|p| p.agent)
             .collect();
         let mut hosted = self.store.hosted_sessions().map_err(internal)?;
@@ -264,6 +268,7 @@ impl Shared {
                 )
             };
             rows.push(SessionRow {
+                hibernation: sleeping.get(&session.session_id).copied(),
                 attention_tier,
                 attention_since,
                 host_health: host_health.map(Box::new),
@@ -562,6 +567,34 @@ impl Shared {
             guard_parts.push(notice.to_owned());
         }
         let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
+        let pauses = self.store.all_paused().map_err(internal)?;
+        let mut delivery: BTreeMap<_, _> = self
+            .standings()
+            .into_iter()
+            .map(|(session, standing)| {
+                (
+                    session,
+                    crate::ipc::SessionDelivery {
+                        activity: None,
+                        waiting: standing.waiting,
+                        waiting_since: standing.since,
+                        stuck: standing.stuck,
+                    },
+                )
+            })
+            .collect();
+        if pauses.iter().any(|p| p.phase.is_some()) {
+            let paths = Paths::new(&self.home);
+            for s in &sessions {
+                if host_status.hosted.contains_key(&s.session_id)
+                    && let Some(host) = self.store.session_host(&s.session_id).map_err(internal)?
+                    && let Ok(facts) = crate::host::facts(&paths, &host)
+                {
+                    delivery.entry(s.session_id.clone()).or_default().activity =
+                        self.session_attention(s, None, Some(&facts))?.0.activity();
+                }
+            }
+        }
         Ok(StatusReply {
             self_built: crate::app_confirmation::SELF_BUILT,
             unsafe_allow_mixed_app: crate::app_confirmation::unsafe_mixed_app(),
@@ -587,31 +620,15 @@ impl Shared {
             hosted_unbound: host_status.unbound,
             hosted_viewer_unavailable: host_status.viewer_unavailable,
             hosted_codex_unavailable: host_status.codex_unavailable,
-            delivery: self
-                .standings()
-                .into_iter()
-                .map(|(session, standing)| {
-                    (
-                        session,
-                        crate::ipc::SessionDelivery {
-                            activity: None,
-                            waiting: standing.waiting,
-                            waiting_since: standing.since,
-                            stuck: standing.stuck,
-                        },
-                    )
-                })
-                .collect(),
+            delivery,
             host_health: host_status.health,
             dropped_hooks,
             sessions,
-            paused: self
-                .store
-                .all_paused()
-                .map_err(internal)?
-                .into_iter()
-                .map(|p| p.agent)
+            hibernation: pauses
+                .iter()
+                .filter_map(|p| Some((p.sleep_session.clone()?, p.phase?)))
                 .collect(),
+            paused: pauses.into_iter().map(|p| p.agent).collect(),
             auto_resume: self.store.auto_resumes().map_err(internal)?,
             queue: self.store.counts().map_err(internal)?,
             speaker: self.speaker_seat(),
@@ -1468,6 +1485,7 @@ impl Shared {
         let paths = Paths::new(&self.home);
         if let Some(id) = host_id
             && crate::host::shares_codex_thread(&paths, id)
+            && !self.store.sleeping_host(id).map_err(internal)?
         {
             self.store
                 .clear_session_host(session_id, id)

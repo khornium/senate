@@ -302,6 +302,12 @@ pub(super) enum SessionCmd {
     /// committee, runtime, model, state, uptime, who is at its terminal,
     /// and directory.
     List {
+        /// Only local sessions available on demand.
+        #[arg(long, conflicts_with_all=["running","machine","all_machines"])]
+        hibernated: bool,
+        /// Only local sessions with a resident terminal.
+        #[arg(long, conflicts_with_all=["machine","all_machines"])]
+        running: bool,
         /// List hosted sessions on this paired machine. Without it (and
         /// without --local, --all-machines or --json), `[remote]
         /// default_machine` in senate.toml when set.
@@ -319,6 +325,18 @@ pub(super) enum SessionCmd {
         /// Print JSON: this machine's sessions as the daemon reports them.
         #[arg(long, conflicts_with_all = ["machine", "all_machines"])]
         json: bool,
+    },
+    /// Release an idle session without requesting a checkpoint turn.
+    Hibernate {
+        /// Session name, alias or role (for example, committee::chair).
+        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        senator: String,
+    },
+    /// Wake the same native conversation without a resume prompt.
+    Wake {
+        /// Session name, alias or role (for example, committee::chair).
+        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        senator: String,
     },
     /// Stop hosted sessions, to resume them later where they were.
     ///
@@ -1801,7 +1819,42 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             json,
         } => cli_history::history(committee, search, json),
         SessionCmd::Show { session, json } => cli_history::show(&session, json),
+        SessionCmd::Hibernate { senator } => {
+            let paths = Paths::from_env()?;
+            let name = session_senator(&paths, &senator)?;
+            runtime(false)?.block_on(ipc::request::<()>(
+                &paths.socket(),
+                &Request::Hibernate { senator: name },
+                Duration::from_secs(1),
+                REPLACE_TIMEOUT,
+            ))?;
+            println!(
+                "{}",
+                cli_locale().pick(format!("{senator} 已休眠"), format!("Hibernated {senator}"))
+            );
+            Ok(())
+        }
+        SessionCmd::Wake { senator } => {
+            let paths = Paths::from_env()?;
+            let name = session_senator(&paths, &senator)?;
+            runtime(false)?.block_on(ipc::request::<ipc::ResumeReply>(
+                &paths.socket(),
+                &Request::Wake {
+                    senator: name,
+                    attach: None,
+                },
+                Duration::from_secs(1),
+                REPLACE_TIMEOUT,
+            ))?;
+            println!(
+                "{}",
+                cli_locale().pick(format!("{senator} 已唤醒"), format!("Restored {senator}"))
+            );
+            Ok(())
+        }
         SessionCmd::List {
+            hibernated,
+            running,
             all,
             machine,
             local,
@@ -1809,8 +1862,12 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             json,
         } => {
             let paths = Paths::from_env()?;
-            let machine =
-                crate::remote::target_machine(&paths, machine, local, !all_machines && !json)?;
+            let machine = crate::remote::target_machine(
+                &paths,
+                machine,
+                local,
+                !all_machines && !json && !hibernated && !running,
+            )?;
             if let Some(machine) = machine {
                 return runtime(false)?.block_on(remote_cli::print_machine(&paths, &machine, all));
             }
@@ -1823,7 +1880,18 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 rt.block_on(daemon_call(&paths, &Request::Sessions));
             match local {
                 Ok(mut reply) => {
-                    if !all {
+                    if hibernated || running {
+                        reply.local_rows.clear();
+                        reply.a2a_secretaries.clear();
+                        reply.orphans.clear();
+                        reply.rows.retain(|r| {
+                            if running {
+                                r.is_running()
+                            } else {
+                                r.hibernation == Some(ipc::Hibernation::Hibernated)
+                            }
+                        });
+                    } else if !all {
                         reply.rows.retain(ipc::SessionRow::is_active);
                     }
                     if json {

@@ -73,6 +73,7 @@ use crate::{host, paths::Paths};
 
 mod attention;
 mod delivery_progress;
+mod hibernation;
 mod hosted_approvals;
 
 const SCHEMA: &str = "
@@ -319,6 +320,9 @@ pub(crate) struct Paused {
     pub(crate) agent: SenatorName,
     pub(crate) committee: CommitteeId,
     pub(crate) paused_at: DateTime<Utc>,
+    pub(crate) phase: Option<crate::ipc::Hibernation>,
+    pub(crate) sleep_session: Option<String>,
+    pub(crate) sleep_host: Option<EventId>,
     pub(crate) checkpoint: Option<Seq>,
 }
 
@@ -1255,6 +1259,9 @@ impl Store {
             }
         }
         for (table, column, definition) in [
+            ("hosted_paused", "phase", "TEXT"),
+            ("hosted_paused", "sleep_session", "TEXT"),
+            ("hosted_paused", "sleep_host", "TEXT"),
             ("sessions", "hook_state", "INTEGER"),
             ("sessions", "hook_at", "INTEGER"),
             ("sessions", "viewed_at", "INTEGER"),
@@ -2051,7 +2058,7 @@ impl Store {
     pub(crate) fn all_paused(&self) -> Result<Vec<Paused>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT agent, committee, paused_at, checkpoint FROM hosted_paused
+            "SELECT agent, committee, paused_at, checkpoint, phase, sleep_session, sleep_host FROM hosted_paused
              ORDER BY paused_at, agent",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2060,12 +2067,23 @@ impl Store {
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (agent, committee, at, checkpoint) = row?;
+            let (agent, committee, at, checkpoint, phase, sleep_session, host) = row?;
             out.push(Paused {
+                phase: phase
+                    .map(|v| {
+                        crate::ipc::Hibernation::parse(&v)
+                            .ok_or_else(|| StoreError::Corrupt(format!("invalid sleep phase {v}")))
+                    })
+                    .transpose()?,
+                sleep_session,
+                sleep_host: host.as_deref().map(parse_host_id).transpose()?,
                 agent: agent
                     .parse()
                     .map_err(|e| StoreError::Corrupt(format!("paused agent {agent}: {e}")))?,
@@ -3536,7 +3554,7 @@ impl Store {
             ItemStatus::Inflight,
             Some(session),
             None,
-            "status = 'pending' AND recovering = 0",
+            "status = 'pending' AND recovering = 0 AND NOT EXISTS (SELECT 1 FROM hosted_paused WHERE sleep_session=?2 AND phase IS NOT NULL)",
             Some(incarnation),
         )
     }
@@ -3556,7 +3574,7 @@ impl Store {
             ItemStatus::Inflight,
             Some(session),
             None,
-            "recovering = 0 AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
+            "recovering = 0 AND NOT EXISTS (SELECT 1 FROM hosted_paused WHERE sleep_session=?2 AND phase IS NOT NULL) AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
             Some(incarnation),
         )
     }
@@ -3593,7 +3611,7 @@ impl Store {
             ItemStatus::Queued,
             Some(session),
             None,
-            "status = 'pending' AND recovering = 0",
+            "status = 'pending' AND recovering = 0 AND NOT EXISTS (SELECT 1 FROM hosted_paused WHERE sleep_session=?2 AND phase IS NOT NULL)",
             Some(incarnation),
         )
     }
@@ -3646,7 +3664,7 @@ impl Store {
             ItemStatus::Delivered,
             Some(session),
             Some("hook"),
-            "recovering = 0 AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
+            "recovering = 0 AND NOT EXISTS (SELECT 1 FROM hosted_paused WHERE sleep_session=?2 AND phase IS NOT NULL) AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
             Some(incarnation),
         )
     }
@@ -4243,6 +4261,85 @@ mod tests {
 
     fn key(agent: &SenatorName, seq: u64) -> ItemKey {
         (agent.clone(), committee(), Seq(seq))
+    }
+
+    #[test]
+    fn hibernation_claims_serialize_across_connections_and_fence_delivery() -> anyhow::Result<()> {
+        use crate::ipc::Hibernation::*;
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("state.db");
+        let store = Store::open(&db)?;
+        let host = EventId::new();
+        let session = store.register_hosted_session(
+            &upsert("native"),
+            &host,
+            &committee(),
+            HostedRegistration {
+                review_mode: None,
+                cursor: None,
+                model: &Default::default(),
+                private_codex: false,
+                project: Default::default(),
+            },
+        )?;
+        assert!(!store.begin_hibernation(&session, &EventId::new())?);
+        store.enqueue(&claude(), &event(1))?;
+        assert!(!store.begin_hibernation(&session, &host)?);
+        store.mark_read(&[key(&claude(), 1)], "native", session.incarnation)?;
+        assert!(store.begin_hibernation(&session, &host)?);
+        let intent = store.paused(&claude())?.unwrap();
+        assert_eq!(intent.phase, Some(Hibernating));
+        for seq in 2..102 {
+            store.enqueue(&claude(), &event(seq))?;
+        }
+        let first = [key(&claude(), 2)];
+        assert!(
+            store
+                .claim_inflight(&first, "native", session.incarnation)?
+                .is_empty()
+        );
+        assert!(
+            store
+                .claim_for_hook(&first, "native", session.incarnation)?
+                .is_empty()
+        );
+        assert!(!store.transition_sleep(&intent, Some(Waking))?);
+        store.mark_host_gone("native", &host)?;
+        assert!(store.transition_sleep(&intent, Some(Hibernated))?);
+        let asleep = store.paused(&claude())?.unwrap();
+        assert!(!store.transition_sleep(&intent, None)?);
+        // Independent sqlite connections, one start barrier. 100 queued
+        // messages and four interactive requests contest the same pause.
+        let clients: Vec<_> = (0..4).map(|_| Store::open(&db)).collect::<Result<_, _>>()?;
+        let barrier = std::sync::Barrier::new(clients.len());
+        let wins = std::thread::scope(|scope| {
+            let threads: Vec<_> = clients
+                .iter()
+                .map(|c| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        (0..26)
+                            .filter(|_| c.transition_sleep(&asleep, Some(Waking)).unwrap())
+                            .count()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(wins, 1);
+        let waking = store.paused(&claude())?.unwrap();
+        assert!(store.transition_sleep(&waking, Some(Failed))?);
+        drop(store);
+        let reopened = Store::open(&db)?;
+        assert_eq!(reopened.pending()?.len(), 100);
+        let failed = reopened.paused(&claude())?.unwrap();
+        assert_eq!(failed.phase, Some(Failed));
+        reopened.mark_stopped(&claude(), Utc::now())?;
+        assert!(!reopened.transition_sleep(&failed, Some(Waking))?);
+        Ok(())
     }
 
     fn upsert(id: &str) -> SessionUpsert {

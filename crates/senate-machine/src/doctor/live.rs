@@ -604,7 +604,12 @@ fn secretary_check(secretary: &crate::ipc::DefaultSecretary, l: Locale) -> Check
 
 fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
     let running = sessions.rows.iter().filter(|r| r.is_running()).count();
-    let stopped = sessions.rows.len() - running;
+    let sleeping = sessions
+        .rows
+        .iter()
+        .filter(|r| !r.is_running() && r.hibernation.is_some())
+        .count();
+    let stopped = sessions.rows.len() - running - sleeping;
     let mut checks = vec![Check::ok(
         "sessions.hosted",
         l.pick(
@@ -612,6 +617,20 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
             format!("{running} hosted sessions running, {stopped} stopped"),
         ),
     )];
+    for row in &sessions.rows {
+        if let Some(phase) = row.hibernation {
+            let detail = format!("{} · {}", row.label(), phase.label(l));
+            checks.push(if phase == crate::ipc::Hibernation::Failed {
+                Check::warn(
+                    "sessions.hibernation",
+                    detail,
+                    Some("senate session wake <alias>"),
+                )
+            } else {
+                Check::info("sessions.hibernation", detail)
+            });
+        }
+    }
     if sessions
         .rows
         .iter()

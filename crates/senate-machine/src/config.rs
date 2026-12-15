@@ -118,8 +118,50 @@ use crate::ipc::{HostedModel, HostedRuntime};
 pub use crate::review_mode::{ReviewMode, ReviewModes};
 use crate::session::Runtime;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HibernationConfig {
+    pub enabled: bool,
+    #[serde(deserialize_with = "idle_duration")]
+    pub idle_timeout: String,
+    pub wake_on_message: bool,
+    pub wake_on_attach: bool,
+    pub exclude: Vec<senate_core::SenatorName>,
+}
+
+fn idle_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    if crate::cleanup::parse_duration(&text)
+        .map_err(serde::de::Error::custom)?
+        .is_zero()
+    {
+        return Err(serde::de::Error::custom("idle_timeout must be positive"));
+    }
+    Ok(text)
+}
+
+impl Default for HibernationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_timeout: "6h".into(),
+            wake_on_message: true,
+            wake_on_attach: true,
+            exclude: vec![],
+        }
+    }
+}
+
+impl HibernationConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
+    #[serde(default, skip_serializing_if = "HibernationConfig::is_default")]
+    pub hibernation: HibernationConfig,
     #[serde(flatten)]
     pub managed: crate::managed::Config,
     /// `[[a2a_secretaries]]`: external A2A agents that work the Speaker's
@@ -837,6 +879,7 @@ impl fmt::Debug for BridgeConfig {
             .field("chair", &self.chair)
             .field("committee_from_branch", &self.committee_from_branch)
             .field("free_after_days", &self.free_after_days)
+            .field("hibernation", &self.hibernation)
             .field("hosted_session_limit", &self.hosted_session_limit)
             .field("pause_on_shutdown", &self.pause_on_shutdown)
             .field("resume_on_start", &self.resume_on_start)
@@ -1451,6 +1494,7 @@ impl BridgeConfig {
             brief_chars: DEFAULT_BRIEF_CHARS,
             committee_from_branch: false,
             free_after_days: default_free_after_days(),
+            hibernation: Default::default(),
             hosted_session_limit: None,
             worktrees: None,
             conference: ConferenceConfig::default(),

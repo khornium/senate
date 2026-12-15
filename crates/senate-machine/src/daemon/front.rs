@@ -1379,6 +1379,8 @@ macro_rules! request_selector {
             | Request::AuthorizeNativeAuthority { .. }
             | Request::RebindHost { .. }
             | Request::Replace { .. }
+            | Request::Hibernate { .. }
+            | Request::Wake { .. }
             | Request::Pause { .. }
             | Request::Resume { .. }
             | Request::Sessions

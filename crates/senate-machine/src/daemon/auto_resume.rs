@@ -129,7 +129,7 @@ impl Shared {
                 return;
             }
         };
-        for p in paused {
+        for p in paused.into_iter().filter(|p| p.phase.is_none()) {
             let Some(record) = self.auto_resume_one(&p).await else {
                 continue;
             };

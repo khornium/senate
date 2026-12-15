@@ -126,13 +126,14 @@ pub enum State {
     Running,
     Working,
     Idle,
+    Sleep(crate::ipc::Hibernation),
     Paused,
     Stopped,
 }
 
 impl State {
     fn dim(self) -> bool {
-        matches!(self, Self::Paused | Self::Stopped)
+        matches!(self, Self::Paused | Self::Stopped | Self::Sleep(_))
     }
 
     pub fn label(self, locale: Locale) -> &'static str {
@@ -140,6 +141,7 @@ impl State {
             Self::Running => locale.pick("运行中", "running"),
             Self::Working => locale.pick("工作中", "working"),
             Self::Idle => locale.pick("空闲", "idle"),
+            Self::Sleep(phase) => phase.label(locale),
             Self::Paused => locale.pick("已暂停", "paused"),
             Self::Stopped => locale.pick("已停止", "stopped"),
         }
@@ -1456,7 +1458,7 @@ impl Viewer {
                 State::Working => 0,
                 State::Running => 1,
                 State::Idle => 2,
-                State::Paused => 3,
+                State::Paused | State::Sleep(_) => 3,
                 State::Stopped => 4,
             },
             None => 2,

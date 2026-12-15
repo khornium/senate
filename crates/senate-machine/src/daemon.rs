@@ -187,6 +187,7 @@ mod dispatch;
 mod execution_auth;
 mod front;
 mod governance;
+mod hibernation;
 mod host_policy;
 mod hosted_approvals;
 mod hosts;
@@ -724,6 +725,7 @@ pub(crate) struct Shared {
     resyncs: watch::Sender<u64>,
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
+    sleep_gates: hibernation::Gates,
     hosts: hosts::Launches,
     worktree_lifecycle: RwLock<()>,
     spawn_aliases: tokio::sync::Mutex<()>,
@@ -1387,6 +1389,7 @@ async fn start_bridge(
     };
     let shared = Shared::open(config, &paths.state_db(), 0, &common, in_process)?;
     verify_person(&shared).await?;
+    shared.recover_hibernation()?;
     let recovering = shared.store.begin_delivery_recovery()?;
     let remote = match crate::remote::Service::open(&paths).await {
         Ok(remote) => remote,
@@ -1656,6 +1659,7 @@ impl Shared {
             generation: RwLock::new(0),
             resyncs,
             session_bindings: RwLock::new(()),
+            sleep_gates: Default::default(),
             hosts: hosts::Launches::default(),
             worktree_lifecycle: RwLock::new(()),
             spawn_aliases: tokio::sync::Mutex::new(()),
@@ -2336,6 +2340,11 @@ impl Shared {
         } else {
             self.checked_live_sessions()?
         };
+        for p in self.store.all_paused()? {
+            if p.phase.is_some() {
+                set.insert((p.agent, p.committee));
+            }
+        }
         for s in sessions {
             if let Some(f) = s.committee() {
                 set.insert((s.agent.clone(), f.clone()));
@@ -2590,7 +2599,9 @@ impl Shared {
             }
             if let Some(id) = self.store.session_host(&s.session_id)? {
                 if !crate::host::running(&paths, &id)? {
-                    if crate::host::shares_codex_thread(&paths, &id) {
+                    if crate::host::shares_codex_thread(&paths, &id)
+                        && !self.store.sleeping_host(&id)?
+                    {
                         self.store.clear_session_host(&s.session_id, &id)?;
                     } else {
                         if self.store.mark_host_gone(&s.session_id, &id)? {
@@ -2967,6 +2978,7 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     tracing::warn!(%error, "checking dedicated Codex terminals");
                 }
                 shared.sweep_once();
+                shared.auto_hibernate().await;
                 shared.reconcile_approvals();
                 shared.publish_status();
             }

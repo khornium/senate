@@ -235,6 +235,27 @@ pub(super) fn classify(event: &Event, people: &People) -> DeliveryClass {
     }
 }
 
+fn wake_item(event: &Event, agent: &SenatorName, people: &People) -> bool {
+    if event.from == Address::senator(agent)
+        || event.meta.contains_key(meta::DELIVERY_CHECK)
+        || matches!(classify(event, people), DeliveryClass::Bookkeeping)
+    {
+        return false;
+    }
+    match event.kind {
+        Kind::Question | Kind::Request => true,
+        Kind::Answer | Kind::Decision => event.thread.is_some(),
+        Kind::Note => {
+            event.thread.is_some()
+                || event.meta.contains_key(SECRETARY_DELIVERY)
+                || senate_core::ExecutionAuthPayload::grant_of(event).is_some()
+        }
+        Kind::Status => StatusPayload::of(event)
+            .is_some_and(|s| s.awaiting_acceptance || s.escalated_to.is_some()),
+        _ => false,
+    }
+}
+
 /// How much longer a message of `class` that came in `waited` ago waits,
 /// for a session showing `talk` of a person talking with it (`None`: no
 /// one typed there); `None`: it goes now.
@@ -401,6 +422,20 @@ impl Shared {
         self.chair_pass().await;
         let pending = self.store.pending()?;
         let sessions = self.checked_live_sessions()?;
+        // Dormant sessions participate in business routing, never in the
+        // adapter ladder. Only the next pass, after publication, may claim.
+        let mut dormant = BTreeMap::new();
+        for pause in self.store.all_paused()? {
+            if pause.phase.is_some()
+                && let Some(sid) = pause.sleep_session
+                && let Some(s) = self.store.session(&sid)?
+                && s.agent == pause.agent
+                && s.committee() == Some(&pause.committee)
+            {
+                dormant.insert((pause.agent, pause.committee), (s, pause.phase));
+            }
+        }
+        let mut wakes = BTreeMap::new();
         let mut plan: BTreeMap<String, Vec<QueueItem>> = BTreeMap::new();
         let mut due: Option<Instant> = cover_due;
         let mut waiting: BTreeSet<String> = BTreeSet::new();
@@ -415,6 +450,14 @@ impl Shared {
             } else {
                 routing::candidates(&sessions, &item.agent, &item.event.committee)
             };
+            let sleeping = dormant.get(&(item.agent.clone(), item.event.committee.clone()));
+            let cands = if let Some((s, _)) = sleeping
+                && cands.is_empty()
+            {
+                vec![s]
+            } else {
+                cands
+            };
             let route = if conference {
                 self.recipient(&item.agent, &item.event, &cands)?
                     .map_or(Route::Nowhere, Route::To)
@@ -423,6 +466,7 @@ impl Shared {
             };
             if !conference
                 && !matches!(route, Route::Wait { .. })
+                && sleeping.is_none()
                 && for_companion.is_none()
                 && self.companion_wanted(&item, &cands)
             {
@@ -430,6 +474,20 @@ impl Shared {
                 continue;
             }
             match route {
+                Route::To(s)
+                    if sleeping.is_some_and(|(seat, _)| seat.session_id == s.session_id) =>
+                {
+                    if self.config.hibernation.wake_on_message
+                        && sleeping.is_some_and(|(_, phase)| {
+                            *phase == Some(crate::ipc::Hibernation::Hibernated)
+                        })
+                        && wake_item(&item.event, &item.agent, &self.people())
+                    {
+                        wakes
+                            .entry(s.agent.clone())
+                            .or_insert_with(|| s.session_id.clone());
+                    }
+                }
                 Route::To(s) => plan.entry(s.session_id.clone()).or_default().push(item),
                 Route::Wait { until, to } => {
                     // A triage wait names its session; a conversation's
@@ -527,6 +585,12 @@ impl Shared {
             }
             items.sort_by_key(QueueItem::key);
             again |= self.deliver_to(session, items).await?;
+        }
+        for (agent, sid) in wakes {
+            let name = AliasName::bare(agent.clone());
+            if let Err(error) = on_heap(|| self.wake(&name, Some(&sid), true)).await {
+                tracing::warn!(%error, %agent, "message left pending after wake failed");
+            }
         }
         if again {
             self.work.notify_one();
@@ -1497,4 +1561,38 @@ mod secretary_tests {
             default_secretary::Trigger::AgentDeskItem
         ));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hibernation_wakes_only_for_work_already_routed_to_the_seat() {
+    let people = People::new(["alice".parse().unwrap()]);
+    let me = "claude-fixture".parse().unwrap();
+    let event = |kind| {
+        NewEvent::new(
+            "project".parse().unwrap(),
+            kind,
+            Address::Speaker,
+            "payload",
+        )
+        .to(Address::senator(&me))
+        .into_event(Seq(5), chrono::Utc::now())
+    };
+    for kind in [Kind::Question, Kind::Request] {
+        assert!(wake_item(&event(kind), &me, &people));
+    }
+    for kind in [
+        Kind::Note,
+        Kind::Presence,
+        Kind::Status,
+        Kind::Checkpoint,
+        Kind::Binding,
+    ] {
+        assert!(!wake_item(&event(kind), &me, &people));
+    }
+    let mut reply = event(Kind::Answer);
+    reply.thread = Some(Seq(1));
+    assert!(wake_item(&reply, &me, &people));
+    reply.from = Address::senator(&me);
+    assert!(!wake_item(&reply, &me, &people));
 }

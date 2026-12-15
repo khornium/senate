@@ -1247,10 +1247,27 @@ impl Shared {
             Some(session) => workspace_hints(&session.cwd).await,
             None => (None, None),
         };
+        let on_demand = sessions.is_empty()
+            && self.config.hibernation.wake_on_message
+            && self.store.paused(agent).ok().flatten().is_some_and(|p| {
+                &p.committee == committee
+                    && matches!(
+                        p.phase,
+                        Some(
+                            crate::ipc::Hibernation::Hibernated
+                                | crate::ipc::Hibernation::Waking
+                                | crate::ipc::Hibernation::Hibernating
+                        )
+                    )
+            });
         let beat = Heartbeat {
             dir,
             branch,
-            hosted: self.hosted(&sessions),
+            hosted: if on_demand {
+                Some(true)
+            } else {
+                self.hosted(&sessions)
+            },
             paused: false,
             agent: agent.clone(),
             sessions: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
@@ -1802,6 +1819,46 @@ mod tests {
         );
         assert!(shared.store.codex_backend(&session.session_id)?.is_none());
         assert!(shared.store.paused(&session.agent)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hibernation_recovery_obeys_the_owner_lock_and_keeps_intake() -> anyhow::Result<()> {
+        use crate::ipc::Hibernation::*;
+        let home = tempfile::tempdir()?;
+        let shared = conference_fixture(home.path());
+        let agent = "claude-sleep".parse()?;
+        let project = "project".parse()?;
+        let (s, id, lock) = hosted_session(home.path(), &shared, &agent, &project)?;
+        let store = &shared.store;
+        shared.recover_hibernation()?;
+        assert!(store.paused(&agent)?.is_none());
+        assert!(store.begin_hibernation(&s, &id)?);
+        // Daemon died before the host accepted. Its owner lock still holds.
+        shared.recover_hibernation()?;
+        assert!(store.paused(&agent)?.is_none());
+        assert!(store.begin_hibernation(&s, &id)?);
+        drop(lock);
+        // Accepted, but no end hook or final write.
+        shared.recover_hibernation()?;
+        let p = store.paused(&agent)?.unwrap();
+        assert_eq!(p.phase, Some(Hibernated));
+        assert!(
+            shared
+                .desired_seats()?
+                .contains(&(agent.clone(), project.clone()))
+        );
+        assert!(shared.checked_live_sessions()?.is_empty());
+        shared.recover_hibernation()?;
+        assert_eq!(store.paused(&agent)?.as_ref(), Some(&p));
+        assert!(store.transition_sleep(&p, Some(Waking))?);
+        shared.recover_hibernation()?;
+        assert_eq!(store.paused(&agent)?.as_ref(), Some(&p));
+        assert!(store.transition_sleep(&p, Some(Waking))?);
+        let (fresh, _, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        shared.recover_hibernation()?;
+        assert!(store.paused(&agent)?.is_none());
+        assert_eq!(shared.checked_live_sessions()?, vec![fresh]);
         Ok(())
     }
 

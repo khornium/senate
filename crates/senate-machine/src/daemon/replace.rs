@@ -152,7 +152,20 @@ impl Shared {
             None => self.begin_replacement(name, prompt, model).await?,
         };
         auth.check_target(&record.committee, false)?;
-        self.save(&record)?;
+        {
+            let _gate = self.sleep_gates.enter(&record.old).await;
+            if self
+                .store
+                .paused(&record.old)
+                .map_err(internal)?
+                .is_some_and(|p| p.phase.is_some())
+            {
+                return Err(IpcError::bad_request(
+                    "wake the hibernated seat before replacement",
+                ));
+            }
+            self.save(&record)?;
+        }
         for step in ReplaceStep::ALL {
             if record.has(step) {
                 continue;

@@ -902,6 +902,8 @@ impl AttentionTier {
 /// and `senate watch` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<Hibernation>,
     #[serde(default)]
     pub attention_tier: AttentionTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1123,7 +1125,8 @@ impl SessionRow {
     }
 
     pub fn is_active(&self) -> bool {
-        senate_core::continuity::roster_active(None, self.is_running(), self.paused)
+        self.hibernation.is_some()
+            || senate_core::continuity::roster_active(None, self.is_running(), self.paused)
     }
 
     pub fn is_running(&self) -> bool {
@@ -1295,6 +1298,47 @@ pub struct PruneReply {
 /// Whether a hosted session's terminal is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Hibernation {
+    Hibernating,
+    Hibernated,
+    Waking,
+    Failed,
+}
+
+impl Hibernation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hibernating => "hibernating",
+            Self::Hibernated => "hibernated",
+            Self::Waking => "waking",
+            Self::Failed => "failed",
+        }
+    }
+    pub fn label(self, locale: Locale) -> &'static str {
+        locale.pick(
+            match self {
+                Self::Hibernating => "休眠中",
+                Self::Hibernated => "已休眠",
+                Self::Waking => "唤醒中",
+                Self::Failed => "唤醒失败",
+            },
+            self.as_str(),
+        )
+    }
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [
+            Self::Hibernating,
+            Self::Hibernated,
+            Self::Waking,
+            Self::Failed,
+        ]
+        .into_iter()
+        .find(|v| v.as_str() == value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HostState {
     Running,
     /// Its host has ended; `senate session resume` reopens it.
@@ -1357,6 +1401,8 @@ pub enum AttachTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<Hibernation>,
     pub session_id: String,
     pub primary: SenatorName,
     pub tty: Option<PathBuf>,
@@ -1775,6 +1821,16 @@ pub enum Request {
         /// Only the local operator may override an attending viewer.
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
+    },
+    /// Release an idle hosted terminal without prompting the model.
+    Hibernate {
+        senator: AliasName,
+    },
+    /// Wake a dormant seat. Attach pins the inspected session ID.
+    Wake {
+        senator: AliasName,
+        #[serde(default)]
+        attach: Option<String>,
     },
     /// A graceful `senate session stop`: with `auto_checkpoint` on, ask
     /// `senator` to checkpoint and wait for it (at most `timeout_secs`,
@@ -4451,6 +4507,8 @@ impl AutoResumeOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReply {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hibernation: std::collections::BTreeMap<String, Hibernation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_senators: Vec<senate_core::managed::Status>,
     /// Whether the daemon was built with the `self-built` feature.

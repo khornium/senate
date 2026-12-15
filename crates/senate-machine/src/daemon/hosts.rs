@@ -114,7 +114,7 @@ pub(super) struct RestoreTarget {
 
 pub(super) struct StopTarget {
     pub(super) ended_session: Option<String>,
-    session_id: String,
+    pub(super) session_id: String,
     pub(super) committee: CommitteeId,
     pub(super) senator: SenatorName,
     pub(super) runtime: Runtime,
@@ -785,6 +785,7 @@ impl Shared {
         let paths = Paths::new(&self.home);
         let ended = !host::running(&paths, &host_id).map_err(IpcError::internal)?;
         if ended
+            && !self.store.sleeping_host(&host_id).map_err(internal)?
             && !(allow_ended_managed
                 && session.state == SessionState::Ended
                 && self
@@ -1021,6 +1022,17 @@ impl Shared {
                 .map_err(internal)?
                 .is_some()
             && !claude_has_transcript(&session)?;
+        if start_empty
+            && self
+                .store
+                .paused(&session.agent)
+                .map_err(internal)?
+                .is_some_and(|p| p.phase.is_some())
+        {
+            return Err(IpcError::bad_request(
+                "Claude transcript missing; refusing an empty wake",
+            ));
+        }
         let recorded = self
             .store
             .trusted_project(&session.session_id)
@@ -1118,7 +1130,8 @@ impl Shared {
             if self.hosts.launching(&id)
                 || !host::running(&paths, &id)?
                 || !host::codex_backend::unavailable(&paths, &id)
-                || host::codex_backend::owner(&paths, &id).is_some_and(|owner| owner.live())
+                || host::codex_backend::owner(&paths, &id)
+                    .is_some_and(|owner| owner.liveness() != Some(false))
             {
                 continue;
             }
@@ -1197,6 +1210,19 @@ impl Shared {
             )
         };
         let session = self.find_local_senator(&senator, None).await?;
+        if self
+            .store
+            .paused(&session.agent)
+            .map_err(internal)?
+            .is_some_and(|p| p.phase.is_some())
+        {
+            self.wake(
+                &AliasName::bare(session.agent.clone()),
+                Some(&session.session_id),
+                false,
+            )
+            .await?;
+        }
         let Some(info) = self.attach_info_for(session.clone()).await? else {
             return Err(self.not_hosted(&session).await);
         };
@@ -1385,6 +1411,12 @@ impl Shared {
                 .map_err(internal)?
                 .is_some();
         Ok(Some(crate::ipc::AttachInfo {
+            hibernation: self
+                .store
+                .paused(&session.agent)
+                .map_err(internal)?
+                .filter(|p| p.sleep_session.as_ref() == Some(&session.session_id))
+                .and_then(|p| p.phase),
             host_health: tty.as_ref().and_then(|_| host::health(&paths, &id)),
             session_id: session.session_id,
             primary: session.agent,

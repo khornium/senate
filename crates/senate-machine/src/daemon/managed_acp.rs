@@ -391,7 +391,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Restore { .. }
         | Request::Stop { .. }
         | Request::Replace { .. }
-        | Request::Pause { .. }
+        | Request::Hibernate { .. } | Request::Wake { .. } | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::RestartHost { .. }
         | Request::Attach { .. }

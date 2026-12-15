@@ -922,7 +922,7 @@ impl Shared {
         committee: &CommitteeId,
         page: &senate_core::DocketPage,
     ) -> anyhow::Result<()> {
-        let live: BTreeSet<SenatorName> = self
+        let mut live: BTreeSet<SenatorName> = self
             .store
             .live_sessions()?
             .into_iter()
@@ -930,6 +930,13 @@ impl Shared {
             .map(|s| s.agent)
             .collect();
         let mine = self.served_agents()?;
+        live.extend(
+            self.store
+                .all_paused()?
+                .into_iter()
+                .filter(|p| p.phase.is_some() && &p.committee == committee)
+                .map(|p| p.agent),
+        );
         // What is covered and has not been queued: bring it in.
         for (root, secretary) in &page.covered {
             if !(mine.contains(secretary) && self.seating().owns(secretary))

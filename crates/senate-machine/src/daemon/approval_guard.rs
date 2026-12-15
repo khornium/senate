@@ -214,6 +214,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::OpenViewer { .. }
         | Request::SessionTerminal { .. }
         | Request::Replace { .. }
+        | Request::Hibernate { .. }
+        | Request::Wake { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::RestartHost { .. }
@@ -560,6 +562,8 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::Stop { .. }
         | Request::Restore { .. }
         | Request::Replace { .. }
+        | Request::Hibernate { .. }
+        | Request::Wake { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::RestartHost { .. }
@@ -811,6 +815,8 @@ pub(crate) fn operator_only(request: &Request) -> bool {
                 senate_core::trigger::Admin::Run { .. } | senate_core::trigger::Admin::Send { .. },
         }
         | Request::Replace { .. }
+        | Request::Hibernate { .. }
+        | Request::Wake { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::PruneHosts

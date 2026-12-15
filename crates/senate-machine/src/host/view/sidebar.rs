@@ -1624,14 +1624,14 @@ fn session_glyph(s: &Session) -> (&'static str, &'static str) {
         State::Working => ("●", "\x1b[0;32m"),
         State::Running => ("●", "\x1b[0;34m"),
         State::Idle => ("○", "\x1b[0;2m"),
-        State::Paused => ("◌", "\x1b[0;2m"),
+        State::Sleep(_) | State::Paused => ("◌", "\x1b[0;2m"),
         State::Stopped => ("·", "\x1b[0;2m"),
     }
 }
 
 fn session_tag(s: &Session, locale: Locale) -> &'static str {
     match s.state {
-        State::Stopped | State::Paused => s.state.label(locale),
+        State::Sleep(_) | State::Stopped | State::Paused => s.state.label(locale),
         _ if s.chair => "♛",
         _ if s.secretary && !s.pinned => locale.pick("秘书", "sec"),
         _ => "",
@@ -1666,7 +1666,9 @@ mod tests {
             title: name.into(),
             committee: committee.into(),
             attention_tier: match state {
-                State::Stopped | State::Paused => crate::ipc::AttentionTier::Inactive,
+                State::Sleep(_) | State::Stopped | State::Paused => {
+                    crate::ipc::AttentionTier::Inactive
+                }
                 State::Working => crate::ipc::AttentionTier::Working,
                 _ => crate::ipc::AttentionTier::Idle,
             },

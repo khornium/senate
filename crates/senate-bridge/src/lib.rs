@@ -36,6 +36,7 @@ pub(crate) mod test_support {
     /// `sessions` tests make one.
     pub(crate) fn row(name: &str, alias: Option<&str>, state: HostState) -> SessionRow {
         SessionRow {
+            hibernation: None,
             attention_tier: Default::default(),
             attention_since: None,
             host_health: None,

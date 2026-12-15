@@ -174,7 +174,14 @@ impl Shared {
             return self.start_default_secretary().await;
         };
         let state = self.state_of(&senator, session.as_deref())?;
-        if on_boot && !resumes_on_boot(state) {
+        if on_boot
+            && (!resumes_on_boot(state)
+                || self
+                    .store
+                    .paused(&senator)
+                    .map_err(internal)?
+                    .is_some_and(|p| p.phase.is_some()))
+        {
             return Ok(DefaultSecretary {
                 committee: committee(),
                 alias: alias(),
