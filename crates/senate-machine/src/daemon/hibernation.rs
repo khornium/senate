@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn hibernation_negative_eligibility_matrix() {
-        let timeout = Duration::from_secs(3600);
+        const TIMEOUT: Duration = Duration::from_secs(3600);
         let now = 3_600_001;
         let idle = Eligibility {
             runtime: Runtime::Codex,
@@ -516,9 +516,9 @@ mod tests {
             excluded: false,
             childless: true,
             last_activity: 1,
-            quiet: Some(timeout),
+            quiet: Some(TIMEOUT),
         };
-        assert!(idle.allows(now, Some(timeout)));
+        assert!(idle.allows(now, Some(TIMEOUT)));
         type Mutation = fn(&mut Eligibility);
         let cases: [(&str, Mutation); 32] = [
             ("nonpersistent ACP", |e| e.runtime = Runtime::Acp),
@@ -552,14 +552,14 @@ mod tests {
             ("tool or background child", |e| e.childless = false),
             ("recent input", |e| e.last_activity = 2),
             ("recent output", |e| {
-                e.quiet = Some(timeout - Duration::from_millis(1))
+                e.quiet = Some(TIMEOUT - Duration::from_millis(1))
             }),
             ("unknown output", |e| e.quiet = None),
         ];
         for (reason, change) in cases {
             let mut case = idle;
             change(&mut case);
-            assert!(!case.allows(now, Some(timeout)), "accepted {reason}");
+            assert!(!case.allows(now, Some(TIMEOUT)), "accepted {reason}");
         }
     }
 
