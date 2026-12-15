@@ -927,8 +927,6 @@ impl Shared {
                 "the hosted session's binding changed. Retry stop",
             ));
         };
-        // Stopped on purpose: presence goes at once, not after the grace.
-        self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         let paths = Paths::new(self.home.canonicalize().map_err(IpcError::internal)?);
         if host::awaiting_publication(&paths, &target.host_id) {
             return Err(IpcError::bad_request(
@@ -948,6 +946,8 @@ impl Shared {
             idle_only,
         )
         .await?;
+        // Stopped on purpose: presence goes at once, not after the grace.
+        self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         drop(binding);
         let recorded = host::control::wait_stopped(stop).await?;
         Ok((session.session_id, recorded))
@@ -1466,6 +1466,15 @@ impl Shared {
                     ));
                 }
                 self.refuse_running_host(&paths, id)?;
+            }
+            if launches.contains_key(&id)
+                || host::directory(&paths, &id)
+                    .try_exists()
+                    .map_err(IpcError::internal)?
+            {
+                return Err(IpcError::bad_request(
+                    "terminal host directory already occupied",
+                ));
             }
             launches.insert(
                 id.clone(),
@@ -2059,7 +2068,9 @@ impl Shared {
                 )
                 .await;
             }
-            if !restoring && app_server.is_some() {
+            // A dedicated backend is discarded with its lease. Only the
+            // shared app-server retains a fresh thread after rollback.
+            if !restoring && app_server.is_some() && codex_backend.is_none() {
                 record_rollback(&mut rollback, "archive Codex thread", async {
                     crate::delivery::codex::AppServer::connect(&codex_transport)
                         .await?

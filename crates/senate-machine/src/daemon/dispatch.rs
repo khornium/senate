@@ -1,6 +1,36 @@
 use super::*;
 
 impl Shared {
+    // The launch ID on the wire can predate agy naming or a conversation
+    // switch. Authenticate the sending process here. The binding lock
+    // protects the separate decision about which row (if any) to end.
+    fn verify_host_end(
+        &self,
+        host_id: &EventId,
+        peer: Option<u32>,
+        fixture: bool,
+    ) -> Result<(), IpcError> {
+        let paths = Paths::new(&self.home);
+        let verified = crate::host::host_owner(&paths, host_id).is_some_and(|owner| {
+            (Some(owner.pid) == peer || (fixture && peer == Some(crate::testenv::fixture_owner())))
+                && owner.live()
+        });
+        if verified
+            && (self
+                .store
+                .session_for_host(host_id)
+                .map_err(internal)?
+                .is_some()
+                || crate::host::running(&paths, host_id).map_err(IpcError::internal)?)
+        {
+            Ok(())
+        } else {
+            Err(IpcError::bad_request(
+                "The caller is not the session's terminal host",
+            ))
+        }
+    }
+
     /// Session-bearing launch requests (from an agent) may never supply ACP
     /// `permission_mode`, `trust_senate_tools`, or custom `command` directly;
     /// only the person's own terminal or a configured `[profiles.*]` may.
@@ -532,12 +562,12 @@ impl Shared {
             Request::SetReviewMode { scope, mode } => wrap(self.on_set_review_mode(&scope, mode)),
             Request::Waiting { session_id } => wrap(on_heap(|| self.on_waiting(&session_id)).await),
             Request::SessionEnd { session_id, .. } => {
-                self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, None)).await))
+                wrap(on_heap(|| self.on_session_end(&session_id, None)).await)
             }
             Request::HostedSessionEnd {
                 session_id,
                 host_id,
-            } => self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await)),
+            } => wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await),
             Request::AcpPermission {
                 session_id,
                 permission,
@@ -1171,29 +1201,15 @@ async fn serve_connection(
                 };
                 let identity_refusal = if join_refusal.is_some() {
                     join_refusal
+                } else if let Ok(Request::HostedSessionEnd { host_id, .. }) = &decoded {
+                    shared
+                        .primary()
+                        .verify_host_end(host_id, session_peer, fixture)
+                        .err()
                 } else if fixture {
                     None
                 } else {
                     decoded.as_mut().ok().and_then(|request| {
-                        if let Request::HostedSessionEnd {
-                            host_id,
-                            session_id,
-                        } = request
-                        {
-                            let runtime = shared.primary();
-                            let paths = Paths::new(&runtime.home);
-                            let owner = crate::host::host_owner(&paths, host_id);
-                            let bound = runtime.store.session_host(session_id).ok().flatten();
-                            let verified = bound.as_ref() == Some(host_id)
-                                && owner.is_some_and(|owner| {
-                                    Some(owner.pid) == session_peer && owner.live()
-                                });
-                            return (!verified).then(|| {
-                                IpcError::bad_request(
-                                    "The caller is not the session's terminal host",
-                                )
-                            });
-                        }
                         let role_proof = approval_guard::requires_role_proof(request);
                         if !approval_guard::request_effect(request).requires_operator()
                             && let Some(selector) = front::selector_mut(request)
@@ -1790,5 +1806,124 @@ impl Shared {
         let facts = crate::update::InstallFacts::current(&self.home);
         crate::update::policy::confirm_update_policy(&self.home, expected, &facts)
             .map_err(|error| IpcError::bad_request(format!("{error:#}")))
+    }
+}
+
+#[cfg(test)]
+mod host_end_tests {
+    use super::*;
+    use crate::state::HostedRegistration;
+
+    #[tokio::test]
+    async fn host_end_follows_naming_and_switches_but_never_a_restored_host() -> anyhow::Result<()>
+    {
+        for (runtime, wire, named) in [
+            (Runtime::Agy, "agy:", "agy:named"),
+            (Runtime::Claude, "A", "B"),
+        ] {
+            let home = tempfile::tempdir()?;
+            let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+            let shared = front.primary();
+            let host = EventId::new();
+            let dir = crate::host::directory(&Paths::new(home.path()), &host);
+            std::fs::create_dir_all(&dir)?;
+            let lock_file = std::fs::File::create_new(dir.join("owner"))?;
+            lock_file.lock()?;
+            let pid = std::process::id();
+            assert!(shared.verify_host_end(&host, Some(pid), false).is_err());
+            let owner =
+                kernel_process::BoundProcess::capture(kernel_process::inspect(pid)?.identity)?;
+            std::fs::write(dir.join("host-process"), serde_json::to_vec(&owner)?)?;
+            let committee = CommitteeId::new("refund")?;
+            let session = |id: &str| SessionUpsert {
+                session_id: id.into(),
+                cwd: home.path().to_owned(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: None,
+                ancestor_pids: vec![],
+                runtime,
+                agent: "alice".parse().unwrap(),
+                agent_source: crate::agent::AgentSource::Harness,
+            };
+            let register = |id, host: &EventId| {
+                shared.store.register_hosted_session(
+                    &session(id),
+                    host,
+                    &committee,
+                    HostedRegistration {
+                        cursor: None,
+                        model: &ipc::HostedModel::default(),
+                        review_mode: None,
+                        private_codex: false,
+                        project: Default::default(),
+                    },
+                )
+            };
+            if runtime == Runtime::Claude {
+                let original = register(wire, &host)?;
+                let notice = NewEvent::new(
+                    committee.clone(),
+                    Kind::Note,
+                    Address::Committee,
+                    "switched",
+                );
+                shared
+                    .store
+                    .switch_hosted_session(&original, &session(named), &host, &notice)?;
+            } else {
+                // A fresh agy registers only the name supplied by its first hook.
+                register(named, &host)?;
+            }
+            assert_eq!(shared.store.session_host(wire)?, None);
+            assert!(shared.verify_host_end(&host, None, false).is_err());
+            assert!(shared.verify_host_end(&host, Some(pid + 1), false).is_err());
+            let end = |wire: &str| Request::HostedSessionEnd {
+                host_id: host.clone(),
+                session_id: wire.into(),
+            };
+            shared.verify_host_end(&host, Some(pid), false).unwrap();
+            assert!(shared.dispatch(end(wire)).await.ok);
+            assert_eq!(
+                shared.store.session(named)?.unwrap().state,
+                SessionState::Ended
+            );
+
+            lock(&shared.explicit_departures).clear();
+            let mut events = shared.watch.subscribe();
+            shared.verify_host_end(&host, Some(pid), false).unwrap();
+            assert!(shared.dispatch(end(wire)).await.ok);
+            assert!(lock(&shared.explicit_departures).is_empty());
+            assert!(events.try_recv().is_err());
+
+            let replacement = EventId::new();
+            register(named, &replacement)?;
+            shared.keep_unmanaged_hook(
+                serde_json::from_value(serde_json::json!({
+                    "event":"user_prompt_submit", "runtime":runtime, "session_id":named, "cwd":"/w"
+                }))?,
+                true,
+            );
+            shared.verify_host_end(&host, Some(pid), false).unwrap();
+            assert!(shared.dispatch(end(named)).await.ok);
+            assert_eq!(shared.store.session_host(named)?, Some(replacement));
+            assert_eq!(
+                shared.store.session(named)?.unwrap().state,
+                SessionState::Live
+            );
+            assert!(
+                shared
+                    .take_unmanaged_hook(&SessionSelector {
+                        session_id: Some(named.into()),
+                        claude_pid: None
+                    })
+                    .is_some()
+            );
+        }
+        Ok(())
     }
 }

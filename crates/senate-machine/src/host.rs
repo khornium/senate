@@ -206,8 +206,8 @@ impl ViewerActivity {
 }
 
 pub(crate) fn viewer_activity(paths: &Paths, id: &EventId) -> Option<ViewerActivity> {
-    let data = std::fs::read(directory(paths, id).join("viewer.json")).ok()?;
-    serde_json::from_slice(&data).ok()
+    let data = read_metadata(directory(paths, id).join("viewer.json")).ok()?;
+    serde_json::from_str(&data).ok()
 }
 
 pub(crate) fn approval_candidate(paths: &Paths, id: &EventId) -> PathBuf {
@@ -231,9 +231,7 @@ impl Viewer {
     fn record(&mut self) {
         self.dirty = false;
         let saved = (|| -> anyhow::Result<()> {
-            let staged = self.path.with_extension("tmp");
-            std::fs::write(&staged, serde_json::to_vec(&self.activity)?)?;
-            std::fs::rename(staged, &self.path)?;
+            write_metadata(&self.path, serde_json::to_vec(&self.activity)?)?;
             Ok(())
         })();
         if let Err(error) = saved {
@@ -250,6 +248,29 @@ impl Viewer {
     }
 }
 
+fn open_regular(path: impl AsRef<Path>) -> io::Result<File> {
+    let file = crate::fsmode::no_follow(OpenOptions::new().read(true)).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+fn read_metadata(path: impl AsRef<Path>) -> io::Result<String> {
+    std::io::read_to_string(open_regular(path)?)
+}
+
+// Stage privately (0600 on Unix) in the same directory. Replacing a
+// marker never follows a previous marker's symlink or exposes partial data.
+fn write_metadata(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+    let path = path.as_ref();
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    file.write_all(data.as_ref())?;
+    file.persist(path)?;
+    Ok(())
+}
+
 fn open_lock(dir: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -261,16 +282,11 @@ fn open_lock(dir: &Path) -> io::Result<File> {
 
 /// The operating system releases this lock even if the host crashes.
 pub(crate) fn running(paths: &Paths, id: &EventId) -> io::Result<bool> {
-    let file = match crate::fsmode::no_follow(OpenOptions::new().read(true))
-        .open(directory(paths, id).join("owner"))
-    {
+    let file = match open_regular(directory(paths, id).join("owner")) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     match file.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
@@ -340,7 +356,7 @@ pub(crate) fn remove_ended_host(paths: &Paths, id: &EventId) -> io::Result<bool>
 /// Removes a host's directory, `path`, unless its host holds its lock.
 fn remove_if_ended(path: &Path) -> io::Result<bool> {
     // Held while removing: a host taking it now waits, then finds it gone.
-    let _lock = match File::open(path.join("owner")) {
+    let _lock = match open_regular(path.join("owner")) {
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
@@ -545,8 +561,8 @@ fn write_protocol(
 }
 
 fn read_protocol(paths: &Paths, id: &EventId) -> Option<HostProtocol> {
-    let bytes = std::fs::read(directory(paths, id).join("host-protocol.json")).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = read_metadata(directory(paths, id).join("host-protocol.json")).ok()?;
+    serde_json::from_str(&bytes).ok()
 }
 
 pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {
@@ -786,16 +802,35 @@ pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::
         Err(e) => return Err(e.into()),
     }
 
-    let found =
-        if program.components().count() == 1 && program.file_name() == Some(program.as_os_str()) {
-            std::env::var_os("PATH")
-                .iter()
-                .flat_map(std::env::split_paths)
-                .map(|path| path.join(program))
-                .find(|path| executable(path))
-        } else {
-            executable(program).then(|| program.to_owned())
-        };
+    resolve_program(program)
+}
+
+fn resolve_program(program: &Path) -> anyhow::Result<PathBuf> {
+    let bare =
+        program.components().count() == 1 && program.file_name() == Some(program.as_os_str());
+    #[cfg(windows)]
+    let found = if bare {
+        program.to_str().and_then(crate::install::find_on_path)
+    } else {
+        Some(program.to_owned())
+    }
+    .map(senate_host::harness::codex::native_program)
+    .filter(|path| {
+        executable(path)
+            && !path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("codex.cmd"))
+    });
+    #[cfg(unix)]
+    let found = if bare {
+        std::env::var_os("PATH")
+            .iter()
+            .flat_map(std::env::split_paths)
+            .map(|path| path.join(program))
+            .find(|path| executable(path))
+    } else {
+        executable(program).then(|| program.to_owned())
+    };
     // Make the path absolute while retaining symlinks, since executable
     // shims can dispatch on the name under which they were invoked.
     std::path::absolute(
@@ -833,6 +868,7 @@ pub(crate) fn start(
         .arg("--program")
         .arg(session.program)
         .env(HOME_ENV, paths.home())
+        .env(crate::paths::HOSTED_HOME_ENV, paths.home())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if let Some(owner) = session.test_owner {
@@ -882,14 +918,14 @@ pub(crate) fn start(
 
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let spawn = || -> anyhow::Result<(Child, File)> {
-        File::create(dir.join("unpublished"))?;
+        write_metadata(dir.join("unpublished"), [])?;
         let path = dir.join("errors");
         let log = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        let errors = File::open(path)?;
+        let errors = open_regular(path)?;
         before_spawn(&mut command)?;
         let child = command
             .stderr(log)
@@ -1019,13 +1055,15 @@ pub async fn run(
     let codex_grant: Option<codex_backend::LeaseEndpoint> = None;
     // Declare cleanup before opening/locking `owner` so Rust drops `file`
     // before removing the host directory (required on Windows).
-    let cleanup = RemoveDirectory(dir.clone());
+    let cleanup;
     let file = open_lock(&dir).context("own the host directory")?;
     file.lock().context("lock the host directory")?;
+    // Only the exclusive owner may remove this directory.
+    cleanup = RemoveDirectory(dir.clone());
     #[cfg(unix)]
     rustix::process::setsid().context("detach the Senate terminal host")?;
     // As session leader the host leads its own process group, under its pid.
-    std::fs::write(dir.join(HOST_PID), std::process::id().to_string())
+    write_metadata(dir.join(HOST_PID), std::process::id().to_string())
         .context("record the host's process ID")?;
     let process = crate::kernel_process::inspect(std::process::id())?;
     let process = crate::kernel_process::BoundProcess::capture(process.identity)?;
@@ -1088,10 +1126,10 @@ pub async fn run(
             .context("register the dedicated Codex TUI")?;
     }
     if let Ok(owner) = child.identity() {
-        std::fs::write(dir.join("actor"), serde_json::to_vec(&owner)?)
+        write_metadata(dir.join("actor"), serde_json::to_vec(&owner)?)
             .context("record the terminal actor's process identity")?;
     }
-    std::fs::write(dir.join(CHILD_PID), pid_raw.to_string())
+    write_metadata(dir.join(CHILD_PID), pid_raw.to_string())
         .context("record the coding TUI's process ID")?;
     writeln!(&file, "{pid_raw}")?;
     let tty = Arc::new(Tty::new(pty_write, scheme, rows, cols));
@@ -1102,33 +1140,17 @@ pub async fn run(
     std::fs::set_permissions(&watch_socket, std::fs::Permissions::from_mode(0o600))?;
     // A slow or disconnected viewer must never stop the PTY being drained.
     let (output, _) = broadcast::channel(64);
-    let mut startup_output = output.subscribe();
     let pump = tokio::spawn(tty.clone().drain(pty_read, output));
 
-    // Catch early argument/bootstrap exits without storing terminal data on disk.
+    // The PTY can echo credentials (including CODEX_WS_TOKEN_ENV or
+    // bearer headers) across arbitrary frames. Report only exit status.
     tokio::select! {
         biased;
-        status = child.wait() => {
-            let mut detail = tokio::time::timeout(Duration::from_millis(50), startup_output.recv())
-                .await.ok().and_then(Result::ok).unwrap_or_default();
-            detail.truncate(4096);
-            while let Ok(bytes) = startup_output.try_recv() {
-                let open = 4096_usize.saturating_sub(detail.len());
-                detail.extend_from_slice(&bytes[..bytes.len().min(open)]);
-            }
-            let detail: String = String::from_utf8_lossy(&detail).chars()
-                .filter(|ch| !ch.is_control() || *ch == '\n').collect();
-            let detail = match codex_override {
-                Some((_, token)) if !token.is_empty() => detail.replace(token, "[redacted]"),
-                _ => detail,
-            };
-            bail!("the coding TUI exited during startup ({}): {}", status?, detail.trim());
-        }
+        status = child.wait() => bail!("the coding TUI exited during startup ({})", status?),
         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         _ = terminate.recv() => return child.stop_group().await,
         _ = vanished(&dir) => return child.stop_group().await,
     }
-    drop(startup_output);
     if let Some(status) = child.try_wait().context("check coding TUI startup")? {
         bail!("the coding TUI exited during startup ({status})");
     }
@@ -1659,18 +1681,18 @@ pub(crate) fn actor_owner(
     paths: &Paths,
     id: &EventId,
 ) -> Option<crate::kernel_process::BoundProcess> {
-    serde_json::from_slice(&std::fs::read(directory(paths, id).join("actor")).ok()?).ok()
+    serde_json::from_str(&read_metadata(directory(paths, id).join("actor")).ok()?).ok()
 }
 
 pub(crate) fn mark_shared_codex_thread(paths: &Paths, id: &EventId) -> io::Result<()> {
-    File::create(directory(paths, id).join("shared-codex")).map(drop)
+    write_metadata(directory(paths, id).join("shared-codex"), [])
 }
 
 pub(crate) fn host_owner(
     paths: &Paths,
     id: &EventId,
 ) -> Option<crate::kernel_process::BoundProcess> {
-    serde_json::from_slice(&std::fs::read(directory(paths, id).join("host-process")).ok()?).ok()
+    serde_json::from_str(&read_metadata(directory(paths, id).join("host-process")).ok()?).ok()
 }
 
 pub(crate) fn clear_shared_codex_thread(paths: &Paths, id: &EventId) -> io::Result<()> {
@@ -1689,11 +1711,11 @@ pub(crate) fn awaiting_publication(paths: &Paths, id: &EventId) -> bool {
 }
 
 pub(crate) fn unverified_switch(paths: &Paths, id: &EventId) -> Option<String> {
-    std::fs::read_to_string(directory(paths, id).join("unverified-switch")).ok()
+    read_metadata(directory(paths, id).join("unverified-switch")).ok()
 }
 
 pub(crate) fn unbound_context(paths: &Paths, id: &EventId) -> Option<String> {
-    std::fs::read_to_string(directory(paths, id).join("unbound-context")).ok()
+    read_metadata(directory(paths, id).join("unbound-context")).ok()
 }
 
 /// What `senate session list` says of one host.
@@ -1733,7 +1755,8 @@ pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
             program: None,
         });
     }
-    let started_at = std::fs::metadata(directory(paths, id).join("owner"))
+    let started_at = open_regular(directory(paths, id).join("owner"))
+        .and_then(|file| file.metadata())
         .and_then(|meta| meta.modified())
         .ok()
         .map(chrono::DateTime::<chrono::Utc>::from);
@@ -1809,11 +1832,11 @@ pub(crate) fn status(
 }
 
 pub(crate) fn note_unverified_switch(paths: &Paths, id: &EventId, session: &str) -> io::Result<()> {
-    std::fs::write(directory(paths, id).join("unverified-switch"), session)
+    write_metadata(directory(paths, id).join("unverified-switch"), session)
 }
 
 pub(crate) fn note_unbound_context(paths: &Paths, id: &EventId, session: &str) -> io::Result<()> {
-    std::fs::write(directory(paths, id).join("unbound-context"), session)
+    write_metadata(directory(paths, id).join("unbound-context"), session)
 }
 
 pub(crate) fn clear_context_reports(paths: &Paths, id: &EventId) {
@@ -1836,7 +1859,7 @@ const CHILD_PID: &str = "child-pid";
 
 #[cfg(unix)]
 fn recorded_pid(dir: &Path, file: &str) -> Option<Pid> {
-    std::fs::read_to_string(dir.join(file))
+    read_metadata(dir.join(file))
         .ok()
         .and_then(|pid| pid.trim().parse::<i32>().ok())
         .and_then(Pid::from_raw)
@@ -1935,11 +1958,7 @@ pub fn kill_all(paths: &Paths) {
         }
         let dir = entry.path();
         for file in ["owner", HOST_PID] {
-            let pid = std::fs::read_to_string(dir.join(file))
-                .ok()
-                .and_then(|pid| pid.trim().parse::<i32>().ok())
-                .and_then(Pid::from_raw);
-            if let Some(pid) = pid {
+            if let Some(pid) = recorded_pid(&dir, file) {
                 // Gone already (ESRCH) is what was wanted.
                 let _ = kill_process_group(pid, Signal::KILL);
             }
@@ -1949,7 +1968,7 @@ pub fn kill_all(paths: &Paths) {
 
 /// The host process's own pid, as it recorded it.
 pub(crate) fn host_pid(paths: &Paths, id: &EventId) -> Option<u32> {
-    std::fs::read_to_string(directory(paths, id).join(HOST_PID))
+    read_metadata(directory(paths, id).join(HOST_PID))
         .ok()?
         .trim()
         .parse::<u32>()
@@ -1959,9 +1978,9 @@ pub(crate) fn host_pid(paths: &Paths, id: &EventId) -> Option<u32> {
 
 pub(crate) fn child_pid(paths: &Paths, id: &EventId) -> Option<u32> {
     let dir = directory(paths, id);
-    std::fs::read_to_string(dir.join(CHILD_PID))
+    read_metadata(dir.join(CHILD_PID))
         .ok()
-        .or_else(|| std::fs::read_to_string(dir.join("owner")).ok())?
+        .or_else(|| read_metadata(dir.join("owner")).ok())?
         .trim()
         .parse()
         .ok()
@@ -3258,6 +3277,27 @@ mod tests {
     }
 
     #[test]
+    fn host_metadata_is_private_and_pruning_never_follows_an_owner_link() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("host");
+        std::fs::create_dir(&dir)?;
+        let target = root.path().join("target");
+        std::fs::write(&target, "unchanged")?;
+        for name in ["owner", "actor"] {
+            std::os::unix::fs::symlink(&target, dir.join(name))?;
+            assert!(read_metadata(dir.join(name)).is_err());
+        }
+        assert!(remove_if_ended(&dir).is_err());
+        write_metadata(dir.join("actor"), "new")?;
+        assert_eq!(read_metadata(&target)?, "unchanged");
+        assert_eq!(
+            std::fs::metadata(dir.join("actor"))?.permissions().mode() & 0o777,
+            0o600
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_unregistered_owner_lock_counts_until_the_host_exits() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
@@ -3367,6 +3407,23 @@ mod tests {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn hosted_codex_resolves_exe_and_npm_wrapper() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let exe = root.path().join("codex.exe");
+        std::fs::write(&exe, [])?;
+        assert_eq!(resolve_program(&exe)?, exe);
+        let wrapper = root.path().join("codex.cmd");
+        std::fs::write(&wrapper, [])?;
+        assert!(resolve_program(&wrapper).is_err());
+        let native = root.path().join(r"node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe");
+        std::fs::create_dir_all(native.parent().unwrap())?;
+        std::fs::write(&native, [])?;
+        assert_eq!(resolve_program(&wrapper)?, native);
+        Ok(())
+    }
 
     async fn test_pair() -> (UnixStream, UnixStream) {
         #[cfg(unix)]

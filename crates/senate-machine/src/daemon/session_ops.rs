@@ -1398,81 +1398,84 @@ impl Shared {
         host_id: Option<&EventId>,
     ) -> Result<serde_json::Value, IpcError> {
         let began = Instant::now();
-        lock(&self.unmanaged_hooks).forget(session_id);
-        // A child that never published must not touch a prior session row.
-        if self.hosts.unpublished(session_id) {
+        let _binding = self.session_bindings.write().await;
+        // The wire ID is only a hint. Even a fallback must still belong
+        // to this host, never a replacement that restored the same session.
+        let current = match host_id {
+            Some(id) => self.store.session_for_host(id).map_err(internal)?,
+            None => None,
+        };
+        let session_id = current.as_deref().unwrap_or(session_id);
+        let registered = self.store.session_host(session_id).map_err(internal)?;
+        if self.hosts.unpublished(session_id)
+            || host_id.is_some_and(|id| registered.as_ref() != Some(id))
+        {
             return Ok(serde_json::json!({}));
         }
-        let _binding = self.session_bindings.write().await;
-        let current = match host_id {
-            Some(id) => match self.store.session_for_host(id).map_err(internal)? {
-                Some(current) => current,
-                None => return Ok(serde_json::json!({})),
-            },
-            None => session_id.to_string(),
-        };
-        let session_id = current.as_str();
-        if Runtime::Acp.native_id(session_id).is_some() {
-            // Its process answered nothing more once it ended.
-            self.relay.drop_session(session_id);
-        }
         let paths = Paths::new(&self.home);
-        let registered = self.store.session_host(session_id).map_err(internal)?;
         if let Some(id) = host_id
-            && registered.as_ref() == Some(id)
             && crate::host::shares_codex_thread(&paths, id)
         {
             self.store
                 .clear_session_host(session_id, id)
                 .map_err(internal)?;
+            self.publish(WatchEvent::Sessions);
             return Ok(serde_json::json!({}));
         }
-        match (host_id, registered.as_ref()) {
-            (Some(expected), actual) if Some(expected) != actual => {
-                return Ok(serde_json::json!({}));
-            }
-            (None, Some(id)) if crate::host::running(&paths, id).map_err(IpcError::internal)? => {
-                crate::host::clear_shared_codex_thread(&paths, id).map_err(IpcError::internal)?;
-                self.on_host_hook_processed(id, began);
-                return Ok(serde_json::json!({}));
-            }
-            _ => {}
+        if host_id.is_none()
+            && let Some(id) = &registered
+            && crate::host::running(&paths, id).map_err(IpcError::internal)?
+        {
+            crate::host::clear_shared_codex_thread(&paths, id).map_err(IpcError::internal)?;
+            self.on_host_hook_processed(id, began);
+            self.publish(WatchEvent::Sessions);
+            return Ok(serde_json::json!({}));
+        }
+        // set_session_state releases interrupted deliveries even on a
+        // no-op UPDATE. Skip it entirely for a duplicate end.
+        let Some(session) = self.store.session(session_id).map_err(internal)? else {
+            // An unregistered session can still have a hook cached for join.
+            lock(&self.unmanaged_hooks).forget(session_id);
+            return Ok(serde_json::json!({}));
+        };
+        if session.state == SessionState::Ended
+            || (host_id.is_some() && !session.is_live())
+            || !self
+                .store
+                .set_session_state(session_id, SessionState::Ended)
+                .map_err(internal)?
+        {
+            return Ok(serde_json::json!({}));
+        }
+        lock(&self.unmanaged_hooks).forget(session_id);
+        if Runtime::Acp.native_id(session_id).is_some() {
+            self.relay.drop_session(session_id);
         }
         self.no_longer_working(session_id);
-        let before = self.store.session(session_id).map_err(internal)?;
-        // A genuine end leaves presence at once. Not agy's: it ends and
-        // reopens its conversation on a reconnect, which the grace covers.
-        if let Some(session) = &before
-            && session.runtime != Runtime::Agy
+        // agy ends and reopens its conversation on a reconnect. Give
+        // it the grace period unless the person explicitly stopped it.
+        if session.runtime != Runtime::Agy
             && let Some(committee) = session.committee()
         {
             self.depart_explicitly((session.agent.clone(), committee.clone()));
         }
-        if self
-            .store
-            .set_session_state(session_id, SessionState::Ended)
-            .map_err(internal)?
+        self.publish(WatchEvent::Sessions);
+        self.close_terminals_of(session_id);
+        if let Err(error) = self.remember_history_name(&session) {
+            tracing::warn!(%error, "recording the ended session's display name");
+        }
+        self.committees_changed.notify_one();
+        self.work.notify_one();
+        // The hook waits for this reply. The checkpoint does not keep it.
+        if session.committee().is_some()
+            && (registered.is_none() || session.joined_committee.is_some())
         {
-            // What the session opened for itself goes with it.
-            self.close_terminals_of(session_id);
-            if let Some(session) = &before
-                && let Err(error) = self.remember_history_name(session)
-            {
-                tracing::warn!(%error, "recording the ended session's display name");
-            }
-            self.committees_changed.notify_one();
-            self.work.notify_one();
-            // The hook waits for this reply; the checkpoint does not keep it.
-            if let Some(session) = before.filter(|s| {
-                s.committee().is_some() && (registered.is_none() || s.joined_committee.is_some())
-            }) {
-                let shared = self.clone();
-                tokio::spawn(async move {
-                    shared
-                        .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
-                        .await;
-                });
-            }
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared
+                    .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
+                    .await;
+            });
         }
         Ok(serde_json::json!({}))
     }

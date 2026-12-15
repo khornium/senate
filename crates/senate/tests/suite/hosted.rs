@@ -1102,17 +1102,43 @@ async fn a_tui_that_exits_immediately_never_reports_ready() {
     use std::process::Stdio;
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let id = senate_core::EventId::new();
-    std::fs::create_dir_all(root.path().join("hosts").join(id.to_string())).unwrap();
+    let dir = root.path().join("hosts").join(id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = root.path().join("tui");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+printf 'Authorization: Bea'
+printf 'rer hidden-credential\ntoken=another-secret\n'
+exit 2
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program", "/bin/sh"])
+        .args(["native-id", "--program"])
+        .arg(&program)
         .env("SENATE_HOME", root.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // A duplicate invocation must leave the first host's files intact.
+    let owner = std::fs::File::create_new(dir.join("owner")).unwrap();
+    owner.lock().unwrap();
+    let duplicate = tokio::time::timeout(TIMEOUT, cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("own the host directory"));
+    assert!(dir.join("owner").exists());
+    drop(owner);
+    std::fs::remove_file(dir.join("owner")).unwrap();
+
     let output = tokio::time::timeout(TIMEOUT, cmd.output())
         .await
         .unwrap()
@@ -1120,6 +1146,8 @@ async fn a_tui_that_exits_immediately_never_reports_ready() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!error.contains("hidden-credential") && !error.contains("another-secret"));
+    assert!(!dir.exists());
     assert!(
         error.contains("exited during startup") && error.contains("exit status:"),
         "{error}"
@@ -6879,9 +6907,13 @@ async fn restart_upgrades_an_outdated_host_without_changing_its_seat() {
         .iter()
         .find(|row| row.primary == fixture.seat.senator)
         .unwrap();
-    for marker in ["host-process", "host-protocol.json"] {
-        std::fs::remove_file(fixture.terminal.with_file_name(marker)).unwrap();
-    }
+    // Simulate an outdated protocol while retaining the live process
+    // identity required to authenticate the host's final IPC request.
+    let protocol = fixture.terminal.with_file_name("host-protocol.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&protocol).unwrap()).unwrap();
+    record["version"] = serde_json::json!(0);
+    std::fs::write(protocol, serde_json::to_vec(&record).unwrap()).unwrap();
     let (ok, dry) = senate(h, &["session", "restart", "--all-outdated", "--dry-run"]).await;
     assert!(ok && dry.contains("would request a checkpoint"), "{dry}");
     assert!(fixture.terminal.exists(), "dry run left the terminal live");
