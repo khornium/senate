@@ -3022,12 +3022,16 @@ async fn watched_session() -> (Harness, String, PathBuf) {
 /// `limit` hosted sessions: the harness, the project, and the file the
 /// fixture records typed lines in.
 async fn fixture_daemon(limit: usize) -> (Harness, PathBuf, PathBuf) {
+    fixture_daemon_in(limit, std::path::Path::new("/tmp")).await
+}
+
+async fn fixture_daemon_in(limit: usize, root: &std::path::Path) -> (Harness, PathBuf, PathBuf) {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(limit);
     // Fixture TUIs never write a checkpoint: a graceful stop takes the
     // zero-token snapshot at once instead of waiting for one.
     h.config.auto_checkpoint = false;
-    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.dir = tempfile::tempdir_in(root).unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("watched", None);
@@ -3067,28 +3071,7 @@ async fn fixture_daemon(limit: usize) -> (Harness, PathBuf, PathBuf) {
 /// One such session for each of `aliases`.
 async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
     let (h, project, typed) = fixture_daemon(aliases.len()).await;
-    for alias in aliases {
-        let _: SpawnReply = call(
-            &h,
-            &Request::Spawn {
-                remote_caller: None,
-                attempt_id: None,
-                session: Default::default(),
-                runtime: Some(HostedRuntime::Claude),
-                profile: None,
-                committee: committee(),
-                alias: Some(path(alias)),
-                duty: None,
-                cwd: project.clone().into(),
-                chair: false,
-                secretary: false,
-                prompt: None,
-                model: Default::default(),
-                machine: None,
-            },
-        )
-        .await;
-    }
+    spawn_watched(&h, &project, aliases).await;
     // Every fixture has painted, so its WINCH trap is set: a fit from here
     // on is answered with a repaint.
     eventually("every session's watch socket", TIMEOUT, || {
@@ -3102,6 +3085,158 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
             .await;
     }
     (h, typed)
+}
+
+async fn spawn_watched(h: &Harness, project: &std::path::Path, aliases: &[&str]) {
+    for alias in aliases {
+        let _: SpawnReply = call(
+            h,
+            &Request::Spawn {
+                remote_caller: None,
+                attempt_id: None,
+                session: Default::default(),
+                runtime: Some(HostedRuntime::Claude),
+                profile: None,
+                committee: committee(),
+                alias: Some(path(alias)),
+                duty: None,
+                cwd: project.to_path_buf().into(),
+                chair: false,
+                secretary: false,
+                prompt: None,
+                model: Default::default(),
+                machine: None,
+            },
+        )
+        .await;
+    }
+}
+
+const DROP_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\x00terminal-only data";
+const DROP_NAME: &str = "Screenshot 2026-12-16 at 3.26.32 AM.png";
+
+/// Run attach as the in-process daemon's test operator. A CLI child of
+/// that daemon would rightly be refused a person-only SessionDrop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "driven through a PTY by local_osc72_screenshot_drop_is_readable_by_the_hosted_session"]
+async fn osc72_attach_fixture() {
+    let root = PathBuf::from(std::env::var_os(testenv::CONFINE_ENV).unwrap());
+    let (h, project, typed) = fixture_daemon_in(1, &root).await;
+    let received = project.join(".received");
+    // Extract the single quoted path from the bracketed paste without
+    // evaluating any input as a shell command.
+    std::fs::write(
+        h.dir.path().join("fixture-claude"),
+        format!(
+            r#"#!/bin/sh
+{RECORD_HOSTED_ARGV}
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> {typed:?}
+    file=$(printf '%s' "$line" | cut -d"'" -f2)
+    cat "$file" > {received:?}
+done
+"#
+        ),
+    )
+    .unwrap();
+    spawn_watched(&h, &project, &["shot"]).await;
+    let sessions: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let drops = h
+        .paths
+        .home()
+        .join("drops")
+        .join(&sessions.rows[0].session_id);
+    senate_bridge::host::attach(&sessions.rows[0].tty, &h.paths, "shot")
+        .await
+        .unwrap();
+    eventually(
+        "the hosted process to read the staged screenshot",
+        TIMEOUT,
+        || (std::fs::read(&received).ok()?.as_slice() == DROP_IMAGE).then_some(()),
+    )
+    .await;
+    let line = std::fs::read_to_string(typed).unwrap();
+    let path = line
+        .strip_prefix("\x1b[200~'")
+        .unwrap()
+        .strip_suffix("'\x1b[201~ \n")
+        .unwrap();
+    let path = std::fs::canonicalize(path).unwrap();
+    assert_eq!(path.file_name().unwrap(), DROP_NAME);
+    assert!(path.starts_with(drops.canonicalize().unwrap()));
+}
+
+/// Only the simulated terminal has the screenshot bytes. Neither the
+/// attach client nor the hosted TUI can open the original URI.
+#[tokio::test]
+async fn local_osc72_screenshot_drop_is_readable_by_the_hosted_session() {
+    use base64::Engine as _;
+
+    let root = testenv::short_tempdir().unwrap();
+    let source = root
+        .path()
+        .join("TemporaryItems/NSIRD_screencaptureui_example")
+        .join(DROP_NAME);
+    assert!(!source.exists());
+    let list = format!(
+        "file://{}\r\n",
+        source.display().to_string().replace(' ', "%20")
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(list);
+    let png = base64::engine::general_purpose::STANDARD.encode(DROP_IMAGE);
+    let (first, last) = png.split_at(8);
+
+    let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+    testenv::isolate_async(&mut cmd, root.path());
+    cmd.args([
+        "--exact",
+        "hosted::osc72_attach_fixture",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("HOME", root.path())
+    .env("TMPDIR", root.path())
+    .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(24, 80)).unwrap();
+    let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    let (mut output, mut input) = pty.into_split();
+    tokio::time::timeout(common::WAIT + TIMEOUT, async {
+        wait_terminal_output(&mut output, b"\x1b[c").await;
+        input
+            .write_all(b"\x1b]72;t=q;\x1b\\\x1b[?62;22c")
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=a;text/uri-list image/png\x1b\\").await;
+        input
+            .write_all(b"\x1b]72;t=M;text/uri-list\x1b\\")
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=r:x=1\x1b\\").await;
+        input
+            .write_all(format!("\x1b]72;t=r:x=1;{encoded}\x1b\\").as_bytes())
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=r:x=1:y=1\x1b\\").await;
+        input
+            .write_all(
+                format!("\x1b]72;t=r:x=1:y=1:m=1;{first}\x1b\\\x1b]72;m=0;{last}\x1b\\").as_bytes(),
+            )
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=r:o=1\x1b\\").await;
+        input.write_all(b"\r\x1d").await.unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=A\x1b\\").await;
+        let mut log = Vec::new();
+        let _ = output.read_to_end(&mut log).await;
+        assert!(
+            child.wait().await.unwrap().success(),
+            "{}",
+            String::from_utf8_lossy(&log)
+        );
+    })
+    .await
+    .expect("OSC 72 drop and detach");
 }
 
 /// A screenshot dragged from its thumbnail lives in a temporary folder the

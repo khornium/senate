@@ -3244,6 +3244,55 @@ async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
     assert!(second.ends_with("/Logs"), "{second}");
     assert_eq!(std::fs::read(format!("{second}/a.log")).unwrap(), b"log");
 
+    // No readable local file is needed for a screenshot. A protected
+    // ordinary file takes the same path if preparation gets EACCES.
+    let protected = here.path().join("protected.png");
+    std::fs::write(&protected, b"unreadable").unwrap();
+    std::fs::set_permissions(
+        &protected,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let mut sources = vec![
+        here.path()
+            .join("NSIRD_screencaptureui_x/Screenshot one.png"),
+    ];
+    if !rustix::process::geteuid().is_root() {
+        sources.push(protected);
+    }
+    for source in sources {
+        within(dnd.feed(b"\x1b]72;t=M;text/uri-list\x07", &remote)).await;
+        let list = base64::engine::general_purpose::STANDARD.encode(format!(
+            "file://{}\r\n",
+            source.display().to_string().replace(' ', "%20")
+        ));
+        let fed = within(dnd.feed(format!("\x1b]72;t=r:x=1;{list}\x07").as_bytes(), &remote)).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:x=1:y=1\x1b\\");
+        assert!(fed.typed.is_empty());
+        let fed = within(dnd.feed(
+            b"\x1b]72;t=r:x=1:y=1:m=1;YWJj\x07\x1b]72;m=0;ZGVm\x07",
+            &remote,
+        ))
+        .await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        let typed = String::from_utf8(fed.typed).unwrap();
+        let path = std::path::Path::new(
+            typed
+                .strip_prefix(START)
+                .unwrap()
+                .strip_suffix(&format!("{END} "))
+                .unwrap()
+                .trim_matches('\''),
+        );
+        assert_eq!(path.file_name(), source.file_name());
+        assert!(
+            path.canonicalize()
+                .unwrap()
+                .starts_with(staged.canonicalize().unwrap())
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"abcdef");
+    }
+
     // A raw image (no file on disk) is staged from its bytes.
     let fed = within(dnd.feed(b"\x1b]72;t=M;image/png\x1b\\", &remote)).await;
     assert_eq!(fed.replies, b"\x1b]72;t=r:x=1\x1b\\");
