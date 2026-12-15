@@ -2979,3 +2979,50 @@ done
     assert_eq!(reply["result"]["serverInfo"]["name"], "senate");
     child.kill().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernation_shared_codex_refuses_work_and_reattaches_without_a_turn() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let fake = h.codex();
+    start(&mut h).await;
+    let (seat, terminal) = Terminal::spawn(&h, project, HostedRuntime::Codex).await;
+    let sleep = Request::Hibernate {
+        senator: seat.senator.clone().into(),
+    };
+    let socket = h.socket();
+    fake.busy(&seat.session_id, "active");
+    assert!(
+        ipc::request::<()>(&socket, &sleep, WAIT, WAIT)
+            .await
+            .is_err()
+    );
+    assert!(terminal.socket.exists());
+    fake.idle(&seat.session_id);
+    let viewer = terminal.viewer().await;
+    assert!(
+        ipc::request::<()>(&socket, &sleep, WAIT, WAIT)
+            .await
+            .is_err()
+    );
+    drop(viewer);
+    eventually("viewer detached", WAIT, || {
+        (terminal.activity()?["attached"] == false).then_some(())
+    })
+    .await;
+    ipc::request::<()>(&socket, &sleep, WAIT, WAIT)
+        .await
+        .unwrap();
+    assert!(!terminal.socket.exists());
+    let restored = Terminal::from_launch(&h, &seat).await;
+    assert_ne!(terminal.socket, restored.socket);
+    let calls = fake.methods();
+    assert_eq!(calls.iter().filter(|m| *m == "thread/start").count(), 1);
+    assert!(calls.iter().any(|m| m == "thread/resume"));
+    assert!(
+        !calls
+            .iter()
+            .any(|m| m == "turn/interrupt" || m == "turn/start")
+    );
+    restored.stop();
+    h.stop().await;
+}

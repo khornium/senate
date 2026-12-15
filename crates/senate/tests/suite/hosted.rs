@@ -8865,3 +8865,92 @@ async fn hibernation_automatic_is_opt_in_and_never_requests_a_checkpoint_turn() 
     assert!(!fixture.h.dir.path().join("typed").exists());
     assert!(fixture.h.store().pending().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernation_agy_releases_presence_and_resumes_without_seed() {
+    let mut h = Harness::new().await;
+    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
+    h.paths.ensure_home().unwrap();
+    let project = h.workdir("agy-sleep", None);
+    let conversation = "8f3bfd5c-8289-4ae3-a477-afaee15f2bad";
+    let program = agy_fixture(h.dir.path(), conversation);
+    let presence = h
+        .paths
+        .home()
+        .join("fixture-agy-profile/.gemini/antigravity-cli/presence");
+    std::fs::create_dir_all(&presence).unwrap();
+    let file = presence.join(format!("{conversation}.lock"));
+    let script = std::fs::read_to_string(&program).unwrap().replacen(
+        "#!/bin/sh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" != models ] && [ -z "$FIXTURE_LOCK" ]; then
+    exec python3 -I -c 'import os,fcntl,sys
+f=open(sys.argv[1],"a")
+fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+os.set_inheritable(f.fileno(),True)
+os.environ["FIXTURE_LOCK"]="1"
+os.execv(sys.argv[2],sys.argv[2:])' {file:?} "$0" "$@"
+fi"#
+        ),
+        1,
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::write(h.paths.config(), format!("[agy]\nbin = {program:?}\n")).unwrap();
+    common::native_agy_profile(&h);
+    start(&mut h).await;
+    let seat: SpawnReply = call(
+        &h,
+        &Request::Spawn {
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Agy),
+            profile: None,
+            committee: committee(),
+            alias: None,
+            duty: None,
+            cwd: project.clone().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+            machine: None,
+        },
+    )
+    .await;
+    let lock = std::fs::File::open(&file).unwrap();
+    assert!(matches!(
+        lock.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let _: () = call(
+        &h,
+        &Request::Hibernate {
+            senator: seat.senator.clone().into(),
+        },
+    )
+    .await;
+    lock.try_lock_shared().unwrap();
+    drop(lock);
+    let reply: ipc::ResumeReply = call(
+        &h,
+        &Request::Wake {
+            senator: seat.senator.clone().into(),
+            attach: None,
+        },
+    )
+    .await;
+    assert_eq!(reply.session_id.as_ref(), Some(&seat.session_id));
+    let tty: PathBuf = call(
+        &h,
+        &Request::Attach {
+            senator: seat.senator.into(),
+        },
+    )
+    .await;
+    let argv = hosted_fixture_argv(&tty, &project, TIMEOUT).await;
+    assert_eq!(argv[0], format!("--conversation={conversation}"));
+    assert!(!argv.iter().any(|s| s.starts_with("--prompt-interactive")));
+    h.stop().await;
+}
