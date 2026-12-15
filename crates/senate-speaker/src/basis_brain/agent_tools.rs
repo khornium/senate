@@ -1,5 +1,6 @@
 //! The read-only lookups an agent-mode run holds besides the log tools:
-//! `committee_brief`, `committee_status`, `presence`, `tasks` and `checkpoint`.
+//! `committee_brief`, `committee_status`, `presence`, `tasks`, `checkpoint`,
+//! `committee_seats` and `committee_governance`.
 //!
 //! Like `log_read` / `log_search` they are native tools over the [`Hub`],
 //! bound to one committee by construction, and none has a side effect: each is
@@ -30,7 +31,10 @@ use senate_core::{
 use serde_json::{Value, json};
 
 use super::tools::{MAX_LIMIT, descriptor, limit, unavailable};
-use super::{CHECKPOINT, COMMITTEE_BRIEF, COMMITTEE_STATUS, PRESENCE, TASKS};
+use super::{
+    CHECKPOINT, COMMITTEE_BRIEF, COMMITTEE_GOVERNANCE, COMMITTEE_SEATS, COMMITTEE_STATUS, PRESENCE,
+    TASKS,
+};
 
 /// Characters of the brief one `committee_brief` call returns.
 const BRIEF_CHARS: usize = 6_000;
@@ -139,6 +143,300 @@ agent_tool!(CommitteeStatus);
 agent_tool!(Presence);
 agent_tool!(Tasks);
 agent_tool!(Checkpoint);
+agent_tool!(CommitteeSeats);
+agent_tool!(CommitteeGovernance);
+
+/// A person as the tools write one: `[senator::alice]`.
+fn person(handle: &senate_core::Name) -> String {
+    Address::senior(handle).in_text()
+}
+
+/// A list of names, or `none`.
+fn names_or_none<T: std::fmt::Display>(items: &[T]) -> String {
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// One external bot seat, as both tools list it.
+fn bot_seat_line(seat: &senate_core::ExternalBotSeat) -> String {
+    let mut line = format!("- {}", seat.alias);
+    if let Some(name) = seat
+        .display_name
+        .as_deref()
+        .filter(|n| *n != seat.alias.as_str())
+    {
+        let _ = write!(line, " ({name})");
+    }
+    let _ = write!(
+        line,
+        " · guest::{}/{} · registered by {} · generation {} · timeout {}s",
+        seat.platform,
+        seat.bot_id,
+        person(&seat.registered_by),
+        seat.generation,
+        seat.effective_timeout_secs()
+    );
+    if let Some(group) = &seat.group_id {
+        let _ = write!(line, " · only in group {group}");
+    }
+    if seat.is_query_only() {
+        line.push_str(" · query-only");
+    } else {
+        let _ = write!(line, " · actions {}", seat.actions.join(", "));
+    }
+    let _ = write!(line, " · duty {}", seat.duty);
+    line
+}
+
+impl ToolDefinition for CommitteeSeats {
+    fn descriptor(&self) -> RuntimeToolDescriptor {
+        descriptor(
+            COMMITTEE_SEATS,
+            "Every seat on this committee, with the exact names to use: each agent's primary \
+             name, its alias here, the label people are shown, its owner, its presence and its \
+             duty; the seats child Senates hold here (relay to them as <child>::<senator>); and \
+             the external bot seats. Look names up here before unseat, seat_policy or relay.",
+            no_arguments(),
+        )
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for CommitteeSeats {
+    async fn execute(&self, _ctx: ParallelToolContext, _input: Value) -> ToolResult {
+        let committee = bound(self.0.committee.as_ref())?;
+        let hub = &self.0.hub;
+        let roster = self.0.roster().await?;
+        let aliases = hub.aliases().await.map_err(unavailable)?;
+        let children = hub.children().await.map_err(unavailable)?;
+        let page = hub.presence(committee).await.map_err(unavailable)?;
+        let mut agents: Vec<SenatorName> = Vec::new();
+        let all = hub
+            .committee_agents(committee)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .chain(page.agents.iter().map(|p| p.agent.clone()))
+            .chain(
+                aliases
+                    .iter()
+                    .filter(|q| q.committee == *committee)
+                    .map(|q| q.primary),
+            );
+        for agent in all {
+            if roster.built_in() == Some(&agent)
+                || roster.is_person(&agent)
+                || agents.contains(&agent)
+            {
+                continue;
+            }
+            agents.push(agent);
+        }
+        let names = crate::render::SeatNames {
+            aliases: &aliases,
+            presence: None,
+            children: &children,
+            roster: &roster,
+        }
+        .with_presence(committee, &page.agents);
+
+        let mut out = format!("committee {committee}\nAgent seats:");
+        if agents.is_empty() {
+            out.push_str(" none");
+        }
+        for agent in &agents {
+            let alias = aliases
+                .alias_of(committee, agent)
+                .map_or_else(|| "none".to_owned(), ToString::to_string);
+            let owner = roster
+                .owner_of(agent)
+                .map_or_else(|| "none".to_owned(), person);
+            let connected = if hub.is_agent_connected(committee, agent).await {
+                "connected"
+            } else {
+                "not connected"
+            };
+            let _ = write!(
+                out,
+                "\n- {} · alias {alias} · shown {} · owner {owner} · {connected}",
+                mention(agent),
+                names.agent(committee, agent),
+            );
+            match page.agents.iter().find(|p| p.agent == *agent) {
+                Some(p) => {
+                    let _ = write!(
+                        out,
+                        " · {}",
+                        senate_core::presence_label(p.state, p.paused, p.hosted, Locale::En)
+                    );
+                    if p.paused {
+                        out.push_str(" · paused");
+                    }
+                    if let (PresenceState::Reassigned, Some(to)) = (p.state, &p.new_owner) {
+                        let _ = write!(out, " · handed to {}", mention(to));
+                    }
+                }
+                None => out.push_str(" · no presence yet"),
+            }
+            if let Some(duty) = page.duties.get(agent) {
+                let _ = write!(out, " · duty {duty}");
+            }
+        }
+
+        let now = chrono::Utc::now();
+        let child_seats: Vec<_> = children
+            .iter()
+            .flat_map(|child| {
+                child
+                    .seats
+                    .iter()
+                    .filter(|seat| seat.committee == *committee)
+                    .map(move |seat| (child, seat))
+            })
+            .collect();
+        out.push_str("\nChild Senate seats:");
+        if child_seats.is_empty() {
+            out.push_str(" none");
+        }
+        for (child, seat) in child_seats {
+            let shown = seat
+                .alias
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string);
+            let online = if child.is_online(now) {
+                "child online"
+            } else {
+                "child offline"
+            };
+            let _ = write!(
+                out,
+                "\n- {}::{} · alias {shown} · {online} · {}",
+                child.name,
+                seat.senator,
+                senate_core::presence_label(seat.presence, seat.paused, None, Locale::En)
+            );
+            if let Some(duty) = &seat.duty {
+                let _ = write!(out, " · duty {duty}");
+            }
+        }
+
+        let bots = hub
+            .external_bot_seats(committee)
+            .await
+            .map_err(unavailable)?;
+        let bots: Vec<_> = bots.active(now).collect();
+        out.push_str("\nExternal bot seats:");
+        if bots.is_empty() {
+            out.push_str(" none");
+        }
+        for seat in bots {
+            out.push('\n');
+            out.push_str(&bot_seat_line(seat));
+        }
+        Ok(out)
+    }
+}
+
+impl ToolDefinition for CommitteeGovernance {
+    fn descriptor(&self) -> RuntimeToolDescriptor {
+        descriptor(
+            COMMITTEE_GOVERNANCE,
+            "How this committee is governed now: its bound groups, the agent group's output \
+             level, the seat policy in force (owners, who may take a seat, the seat limit per \
+             person, the default alias, the duplicate-duty rule) and whether it overrides the \
+             defaults, and its external bot seats.",
+            no_arguments(),
+        )
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for CommitteeGovernance {
+    async fn execute(&self, _ctx: ParallelToolContext, _input: Value) -> ToolResult {
+        let committee = bound(self.0.committee.as_ref())?;
+        let hub = &self.0.hub;
+        let brief = hub.brief(committee).await.map_err(unavailable)?;
+        let level = hub
+            .tasks(committee)
+            .await
+            .map_err(unavailable)?
+            .output_level();
+        let info = hub
+            .committee_seat_policy(committee)
+            .await
+            .map_err(unavailable)?;
+        let mut out = format!("committee {committee}\nBound groups:");
+        if brief.groups.is_empty() {
+            out.push_str(" none");
+        }
+        for group in &brief.groups {
+            let name = group.group_name.as_deref().unwrap_or(&group.group_id);
+            let _ = write!(out, "\n- {name} ({}:{})", group.platform, group.group_id);
+        }
+        let level = match level {
+            senate_core::OutputLevel::Answers => "answers",
+            senate_core::OutputLevel::Status => "status",
+            senate_core::OutputLevel::All => "all",
+        };
+        let _ = write!(out, "\nAgent group output level: {level}");
+
+        let policy = &info.effective;
+        let owners: Vec<String> = policy.owners.iter().flatten().map(person).collect();
+        let principals = match &policy.allowed_principals {
+            None => "anyone".to_owned(),
+            Some(list) => names_or_none(list),
+        };
+        let senators = match &policy.allowed_senators {
+            None => "not restricted by name".to_owned(),
+            Some(list) => names_or_none(list),
+        };
+        let _ = write!(
+            out,
+            "\nSeat policy ({}):\n- committee owners: {}\n- people whose agents may take a \
+             seat: {principals}\n- agents admitted by name: {senators}\n- seats per person: {}\n\
+             - default alias: {}\n- duplicate duty: {}",
+            if info.override_policy.is_some() {
+                "this committee overrides the defaults"
+            } else {
+                "the defaults"
+            },
+            if owners.is_empty() {
+                "none (Senate owners only)".to_owned()
+            } else {
+                owners.join(", ")
+            },
+            policy
+                .max_seats_per_owner
+                .map_or_else(|| "unlimited".to_owned(), |n| n.to_string()),
+            policy.default_alias_template.as_deref().unwrap_or("unset"),
+            policy
+                .duplicate_duty
+                .map_or_else(|| "off".to_owned(), |d| d.to_string()),
+        );
+        if let Some(by) = &info.updated_by {
+            let _ = write!(out, "\n- last changed by {}", person(by));
+        }
+
+        let bots = hub
+            .external_bot_seats(committee)
+            .await
+            .map_err(unavailable)?;
+        let bots: Vec<_> = bots.active(chrono::Utc::now()).collect();
+        let _ = write!(out, "\nExternal bot seats: {}", bots.len());
+        for seat in bots {
+            out.push('\n');
+            out.push_str(&bot_seat_line(seat));
+        }
+        Ok(out)
+    }
+}
 
 impl ToolDefinition for CommitteeBrief {
     fn descriptor(&self) -> RuntimeToolDescriptor {

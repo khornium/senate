@@ -557,7 +557,7 @@ const NO_WORK: &str = "There is no work action here: you do no coding work yours
 macro_rules! actions_described {
     () => {
         concat!("forget: remove a point from discussion memory (e.g. 'forget that point about retries', 「把关于重试那条记忆删掉」). correct: amend a remembered point (e.g. 'actually the retry limit is five, not three', 「更正一下，重试上限是五次」). For either action use memory_seq only when the person explicitly identifies the point by seq. Otherwise give the topic of the existing point as memory_query, even if a lookup suggests a seq; the system resolves it and asks when several points match. A correction needs the complete replacement statement in body. ",
-        "relay: the speaker wants something passed to one or more colleagues' agents (e.g. \"tell alice's agent …\", 「告诉 alice 的 agent …」, \"ask bob's codex …\", 「问一下 bob 的 agent …」). decide: the speaker wants a decision recorded for the committee (e.g. \"note this: refunds are capped at 30 days\", 「记一下：退款上限 30 天」, \"remember, the idempotency key is always Idempotency-Key\", 「记住，幂等键统一用 Idempotency-Key」, \"decided: …\", 「定了：…」); it is restated for them to confirm. recall: the speaker asks what has been decided or what you remember about the committee (e.g. \"what do you remember\", 「你记得什么」, \"what's settled so far\", 「现在定了哪些」, \"what did we decide before\", 「之前决定了什么」); the brief is sent. bind: the speaker wants this group bound to a committee. unbind: the speaker wants this group's binding removed. status: the speaker asks what this group is bound to or which agents are online. adopt_agent_group: the speaker wants this group to be a committee's Agent group, where agents' traffic and task cards go (e.g. \"make this group refund-v2's agent group\", 「把这个群设为 refund-v2 的 agent 群」, \"this is the agent group\", 「这个群是 agent 群」). invite_to_agent_group: the speaker wants people pulled into the Agent group (e.g. \"add @alice to the agent group\", 「把 @alice 拉进 agent 群」). set_output_level: the speaker wants the Agent group to get less or more traffic (e.g. \"agent group: answers only\" / 「agent 群只回答案」 is answers, \"send status to the agent group\" / 「agent 群发状态」 is status, \"everything, every round trip\" / 「全部往返」 is all). ", work_described!(), " reassign: the speaker wants one colleague's work on this committee handed to another (e.g. \"hand alice's work on refund-v2 to bob\", 「把 alice 在 refund-v2 的工作交给 bob」), or handed back (e.g. \"give refund-v2 back to alice\", 「把 refund-v2 交还给 alice」: to is alice, from is whoever has it now if said, else alice too). unseat: the speaker wants one or more agents removed/unseated from this committee (e.g. \"remove agent codex-1\", 「把 reviewer 和 codex-2 移除/除席」: put each agent's alias, primary name, or owner handle in targets). seat_policy: the speaker wants to view or change this committee's seat admission, default alias, or duplicate-duty policy (e.g. 「查看席位策略」 with empty body, or 「限制只允许 wendell 和 alice 注册，每人最多 1 个」 with body \"allow wendell,alice max 1\"; supported body clauses: owners <a,b|clear>, allow <a,b|clear>, senators <a,b|clear>, max <N|unlimited>, duplicate <off|reject|replace_own>, alias <template|clear> (e.g. alias {dir}-{branch}-{owner}, also supports {runtime}), reset).")
+        "relay: the speaker wants something passed to one or more colleagues' agents (e.g. \"tell alice's agent …\", 「告诉 alice 的 agent …」, \"ask bob's codex …\", 「问一下 bob 的 agent …」). decide: the speaker wants a decision recorded for the committee (e.g. \"note this: refunds are capped at 30 days\", 「记一下：退款上限 30 天」, \"remember, the idempotency key is always Idempotency-Key\", 「记住，幂等键统一用 Idempotency-Key」, \"decided: …\", 「定了：…」); it is restated for them to confirm. recall: the speaker asks what has been decided or what you remember about the committee (e.g. \"what do you remember\", 「你记得什么」, \"what's settled so far\", 「现在定了哪些」, \"what did we decide before\", 「之前决定了什么」); the brief is sent. bind: the speaker wants this group bound to a committee. unbind: the speaker wants this group's binding removed. status: the speaker asks what this group is bound to or which agents are online. adopt_agent_group: the speaker wants this group to be a committee's Agent group, where agents' traffic and task cards go (e.g. \"make this group refund-v2's agent group\", 「把这个群设为 refund-v2 的 agent 群」, \"this is the agent group\", 「这个群是 agent 群」). invite_to_agent_group: the speaker wants people pulled into the Agent group (e.g. \"add @alice to the agent group\", 「把 @alice 拉进 agent 群」). set_output_level: the speaker wants the Agent group to get less or more traffic (e.g. \"agent group: answers only\" / 「agent 群只回答案」 is answers, \"send status to the agent group\" / 「agent 群发状态」 is status, \"everything, every round trip\" / 「全部往返」 is all). ", work_described!(), " reassign: the speaker wants one colleague's work on this committee handed to another (e.g. \"hand alice's work on refund-v2 to bob\", 「把 alice 在 refund-v2 的工作交给 bob」), or handed back (e.g. \"give refund-v2 back to alice\", 「把 refund-v2 交还给 alice」: to is alice, from is whoever has it now if said, else alice too). unseat: the speaker wants one or more agents removed/unseated from this committee (e.g. \"remove agent codex-1\", 「把 reviewer 和 codex-2 移除/除席」): put each agent in targets as its alias, primary name, owner handle, this committee's <committee>::<alias>, or the label people are shown (<owner>·<runtime>(<short id>)), as committee_seats or status lists it. seat_policy: the speaker wants to view or change this committee's seat admission, default alias, or duplicate-duty policy: fill policy (e.g. 「查看席位策略」 is mode show; 「限制只允许 wendell 和 alice 注册，每人最多 1 个」 is mode update with allowed_principals [\"wendell\", \"alice\"] and max_seats_per_owner 1; 「恢复默认」 is mode reset). bot_seat: the speaker wants to list, register or remove this committee's external bot seats, other chat bots the Speaker may ask: fill bot (e.g. 「把 @iBot 注册进来，负责库存」 is mode add, bot \"@iBot\", duty \"负责库存\"; \"seat @iBot as ibot for stock questions\" adds alias \"ibot\"; 「把 @iBot 移除」 is mode remove, bot \"@iBot\"; 「有哪些外部机器人」 is mode list); write the bot exactly as it was mentioned, @ and name.")
     };
 }
 
@@ -614,7 +614,7 @@ fn full_intent_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["relay", "decide", "forget", "correct", "recall", "bind", "unbind", "status", "adopt_agent_group", "invite_to_agent_group", "set_output_level", "work", "reassign", "unseat", "seat_policy", "none"],
+                "enum": ["relay", "decide", "forget", "correct", "recall", "bind", "unbind", "status", "adopt_agent_group", "invite_to_agent_group", "set_output_level", "work", "reassign", "unseat", "seat_policy", "bot_seat", "none"],
                 "description": INTENT_ACTION_DESCRIPTION
             },
             "targets": {
@@ -629,7 +629,7 @@ fn full_intent_schema() -> Value {
             },
             "body": {
                 "type": "string",
-                "description": "relay, decide and correct. correct: the complete corrected point as stated. relay: the message for the agent, as a self-contained sentence in the speaker's language; drop the \"tell X's agent\" / 「告诉 X 的 agent」 framing. decide: the decision itself as one self-contained statement in the speaker's language; drop the \"note this\" / 「记一下」 framing. Either way keep every fact, number and name exactly as said, and add nothing."
+                "description": "relay, decide and correct. correct: the complete corrected point as stated. relay: the message for the agent, as a self-contained sentence in the speaker's language; drop the \"tell X's agent\" / 「告诉 X 的 agent」 framing. decide: the decision itself as one self-contained statement in the speaker's language; drop the \"note this\" / 「记一下」 framing. Either way keep every fact, number and name exactly as said, and add nothing. seat_policy and bot_seat: null; fill policy or bot instead."
             },
             "memory_seq": {
                 "type": "integer",
@@ -667,6 +667,79 @@ fn full_intent_schema() -> Value {
                 "type": "string",
                 "enum": ["answers", "status", "all"],
                 "description": "set_output_level only. answers: only answers; status: answers and card updates (the default); all: every step and message too."
+            },
+            "policy": {
+                "type": "object",
+                "description": "seat_policy only. What to show or change of this committee's seat policy.",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["show", "update", "reset"],
+                        "description": "show: view it; update: change the fields given; reset: back to the defaults."
+                    },
+                    "owners": {
+                        "type": ["array", "null"],
+                        "items": { "type": "string" },
+                        "description": "Committee owners: people's handles, [\"clear\"] to clear, null to leave it."
+                    },
+                    "allowed_principals": {
+                        "type": ["array", "null"],
+                        "items": { "type": "string" },
+                        "description": "Only these people's agents may take a seat: handles, [\"clear\"] to clear, null to leave it."
+                    },
+                    "allowed_senators": {
+                        "type": ["array", "null"],
+                        "items": { "type": "string" },
+                        "description": "Agents admitted by name: primary names, [\"clear\"] to clear, null to leave it."
+                    },
+                    "max_seats_per_owner": {
+                        "type": ["integer", "null"],
+                        "description": "Seats each person's agents may hold: 1 or more, 0 for unlimited, null to leave it."
+                    },
+                    "default_alias_template": {
+                        "type": ["string", "null"],
+                        "description": "The alias of a seat that has none, without spaces (e.g. {dir}-{branch}-{owner}, also {runtime}); \"clear\" to clear, null to leave it."
+                    },
+                    "duplicate_duty": {
+                        "type": ["string", "null"],
+                        "enum": ["off", "reject", "replace_own", null],
+                        "description": "A second seat with a duty already held: off, reject, or replace_own; null to leave it."
+                    }
+                },
+                "required": ["mode", "owners", "allowed_principals", "allowed_senators", "max_seats_per_owner", "default_alias_template", "duplicate_duty"],
+                "additionalProperties": false
+            },
+            "bot": {
+                "type": "object",
+                "description": "bot_seat only. Which external bot seat to list, add or remove.",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["list", "add", "remove"]
+                    },
+                    "bot": {
+                        "type": ["string", "null"],
+                        "description": "add and remove: the bot as it was mentioned, with @ (\"@iBot\", \"@Ad Data Bot\"), or its bot id, alias or name. null for list."
+                    },
+                    "alias": {
+                        "type": ["string", "null"],
+                        "description": "add: the alias to seat it under, when the speaker gave one (else it is made from the bot's name); remove: its alias. Else null."
+                    },
+                    "duty": {
+                        "type": ["string", "null"],
+                        "description": "add: what it answers, as said. null for list and remove."
+                    },
+                    "timeout_secs": {
+                        "type": ["integer", "null"],
+                        "description": "add: seconds to wait for its reply (5 to 300) when the speaker said; else null."
+                    },
+                    "group_id": {
+                        "type": ["string", "null"],
+                        "description": "add: the one group it may be asked in, when the speaker said; else null."
+                    }
+                },
+                "required": ["mode", "bot", "alias", "duty", "timeout_secs", "group_id"],
+                "additionalProperties": false
             },
             "reply": {
                 "type": "string",
@@ -711,6 +784,244 @@ pub(crate) struct IntentWire {
     to: Option<String>,
     #[serde(default)]
     reply: Option<String>,
+    /// seat_policy: what to show or change (else `body`, as `/seat-policy`).
+    #[serde(default)]
+    policy: Option<SeatPolicyWire>,
+    /// bot_seat: what to list, add or remove (else `body`, as `/bot-seat`).
+    #[serde(default)]
+    bot: Option<BotSeatWire>,
+}
+
+/// `seat_policy`'s structured payload.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SeatPolicyWire {
+    mode: String,
+    #[serde(default)]
+    owners: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_principals: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_senators: Option<Vec<String>>,
+    #[serde(default)]
+    max_seats_per_owner: Option<u32>,
+    #[serde(default)]
+    default_alias_template: Option<String>,
+    #[serde(default)]
+    duplicate_duty: Option<String>,
+}
+
+/// `bot_seat`'s structured payload.
+#[derive(Debug, Deserialize)]
+pub(crate) struct BotSeatWire {
+    mode: String,
+    #[serde(default)]
+    bot: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    duty: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    group_id: Option<String>,
+}
+
+/// A handle or senator as `/seat-policy` takes it: no `@`, no `senator::`.
+fn bare_senator(raw: &str) -> &str {
+    let raw = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    raw.strip_prefix("senator::")
+        .unwrap_or(raw)
+        .trim_start_matches('@')
+        .trim()
+}
+
+/// A list a policy field names: each item bare, or `None` when it is
+/// `["clear"]` (and `Err` for an empty or comma-joined item).
+fn policy_list(field: &str, items: &[String]) -> Result<Option<Vec<String>>, String> {
+    if let [only] = items
+        && only.trim().eq_ignore_ascii_case("clear")
+    {
+        return Ok(None);
+    }
+    if items.is_empty() {
+        return Err(format!(
+            "policy.{field} is empty: give names, [\"clear\"] to clear, or null to leave it."
+        ));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let bare = bare_senator(item);
+            if bare.is_empty()
+                || bare.contains([',', '，', '、'])
+                || bare.contains(char::is_whitespace)
+            {
+                Err(format!(
+                    "policy.{field} has the item {item:?}: one name per item, no commas or spaces."
+                ))
+            } else {
+                Ok(bare.to_owned())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+impl SeatPolicyWire {
+    fn validate(&self) -> Result<(), String> {
+        match self.mode.as_str() {
+            "show" | "reset" => Ok(()),
+            "update" => {
+                if self.owners.is_none()
+                    && self.allowed_principals.is_none()
+                    && self.allowed_senators.is_none()
+                    && self.max_seats_per_owner.is_none()
+                    && self.default_alias_template.is_none()
+                    && self.duplicate_duty.is_none()
+                {
+                    return Err("policy mode update needs at least one field to change.".to_owned());
+                }
+                for (field, list) in [
+                    ("owners", &self.owners),
+                    ("allowed_principals", &self.allowed_principals),
+                    ("allowed_senators", &self.allowed_senators),
+                ] {
+                    if let Some(items) = list {
+                        policy_list(field, items)?;
+                    }
+                }
+                if let Some(dup) = self.duplicate_duty.as_deref()
+                    && !["off", "reject", "replace_own"].contains(&dup)
+                {
+                    return Err(format!(
+                        "policy.duplicate_duty {dup:?} is not one of off, reject, replace_own."
+                    ));
+                }
+                if let Some(template) = self.default_alias_template.as_deref()
+                    && (template.trim().is_empty() || template.contains(char::is_whitespace))
+                {
+                    return Err(format!(
+                        "policy.default_alias_template {template:?} must be one word without spaces (or \"clear\")."
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "policy.mode {other:?} is not one of show, update, reset."
+            )),
+        }
+    }
+
+    /// As `/seat-policy` arguments.
+    fn args(&self) -> String {
+        match self.mode.as_str() {
+            "show" => return "show".to_owned(),
+            "reset" => return "reset".to_owned(),
+            _ => {}
+        }
+        let mut clauses = Vec::new();
+        for (key, field, list) in [
+            ("owners", "owners", &self.owners),
+            ("allow", "allowed_principals", &self.allowed_principals),
+            ("senators", "allowed_senators", &self.allowed_senators),
+        ] {
+            if let Some(items) = list {
+                match policy_list(field, items) {
+                    Ok(Some(names)) => clauses.push(format!("{key} {}", names.join(","))),
+                    Ok(None) | Err(_) => clauses.push(format!("{key} clear")),
+                }
+            }
+        }
+        match self.max_seats_per_owner {
+            Some(0) => clauses.push("max unlimited".to_owned()),
+            Some(n) => clauses.push(format!("max {n}")),
+            None => {}
+        }
+        if let Some(template) = &self.default_alias_template {
+            clauses.push(format!("alias {}", template.trim()));
+        }
+        if let Some(dup) = &self.duplicate_duty {
+            clauses.push(format!("duplicate {dup}"));
+        }
+        clauses.join(" ")
+    }
+}
+
+/// `text` filled in.
+fn given(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// One `/bot-seat` argument: quoted when it has spaces.
+fn bot_arg(text: &str) -> String {
+    let text = text.trim().replace(['"', '“', '”'], "");
+    if text.contains(char::is_whitespace) {
+        format!("\"{text}\"")
+    } else {
+        text
+    }
+}
+
+impl BotSeatWire {
+    fn validate(&self) -> Result<(), String> {
+        let bot = given(self.bot.as_deref());
+        let alias = given(self.alias.as_deref());
+        match self.mode.as_str() {
+            "list" => Ok(()),
+            "add" => {
+                let Some(bot) = bot else {
+                    return Err("bot mode add needs bot: the bot as mentioned, with @.".to_owned());
+                };
+                if given(self.duty.as_deref()).is_none() {
+                    return Err("bot mode add needs duty: what the bot answers.".to_owned());
+                }
+                if alias.is_none() && !bot.starts_with('@') {
+                    return Err(format!(
+                        "bot mode add with bot {bot:?}: pass the bot as it was mentioned (\"@<name>\"), or give alias."
+                    ));
+                }
+                if let Some(t) = self.timeout_secs
+                    && !(5..=300).contains(&t)
+                {
+                    return Err(format!("bot.timeout_secs {t} is not between 5 and 300."));
+                }
+                if let Some(group) = self.group_id.as_deref()
+                    && (group.trim().is_empty() || group.contains(char::is_whitespace))
+                {
+                    return Err(format!("bot.group_id {group:?} must be one group id."));
+                }
+                Ok(())
+            }
+            "remove" if bot.is_some() || alias.is_some() => Ok(()),
+            "remove" => Err("bot mode remove needs bot or alias.".to_owned()),
+            other => Err(format!(
+                "bot.mode {other:?} is not one of list, add, remove."
+            )),
+        }
+    }
+
+    /// As `/bot-seat` arguments.
+    fn args(&self) -> String {
+        let bot = given(self.bot.as_deref());
+        let alias = given(self.alias.as_deref());
+        match self.mode.as_str() {
+            "add" => {
+                let mut words = vec!["add".to_owned()];
+                words.extend(alias.map(bot_arg));
+                words.extend(bot.map(bot_arg));
+                words.extend(given(self.duty.as_deref()).map(str::to_owned));
+                words.extend(self.timeout_secs.map(|t| format!("timeout={t}")));
+                words.extend(given(self.group_id.as_deref()).map(|g| format!("group={g}")));
+                words.join(" ")
+            }
+            "remove" => format!("remove {}", bot_arg(bot.or(alias).unwrap_or_default())),
+            _ => "list".to_owned(),
+        }
+    }
 }
 
 /// The relay kinds the schema offers.
@@ -777,7 +1088,11 @@ impl IntentWire {
             ),
             "reassign" => needs(filled(&self.to), "to"),
             "unseat" => needs(filled(&self.target) || !self.targets.is_empty(), "targets"),
-            "seat_policy" => Ok(()),
+            "seat_policy" => self
+                .policy
+                .as_ref()
+                .map_or(Ok(()), SeatPolicyWire::validate),
+            "bot_seat" => self.bot.as_ref().map_or(Ok(()), BotSeatWire::validate),
             "recall" | "unbind" | "adopt_agent_group" | "status" | "none" => Ok(()),
             other => Err(format!(
                 "action {other:?} is not one of the actions the schema lists."
@@ -852,7 +1167,16 @@ impl IntentWire {
                 Intent::Unseat { targets }
             }
             "seat_policy" => Intent::SeatPolicy {
-                args: text(self.body).trim().to_owned(),
+                args: match &self.policy {
+                    Some(policy) => policy.args(),
+                    None => text(self.body).trim().to_owned(),
+                },
+            },
+            "bot_seat" => Intent::BotSeat {
+                args: match &self.bot {
+                    Some(bot) => bot.args(),
+                    None => text(self.body).trim().to_owned(),
+                },
             },
             "status" => Intent::Status,
             _ => Intent::None {
@@ -869,7 +1193,10 @@ const AGENT_TOOLS_SAID: &str = "committee_memory (what the committee knows, firs
      log_search (the log), committee_brief (the brief: \
      decisions, open questions, checkpoints, presence), committee_status (the bound groups, which \
      agents are online), presence (each agent's presence), tasks (task threads), checkpoint (one \
-     agent's latest checkpoint)";
+     agent's latest checkpoint), committee_seats (every seat here: agents with their aliases, \
+     shown labels, owners and presence, child Senate seats, external bot seats; look exact names \
+     up here before unseat, seat_policy or relay), committee_governance (the bound groups, the \
+     output level, the seat policy and its owners, the external bot seats)";
 
 /// What the persona adds when external tools are offered: what they are,
 /// and that the committee's own seats come first.
@@ -921,12 +1248,15 @@ pub(crate) fn agent_persona(
          awaiting_reply is false).\n\
          - You only understand and plan; the system carries it out. Operations that change \
          state (recording a decision, binding or unbinding, setting the agent group, inviting \
-         people, changing the output level, doing coding work, handing work over) are restated \
+         people, changing the output level, doing coding work, handing work over, unseating \
+         agents, changing the seat policy, registering or removing an external bot seat) are \
+         restated \
          to the speaker by the system, and run only after they answer yes (\"yes\" / 「对」). \
          So reply must never say anything has been done, recorded, bound or the like: say only \
          what you intend to do, or leave it empty.\n\
-         - Relays (relay), status (status) and recall (recall) run at once, with no \
-         confirmation.\n\
+         - Relays (relay), status (status), recall (recall), viewing the seat policy \
+         (seat_policy mode show) and listing external bot seats (bot_seat mode list) run at \
+         once, with no confirmation.\n\
          - If any of these is unclear: who to relay to, which committee, who to hand over to, \
          what to do (e.g. it cannot be told who \"she\" / 「她」 or \"that module\" / 「那个模块」 \
          is), do not guess: leave actions empty, set awaiting_reply to true, and ask briefly in \
@@ -2005,7 +2335,7 @@ mod tests {
         let actions = schema["properties"]["action"]["enum"]
             .as_array()
             .expect("enum");
-        assert_eq!(actions.len(), 16);
+        assert_eq!(actions.len(), 17);
         let action = schema["properties"]["action"]["description"]
             .as_str()
             .expect("description");
@@ -2022,6 +2352,156 @@ mod tests {
         ] {
             assert!(action.contains(example), "{example}");
         }
+    }
+
+    fn intent_wire(value: Value) -> IntentWire {
+        serde_json::from_value(value).expect("wire")
+    }
+
+    fn policy(fields: Value) -> Value {
+        let mut all = json!({
+            "mode": "update", "owners": null, "allowed_principals": null,
+            "allowed_senators": null, "max_seats_per_owner": null,
+            "default_alias_template": null, "duplicate_duty": null
+        });
+        for (key, value) in fields.as_object().expect("fields") {
+            all[key] = value.clone();
+        }
+        json!({ "action": "seat_policy", "policy": all })
+    }
+
+    fn bot(fields: Value) -> Value {
+        let mut all = json!({
+            "mode": "add", "bot": null, "alias": null, "duty": null,
+            "timeout_secs": null, "group_id": null
+        });
+        for (key, value) in fields.as_object().expect("fields") {
+            all[key] = value.clone();
+        }
+        json!({ "action": "bot_seat", "bot": all })
+    }
+
+    #[test]
+    fn a_structured_policy_or_bot_becomes_the_commands_arguments() {
+        let args = |value: Value| {
+            let wire = intent_wire(value);
+            assert_eq!(wire.validate(true), Ok(()));
+            match wire.into_intent() {
+                Intent::SeatPolicy { args } | Intent::BotSeat { args } => args,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(args(policy(json!({ "mode": "show" }))), "show");
+        assert_eq!(args(policy(json!({ "mode": "reset" }))), "reset");
+        assert_eq!(
+            args(policy(json!({
+                "owners": ["[senator::pm]"], "allowed_principals": ["clear"],
+                "allowed_senators": ["senator::codex-1", "claude"], "max_seats_per_owner": 0,
+                "default_alias_template": "clear", "duplicate_duty": "replace_own"
+            }))),
+            "owners pm allow clear senators codex-1,claude max unlimited alias clear duplicate replace_own"
+        );
+        assert_eq!(
+            args(bot(json!({ "bot": "@iBot", "duty": "负责库存" }))),
+            "add @iBot 负责库存"
+        );
+        assert_eq!(
+            args(bot(json!({
+                "bot": "ou_bot", "alias": "ibot", "duty": "stock questions",
+                "group_id": "oc_1", "timeout_secs": 5
+            }))),
+            "add ibot ou_bot stock questions timeout=5 group=oc_1"
+        );
+        assert_eq!(
+            args(bot(json!({ "mode": "remove", "alias": "ibot" }))),
+            "remove ibot"
+        );
+        assert_eq!(args(bot(json!({ "mode": "list" }))), "list");
+        // Without the object, the body is still the command's arguments.
+        assert_eq!(
+            args(json!({ "action": "seat_policy", "body": " max 2 " })),
+            "max 2"
+        );
+        assert_eq!(
+            args(json!({ "action": "bot_seat", "body": "add @iBot 负责库存" })),
+            "add @iBot 负责库存"
+        );
+    }
+
+    #[test]
+    fn a_broken_policy_or_bot_goes_back_to_the_model() {
+        for (value, says) in [
+            (policy(json!({ "mode": "change" })), "policy.mode"),
+            (policy(json!({})), "at least one field"),
+            (policy(json!({ "owners": [] })), "policy.owners is empty"),
+            (
+                policy(json!({ "allowed_principals": ["alice,bob"] })),
+                "one name per item",
+            ),
+            (
+                policy(json!({ "allowed_senators": ["  "] })),
+                "one name per item",
+            ),
+            (
+                policy(json!({ "duplicate_duty": "sometimes" })),
+                "policy.duplicate_duty",
+            ),
+            (
+                policy(json!({ "default_alias_template": "{dir} {owner}" })),
+                "without spaces",
+            ),
+            (bot(json!({ "mode": "rename" })), "bot.mode"),
+            (bot(json!({ "duty": "库存" })), "needs bot"),
+            (bot(json!({ "bot": "@iBot" })), "needs duty"),
+            (
+                bot(json!({ "bot": "ou_bot", "duty": "库存" })),
+                "or give alias",
+            ),
+            (
+                bot(json!({ "bot": "@iBot", "duty": "库存", "timeout_secs": 1 })),
+                "between 5 and 300",
+            ),
+            (
+                bot(json!({ "bot": "@iBot", "duty": "库存", "group_id": "a b" })),
+                "one group id",
+            ),
+            (bot(json!({ "mode": "remove" })), "needs bot or alias"),
+        ] {
+            let error = intent_wire(value.clone())
+                .validate(true)
+                .expect_err(&value.to_string());
+            assert!(error.contains(says), "{says}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_strict_schema_takes_policy_and_bot_as_nullable_objects() {
+        let action = agent_action_schema(true);
+        for key in ["policy", "bot"] {
+            assert_eq!(action["properties"][key]["type"], json!(["object", "null"]));
+        }
+        assert_strict(&action, "action");
+    }
+
+    #[test]
+    fn a_bot_seat_said_in_words_keeps_the_mention_for_the_command() {
+        let wire: IntentWire = serde_json::from_value(json!({
+            "action": "bot_seat",
+            "body": " add @iBot 负责库存 ",
+        }))
+        .expect("wire");
+        assert_eq!(wire.validate(true), Ok(()));
+        assert_eq!(
+            wire.into_intent(),
+            Intent::BotSeat {
+                args: "add @iBot 负责库存".into()
+            }
+        );
+        let action = intent_schema(true)["properties"]["action"]["description"]
+            .as_str()
+            .expect("description")
+            .to_owned();
+        assert!(action.contains("把 @iBot 注册进来"), "{action}");
     }
 
     /// Thread 797 item 8: without coding work configured, `work` is not
@@ -2166,7 +2646,7 @@ mod tests {
         let actions = action["properties"]["action"]["enum"]
             .as_array()
             .expect("enum");
-        assert_eq!(actions.len(), 15);
+        assert_eq!(actions.len(), 16);
         assert!(!actions.contains(&json!("none")));
         assert!(action["properties"].get("reply").is_none());
         for (name, property) in action["properties"].as_object().expect("properties") {

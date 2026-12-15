@@ -616,3 +616,419 @@ async fn a_private_committees_status_is_never_posted() {
     );
     rig.stop().await;
 }
+
+// ----- 5. a bot's hop keeps the person's reply progress open -----------------
+
+#[tokio::test]
+async fn a_bot_hop_keeps_the_persons_progress_open_until_the_synthesis() {
+    let brain = ScriptedBrain::new();
+    brain.orchestrating();
+    ask_ibot(&brain, "库存还有多少？");
+    brain.follows_up(Ok(FollowupDecision::Conclude {
+        summary: "库存 12 件。".into(),
+    }));
+    let surface = FakeSurface::with(Caps {
+        mentions: true,
+        progress: true,
+        ..Caps::default()
+    });
+    let rig = Rig::start_config(hub_with_bot().await, surface, brain, enabled()).await;
+    rig.append(mention("pm", "@Speaker 问问 ibot 库存", "m_1"))
+        .await;
+    rig.settle().await;
+
+    // The call went out as a fresh bot mention under pm's message ...
+    let posted = call_posts(&rig);
+    assert_eq!(posted.len(), 1, "{:#?}", rig.surface.posts());
+    assert!(posted[0].bot_mention, "{:#?}", posted[0]);
+    assert_eq!(posted[0].target, reply_to("m_1"));
+    // ... and pm's progress is still open: no reply, no finish on hop 1.
+    let timeline = rig.surface.timeline("m_1");
+    assert_eq!(timeline.first().map(String::as_str), Some("start"));
+    assert!(timeline.iter().any(|w| w == "bot_mention"), "{timeline:?}");
+    assert!(
+        !timeline.iter().any(|w| w == "reply" || w == "finish"),
+        "closed on hop 1: {timeline:?}"
+    );
+
+    // The bot answers; the Speaker's synthesis to pm is what closes it.
+    rig.append(
+        bot_chat(BOT, "12 件", "b_1")
+            .in_thread(calls(&rig)[0].seq)
+            .with_meta(meta::REPLY_TO, json!(posted[0].message_ref)),
+    )
+    .await;
+    rig.settle().await;
+    assert_eq!(bot_answers(&rig).len(), 1);
+    let synthesis = rig
+        .surface
+        .posts()
+        .into_iter()
+        .find(|p| p.mention.as_deref() == Some("u_pm") && p.markdown == "库存 12 件。")
+        .unwrap_or_else(|| panic!("{:#?}", rig.surface.posts()));
+    assert!(!synthesis.bot_mention);
+    assert_eq!(synthesis.target, reply_to("m_1"));
+    let timeline = rig.surface.timeline("m_1");
+    let bot_at = timeline.iter().position(|w| w == "bot_mention").unwrap();
+    let reply_at = timeline.iter().position(|w| w == "reply").unwrap();
+    assert!(bot_at < reply_at, "{timeline:?}");
+    assert_eq!(
+        timeline.iter().filter(|w| *w == "reply").count(),
+        1,
+        "{timeline:?}"
+    );
+    // The reply closed it in place: no finish, before or after.
+    assert!(!timeline.iter().any(|w| w == "finish"), "{timeline:?}");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_surface_without_mentions_calls_the_bot_in_words_and_keeps_progress_open() {
+    let brain = ScriptedBrain::new();
+    brain.orchestrating();
+    ask_ibot(&brain, "库存还有多少？");
+    let surface = FakeSurface::with(Caps {
+        progress: true,
+        ..Caps::default()
+    });
+    let rig = Rig::start_config(hub_with_bot().await, surface, brain, enabled()).await;
+    rig.append(mention("pm", "@Speaker 问问 ibot 库存", "m_1"))
+        .await;
+    rig.settle().await;
+    let posted: Vec<Post> = rig
+        .surface
+        .posts()
+        .into_iter()
+        .filter(|p| p.markdown.starts_with(&format!("@{BOT} ")))
+        .collect();
+    assert_eq!(posted.len(), 1, "{:#?}", rig.surface.posts());
+    assert_eq!(posted[0].target, reply_to("m_1"));
+    // The surface saw a reply (it cannot tell), but the Speaker still
+    // holds pm's progress open: the routed answer, not the call, ends it.
+    let timeline = rig.surface.timeline("m_1");
+    assert!(!timeline.iter().any(|w| w == "finish"), "{timeline:?}");
+    rig.stop().await;
+}
+
+// ----- 6. owner-registered seats need no allowed_bot_ids -------------------------
+
+/// External bots on, no bot id listed anywhere.
+fn enabled_unlisted() -> SpeakerConfig {
+    let mut settings = config();
+    settings.external_bots = ExternalBotPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    settings
+}
+
+fn bot_mentions(name: &str) -> serde_json::Value {
+    json!([{ "address": format!("guest::chat/{BOT}"), "name": name, "is_bot": true }])
+}
+
+/// A bot's own `@Speaker` message.
+fn bot_asks(text: &str, message_ref: &str) -> NewEvent {
+    mention(BOT, text, message_ref).with_source(Source {
+        sender_is_bot: true,
+        sender_bot_id: Some(BOT.into()),
+        ..source()
+    })
+}
+
+/// `text` from pm, confirmed by pm in its thread.
+async fn confirmed(rig: &Rig, text: &str, message_ref: &str, name: &str) {
+    let ask = rig
+        .append(mention("pm", text, message_ref).with_meta(meta::MENTIONS, bot_mentions(name)))
+        .await;
+    rig.settle().await;
+    let confirm = rig.surface.posts().last().unwrap().clone();
+    rig.append(super::rig::in_thread(
+        "pm",
+        "对",
+        &format!("{message_ref}_yes"),
+        ask.seq,
+        confirm.thread_ref.clone(),
+        &confirm.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+}
+
+#[tokio::test]
+async fn an_owner_seated_bot_works_without_allowed_bot_ids_until_it_is_removed() {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    hub.connect(&refund(), &agent_path("alice"));
+    hub.set_senate_owners(&["pm"]);
+    let brain = ScriptedBrain::new();
+    brain.orchestrating();
+    let rig = start(hub.clone(), brain, enabled_unlisted()).await;
+
+    // `/bot add @iBot <duty>`: seated as `ibot`, with its own name kept.
+    confirmed(&rig, "/bot add @iBot 回答库存问题", "m_add", "iBot").await;
+    let fold = hub.external_bot_seats(&refund()).await.unwrap();
+    let seated = fold.by_alias(ALIAS, chrono::Utc::now()).unwrap();
+    assert_eq!(seated.bot_id, BOT);
+    assert_eq!(seated.display_name.as_deref(), Some("iBot"));
+    assert_eq!(seated.duty, "回答库存问题");
+
+    // Listed by `/bot ls` with its name, and among the seats in `/status`.
+    rig.append(mention("pm", "/bot ls", "m_ls")).await;
+    rig.settle().await;
+    let listed = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(
+        listed.contains("`ibot`（iBot，guest::chat/ou_bot"),
+        "{listed}"
+    );
+    rig.append(mention("pm", "/status", "m_status")).await;
+    rig.settle().await;
+    let status = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(
+        status.contains("iBot") || status.contains(ALIAS),
+        "{status}"
+    );
+
+    // Routed to: called with a bot mention, and its reply goes on.
+    ask_ibot(&rig.brain, "库存还有多少？");
+    rig.brain.follows_up(Ok(FollowupDecision::Conclude {
+        summary: "库存 12 件。".into(),
+    }));
+    rig.append(mention("pm", "@Speaker 问问 ibot 库存", "m_1"))
+        .await;
+    rig.settle().await;
+    assert_eq!(calls(&rig).len(), 1, "{:#?}", rig.hub.events(&refund()));
+    let posted = call_posts(&rig);
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].bot_mention);
+    rig.append(
+        bot_chat(BOT, "12 件", "b_1").with_meta(meta::REPLY_TO, json!(posted[0].message_ref)),
+    )
+    .await;
+    rig.settle().await;
+    assert_eq!(bot_answers(&rig).len(), 1);
+    assert_eq!(rig.brain.followup_inputs().len(), 1);
+
+    // Its own read-only `@Speaker` question is admitted.
+    rig.brain.interprets(Ok(Intent::None {
+        reply: "库存政策见 seq 1。".into(),
+    }));
+    rig.append(bot_asks("@Speaker 库存政策是什么？", "b_q1"))
+        .await;
+    rig.settle().await;
+    assert!(
+        rig.surface
+            .texts()
+            .iter()
+            .any(|t| t == "库存政策见 seq 1。"),
+        "{:#?}",
+        rig.surface.texts()
+    );
+
+    // `/bot rm @iBot` unseats it; then it is nobody the Speaker answers.
+    confirmed(&rig, "/bot rm @iBot", "m_rm", "iBot").await;
+    let fold = hub.external_bot_seats(&refund()).await.unwrap();
+    assert!(fold.by_alias(ALIAS, chrono::Utc::now()).is_none());
+    let before = rig.surface.posts().len();
+    let utterances = rig.brain.utterances().len();
+    rig.append(bot_asks("@Speaker 还在吗？", "b_q2")).await;
+    rig.settle().await;
+    assert_eq!(
+        rig.surface.posts().len(),
+        before,
+        "{:#?}",
+        rig.surface.posts()
+    );
+    assert_eq!(rig.brain.utterances().len(), utterances);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_seat_for_another_group_admits_no_question_here() {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    let mut elsewhere = seat(BOT, ALIAS);
+    elsewhere.group_id = Some("other-group".into());
+    hub.append(register(elsewhere)).await.unwrap();
+    let brain = ScriptedBrain::new();
+    brain.interprets(Ok(Intent::None {
+        reply: "hello".into(),
+    }));
+    let rig = start(hub, brain, enabled_unlisted()).await;
+    rig.settle().await;
+    let before = rig.surface.posts().len();
+    rig.append(bot_asks("@Speaker 你好？", "b_q")).await;
+    rig.settle().await;
+    assert_eq!(
+        rig.surface.posts().len(),
+        before,
+        "{:#?}",
+        rig.surface.posts()
+    );
+    assert!(rig.brain.utterances().is_empty());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn with_external_bots_off_a_seated_bot_is_out_of_reach() {
+    let mut settings = enabled_unlisted();
+    settings.external_bots.enabled = false;
+    let brain = ScriptedBrain::new();
+    ask_ibot(&brain, "库存还有多少？");
+    let rig = start(hub_with_bot().await, brain, settings).await;
+
+    rig.append(mention("pm", "/status", "m_status")).await;
+    rig.settle().await;
+    let status = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(!status.contains(ALIAS), "{status}");
+
+    rig.append(mention("pm", "@Speaker 问问 ibot 库存", "m_1"))
+        .await;
+    rig.settle().await;
+    assert!(calls(&rig).is_empty(), "{:#?}", rig.hub.events(&refund()));
+    assert!(call_posts(&rig).is_empty());
+
+    let before = rig.surface.posts().len();
+    rig.append(bot_asks("@Speaker 你好？", "b_q")).await;
+    rig.settle().await;
+    assert_eq!(rig.surface.posts().len(), before);
+    rig.stop().await;
+}
+
+// ----- 7. a bot seat asked for in words, through the structured wire ---------------
+
+/// What the Brain's wire makes of `fields` (validated, as a run would).
+fn wire_intent(fields: serde_json::Value) -> Intent {
+    let wire: crate::basis_brain::prompt::IntentWire = serde_json::from_value(fields).unwrap();
+    wire.validate(true).unwrap();
+    wire.into_intent()
+}
+
+async fn seats_now(hub: &MemoryHub) -> senate_core::ExternalBotSeatFold {
+    hub.external_bot_seats(&refund()).await.unwrap()
+}
+
+fn ad_bot_mentions() -> serde_json::Value {
+    json!([{ "address": "guest::chat/ou_ad", "name": "Ad Data Bot", "is_bot": true }])
+}
+
+#[tokio::test]
+async fn a_bot_seat_in_words_is_restated_checked_and_applied_on_yes() {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    hub.set_senate_owners(&["pm"]);
+    hub.append(register(seat(BOT, ALIAS))).await.unwrap();
+    let rig = start(hub.clone(), ScriptedBrain::new(), enabled_unlisted()).await;
+    let add = || {
+        wire_intent(json!({
+            "action": "bot_seat",
+            "bot": { "mode": "add", "bot": "@Ad Data Bot", "alias": null, "duty": "负责买量",
+                     "timeout_secs": 60, "group_id": null }
+        }))
+    };
+    let said = |from: &str, id: &str| {
+        mention(from, "@Speaker 把 @Ad Data Bot 注册进来，负责买量", id)
+            .with_meta(meta::MENTIONS, ad_bot_mentions())
+    };
+
+    // Not an owner: refused, nothing restated.
+    rig.brain.interprets(Ok(add()));
+    rig.append(said("alice", "m_alice")).await;
+    rig.settle().await;
+    let reply = rig.surface.posts().last().unwrap().markdown.clone();
+    assert!(reply.contains("无权"), "{reply}");
+
+    // A seated bot asking for it: a write is never a bot's to ask for.
+    let before = rig.surface.posts().len();
+    rig.brain.interprets(Ok(add()));
+    rig.append(
+        bot_asks("@Speaker 把 @Ad Data Bot 注册进来，负责买量", "b_add")
+            .with_meta(meta::MENTIONS, ad_bot_mentions()),
+    )
+    .await;
+    rig.settle().await;
+    assert!(
+        rig.surface.posts()[before..]
+            .iter()
+            .all(|p| !p.markdown.contains("ad-data-bot")),
+        "{:#?}",
+        rig.surface.posts()
+    );
+    assert!(
+        seats_now(&hub)
+            .await
+            .by_alias("ad-data-bot", chrono::Utc::now())
+            .is_none()
+    );
+
+    // The owner: restated, and seated only once they say yes.
+    rig.brain.interprets(Ok(add()));
+    let ask = rig.append(said("pm", "m_pm")).await;
+    rig.settle().await;
+    let prompt = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        prompt
+            .markdown
+            .contains("`ad-data-bot`（Ad Data Bot，guest::chat/ou_ad"),
+        "{}",
+        prompt.markdown
+    );
+    assert!(
+        seats_now(&hub)
+            .await
+            .by_alias("ad-data-bot", chrono::Utc::now())
+            .is_none()
+    );
+    rig.append(super::rig::in_thread(
+        "pm",
+        "对",
+        "m_pm_yes",
+        ask.seq,
+        prompt.thread_ref.clone(),
+        &prompt.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    let fold = seats_now(&hub).await;
+    let ad = fold.by_alias("ad-data-bot", chrono::Utc::now()).unwrap();
+    assert_eq!(ad.bot_id, "ou_ad");
+    assert_eq!(ad.display_name.as_deref(), Some("Ad Data Bot"));
+    assert_eq!(ad.effective_timeout_secs(), 60);
+    assert_eq!(ad.registered_by, Name::new("pm").unwrap());
+
+    // Removed the same way, by its mention.
+    rig.brain.interprets(Ok(wire_intent(json!({
+        "action": "bot_seat",
+        "bot": { "mode": "remove", "bot": "@Ad Data Bot", "alias": null, "duty": null,
+                 "timeout_secs": null, "group_id": null }
+    }))));
+    let ask = rig
+        .append(
+            mention("pm", "@Speaker 把 @Ad Data Bot 移除", "m_rm")
+                .with_meta(meta::MENTIONS, ad_bot_mentions()),
+        )
+        .await;
+    rig.settle().await;
+    let prompt = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        prompt.markdown.contains("guest::chat/ou_ad"),
+        "{}",
+        prompt.markdown
+    );
+    rig.append(super::rig::in_thread(
+        "pm",
+        "对",
+        "m_rm_yes",
+        ask.seq,
+        prompt.thread_ref.clone(),
+        &prompt.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    assert!(
+        seats_now(&hub)
+            .await
+            .by_alias("ad-data-bot", chrono::Utc::now())
+            .is_none()
+    );
+    rig.stop().await;
+}
