@@ -180,18 +180,27 @@ senate spawn codex --alias review --attach   # start Codex and open its terminal
 
 To use Senate from bare `claude`, `codex` or `agy` terminals, preview
 `senate setup install` and apply it with `senate setup install --yes`.
-This also supports the native agy TUI and an explicitly shared Codex server.
-The native agy TUI still uses `~/.gemini/config/hooks.json` and
-`~/.gemini/config/mcp_config.json`. Hosted agy grants `mcp(senate/*)` via
-`--settings`, so it can run without a global grant in
-`~/.gemini/antigravity-cli/settings.json`.
+Two hosted modes also need these registrations and check them before launch.
 
-`senate setup doctor` treats missing global registration as normal. It checks
-existing opt-in registrations for drift. Refresh stale entries with
-`senate setup install --yes` or remove them with `senate setup uninstall --yes`.
-Hosted launches skip matching user hooks to avoid duplicate events.
-`doctor --fix` can start the managed shared Codex daemon without installing
-hooks or MCP servers.
+* The native agy TUI needs `~/.gemini/config/hooks.json` and
+  `~/.gemini/config/mcp_config.json`. Its private `--settings` file keeps
+  existing permission rules and adds `mcp(senate/*)` for the session.
+  You can leave the global grant absent or use `senate acp agy` to avoid
+  all global registration.
+* With `[codex] hosted_app_server = "shared"`, enable Senate MCP and the
+  trusted hooks in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`).
+  Switch to the default `dedicated` mode to avoid global registration.
+
+`senate setup doctor` treats empty profiles as normal in the default modes.
+It warns about missing Codex integration in shared mode. Only in shared mode
+can `senate setup doctor --fix` start the managed Codex daemon. It leaves
+hooks and MCP registrations unchanged.
+
+Refresh stale entries with `senate setup install --yes` or remove them with
+`senate setup uninstall --yes`. Hosted Claude checks for an exact lifecycle
+command match. A conflicting user-level `mcpServers.senate` command or
+argument list stops launch until you resolve it. Dedicated Codex supplies
+session hooks for disabled or untrusted user declarations.
 
 For Codex, `senate setup install --yes` records per-hook trust in `config.toml` for the four lifecycle hooks that match Senate's installation, including the executable path, event, and timeout. Setup reports when it adds trust. Codex reviews changes to a hook's effective declaration and treats an explicit default such as `async = false` as equivalent to omitting it. If hook review blocks a hosted session, Senate alerts the chair so a person can attach.
 
@@ -272,7 +281,7 @@ nvm install --lts && npm install -g @openai/codex
   echo "$(getent ahostsv4 <gateway host> | awk 'NR==1{print $1}') <gateway host>" | sudo tee -a /etc/hosts
   ```
   The pin goes stale if the gateway's address changes. Windows Codex is not affected, since it uses Windows' resolver. See also [docs/archive/codex-aaaa-refused.md](archive/codex-aaaa-refused.md).
-- **Codex on WSL.** If persistent bootstrap is unavailable, the opt-in install starts the shared daemon as a background process. After the distro stops, `senate setup doctor --fix` can start it again. With `[codex] hosted_app_server = "shared"`, a hosted launch that finds the managed daemon down starts it and retries once. The default dedicated mode uses a separate app-server for each hosted session.
+- **Codex on WSL.** If persistent bootstrap is unavailable, the opt-in install starts the shared daemon as a background process. In shared mode after the distro stops, `senate setup doctor --fix` can start it again. With `[codex] hosted_app_server = "shared"`, a hosted launch that finds the managed daemon down starts it and retries once. The default dedicated mode uses a separate app-server for each hosted session.
 
 Then set up Senate as in Mode 1. `senate setup init` and `senate setup service install` notice WSL and print the steps below.
 

@@ -275,19 +275,24 @@ timeouts and MCP approval. The host library owns file creation, native flags
 and declaration hashing. It has no Senate dependencies. Default setup
 leaves agent configuration alone. The explicit `setup install` path remains
 available for [bare terminals](setup.md#optional-global-integration).
+If Claude user JSON or Codex user TOML cannot be parsed, Senate logs the
+file path and supplies the full process configuration where supported.
+The runtime can still reject its own malformed file. Senate leaves it intact.
 
 ### Claude Code
 
-Each new or resumed host owns fresh `approval-hooks.json` and
-`claude-mcp.json` files. The host's directory guard keeps them available
+Each new or resumed host owns a fresh `approval-hooks.json` and,
+when needed, `claude-mcp.json`. The host's directory guard keeps them available
 through detach and daemon restart and removes them when the host exits.
 `--settings` enables `crossSessionInbound` for this process. Four observer
 events report approvals and activity. SessionStart, UserPromptSubmit,
 SessionEnd and Stop supply lifecycle events. Claude merges hook arrays,
-so Machine checks the active user settings for each installed command,
-including earlier Senate command formats. It omits `--mcp-config` when
-the user already has an entry named `senate`. Other servers stay available.
-A stale global entry needs an explicit refresh or removal.
+so only an exact match for the current command suppresses a session hook.
+A different Senate command triggers a warning about duplicate events if
+the old binary still runs. Senate omits `--mcp-config` only when the
+user's `mcpServers.senate` command and arguments match exactly. A conflicting
+entry stops launch with refresh and removal instructions. Other MCP servers
+remain available.
 
 Machine no longer writes `projects.*.hasTrustDialogAccepted` or creates a
 lock in the Claude profile. Claude can ask the user to trust a new workspace
@@ -306,8 +311,17 @@ inside the table keeps the dot in `config.toml` intact. The SHA-256 identity
 covers sorted compact JSON with the event label, type, exact command,
 timeout and normalized `async=false`. Only the generated declarations
 receive hashes. No project command or blanket trust option enters the flags.
-Enabled Senate commands in the active user configuration suppress the
-corresponding session handlers.
+A user hook suppresses a session handler only if enabled and trusted at its
+actual group and handler indices. Senate checks the normalized declaration
+hash and the command against the current bridge or another executable Senate
+installation registered for Codex MCP. A missing or stale hash leaves the
+session handler in place.
+
+After publication a separate connection checks `hooks/list` in the background
+with a three-second timeout. Disabled or untrusted `sessionFlags` declarations
+produce a warning. No server response or command text enters the log.
+An explicitly shared server cannot receive these flags, so the daemon checks
+the global MCP registration and required trusted hooks before connecting.
 
 SessionStart delivers orientation. UserPromptSubmit acknowledges liveness
 and records Working even though queued messages travel through
@@ -324,9 +338,13 @@ trusted and the workspace Stop declaration remained untrusted.
 ### Antigravity
 
 The hosted native TUI receives `mcp(senate/*)` in its private settings
-alongside the canonical workspace. It still uses the global hooks and MCP
-files under `~/.gemini/config`. The ACP adapter passes servers per session
-and requires no global integration.
+alongside the canonical workspace. The local agy binary applies session
+settings via `CliSetting.Effective` and `CopySetting`, which assigns the
+settings field. The host preserves the user's complete `permissions` object
+and adds the grant once to `allow`. Other settings, including workspace
+trust, stay out of that copy. The daemon checks the global hooks and MCP
+files under `~/.gemini/config` before launching the TUI. The ACP adapter
+passes servers per session and requires no global integration.
 
 ## Verification record
 
