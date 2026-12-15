@@ -29,11 +29,12 @@ pub fn short_revision(id: &EventId) -> String {
     text[cut..].to_owned()
 }
 
-/// `decision`, `agenda` or `standing_order` in words.
+/// `decision`, `agenda`, `standing_order` or `action` in words.
 pub fn effect_label(kind: &str, l: Locale) -> &'static str {
     match kind {
         "agenda" => l.pick("议程", "agenda"),
         "standing_order" => l.pick("常设令", "standing order"),
+        "action" => l.pick("动作", "action"),
         _ => l.pick("决定", "decision"),
     }
 }
@@ -308,6 +309,10 @@ pub fn proposal_markdown(d: &ProposalDetail, l: Locale, full_ids: bool) -> Strin
         ProposalEffect::StandingOrder { spec } => {
             let _ = write!(out, "\n## {}\n\n", l.pick("常设令", "Standing order"));
             out.push_str(&order_spec_markdown(spec, l));
+        }
+        ProposalEffect::Action { spec } => {
+            let _ = write!(out, "\n## {}\n\n", l.pick("动作", "Action"));
+            verbatim(&mut out, &spec.render_canonical());
         }
     }
     let _ = write!(out, "\n## {}\n\n", l.pick("说明", "Body"));
