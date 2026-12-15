@@ -93,6 +93,9 @@ senate attach reviewer
 
 ## Hosted Sessions
 
+To free an idle terminal and keep the seat available for new work, see
+[Hosted session hibernation](hibernation.md).
+
 Senate can run coding agents in terminals it owns, so they keep working when no one has them open:
 
 ```sh
