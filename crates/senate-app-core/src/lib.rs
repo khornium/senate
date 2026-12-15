@@ -109,6 +109,42 @@ pub use working_set::{
 
 uniffi::setup_scaffolding!();
 
+/// What is logged unless `SENATE_LOG` or `RUST_LOG` says otherwise: the
+/// link's connects, sweeps and slow requests (`senate::link`), and the
+/// core's own lines.
+pub const DEFAULT_LOG_FILTER: &str = "senate::link=info,senate_app_core=info,senate_machine=warn";
+
+/// The log filter: `SENATE_LOG`, else `RUST_LOG`, else
+/// [`DEFAULT_LOG_FILTER`].
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    ["SENATE_LOG", "RUST_LOG"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .find_map(|spec| tracing_subscriber::EnvFilter::try_new(spec).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
+/// Log to stderr and (on macOS) the unified log, where Console and `log
+/// stream` find it; once per process. A host or test that installed a
+/// subscriber of its own keeps it: nothing panics.
+pub fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // stderr for a run from a shell; the unified log for every run.
+        let stderr = tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        let registry = tracing_subscriber::registry()
+            .with(log_filter())
+            .with(stderr);
+        #[cfg(target_os = "macos")]
+        let registry = registry.with(crate::oslog::OsLogLayer);
+        let _ = registry.try_init();
+    });
+}
+
 pub use senate_machine::ipc::AttentionTier;
 
 #[uniffi::remote(Enum)]

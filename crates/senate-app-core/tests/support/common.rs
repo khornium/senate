@@ -375,6 +375,13 @@ pub struct World {
     pub machines: senate_machine::ipc::MachinesReply,
     /// Governance ([`governance`]): empty unless a world sets it.
     pub governance: Governance,
+    /// How long each plain request waits before its reply: a slow link.
+    pub latency: std::time::Duration,
+    /// Plain requests on their way now, by `op`, and the most at once.
+    pub in_flight: std::collections::BTreeMap<String, usize>,
+    pub max_in_flight: std::collections::BTreeMap<String, usize>,
+    /// The most plain requests on their way at once, of any `op`.
+    pub max_in_flight_all: usize,
 }
 
 /// Proposals, agendas and standing orders the fake serves.
@@ -457,6 +464,10 @@ impl World {
                 }],
             },
             governance: Governance::default(),
+            latency: std::time::Duration::ZERO,
+            in_flight: Default::default(),
+            max_in_flight: Default::default(),
+            max_in_flight_all: 0,
         }
     }
 }
@@ -934,7 +945,28 @@ async fn serve(
             watch_timeline(&world, session_id, *after, &mut w).await;
             return;
         }
+        let op = serde_json::to_value(&request).unwrap()["op"]
+            .as_str()
+            .unwrap_or("?")
+            .to_string();
+        let latency = {
+            let mut w = world.lock().unwrap();
+            let n = w.in_flight.entry(op.clone()).or_default();
+            *n += 1;
+            let n = *n;
+            let most = w.max_in_flight.entry(op.clone()).or_default();
+            *most = (*most).max(n);
+            let all = w.in_flight.values().sum::<usize>();
+            w.max_in_flight_all = w.max_in_flight_all.max(all);
+            w.latency
+        };
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
         let reply = handle(&world, &events, request);
+        if let Some(n) = world.lock().unwrap().in_flight.get_mut(&op) {
+            *n -= 1;
+        }
         let l = serde_json::to_string(&reply).unwrap();
         w.write_all(format!("{l}\n").as_bytes()).await.unwrap();
     }
