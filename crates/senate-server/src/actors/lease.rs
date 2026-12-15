@@ -557,6 +557,30 @@ mod tests {
         Some(p.state)
     }
 
+    #[test]
+    fn hibernation_heartbeats_outlive_the_watchdog_lease() {
+        let c = Clock {
+            start: Instant::now(),
+            wall: Utc::now(),
+        };
+        let mut l = Leases::new(T);
+        let mut seq = 0;
+        for at in (0..=3600).step_by(60) {
+            l.report_session(&alice(), Some(true), None, None, c.at(at).1);
+            step(&mut l, &c, at, Some(at), &mut seq);
+            let view = l.view(Seq(10));
+            assert_eq!(view[0].state, PresenceState::Online);
+            assert_eq!(view[0].hosted, Some(true));
+            assert!(!view[0].paused);
+        }
+        // Control: zero live terminals does not imply absence, but losing
+        // the daemon's contact still expires the same lease.
+        assert_eq!(
+            step(&mut l, &c, 4600, None, &mut seq),
+            Some(PresenceState::Absent)
+        );
+    }
+
     /// What a bridge says about waking its agent rides on the live view and
     /// on every transition written for it, and survives a join.
     #[test]

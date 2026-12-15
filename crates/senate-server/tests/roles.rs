@@ -2920,3 +2920,58 @@ async fn mailbox_execution_refusal_is_terminal_and_cannot_be_forged() {
         refused.seq
     );
 }
+
+#[tokio::test]
+async fn hibernation_zero_runtime_heartbeat_keeps_chair_and_blocks_secretary_takeover() {
+    let server = start(None, |c| {
+        c.roster.speaker = speaker_id("senator::alice");
+        c.roster.agents = vec![seated("codex", "alice"), seated("claude", "alice")];
+        c.roster.secretaries = [(path("codex"), vec![path("claude")])]
+            .into_iter()
+            .collect();
+    })
+    .await;
+    server.append("create committee").await;
+    let _chair_stream = server.stream_as(ALICE, Some("codex"), None, None).await;
+    let initial = chaired_by(&server).await;
+    assert_eq!(initial.0, Some(path("codex")));
+    let _secretary = server.stream_as(ALICE, Some("claude"), None, None).await;
+    let beat = senate_core::api::Heartbeat {
+        dir: None,
+        branch: None,
+        hosted: Some(true),
+        paused: false,
+        agent: path("codex"),
+        sessions: 0,
+        cursor: Seq::ZERO,
+        left: false,
+    };
+    let question = NewEvent::new(
+        committee(),
+        Kind::Question,
+        person_addr("bob"),
+        "pending for cold chair",
+    )
+    .to(agent_addr("codex"));
+    let root = stored(&server, BOB, &question).await;
+    for _ in 0..3 {
+        let response = server
+            .request(
+                Method::POST,
+                &senate_core::api::heartbeat_path(&committee()),
+                ALICE,
+            )
+            .json(&beat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(chaired_by(&server).await, initial);
+        for role in ["speaker", "chair"] {
+            let page = docket(&server, &committee(), role).await;
+            assert!(!away_roots(&page).contains(&root.seq));
+            assert!(!page.covered.contains_key(&root.seq));
+        }
+    }
+    server.running.shutdown().await.unwrap();
+}

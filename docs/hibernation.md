@@ -113,8 +113,18 @@ Run [the resource ablation](hibernation-benchmark.md) with
 `scripts/perf/hosted-hibernation.sh`. The same integration target checks the
 shared Codex thread, agy presence lock, Claude inbox, automatic idle sweep,
 missing transcript, explicit stop and a restart followed by 100 questions,
-three attaches and one resume. The protocol tests use an in-process daemon.
-The signed dedicated app-server path still needs a separate end-to-end test.
+three attaches and one resume. The protocol tests use an in-process daemon. On unsigned macOS debug builds
+the dedicated fixture runs the real terminal host and backend supervisor.
+An authenticated loopback fake implements the Codex RPCs and owns a stdio
+MCP helper. The test verifies all five PIDs exit, then delivers a question
+to the existing chair after restarting the daemon. The signed deployment
+and vendor binaries remain outside this test.
+
+The crash test reopens SQLite at all eight boundaries above. It injects
+positive transcript evidence at the final boundary. A separate server test
+holds a secretary online and verifies that a zero-runtime heartbeat keeps
+the original chair's unanswered question out of secretary coverage. A clock
+test advances four lease periods, then removes contact to verify expiry.
 
 The public API tracks a failed wake without claiming delivery. The device
 listing can show this phase even when the terminal has no socket. A read-only

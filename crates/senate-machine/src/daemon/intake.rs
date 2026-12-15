@@ -1823,42 +1823,150 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hibernation_recovery_obeys_the_owner_lock_and_keeps_intake() -> anyhow::Result<()> {
-        use crate::ipc::Hibernation::*;
+    async fn hibernation_crash_boundaries_reopen_the_database() -> anyhow::Result<()> {
+        use crate::{ipc::Hibernation::*, state::ItemStatus};
         let home = tempfile::tempdir()?;
-        let shared = conference_fixture(home.path());
         let agent = "claude-sleep".parse()?;
         let project = "project".parse()?;
-        let (s, id, lock) = hosted_session(home.path(), &shared, &agent, &project)?;
-        let store = &shared.store;
-        shared.recover_hibernation()?;
-        assert!(store.paused(&agent)?.is_none());
-        assert!(store.begin_hibernation(&s, &id)?);
-        // Daemon died before the host accepted. Its owner lock still holds.
-        shared.recover_hibernation()?;
-        assert!(store.paused(&agent)?.is_none());
-        assert!(store.begin_hibernation(&s, &id)?);
-        drop(lock);
-        // Accepted, but no end hook or final write.
-        shared.recover_hibernation()?;
-        let p = store.paused(&agent)?.unwrap();
+        let reopen = || -> anyhow::Result<_> {
+            let next = conference_fixture(home.path());
+            next.recover_hibernation()?;
+            Ok(next)
+        };
+        // 1. No intent. The original owner remains authoritative.
+        let shared = reopen()?;
+        let (s, id, owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        drop(shared);
+        let shared = reopen()?;
+        assert_eq!(
+            shared.checked_live_sessions()?.as_slice(),
+            std::slice::from_ref(&s)
+        );
+        assert!(shared.store.paused(&agent)?.is_none());
+        // 2. Intent committed but the stop never reached the host.
+        assert!(shared.store.begin_hibernation(&s, &id)?);
+        drop(shared);
+        let shared = reopen()?;
+        assert!(shared.store.paused(&agent)?.is_none());
+        // 3. Owner exited without an end hook or final phase write.
+        assert!(shared.store.begin_hibernation(&s, &id)?);
+        drop(owner);
+        drop(shared);
+        let shared = reopen()?;
+        let p = shared.store.paused(&agent)?.unwrap();
         assert_eq!(p.phase, Some(Hibernated));
+        assert!(shared.checked_live_sessions()?.is_empty());
+        // 4. A durable question arrives while the whole committee sleeps.
+        let event = NewEvent::new(project.clone(), Kind::Question, Address::Speaker, "wake")
+            .to(Address::senator(&agent))
+            .into_event(Seq(5), chrono::Utc::now());
+        shared.store.enqueue(&agent, &event)?;
+        drop(shared);
+        let shared = reopen()?;
+        assert_eq!(shared.store.paused(&agent)?.as_ref(), Some(&p));
         assert!(
             shared
                 .desired_seats()?
                 .contains(&(agent.clone(), project.clone()))
         );
+        // 5. Claim written, no host launched.
+        assert!(shared.store.transition_sleep(&p, Some(Waking))?);
+        drop(shared);
+        let shared = reopen()?;
+        assert_eq!(shared.store.paused(&agent)?.as_ref(), Some(&p));
+        // 6. A provisional binding may still have an owner after daemon death.
+        assert!(shared.store.transition_sleep(&p, Some(Waking))?);
+        let (_, provisional, lock) = hosted_session(home.path(), &shared, &agent, &project)?;
+        let marker =
+            crate::host::directory(&Paths::new(home.path()), &provisional).join("unpublished");
+        std::fs::write(&marker, [])?;
+        drop(shared);
+        let shared = reopen()?;
         assert!(shared.checked_live_sessions()?.is_empty());
+        assert_eq!(shared.store.paused(&agent)?.unwrap().phase, Some(Waking));
+        assert!(!shared.store.transition_sleep(&p, Some(Waking))?);
+        drop(lock);
         shared.recover_hibernation()?;
-        assert_eq!(store.paused(&agent)?.as_ref(), Some(&p));
-        assert!(store.transition_sleep(&p, Some(Waking))?);
-        shared.recover_hibernation()?;
-        assert_eq!(store.paused(&agent)?.as_ref(), Some(&p));
-        assert!(store.transition_sleep(&p, Some(Waking))?);
+        let retry = shared.store.paused(&agent)?.unwrap();
+        assert_eq!(retry.phase, Some(Hibernated));
+        assert!(shared.store.transition_sleep(&retry, Some(Waking))?);
+        // 7. Publication succeeded. Adopt that host, preserve pending work.
         let (fresh, _, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
-        shared.recover_hibernation()?;
-        assert!(store.paused(&agent)?.is_none());
-        assert_eq!(shared.checked_live_sessions()?, vec![fresh]);
+        drop(shared);
+        let shared = reopen()?;
+        assert!(shared.store.paused(&agent)?.is_none());
+        assert_eq!(
+            shared.checked_live_sessions()?.as_slice(),
+            std::slice::from_ref(&fresh)
+        );
+        let key = (agent.clone(), project.clone(), event.seq);
+        let keys = std::slice::from_ref(&key);
+        assert_eq!(shared.store.pending()?[0].key(), key);
+        assert_eq!(
+            shared
+                .store
+                .claim_inflight(keys, &fresh.session_id, fresh.incarnation)?,
+            keys
+        );
+        // 8. Transport injected the item before the daemon committed the ack.
+        drop(shared);
+        let shared = reopen()?;
+        let store = &shared.store;
+        assert_eq!(
+            store.begin_delivery_recovery()?,
+            [(agent.clone(), project.clone())]
+        );
+        assert!(store.pending()?.is_empty());
+        assert_eq!(
+            store.recovering_for(&agent, &project)?[0].status,
+            ItemStatus::Inflight
+        );
+        store.confirm_interrupted(&BTreeSet::from([key.clone()]))?;
+        store.resume_deliveries(&agent, &project)?;
+        assert_eq!(
+            store.item(&agent, &project, event.seq)?.unwrap().status,
+            ItemStatus::Delivered
+        );
+        assert!(
+            store
+                .claim_inflight(keys, &fresh.session_id, fresh.incarnation)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hibernation_refuses_each_kind_of_waiting_delivery() -> anyhow::Result<()> {
+        use crate::state::ItemStatus::*;
+        for kind in [Pending, Queued, Inflight] {
+            let home = tempfile::tempdir()?;
+            let shared = conference_fixture(home.path());
+            let agent = "claude-sleep".parse()?;
+            let project = "project".parse()?;
+            let (s, id, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+            let event = NewEvent::new(project.clone(), Kind::Question, Address::Speaker, "work")
+                .to(Address::senator(&agent))
+                .into_event(Seq(7), chrono::Utc::now());
+            let store = &shared.store;
+            let keys = [(agent.clone(), project.clone(), event.seq)];
+            store.enqueue(&agent, &event)?;
+            match kind {
+                Queued => {
+                    store.hold_pending_for_hooks(&keys, &s.session_id, s.incarnation)?;
+                }
+                Inflight => {
+                    store.claim_inflight(&keys, &s.session_id, s.incarnation)?;
+                }
+                _ => {}
+            }
+            assert_eq!(
+                store.item(&agent, &project, event.seq)?.unwrap().status,
+                kind
+            );
+            assert!(!store.begin_hibernation(&s, &id)?);
+            store.mark_read(&keys, &s.session_id, s.incarnation)?;
+            assert!(store.begin_hibernation(&s, &id)?);
+        }
         Ok(())
     }
 
