@@ -297,13 +297,20 @@ mod tests {
             assert_eq!(next(Delivery)?, Some(Hold));
             assert_eq!(next(Start)?, Some(Hold));
             assert_eq!(next(Prompt)?, Some(FirstTurn));
+            if seed == SeedState::Unseen {
+                assert_eq!(next(Stop)?, None);
+            }
             assert_eq!(next(Delivery)?, None);
             assert_eq!(next(Prompt)?, None);
+            if seed == SeedState::Unseen {
+                assert_eq!(next(Stop)?, None);
+            }
             assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
             assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
             assert_eq!(next(Stop)?, Some(Hold));
             assert_eq!(next(BootstrapPrompt)?, Some(Hold));
             assert_eq!(next(Prompt)?, None);
+            assert_eq!(next(Stop)?, None);
         }
         Ok(())
     }

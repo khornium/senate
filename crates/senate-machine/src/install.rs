@@ -1306,7 +1306,10 @@ mod tests {
 
     #[test]
     fn quoting() {
-        for path in ["/a b/it's/汉字/senate", "/opt/bin/senate.exe"] {
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let spaced = format!("{root}/a b/it's/汉字/senate");
+        let plain = format!("{root}/opt/bin/senate.exe");
+        for path in [spaced.as_str(), plain.as_str()] {
             let cmd = format!("{} hook stop --runtime claude", shell_quote(path));
             assert_eq!(command_words(&cmd).unwrap()[0], path);
             assert!(is_runtime_hook(&cmd, "stop", "claude", Path::new(path)));
@@ -1357,6 +1360,11 @@ mod tests {
 
     #[test]
     fn merge_adds_once_and_keeps_others() {
+        let bin = if cfg!(windows) {
+            "C:/bin/senate"
+        } else {
+            "/bin/senate"
+        };
         let mut s = json!({
             "model": "opus",
             "hooks": {
@@ -1364,7 +1372,7 @@ mod tests {
                 "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]
             }
         });
-        let changes = merge_settings(&mut s, "/bin/senate").unwrap();
+        let changes = merge_settings(&mut s, bin).unwrap();
         assert_eq!(changes.len(), 5);
         assert_eq!(s["model"], "opus");
         assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
@@ -1374,61 +1382,83 @@ mod tests {
         );
         assert_eq!(
             s["hooks"]["SessionStart"][1]["hooks"][0]["command"],
-            "/bin/senate hook session-start --runtime claude"
+            format!("{bin} hook session-start --runtime claude")
         );
         assert_eq!(s["crossSessionInbound"], "accept");
-        let again = merge_settings(&mut s, "/bin/senate").unwrap();
+        let again = merge_settings(&mut s, bin).unwrap();
         assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]
     fn hooks_of_an_earlier_release_take_the_runtime_flag_in_place() {
+        let bin = if cfg!(windows) {
+            "C:/bin/senate"
+        } else {
+            "/bin/senate"
+        };
+        let x = if cfg!(windows) {
+            "C:/x/senate"
+        } else {
+            "/x/senate"
+        };
         let mut s = json!({"hooks": {"SessionStart": [{"hooks": [
-            {"type": "command", "command": "/bin/senate hook session-start"}
+            {"type": "command", "command": format!("{bin} hook session-start")}
         ]}]}});
-        let changes = merge_settings(&mut s, "/bin/senate").unwrap();
+        let changes = merge_settings(&mut s, bin).unwrap();
         assert!(
-            changes.contains(&"~ hooks.SessionStart: /bin/senate hook session-start  →  /bin/senate hook session-start --runtime claude".to_owned()),
+            changes.contains(&format!(
+                "~ hooks.SessionStart: {bin} hook session-start  →  {bin} hook session-start --runtime claude"
+            )),
             "{changes:?}"
         );
         assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
         assert!(is_runtime_hook(
-            "/x/senate hook session-end --agy",
+            &format!("{x} hook session-end --agy"),
             "session-end",
             "agy",
-            Path::new("/x/senate")
+            Path::new(x)
         ));
         assert!(is_runtime_hook(
-            "/x/senate hook session-end --runtime agy",
+            &format!("{x} hook session-end --runtime agy"),
             "session-end",
             "agy",
-            Path::new("/x/senate")
+            Path::new(x)
         ));
         assert!(!is_runtime_hook(
-            "/x/senate hook session-end --codex",
+            &format!("{x} hook session-end --codex"),
             "session-end",
             "claude",
-            Path::new("/x/senate")
+            Path::new(x)
         ));
         assert!(!is_runtime_hook(
-            "/x/senate hook session-end --runtime codex",
+            &format!("{x} hook session-end --runtime codex"),
             "session-end",
             "claude",
-            Path::new("/x/senate")
+            Path::new(x)
         ));
     }
 
     #[test]
     fn merge_updates_a_moved_binary() {
+        let old = if cfg!(windows) {
+            "C:/old/senate-bridge"
+        } else {
+            "/old/senate-bridge"
+        };
+        let new = if cfg!(windows) {
+            "C:/new/senate"
+        } else {
+            "/new/senate"
+        };
         let mut s = json!({});
-        merge_settings(&mut s, "/old/senate-bridge").unwrap();
-        let changes = merge_settings(&mut s, "/new/senate").unwrap();
+        merge_settings(&mut s, old).unwrap();
+        let changes = merge_settings(&mut s, new).unwrap();
         assert_eq!(changes.len(), 4);
         assert!(changes.iter().all(|c| c.starts_with('~')));
         assert_eq!(s["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
         assert_eq!(
             s["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
-            "/new/senate hook session-end --runtime claude"
+            format!("{new} hook session-end --runtime claude")
         );
     }
 
@@ -1449,7 +1479,11 @@ mod tests {
         std::os::unix::fs::symlink("../dotfiles/claude-settings.json", &link).unwrap();
 
         let opts = InstallOptions {
-            exe: "/opt/senate".into(),
+            exe: if cfg!(windows) {
+                "C:/opt/senate".into()
+            } else {
+                "/opt/senate".into()
+            },
             claude_dir: claude.clone(),
             config_dir_env: None,
             user_config: claude.join(".claude.json"),
@@ -1507,7 +1541,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let opts = InstallOptions {
-            exe: "/opt/senate".into(),
+            exe: if cfg!(windows) {
+                "C:/opt/senate".into()
+            } else {
+                "/opt/senate".into()
+            },
             claude_dir: claude.clone(),
             config_dir_env: None,
             user_config: claude.join(".claude.json"),

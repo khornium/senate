@@ -312,7 +312,16 @@ mod tests {
 
     use super::*;
 
-    const EXE: &str = "/opt/bin/senate";
+    const EXE: &str = if cfg!(windows) {
+        "C:/opt/bin/senate"
+    } else {
+        "/opt/bin/senate"
+    };
+    const OLD_EXE: &str = if cfg!(windows) {
+        "C:/old/senate"
+    } else {
+        "/old/senate"
+    };
 
     #[test]
     fn each_file_gains_senate_once_and_keeps_the_rest() {
@@ -337,13 +346,13 @@ mod tests {
         let mut out = String::new();
         render(&dry, false, Locale::En, &mut out);
         assert!(
-            out.contains("+ mcpServers.senate: /opt/bin/senate mcp --runtime agy"),
+            out.contains(&format!("+ mcpServers.senate: {EXE} mcp --runtime agy")),
             "{out}"
         );
         assert!(
-            out.contains(
-                "+ senate.PreInvocation: /opt/bin/senate hook user-prompt-submit --runtime agy"
-            ),
+            out.contains(&format!(
+                "+ senate.PreInvocation: {EXE} hook user-prompt-submit --runtime agy"
+            )),
             "{out}"
         );
         assert!(out.contains("+ permissions.allow: mcp(senate/*)"), "{out}");
@@ -367,11 +376,11 @@ mod tests {
         assert_eq!(hooks["lint"]["PostToolUse"][0]["matcher"], "run_command");
         assert_eq!(
             hooks["senate"]["SessionStart"][0]["command"],
-            "/opt/bin/senate hook session-start --runtime agy"
+            format!("{EXE} hook session-start --runtime agy")
         );
         assert_eq!(
             hooks["senate"]["Stop"][0]["command"],
-            "/opt/bin/senate hook stop --runtime agy"
+            format!("{EXE} hook stop --runtime agy")
         );
         let text = std::fs::read_to_string(cli.join("settings.json")).unwrap();
         assert!(
@@ -393,17 +402,19 @@ mod tests {
     #[test]
     fn a_moved_binary_is_replaced_and_user_keys_stay() {
         let mut mcp = json!({"mcpServers": {"senate": {
-            "command": "/old/senate", "args": ["mcp", "--agy"], "env": {"X": "1"}
+            "command": OLD_EXE, "args": ["mcp", "--agy"], "env": {"X": "1"}
         }, "other": {"url": "https://x"}}});
         let changes = merge_mcp(&mut mcp, EXE).unwrap();
         assert_eq!(
             changes,
-            ["~ mcpServers.senate: /old/senate mcp --agy  →  /opt/bin/senate mcp --runtime agy"]
+            [format!(
+                "~ mcpServers.senate: {OLD_EXE} mcp --agy  →  {EXE} mcp --runtime agy"
+            )]
         );
         assert_eq!(mcp["mcpServers"]["senate"]["env"]["X"], "1");
         assert_eq!(mcp["mcpServers"]["other"]["url"], "https://x");
 
-        let mut hooks = json!({"senate": {"SessionStart": [{"command": "/old/senate hook session-start --agy"}]}});
+        let mut hooks = json!({"senate": {"SessionStart": [{"command": format!("{OLD_EXE} hook session-start --agy")}]}});
         let changes = merge_hooks(&mut hooks, EXE).unwrap();
         assert!(changes.iter().all(|c| c.starts_with('~')), "{changes:?}");
         assert_eq!(hooks["senate"], hook_entry(EXE));

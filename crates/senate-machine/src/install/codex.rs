@@ -470,7 +470,26 @@ pub fn render(plan: &CodexPlan, exe: &str, applied: bool, locale: Locale, out: &
 mod tests {
     use super::*;
 
-    const EXE: &str = "/opt/bin/senate";
+    const EXE: &str = if cfg!(windows) {
+        "C:/opt/bin/senate"
+    } else {
+        "/opt/bin/senate"
+    };
+    const OLD_EXE: &str = if cfg!(windows) {
+        "C:/old/senate"
+    } else {
+        "/old/senate"
+    };
+    const OLD_BRIDGE: &str = if cfg!(windows) {
+        "C:/old/senate-bridge"
+    } else {
+        "/old/senate-bridge"
+    };
+    const NEW_EXE: &str = if cfg!(windows) {
+        "C:/new/senate"
+    } else {
+        "/new/senate"
+    };
 
     #[test]
     fn trust_changes_are_reported_once_and_only_when_applied() {
@@ -501,7 +520,14 @@ mod tests {
             format!("hooks = [{{ {} }}]", handler.replace("10", "11")),
             format!(
                 "hooks = [{{ {} }}]",
-                handler.replace("/opt/bin", "/foreign")
+                handler.replace(
+                    EXE,
+                    if cfg!(windows) {
+                        "C:/foreign/senate"
+                    } else {
+                        "/foreign/senate"
+                    }
+                )
             ),
             format!(
                 "hooks = [{{ {} }}]",
@@ -544,7 +570,7 @@ mod tests {
         assert_eq!(states[&new_key], states[&key]);
         assert_eq!(
             parsed["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(),
-            Some("/opt/bin/senate hook stop --runtime codex extra")
+            Some(format!("{EXE} hook stop --runtime codex extra").as_str())
         );
     }
 
@@ -571,9 +597,16 @@ enabled = false
         let states = &parsed["hooks"]["state"];
         assert_eq!(states[&old]["trusted_hash"].as_str(), Some("keep"));
         assert_eq!(states[&key]["enabled"].as_bool(), Some(false));
+        let expected_hash =
+            senate_host::harness::codex::command_hash("stop", &hook_command(EXE, "stop"), 10);
+        #[cfg(not(windows))]
+        assert_eq!(
+            expected_hash,
+            "sha256:b274be346cf8a365201b3cc41fa6c7a555aa8df778d70863895749eb72118b4f"
+        );
         assert_eq!(
             states[&key]["trusted_hash"].as_str(),
-            Some("sha256:b274be346cf8a365201b3cc41fa6c7a555aa8df778d70863895749eb72118b4f")
+            Some(expected_hash.as_str())
         );
     }
 
@@ -631,7 +664,7 @@ trusted_hash = "sha256:abc"
         assert_eq!(start[0]["hooks"][0]["command"].as_str(), Some("echo hi"));
         assert_eq!(
             start[1]["hooks"][0]["command"].as_str(),
-            Some("/opt/bin/senate hook session-start --runtime codex")
+            Some(format!("{EXE} hook session-start --runtime codex").as_str())
         );
         assert_eq!(start[1]["hooks"][0]["timeout"].as_integer(), Some(10));
         for event in ["UserPromptSubmit", "SessionEnd", "Stop"] {
@@ -651,9 +684,9 @@ trusted_hash = "sha256:abc"
     #[test]
     fn a_moved_binary_is_updated_in_place_and_user_keys_stay() {
         let mut doc = DocumentMut::new();
-        merge(&mut doc, "/old/senate-bridge").unwrap();
+        merge(&mut doc, OLD_BRIDGE).unwrap();
         doc["mcp_servers"]["senate"]["default_tools_approval_mode"] = value("approve");
-        let changes = merge(&mut doc, "/new/senate").unwrap();
+        let changes = merge(&mut doc, NEW_EXE).unwrap();
         assert_eq!(changes.len(), 5, "{changes:?}");
         assert!(changes.iter().all(|c| c.starts_with('~')), "{changes:?}");
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
@@ -664,7 +697,7 @@ trusted_hash = "sha256:abc"
         assert_eq!(parsed["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
         assert_eq!(
             parsed["hooks"]["SessionEnd"][0]["hooks"][0]["command"].as_str(),
-            Some("/new/senate hook session-end --runtime codex")
+            Some(format!("{NEW_EXE} hook session-end --runtime codex").as_str())
         );
     }
 
@@ -672,9 +705,11 @@ trusted_hash = "sha256:abc"
     fn senate_tools_are_approved_once_and_a_dry_run_shows_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let original = "[mcp_servers.senate]\ncommand = \"/opt/bin/senate\"\nargs = [\"mcp\", \"--runtime\", \"codex\"]\n\
-                        default_tools_approval_mode = \"prompt\"\nstartup_timeout_sec = 20\n";
-        std::fs::write(&path, original).unwrap();
+        let original = format!(
+            "[mcp_servers.senate]\ncommand = \"{EXE}\"\nargs = [\"mcp\", \"--runtime\", \"codex\"]\n\
+             default_tools_approval_mode = \"prompt\"\nstartup_timeout_sec = 20\n"
+        );
+        std::fs::write(&path, &original).unwrap();
         // The dry run names the change and writes nothing.
         let dry = plan(&path, EXE).unwrap();
         // The hooks are new here too; the server's command was already ours.
@@ -713,10 +748,12 @@ trusted_hash = "sha256:abc"
 
     #[test]
     fn inline_hook_arrays_are_understood() {
-        let mut doc: DocumentMut = "mcp_servers.senate.command = \"/old/senate\"\nmcp_servers.senate.args = [\"mcp\"]\nhooks.SessionStart = [{ hooks = [{ type = \"command\", \
-             command = \"/old/senate hook session-start --codex\" }] }]\n"
-            .parse()
-            .unwrap();
+        let mut doc: DocumentMut = format!(
+            "mcp_servers.senate.command = \"{OLD_EXE}\"\nmcp_servers.senate.args = [\"mcp\"]\nhooks.SessionStart = [{{ hooks = [{{ type = \"command\", \
+             command = \"{OLD_EXE} hook session-start --codex\" }}] }}]\n"
+        )
+        .parse()
+        .unwrap();
         let changes = merge(&mut doc, EXE).unwrap();
         assert!(
             changes
@@ -727,22 +764,23 @@ trusted_hash = "sha256:abc"
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(
             parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str(),
-            Some("/opt/bin/senate hook session-start --runtime codex")
+            Some(format!("{EXE} hook session-start --runtime codex").as_str())
         );
         assert!(merge(&mut doc, EXE).unwrap().is_empty());
     }
 
     #[test]
     fn legacy_mcp_args_are_migrated_to_explicit_codex_runtime() {
-        let mut doc: DocumentMut =
-            "[mcp_servers.senate]\ncommand = \"/opt/bin/senate\"\nargs = [\"mcp\"]\n\
+        let mut doc: DocumentMut = format!(
+            "[mcp_servers.senate]\ncommand = \"{EXE}\"\nargs = [\"mcp\"]\n\
              default_tools_approval_mode = \"approve\"\nstartup_timeout_sec = 20\n"
-                .parse()
-                .unwrap();
+        )
+        .parse()
+        .unwrap();
         let changes = merge(&mut doc, EXE).unwrap();
         assert_eq!(
             changes[0],
-            "~ mcp_servers.senate: command and args → /opt/bin/senate mcp --runtime codex"
+            format!("~ mcp_servers.senate: command and args → {EXE} mcp --runtime codex")
         );
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(

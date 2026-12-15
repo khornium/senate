@@ -5629,6 +5629,30 @@ async fn hosted_agy_session_start_moves_the_conversation_and_can_resume_the_prev
     .await;
     assert!(guarded.contains("process tree"));
     assert!(guarded.contains(seat.senator.as_str()));
+    // An ordinary turn on the switched conversation must clear Working on Stop
+    // so the next queued message wakes the terminal promptly.
+    attach(&h, "switcher", b"after-switch\r\x1d").await;
+    eventually("switched turn stopped", TIMEOUT, || {
+        (std::fs::read_to_string(project.join(".fixture-stops"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            >= 2)
+            .then_some(())
+    })
+    .await;
+    note_to(&h, &seat, "note after conversation switch");
+    eventually(
+        "wake delivered after conversation switch Stop",
+        Duration::from_secs(10),
+        || {
+            std::fs::read_to_string(project.join(".fixture-prompts"))
+                .unwrap_or_default()
+                .contains("note after conversation switch")
+                .then_some(())
+        },
+    )
+    .await;
     attach(&h, "switcher", b"resume-context\r\x1d").await;
     eventually("the old conversation was resumed", TIMEOUT, || {
         h.store()

@@ -436,20 +436,16 @@ async fn turn_end(
             return None;
         }
         let key = session::agy_session_key(&input.conversation_id)?;
-        if let Some((paths, id)) = local_agy(daemon_socket, &input) {
-            match crate::host::update_local_seed(
+        if let Some((paths, id)) = local_agy(daemon_socket, &input)
+            && let Err(error) = crate::host::update_local_seed(
                 &paths,
                 &id,
                 Runtime::Agy.native_id(&key)?,
                 crate::host::SeedState::Stopped,
-            ) {
-                Ok(crate::host::SeedState::Unseen) => return None,
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    tracing::debug!(%id, %error, "ignoring unrelated local agy Stop");
-                    return None;
-                }
-                _ => {}
-            }
+            )
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%id, %error, "ignoring unrelated local agy Stop");
         }
         key
     } else {
