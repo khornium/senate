@@ -73,8 +73,8 @@ impl Shared {
                      sessions it hosts and the ones that join: call join(committee) to register \
                      this session and join a committee. If join answers the same, the bridge has \
                      not heard this session's SessionStart / UserPromptSubmit hooks. Check the daemon. \
-                     For bare terminals, opt in with `senate setup install --yes`. Send a prompt in this \
-                     session, then try again.",
+                     For bare terminals, opt in with `senate setup install --yes`. Then send any prompt in this \
+                     session and try again.",
                 ),
             ));
         };
