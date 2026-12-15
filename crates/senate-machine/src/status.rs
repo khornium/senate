@@ -1092,8 +1092,8 @@ fn render_senate(
             out,
             "  {}",
             l.pick(
-                "没有登记的会话（会话由钩子上报；见 `senate setup install`）",
-                "none registered (hooks report sessions; see `senate setup install`)"
+                "没有登记的会话（启动托管会话见 `senate spawn --help`）",
+                "none registered (see `senate spawn --help` to host a session)"
             )
         );
     } else {

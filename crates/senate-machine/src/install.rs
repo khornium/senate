@@ -1,9 +1,9 @@
-//! `senate setup install [--yes]`: wire the bridge into Claude Code.
+//! `senate setup install [--yes]`: opt in to user-wide integration for bare terminals.
 //!
 //! 1. Register the MCP server `senate` at user scope through the `claude`
 //!    CLI (`claude mcp add --scope user senate -- <abs exe> mcp`).
 //! 2. Merge four hooks into `<claude config dir>/settings.json`
-//!    (SessionStart, UserPromptSubmit, SessionEnd → `<abs exe> hook …`),
+//!    (SessionStart, UserPromptSubmit, SessionEnd, Stop → `<abs exe> hook …`),
 //!    keeping every other key and hook.
 //! 3. Set `"crossSessionInbound": "accept"` in the same file.
 //! 4. Write the `/senate` slash command to `<claude config dir>/commands/senate.md`
@@ -1035,25 +1035,6 @@ impl InstallPlan {
             config,
             yes,
             force,
-            report,
-        )
-        .await
-    }
-}
-
-impl InstallPlan<Option<ClaudePlan>> {
-    pub async fn setup_detected(
-        &self,
-        opts: &InstallOptions,
-        config: &Path,
-        report: impl FnMut(String),
-    ) -> anyhow::Result<()> {
-        setup_clients(
-            self.harnesses(self.claude.as_ref()),
-            opts,
-            config,
-            true,
-            false,
             report,
         )
         .await

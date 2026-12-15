@@ -299,7 +299,7 @@ fn registrations_are_current_after_install() {
 }
 
 #[test]
-fn an_old_hook_form_and_missing_approvals_fail_on_their_own() {
+fn opt_in_drift_fails_but_an_absent_agy_grant_is_optional() {
     let tmp = tempfile::tempdir().unwrap();
     let opts = options(tmp.path());
     installed(&opts);
@@ -332,7 +332,7 @@ fn an_old_hook_form_and_missing_approvals_fail_on_their_own() {
     );
     assert_eq!(by_id(&checks, "install.agy").status, Status::Ok);
     let grant = by_id(&checks, "install.agy.grant");
-    assert_eq!(grant.status, Status::Fail);
+    assert_eq!(grant.status, Status::Info);
     assert!(grant.found.contains("mcp(senate/*)"));
 }
 
@@ -345,7 +345,7 @@ fn a_runtime_not_on_path_is_not_checked() {
     let checks = install_checks(&opts, EN);
     assert_eq!(by_id(&checks, "install.codex").status, Status::Ok);
     assert_eq!(by_id(&checks, "install.agy").status, Status::Ok);
-    assert_eq!(by_id(&checks, "install.claude").status, Status::Fail);
+    assert_eq!(by_id(&checks, "install.claude").status, Status::Info);
 }
 
 // ---- leftovers -------------------------------------------------------------
@@ -1279,4 +1279,26 @@ fn a_compute_node_reports_its_control_plane_by_name_and_its_recorded_epoch() {
         server.found,
         "cannot reach control plane studio: the control plane is offline"
     );
+}
+
+#[test]
+fn hosted_defaults_are_healthy_and_opt_in_stale_paths_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut opts = options(tmp.path());
+    let checks = install_checks(&opts, EN);
+    assert!(checks.iter().all(|c| c.status <= Status::Ok), "{checks:?}");
+    assert!(
+        by_id(&checks, "install.agy")
+            .found
+            .contains("senate acp agy")
+    );
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    installed(&opts);
+    opts.exe = tmp.path().join("new/senate");
+    let checks = install_checks(&opts, EN);
+    for id in ["install.claude", "install.codex", "install.agy"] {
+        let stale = by_id(&checks, id);
+        assert_eq!(stale.status, Status::Fail, "{stale:?}");
+        assert_eq!(stale.fix.as_deref(), Some(INSTALL));
+    }
 }
