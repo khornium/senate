@@ -93,15 +93,24 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
             .filter(|s| s.starts_with("hooks=") || s.starts_with("mcp_servers="))
             .collect::<Vec<_>>().join("\n")).unwrap();
         let server = &flags["mcp_servers"]["senate"];
+        let home_str = paths.home().to_str().unwrap();
         assert_eq!(server["command"].as_str(), daemon.to_str());
-        assert_eq!(server["args"][2].as_str(), Some("codex"));
+        assert_eq!(server["args"][0].as_str(), Some("--home"));
+        assert_eq!(server["args"][1].as_str(), Some(home_str));
+        assert_eq!(server["args"][2].as_str(), Some("mcp"));
+        assert_eq!(server["args"][4].as_str(), Some("codex"));
+        assert_eq!(server["env"]["SENATE_HOME"].as_str(), Some(home_str));
         assert_eq!(server["default_tools_approval_mode"].as_str(), Some("approve"));
         let hooks = &flags["hooks"];
         assert!(hooks.get("SessionEnd").is_none());
         for (event, sub) in crate::install::HOOKS {
             if event == "SessionEnd" {continue;}
             let label = sub.replace('-', "_");
-            let command = crate::install::codex::hook_command(daemon.to_str().unwrap(), sub);
+            let command = format!(
+                "{} --home {} hook {sub} --runtime codex",
+                crate::install::command_word(daemon.to_str().unwrap()),
+                crate::install::command_word(home_str),
+            );
             assert_eq!(hooks[event][0]["hooks"][0]["command"].as_str(), Some(command.as_str()));
             let key = format!("/<session-flags>/config.toml:{label}:0:0");
             let hash = senate_host::harness::codex::command_hash(&label, &command, 10);

@@ -484,10 +484,18 @@ impl CodexUser<'_> {
 }
 
 pub(crate) fn shared_codex_ready(path: &Path, bridge: &Path) -> Result<bool> {
-    let user = codex_user(path)?;
     let paths = crate::Paths::from_env()?;
-    let home = paths.home();
-    let neutral = is_default(home);
+    shared_codex_ready_for(path, bridge, paths.home(), false)
+}
+
+fn shared_codex_ready_for(
+    path: &Path,
+    bridge: &Path,
+    home: &Path,
+    isolated_profile: bool,
+) -> Result<bool> {
+    let user = codex_user(path)?;
+    let neutral = isolated_profile || is_default(home);
     if !registered_bridge(
         &user["mcp_servers"][SERVER_NAME],
         bridge,
@@ -672,6 +680,8 @@ pub(crate) fn preflight(
     fixture: Option<&Path>,
     locale: Locale,
 ) -> Result<Option<String>> {
+    let paths = crate::Paths::from_env()?;
+    let senate_home = fixture.unwrap_or(paths.home());
     match runtime {
         HostedRuntime::Claude => {
             let opts = install::InstallOptions::resolve_claude(
@@ -680,15 +690,10 @@ pub(crate) fn preflight(
                 Some(program.to_owned()),
             )?
             .with_locale(locale);
-            return Ok(claude_plan(&opts, crate::Paths::from_env()?.home())?.warning);
+            return Ok(claude_plan(&opts, senate_home)?.warning);
         }
         HostedRuntime::Agy => {
-            let paths = crate::Paths::from_env()?;
-            agy_plan(
-                &gemini_dir(fixture)?,
-                bridge,
-                fixture.unwrap_or(paths.home()),
-            )?;
+            agy_plan(&gemini_dir(fixture)?, bridge, senate_home)?;
         }
         HostedRuntime::Codex => {
             let home =
@@ -707,7 +712,11 @@ pub(crate) fn preflight(
                 "共享 Codex 无法隔离多个 SENATE_HOME。共享 Codex app-server 需要在 CODEX_HOME/config.toml 中启用 Senate MCP 及受信任的钩子。请运行 senate setup install --yes 并检查启用状态，或改用 dedicated 模式。",
                 "Shared Codex cannot isolate multiple SENATE_HOME instances. Shared Codex requires enabled Senate MCP and trusted hooks in CODEX_HOME/config.toml. Run senate setup install --yes and check they are enabled, or use dedicated mode."
             );
-            anyhow::ensure!(shared_codex_ready(&path, bridge).context(help)?, "{help}");
+            anyhow::ensure!(
+                shared_codex_ready_for(&path, bridge, senate_home, fixture.is_some())
+                    .context(help)?,
+                "{help}"
+            );
         }
         HostedRuntime::Acp => {}
     }

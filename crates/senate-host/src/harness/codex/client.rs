@@ -39,6 +39,8 @@ impl RpcError {
         // recognized categories, never the free-form suffix or error data.
         let safe = if message.starts_with("expected active turn id") {
             "expected active turn id mismatch"
+        } else if message.starts_with("no active turn to steer") {
+            "no active turn to steer"
         } else if message.starts_with("no active turn") {
             "no active turn"
         } else {
