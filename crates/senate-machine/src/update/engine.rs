@@ -842,7 +842,7 @@ fn prior_daemon_cdhash(home: &Path) -> Option<String> {
 /// failed something.
 async fn refresh_hooks(home: &Path, locale: Locale) -> Option<String> {
     let config = crate::paths::Paths::new(home).config();
-    if !config.is_file() {
+    if !crate::delivery::codex::CodexConfig::uses_shared_server(&config) {
         return None;
     }
     crate::install::runtime::HarnessRuntime::Codex { home: None }
@@ -1123,6 +1123,22 @@ pub fn swap_staged_app(home: &Path, installed: &Path, staged: &Path) -> anyhow::
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[tokio::test]
+    async fn dedicated_install_update_skips_shared_codex() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::new(root.path());
+        std::fs::write(
+            paths.config(),
+            "[codex]\nhosted_app_server='dedicated'\nbin='/missing/codex'",
+        )
+        .unwrap();
+        assert!(
+            super::refresh_hooks(root.path(), senate_core::Locale::En)
+                .await
+                .is_none()
+        );
+    }
+
     use super::*;
     use sha2::{Digest as _, Sha256};
 
