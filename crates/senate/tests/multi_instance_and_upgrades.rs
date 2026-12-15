@@ -338,6 +338,43 @@ fn claude_legacy_alias_dead_moved_and_manual_edits() -> Result<()> {
 }
 
 #[test]
+fn claude_live_managed_upgrade() -> Result<()> {
+    // Re-exec to give dirs::home_dir a real, isolated legacy install.
+    if std::env::var_os("SENATE_TEST_MANAGED_UPGRADE").is_none() {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join(".local/bin/senate");
+        fs::create_dir_all(old.parent().unwrap())?;
+        script(&old, "exit 42")?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        let result = testenv::isolate(&mut cmd, dir.path())
+            .env("HOME", dir.path())
+            .env("SENATE_TEST_MANAGED_UPGRADE", dir.path())
+            .args(["--exact", "claude_live_managed_upgrade"])
+            .status()?;
+        ensure!(result.success());
+        return Ok(());
+    }
+    let root = PathBuf::from(std::env::var_os("SENATE_TEST_MANAGED_UPGRADE").unwrap());
+    let opts = options(&root)?;
+    let old = root.join(".local/bin/senate");
+    ensure!(old.is_file());
+    let entry = json!({"mcpServers":{"senate":{"command":old,"args":["mcp"]}}});
+    fs::write(&opts.user_config, entry.to_string())?;
+    let (_, server) = overlay(&opts, &root.join(".senate"))?;
+    assert_eq!(server["mcpServers"]["senate"]["command"], BIN);
+    assert_eq!(read(&opts.user_config)?, entry);
+    assert_eq!(
+        install::uninstall::statuses(&opts)[0].state,
+        Ok(install::uninstall::HarnessState::Outdated)
+    );
+    assert!(matches!(
+        install::plan(&opts)?.claude.mcp,
+        install::McpPlan::Replace { .. }
+    ));
+    Ok(())
+}
+
+#[test]
 fn claude_same_name_mcp_and_profile_overrides() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));

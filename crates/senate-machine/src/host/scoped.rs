@@ -12,6 +12,21 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 fn read(path: &Path) -> Result<String> {
+    // Unit tests supply explicit temporary profiles. Never fall back to
+    // the developer's default or environment-selected harness profiles.
+    #[cfg(test)]
+    if dirs::home_dir().is_some_and(|home| {
+        [".claude", ".claude.json", ".codex", ".gemini"]
+            .iter()
+            .any(|name| path.starts_with(home.join(name)))
+    }) || ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|root| !root.is_empty())
+        .any(|root| path.starts_with(root))
+    {
+        return Ok(String::new());
+    }
     if !crate::testenv::confined(path) {
         return Ok(String::new());
     }
@@ -172,7 +187,10 @@ fn classify_claude(
                 }
                 continue;
             }
-            if !exact && path.is_absolute() && !super::executable(path) {
+            if !exact
+                && path.is_absolute()
+                && (!super::executable(path) || install::is_runtime_hook(cmd, sub, "claude", exe))
+            {
                 if status == Missing {
                     status = Stale;
                 }
@@ -273,8 +291,8 @@ fn claude_plan(opts: &install::InstallOptions, home: &Path) -> Result<ClaudePlan
                 warning = Some(
                     locale
                         .pick(
-                            "Claude 的旧 Senate 钩子程序不可用，将使用会话钩子。",
-                            "A stale Claude Senate executable is unavailable. Using a scoped hook.",
+                            "Claude 的 Senate 钩子已过期，将使用会话钩子。",
+                            "The Claude Senate hook is stale. Using a scoped hook.",
                         )
                         .to_owned(),
                 )

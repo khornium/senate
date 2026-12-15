@@ -451,29 +451,13 @@ pub(crate) fn equivalent(current: &Path, exe: &Path, home: &Path) -> bool {
         return true;
     }
 
-    let managed = |bin: &Path| {
-        ["senate", "senate.exe"]
-            .iter()
-            .any(|name| exe == bin.join(name))
-    };
-    let recognized = managed(&home.join("bin"))
-        || dirs::home_dir().is_some_and(|root| {
-            crate::paths::same_home(&root.join(".senate"), home)
-                && (managed(&root.join(".local/bin"))
-                    || managed(&root.join(".senate/bin"))
-                    || (cfg!(target_os = "macos")
-                        && (managed(
-                            &root.join("Library/Application Support/dev.senate.Senate/bin"),
-                        ) || managed(Path::new("/Applications/Senate.app/Contents/MacOS"))
-                            || managed(Path::new("/Applications/Senate.app/Contents/Helpers")))))
-        });
     fn digest(path: &Path) -> io::Result<[u8; 32]> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
         Ok(hash.finalize().into())
     }
-    recognized && matches!((digest(current), digest(exe)), (Ok(a), Ok(b)) if a == b)
+    managed_program(exe, home) && matches!((digest(current), digest(exe)), (Ok(a), Ok(b)) if a == b)
 }
 
 // A global registration runs in the harness's working directory, which
@@ -498,8 +482,33 @@ pub(crate) fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a
     }
 }
 
-// A missing legacy install can be migrated only with the original argv.
-// A live file (including a symlink) must prove its identity. On Windows,
+// The channel and the exact Senate argv identify registrations we can
+// migrate across upgrades. Only equivalent() can suppress a scoped overlay.
+fn managed_program(exe: &Path, home: &Path) -> bool {
+    let managed = |bin: &Path| exe == bin.join("senate") || exe == bin.join("senate.exe");
+    exe.is_absolute()
+        && (managed(&home.join("bin"))
+            || dirs::home_dir().is_some_and(|root| {
+                [
+                    ".local/bin",
+                    ".senate/bin",
+                    ".cargo/bin",
+                    "Library/Application Support/dev.senate.Senate/bin",
+                ]
+                .iter()
+                .any(|bin| managed(&root.join(bin)))
+            })
+            || [
+                "/Applications/Senate.app/Contents/MacOS",
+                "/Applications/Senate.app/Contents/Helpers",
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+            ]
+            .iter()
+            .any(|bin| managed(Path::new(bin))))
+}
+
+// On Windows,
 // `Path::is_absolute` also rejects drive-relative `\tools\senate.exe` / `/tools/senate.exe`.
 const WINDOWS_EXECUTABLE_EXTS: [&str; 4] = ["exe", "cmd", "bat", "com"];
 
@@ -510,7 +519,8 @@ fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
             .symlink_metadata()
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     };
-    equivalent(current, path, home)
+    (managed_program(path, home) && crate::host::executable(path))
+        || equivalent(current, path, home)
         || (path.is_absolute()
             && !(command.starts_with('\\') && !command.starts_with(r"\\"))
             && senate_name(command)
@@ -1301,6 +1311,30 @@ mod tests {
         assert!(!senate_program(&exe, r"\tools\senate.exe", dir.path()));
         #[cfg(windows)]
         assert!(!senate_program(&exe, "/tools/senate.exe", dir.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn live_managed_upgrade_requires_senate_argv_and_is_not_equivalent() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let current = std::env::current_exe()?;
+        for (bin, managed) in [("bin", true), ("foreign", false)] {
+            let path = home
+                .join(bin)
+                .join(format!("senate{}", std::env::consts::EXE_SUFFIX));
+            std::fs::create_dir(home.join(bin))?;
+            std::fs::write(&path, b"previous build")?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            assert!(!equivalent(&current, &path, home));
+            for arg in ["mcp", "other"] {
+                let entry = json!({"command":path,"args":[arg]});
+                assert_eq!(
+                    senate_mcp(&entry, &current, home, "claude", true),
+                    managed && arg == "mcp"
+                );
+            }
+        }
         Ok(())
     }
 
