@@ -204,6 +204,11 @@ async fn an_old_log_is_converted_once_after_a_copy_is_saved() {
     let copy = dir.path().join("log.db.pre-flat-names");
     assert!(copy.exists());
     assert_eq!(version(&copy), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let old_from: String = Connection::open(&copy)
         .unwrap()
         .query_row("SELECT from_addr FROM events WHERE seq = 2", [], |r| {

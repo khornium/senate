@@ -231,7 +231,20 @@ impl ServerConfig {
 
     /// Parse and validate config text.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text)?;
+        let config: Self = toml::from_str(text).map_err(|error: toml::de::Error| {
+            // TOML errors retain the entire input for Debug and quote a
+            // source line in Display. Keep the location and reason only.
+            let line = error
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map(|prefix| prefix.bytes().filter(|&b| b == b'\n').count() + 1);
+            let reason = redact_url(error.message());
+            let message = match line {
+                Some(line) => format!("line {line}: {reason}"),
+                None => reason,
+            };
+            ConfigError::Parse(serde::de::Error::custom(message))
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -447,9 +460,11 @@ impl fmt::Debug for TokenConfig {
     }
 }
 
-/// Hides the password in a URL's user info:
+/// Omit the entire query and fragment (which may hold credentials)
+/// and hide the password in a URL's user info:
 /// `scheme://user:secret@host/path` → `scheme://user:***@host/path`.
 pub fn redact_url(url: &str) -> String {
+    let url = url.split_once(['?', '#']).map_or(url, |(base, _)| base);
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
@@ -685,15 +700,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_errors_do_not_quote_url_credentials() {
+        let text =
+            "listen = 'x'\ndatabase_url = 'postgres://user:pw@db/log?password=hidden&token=secret";
+        let error = ServerConfig::from_toml_str(text).unwrap_err();
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(
+                !shown.contains("hidden") && !shown.contains("secret") && !shown.contains("pw@")
+            );
+            assert!(shown.contains("line 2"));
+        }
+    }
+
+    #[test]
     fn debug_redacts_secrets() {
         let mut config = ServerConfig::new(
             RosterConfig::default(),
             vec![TokenConfig::with_token(name("alice"), "s3cret-token")],
         );
-        config.database_url = "postgres://senate:pw@db:5432/senate".into();
+        config.database_url =
+            "postgres://senate:pw@db:5432/senate?password=hidden&token=abc@xyz".into();
+        assert_eq!(redact_url("sqlite:log?token=secret"), "sqlite:log");
         let debug = format!("{config:?}");
         assert!(!debug.contains("s3cret-token"), "{debug}");
         assert!(!debug.contains(":pw@"), "{debug}");
+        assert!(
+            !debug.contains("hidden") && !debug.contains("abc@xyz"),
+            "{debug}"
+        );
         assert!(debug.contains("postgres://senate:***@db:5432/senate"));
     }
 }

@@ -986,6 +986,8 @@ async fn connect_selects_the_store_by_url() {
     let store = senate_log::connect(senate_log::MEMORY_URL).await.unwrap();
     assert!(store.committees().await.unwrap().is_empty());
     for url in [
+        "sqlite:",
+        "sqlite:  \t",
         "mysql://nope",
         "postgres://senate:senate@127.0.0.1:5432/senate",
     ] {

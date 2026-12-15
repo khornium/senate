@@ -66,6 +66,22 @@ pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+// SQLite derives Unix sidecar permissions from the database. Reserve
+// the name privately before SQLite writes anything, including backups.
+fn reserve(path: &Path) -> std::io::Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.write(true).create_new(true).open(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl SqliteStore {
     /// Open (creating it when missing) the database at `path` and apply the
     /// embedded migrations. `":memory:"` gives a private in-memory database.
@@ -79,7 +95,18 @@ impl SqliteStore {
         let path = path.as_ref().to_path_buf();
         let file = (path.as_os_str() != ":memory:").then(|| path.clone());
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection, LogError> {
-            let mut conn = Connection::open(path)?;
+            let mut conn = if let Some(file) = &file {
+                reserve(file)?;
+                // Open exactly the reserved path, without URI interpretation
+                // or permission to recreate a file removed in the meantime.
+                Connection::open_with_flags(
+                    file,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?
+            } else {
+                Connection::open_in_memory()?
+            };
             conn.busy_timeout(Duration::from_secs(5))?;
             // Before anything is written, not even the journal mode.
             refuse_foreign(&conn)?;
@@ -98,7 +125,7 @@ impl SqliteStore {
 
     /// What the file at `path` is, reading only ([`crate::inspect`]).
     pub(crate) async fn inspect_path(path: &Path) -> Result<crate::Inspection, LogError> {
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(crate::Inspection::Missing);
         }
         let path = path.to_path_buf();
@@ -324,7 +351,7 @@ fn backup(conn: &Connection, file: &Path) -> Result<std::path::PathBuf, LogError
     let base = format!("{}.{PRE_FLAT_NAMES}", file.display());
     let mut target = std::path::PathBuf::from(&base);
     let mut n = 1;
-    while target.exists() {
+    while !reserve(&target)? {
         target = std::path::PathBuf::from(format!("{base}.{n}"));
         n += 1;
     }

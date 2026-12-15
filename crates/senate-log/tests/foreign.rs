@@ -91,3 +91,94 @@ async fn a_new_sqlite_file_works_and_reopens() {
 fn rusqlite_open(path: &std::path::Path) -> rusqlite::Connection {
     rusqlite::Connection::open(path).unwrap()
 }
+
+#[tokio::test]
+async fn every_supported_version_opens_and_migrates() {
+    for version in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.db");
+        let conn = rusqlite_open(&path);
+        conn.execute_batch(include_str!("../migrations-sqlite/0001_init.sql"))
+            .unwrap();
+        if version >= 3 {
+            conn.execute_batch(include_str!("../migrations-sqlite/0003_registry.sql"))
+                .unwrap();
+        }
+        if version >= 4 {
+            conn.execute_batch(include_str!(
+                "../migrations-sqlite/0004_webhook_receipts.sql"
+            ))
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+        drop(conn);
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.append(note("migrated")).await.unwrap();
+        let url = format!("sqlite:{}", path.display());
+        assert!(matches!(
+            senate_log::inspect(&url).await,
+            Ok(senate_log::Inspection::Log { pending: false, .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn incomplete_versioned_logs_are_refused_before_wal() {
+    for version in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.db");
+        let conn = rusqlite_open(&path);
+        conn.execute_batch(include_str!("../migrations-sqlite/0001_init.sql"))
+            .unwrap();
+        if version < 3 {
+            conn.execute_batch("DROP TABLE cursors").unwrap();
+        } // From v3 onward the missing table is registry.
+        conn.pragma_update(None, "user_version", version).unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        let url = format!("sqlite:{}", path.display());
+        assert!(matches!(
+            senate_log::inspect(&url).await,
+            Err(LogError::ForeignDatabase(_))
+        ));
+        assert!(matches!(
+            SqliteStore::open(&path).await,
+            Err(LogError::ForeignDatabase(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!dir.path().join("partial.db-wal").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_files_are_private_under_normal_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    // umask is process-wide. Set it only in a child running this test.
+    if std::env::var_os("SENATE_TEST_UMASK_CHILD").is_none() {
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "umask 022 && exec \"$0\" --exact sqlite_files_are_private_under_normal_umask",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("SENATE_TEST_UMASK_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("log.db")).await.unwrap();
+    store.append(note("private")).await.unwrap();
+    for name in ["log.db", "log.db-wal", "log.db-shm"] {
+        let mode = dir
+            .path()
+            .join(name)
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+}

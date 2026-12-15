@@ -35,3 +35,15 @@ async fn a_log_is_inspected_without_being_touched() {
         Err(LogError::Invalid(_))
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspection_propagates_metadata_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop");
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    assert!(matches!(
+        inspect(&format!("sqlite:{}", path.display())).await,
+        Err(LogError::Io(_))
+    ));
+}
