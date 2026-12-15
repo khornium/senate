@@ -24,9 +24,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentamer"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e67bc79ea2dd98b19f55224e9340166784e8d577589dd3cfb00739971baee2af"
+checksum = "be7aef9b8e11a59cfa72743b33c1b68bb5f666d062606b0354d4310659638b97"
 dependencies = [
  "anyhow",
  "libc",

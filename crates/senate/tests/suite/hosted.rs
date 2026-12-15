@@ -6151,7 +6151,8 @@ async fn an_idle_hosted_agy_is_woken_a_bounded_number_of_times_and_never_over_a_
     .await;
     let through = eventually("the senders are told it got through", CHECKED, || {
         let notes = h.delivery_notes("through");
-        (notes.len() == 2).then_some(notes)
+        (notes.len() == 2 && h.reach_of(agent, second.seq.0)? == ("injected", false))
+            .then_some(notes)
     })
     .await;
     assert_eq!(through[0].thread, Some(second.seq));
@@ -6369,7 +6370,8 @@ async fn a_hosted_claude_is_typed_into_only_when_its_transcript_never_shows_a_pu
     // Its transcript shows it at last: its sender is told it was read.
     record(&again);
     let through = eventually("the sender is told it was read", CHECKED, || {
-        h.delivery_notes("through").into_iter().next()
+        let note = h.delivery_notes("through").into_iter().next()?;
+        (h.reach_of(&agent, second.seq.0)? == ("seen", false)).then_some(note)
     })
     .await;
     assert!(

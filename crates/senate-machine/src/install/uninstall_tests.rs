@@ -183,11 +183,13 @@ fn uninstall_removes_only_senates_entries_and_is_idempotent() {
         "{text}"
     );
     assert!(
-        text.contains("- hooks.SessionStart: /opt/bin/senate hook session-start --runtime claude"),
+        text.contains(&format!(
+            "- hooks.SessionStart: {EXE} hook session-start --runtime claude"
+        )),
         "{text}"
     );
     assert!(
-        text.contains("- mcp_servers.senate: /opt/bin/senate mcp --runtime codex"),
+        text.contains(&format!("- mcp_servers.senate: {EXE} mcp --runtime codex")),
         "{text}"
     );
     assert!(

@@ -70,8 +70,17 @@ async fn fixture(name: &str, minimum: [u32; 3]) -> Result<Option<tempfile::TempD
             parts.next()?.parse().ok()?,
         ])
     });
+    let compatible =
+        out.status.success() && version.is_some_and(|v| v[0] == minimum[0] && v >= minimum);
+    if !required && !compatible {
+        eprintln!(
+            "Skipping real {name} test because {name} needs the same major version and at least {minimum:?}, got {}",
+            stdout.trim()
+        );
+        return Ok(None);
+    }
     ensure!(
-        out.status.success() && version.is_some_and(|v| v[0] == minimum[0] && v >= minimum),
+        compatible,
         "{name} needs the same major version and at least {minimum:?}, got {stdout}"
     );
     let bridge = root.join("senate");

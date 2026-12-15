@@ -91,6 +91,7 @@ jobs:
           & .\target\debug\senate.exe --version
           & .\target\debug\senated.exe --version
           & .\scripts\test-install.ps1
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-install.ps1
 
       - name: Test workspace
         # Platform-specific integration suites are gated in-tree with `#![cfg(unix)]`,

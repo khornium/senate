@@ -798,11 +798,16 @@ async fn harness_bootstrap_lifecycle() {
     };
     let actions = || std::fs::read_to_string(root.join("actions")).unwrap_or_default();
     let preview = install(&[]);
-    assert!(
-        preview.contains("Would run codex app-server daemon bootstrap"),
-        "{preview}"
-    );
-    assert!(!config.exists() && actions().is_empty());
+    assert!(!preview.contains("codex app-server daemon"), "{preview}");
+    assert!(!config.exists() && actions().is_empty() && !root.join("probes").exists());
+    std::fs::write(
+        senate.join("senate.toml"),
+        "[codex]\nhosted_app_server = 'shared'\n",
+    )
+    .unwrap();
+    let preview = install(&[]);
+    assert!(!preview.contains("codex app-server daemon"), "{preview}");
+    assert!(!config.exists() && actions().is_empty() && !root.join("probes").exists());
     install(&["--yes"]);
     assert_eq!(actions(), "bootstrap\n");
     assert_eq!(
@@ -814,7 +819,7 @@ async fn harness_bootstrap_lifecycle() {
     install(&["--yes", "--restart"]);
     assert_eq!(actions(), "bootstrap\n");
     std::fs::write(&config, "").unwrap();
-    assert!(install(&[]).contains("Would run `codex app-server daemon restart`"));
+    assert!(!install(&[]).contains("codex app-server daemon"));
     assert_eq!(actions(), "bootstrap\n");
     install(&["--yes"]);
     assert_eq!(actions(), "bootstrap\nrestart\n");
@@ -984,11 +989,10 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
     ]);
     assert!(
         service.status.success()
-            && String::from_utf8_lossy(&service.stdout)
-                .contains("Would run codex app-server daemon bootstrap"),
+            && !String::from_utf8_lossy(&service.stdout).contains("codex app-server daemon"),
         "{service:?}"
     );
-    assert!(!root.join("actions").exists());
+    assert!(!root.join("actions").exists() && !root.join("probes").exists());
     assert_eq!(
         report(&["setup", "doctor", "--fix", "--json"])["status"],
         "ok"

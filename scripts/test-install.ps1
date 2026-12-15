@@ -7,3 +7,4 @@ foreach ($path in @("$old;C:\Tools", "$old;$bin;C:\Tools", "$bin\;$old;C:\Tools;
     if ((Get-SenatePath $path $bin) -cne $expected) { throw "Incorrect PATH order for $path" }
 }
 if ((Get-SenatePath '' $bin) -cne $bin) { throw 'Empty PATH failed' }
+if ((Get-SenatePath $null $bin) -cne $bin) { throw 'Null PATH failed' }
