@@ -11,7 +11,10 @@
 //! app's long lines; version 10 adds a session's drops and file reads
 //! ([`crate::transfer`]), from a paired device and between a compute node
 //! and its control plane; version 11 a compute node's person's terminal
-//! of a session it does not run ([`Call::NodeTerminal`]).
+//! of a session it does not run ([`Call::NodeTerminal`]); version 12 a
+//! compute node's multiplexed connection ([`Call::NodeApiMux`]): its event
+//! streams and its own requests share one connection, each response gzipped
+//! when that saves anything.
 //! A call is sent at its own version, so an older machine still serves the
 //! calls it has.
 mod app;
@@ -50,7 +53,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = NODE_TERMINAL;
+const VERSION: u8 = NODE_MUX;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -70,6 +73,9 @@ const PACK_APP: u8 = 9;
 const DROP: u8 = 10;
 /// A compute node's person's terminal of a session another machine runs.
 const NODE_TERMINAL: u8 = 11;
+/// A compute node's multiplexed connection: its event streams and its own
+/// requests on one connection ([`node_api::serve_mux`]).
+const NODE_MUX: u8 = 12;
 /// How long a drop's or a read's head may take to be answered: the
 /// machine may first ask a compute node for it.
 const TRANSFER_HANDSHAKE: Duration = Duration::from_secs(45);
@@ -241,6 +247,17 @@ enum Call {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         caller_is_agent: bool,
     },
+    /// One connection for a compute node's event streams and its own
+    /// requests (v12, [`node_api::serve_mux`]): after the `stream` reply,
+    /// frames of many streams interleaved, each stream's flow bounded by
+    /// the node's credit; `gzip`: long data frames gzipped when that saves
+    /// anything. A machine from before it closes on the call, and the node
+    /// goes back to a connection a stream ([`Call::NodeApi`]) and one a
+    /// request ([`Call::NodeRequest`]).
+    NodeApiMux {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
     /// A drop for a session (v10): after a `stream` reply, `wire_size`
     /// bytes, then an `app` reply with the staged path on the machine that
     /// runs it. Granted by `app_control`, or by `attach` for a path pasted
@@ -345,6 +362,7 @@ impl Call {
             | Self::NodeSessionDrop { .. }
             | Self::NodeSessionFileRead { .. } => DROP,
             Self::NodeTerminal { .. } => NODE_TERMINAL,
+            Self::NodeApiMux { .. } => NODE_MUX,
         }
     }
 }
@@ -1604,6 +1622,9 @@ pub struct Client {
     /// The protocols this machine was seen to answer in this process.
     proven: Arc<Proven>,
     stats: Arc<telemetry::LinkStats>,
+    /// A compute node's multiplexed connection to this machine, its
+    /// control plane ([`node_api::MuxSlot`]): shared by the client's clones.
+    node_mux: Arc<node_api::MuxSlot>,
 }
 
 /// What a machine was seen to answer: a v9 (packed) or v6 session or
@@ -1657,6 +1678,7 @@ impl Client {
             hint: Some(Arc::new(hint)),
             proven: Arc::default(),
             stats: Arc::default(),
+            node_mux: Arc::default(),
         })
     }
 
@@ -1679,6 +1701,7 @@ impl Client {
             hint: None,
             proven: Arc::default(),
             stats: Arc::default(),
+            node_mux: Arc::default(),
         })
     }
 
@@ -2595,6 +2618,7 @@ impl Client {
                 hint: None,
                 proven: Arc::default(),
                 stats: Arc::default(),
+                node_mux: Arc::default(),
             };
             let own = machine.identity.cert.clone();
             let device = client
@@ -2784,6 +2808,7 @@ impl Service {
             Call::NodeSession {} | Call::NodeStream { .. } => limits.node(id.clone()),
             Call::NodeApi {}
             | Call::NodeApiPool { .. }
+            | Call::NodeApiMux { .. }
             | Call::NodeRequest { .. }
             | Call::NodeSessionDrop { .. }
             | Call::NodeSessionFileRead { .. }
@@ -2931,6 +2956,9 @@ impl Service {
             Call::NodeApiPool { gzip } => {
                 return self.node_api(wire, front, device, peer, Some(gzip)).await;
             }
+            Call::NodeApiMux { gzip } => {
+                return self.node_api_mux(wire, front, device, peer, gzip).await;
+            }
             Call::SessionDrop {
                 session_id,
                 name,
@@ -3041,42 +3069,14 @@ impl Service {
                 user_verified,
                 caller_is_agent,
             } => {
-                let answer = if device.scopes.node {
-                    let kind = app::kind(&request);
-                    match front
-                        .node_up_call(&device.name, *request, user_verified, caller_is_agent)
-                        .await
-                    {
-                        Ok(reply) => {
-                            let outcome = if reply.ok { "ok" } else { "failed" };
-                            self.audit.app_call(
-                                device,
-                                peer,
-                                &kind,
-                                "node",
-                                user_verified,
-                                outcome,
-                            );
-                            Reply::App { reply }
-                        }
-                        Err(message) => {
-                            self.audit.app_call(
-                                device,
-                                peer,
-                                &kind,
-                                "node",
-                                user_verified,
-                                "refused",
-                            );
-                            Reply::Refused { message }
-                        }
-                    }
-                } else {
-                    self.audit.record(device, "node_denied", Some(peer), None);
-                    Reply::Refused {
-                        message: "device has no node grant".into(),
-                    }
-                };
+                let answer = self
+                    .node_request(
+                        front,
+                        (device, peer),
+                        *request,
+                        (user_verified, caller_is_agent),
+                    )
+                    .await;
                 return reply(&mut wire, answer).await;
             }
         };
@@ -3301,6 +3301,82 @@ impl Service {
         let _ = ready.send(());
         let _ = tokio::io::copy_bidirectional(&mut wire, &mut end).await;
         Ok(())
+    }
+
+    /// One of a compute node's own requests ([`Call::NodeRequest`], or a
+    /// call on its multiplexed connection): answered for a device with the
+    /// `node` grant, every one audited.
+    async fn node_request(
+        &self,
+        front: &Arc<crate::daemon::Front>,
+        (device, peer): (&Device, SocketAddr),
+        request: crate::ipc::Request,
+        (user_verified, caller_is_agent): (bool, bool),
+    ) -> Reply {
+        if device.scopes.node {
+            let kind = app::kind(&request);
+            match front
+                .node_up_call(&device.name, request, user_verified, caller_is_agent)
+                .await
+            {
+                Ok(reply) => {
+                    let outcome = if reply.ok { "ok" } else { "failed" };
+                    self.audit
+                        .app_call(device, peer, &kind, "node", user_verified, outcome);
+                    Reply::App { reply }
+                }
+                Err(message) => {
+                    self.audit
+                        .app_call(device, peer, &kind, "node", user_verified, "refused");
+                    Reply::Refused { message }
+                }
+            }
+        } else {
+            self.audit.record(device, "node_denied", Some(peer), None);
+            Reply::Refused {
+                message: "device has no node grant".into(),
+            }
+        }
+    }
+
+    /// A compute node's multiplexed connection ([`Call::NodeApiMux`]): its
+    /// event streams and other Senate API requests sent on to this
+    /// machine's Senate server as [`Self::node_api`] sends them, its own
+    /// requests answered as [`Call::NodeRequest`] is; only for a device
+    /// with the `node` grant.
+    async fn node_api_mux(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+        gzip: bool,
+    ) -> anyhow::Result<()> {
+        if !device.scopes.node {
+            self.audit.record(device, "node_denied", Some(peer), None);
+            let message = "device has no node grant".to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        tracing::info!(target: telemetry::TARGET, device = %device.name, %peer, gzip, "node mux connected");
+        let served = node_api::serve_mux(
+            wire,
+            gzip,
+            node_api::MuxTiming::default(),
+            |request| front.node_api(request),
+            |request, user_verified, caller_is_agent| {
+                self.node_request(
+                    front,
+                    (device, peer),
+                    request,
+                    (user_verified, caller_is_agent),
+                )
+            },
+        )
+        .await;
+        tracing::info!(target: telemetry::TARGET, device = %device.name, %peer, "node mux closed");
+        served
     }
 
     /// One of a compute node's requests to this machine's Senate server
@@ -3685,7 +3761,8 @@ mod tests {
         assert!(parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":13,"call":{"op":"list"}}"#)?.supported());
         // A drop or a file read is a v10 call: a v9 envelope does not have it.
         let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
         assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
@@ -3807,7 +3884,38 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, NODE_TERMINAL);
+        assert_eq!(VERSION, NODE_MUX);
+        Ok(())
+    }
+
+    /// A node's multiplexed connection is version 12's, and only it: a
+    /// machine from before refuses it (and closes), and the node's other
+    /// calls are sent at their own versions, byte for byte as before.
+    #[test]
+    fn a_node_mux_is_version_twelve_and_older_node_calls_keep_theirs() -> anyhow::Result<()> {
+        fn parse(text: &str) -> anyhow::Result<Envelope> {
+            Ok(serde_json::from_str(text)?)
+        }
+        assert_eq!(Call::NodeApiMux { gzip: true }.version(), 12);
+        assert_eq!(Call::NodeApiMux { gzip: false }.version(), 12);
+        assert_eq!(
+            serde_json::to_string(&Call::NodeApiMux { gzip: true })?,
+            r#"{"op":"node_api_mux","gzip":true}"#
+        );
+        assert!(parse(r#"{"version":12,"call":{"op":"node_api_mux","gzip":true}}"#)?.supported());
+        assert!(!parse(r#"{"version":11,"call":{"op":"node_api_mux","gzip":true}}"#)?.supported());
+        assert_eq!(Call::NodeApi {}.version(), NODE);
+        assert_eq!(Call::NodeApiPool { gzip: true }.version(), POOL);
+        let request = Call::NodeRequest {
+            request: Box::new(crate::ipc::Request::Sessions),
+            user_verified: false,
+            caller_is_agent: false,
+        };
+        assert_eq!(request.version(), NODE);
+        assert_eq!(
+            serde_json::to_string(&request)?,
+            r#"{"op":"node_request","request":{"op":"sessions"}}"#
+        );
         Ok(())
     }
 

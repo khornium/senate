@@ -86,18 +86,89 @@ struct AppUpdaterTests {
         #expect(request.url?.absoluteString == "https://api.github.com/repos/oops-rs/senate/releases/latest")
     }
 
-    @Test func launchChecksAreDailyAndRespectTheSetting() {
+    @Test func backgroundChecksComeEverySixHoursOnlyWhenOptedIn() {
         let now = Date()
+        #expect(AppUpdater.checkInterval == 6 * 60 * 60)
         #expect(AppUpdater.dueForCheck(auto: true, last: nil, now: now))
         #expect(!AppUpdater.dueForCheck(auto: true, last: now.addingTimeInterval(-3600), now: now))
-        #expect(AppUpdater.dueForCheck(auto: true, last: now.addingTimeInterval(-25 * 3600), now: now))
+        #expect(!AppUpdater.dueForCheck(auto: true, last: now.addingTimeInterval(-5 * 3600), now: now))
+        #expect(AppUpdater.dueForCheck(auto: true, last: now.addingTimeInterval(-6 * 3600), now: now))
         #expect(!AppUpdater.dueForCheck(auto: false, last: nil, now: now))
+        #expect(!AppUpdater.dueForCheck(auto: false, last: now.addingTimeInterval(-30 * 86400), now: now))
+    }
 
+    /// Wendell's rule: nothing leaves this Mac on its own until the person
+    /// opts in, here or by confirming a daemon policy that looks.
+    @Test func automaticChecksAreOffUntilThePersonOptsIn() async {
         let defaults = UserDefaults(suiteName: "senate.tests.updater.\(UUID().uuidString)")!
         let updater = AppUpdater(current: "0.25.0", defaults: defaults)
-        #expect(updater.autoCheck)
-        defaults.set(false, forKey: AppUpdater.autoCheckKey)
         #expect(!updater.autoCheck)
+        #expect(!updater.optedIn)
+        #expect(updater.daemonMode == "off")
+        // Opted out: a background check does nothing, not even record one.
+        await updater.checkIfDue()
+        #expect(updater.phase == .idle)
+        #expect(defaults.object(forKey: AppUpdater.lastCheckKey) == nil)
+
+        defaults.set(true, forKey: AppUpdater.autoCheckKey)
+        #expect(updater.autoCheck && updater.optedIn)
+        defaults.set(false, forKey: AppUpdater.autoCheckKey)
+        #expect(!updater.optedIn)
+
+        #expect(!AppUpdater.optedIn(autoCheck: false, daemonMode: "off"))
+        #expect(AppUpdater.optedIn(autoCheck: false, daemonMode: "notify"))
+        #expect(AppUpdater.optedIn(autoCheck: false, daemonMode: "auto"))
+        #expect(AppUpdater.optedIn(autoCheck: true, daemonMode: "off"))
+        #expect(!AppUpdater.optedIn(autoCheck: false, daemonMode: "bogus"))
+    }
+
+    /// Senate's Developer ID requirement, exactly: Apple's anchor, the
+    /// product's identifier, team C9389K29F8; the app checked deep and
+    /// strict, then itself and each helper against its own requirement.
+    @Test func signaturesAreCheckedAgainstSenatesDesignatedRequirements() {
+        #expect(AppUpdater.requirement("ai.elata.senate.macos")
+            == #"=anchor apple generic and identifier "ai.elata.senate.macos" and certificate leaf[subject.OU] = "C9389K29F8""#)
+        #expect(AppUpdater.requirement("dev.senate.cli")
+            == #"=anchor apple generic and identifier "dev.senate.cli" and certificate leaf[subject.OU] = "C9389K29F8""#)
+        #expect(AppUpdater.requirement("dev.senate.daemon")
+            == #"=anchor apple generic and identifier "dev.senate.daemon" and certificate leaf[subject.OU] = "C9389K29F8""#)
+        let app = URL(fileURLWithPath: "/Applications/.Senate-0.38.0-ab.app")
+        #expect(AppUpdater.signatureChecks(app: app) == [
+            ["--verify", "--deep", "--strict", "/Applications/.Senate-0.38.0-ab.app"],
+            ["--verify", "--strict", "-R", AppUpdater.requirement("ai.elata.senate.macos"),
+             "/Applications/.Senate-0.38.0-ab.app"],
+            ["--verify", "--strict", "-R", AppUpdater.requirement("dev.senate.cli"),
+             "/Applications/.Senate-0.38.0-ab.app/Contents/Helpers/senate"],
+            ["--verify", "--strict", "-R", AppUpdater.requirement("dev.senate.daemon"),
+             "/Applications/.Senate-0.38.0-ab.app/Contents/Helpers/senated"],
+        ])
+    }
+
+    /// An unsigned (or ad hoc signed) bundle that says it is Senate at the
+    /// right version is refused all the same.
+    @Test func anAppThatIsNotSignedBySenateIsRefused() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("senate-verify-\(UUID().uuidString)")
+        let app = dir.appendingPathComponent("Senate.app")
+        let contents = app.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents.appendingPathComponent("Helpers"), withIntermediateDirectories: true)
+        let plist: NSDictionary = ["CFBundleIdentifier": "ai.elata.senate.macos", "CFBundleShortVersionString": "0.38.0"]
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        #expect(throws: AppUpdater.Failure(L("update.bad_signature"))) {
+            try AppUpdater.verifyApp(app, version: "0.38.0")
+        }
+        // Another version, or another bundle: not Senate at that version.
+        #expect(throws: AppUpdater.Failure(L("update.not_senate", "0.39.0"))) {
+            try AppUpdater.verifyApp(app, version: "0.39.0")
+        }
+    }
+
+    @Test func downloadsAreCappedByWhatIsAnnouncedAndWhatArrives() {
+        #expect(AppUpdater.maxDmgBytes == 512 * 1024 * 1024)
+        let cap = AppUpdater.maxDmgBytes
+        #expect(!AppUpdater.exceeds(limit: cap, announced: -1, received: 0))
+        #expect(!AppUpdater.exceeds(limit: cap, announced: cap, received: cap))
+        #expect(AppUpdater.exceeds(limit: cap, announced: cap + 1, received: 0))
+        #expect(AppUpdater.exceeds(limit: cap, announced: -1, received: cap + 1))
     }
 
     @Test func theMountPointIsReadFromHdiutilsPlist() {

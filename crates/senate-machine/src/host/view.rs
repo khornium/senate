@@ -94,6 +94,7 @@ pub use sidebar::{
 };
 use sidebar::{Item, Sidebar};
 use timeline::{TimelineSource, TimelineState, TimelineStatus, paint_timeline};
+mod relist;
 mod widths;
 use finder::{Edit, Finder};
 use widths::Widths;
@@ -101,8 +102,10 @@ use widths::Widths;
 /// The least a tile is given, its header row included.
 pub const MIN_TILE_COLS: u16 = 40;
 pub const MIN_TILE_ROWS: u16 = 10;
-/// How often the grid asks which sessions there are.
-const RELIST: Duration = Duration::from_secs(2);
+/// How often the grid refreshes its briefs, inbox and conferences. Which
+/// sessions there are it asks when the daemon says they changed
+/// ([`relist`]).
+const REFRESH: Duration = Duration::from_secs(2);
 /// A note may run over several rows of its tile.
 fn wrapped(note: &str, width: usize) -> Vec<String> {
     textwrap::wrap(note, width.max(1))
@@ -2372,8 +2375,17 @@ async fn stay(
     let (widths, typed) = Widths::measure(&terminal).await;
     viewer.widths = widths;
     let mut signals = Signals::new()?;
-    let mut listing = tokio::time::interval(RELIST);
+    let mut listing = tokio::time::interval(REFRESH);
     let mut in_flight: Option<Listing> = None;
+    // The daemon says when its sessions change; the listing is asked then,
+    // and on a slow clock in case a change was not announced here.
+    let events = relist
+        .as_ref()
+        .filter(|grid| grid.events)
+        .map(|grid| relist::Events::follow(grid.paths.socket()));
+    let mut schedule = relist::Schedule::new(tokio::time::Instant::now());
+    // Back from an attach or the Secretary: ask at once, as before.
+    schedule.now(tokio::time::Instant::now());
     let mut conference_refresh: Option<ConferenceRefresh> = None;
     let mut pending = Vec::new();
     let mut initial_keys = Some(typed).filter(|keys| !keys.is_empty());
@@ -2455,10 +2467,19 @@ async fn stay(
                 viewer.selection = None;
                 dirty = true;
             },
-            _ = listing.tick(), if relist.is_some() => {
-                if in_flight.is_none() {
-                    in_flight = relist.as_mut().map(|r| (r.fetch)());
+            () = tokio::time::sleep_until(schedule.due(events.as_ref().map(relist::Events::up))),
+                if relist.is_some() && in_flight.is_none() =>
+            {
+                in_flight = relist.as_mut().map(|r| (r.fetch)());
+                schedule.asked(tokio::time::Instant::now());
+            }
+            wake = async {
+                match events.as_ref() {
+                    Some(events) => events.next().await,
+                    None => std::future::pending().await,
                 }
+            } => schedule.wake(wake, tokio::time::Instant::now()),
+            _ = listing.tick(), if relist.is_some() => {
                 let cols = terminal.window()?.1;
                 viewer.refresh_briefs(Instant::now(), cols);
                 viewer.refresh_extras(Instant::now(), cols);
@@ -2529,6 +2550,7 @@ async fn stay(
                     Some(Left::Control(session, action)) => {
                         if let Some(grid) = relist.as_mut() {
                             in_flight = None;
+                            schedule.asked(tokio::time::Instant::now());
                             viewer.notice = match perform(grid, viewer, &session, action).await {
                                 Err(error) => Some(format!("{error:#}")),
                                 Ok(_) if action == Action::Stop => Some(viewer.locale.pick(
@@ -2580,6 +2602,10 @@ type Relist<'a> = Box<dyn FnMut() -> Listing + Send + 'a>;
 struct GridListing<'a> {
     paths: &'a Paths,
     fetch: Relist<'a>,
+    /// The listing is this machine's daemon's: its event stream says when
+    /// it changed ([`relist::Events`]). Another machine's is asked on the
+    /// clock.
+    events: bool,
 }
 
 /// `senate terminal attach --read-only`: show a scratch terminal's screen
@@ -2701,6 +2727,7 @@ async fn watch_grid(
     let mut grid = GridListing {
         paths,
         fetch: Box::new(sessions),
+        events: remote.is_none(),
     };
     let mut viewer = Viewer::new(Mode::Grid, remote);
     if viewer.timeline_source.is_none() {

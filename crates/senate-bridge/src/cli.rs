@@ -189,15 +189,28 @@ enum Cmd {
     /// running `senate` once the download matches the release's
     /// SHA256SUMS.txt. Each is written beside the old one and renamed over
     /// it, never rewritten in place; a running daemon keeps its version
-    /// until it is restarted, which this never does. A Homebrew install is
-    /// left to `brew upgrade senate`. SENATE_REPO and
-    /// SENATE_DOWNLOAD_BASE_URL choose where releases come from.
+    /// until it is restarted. A Homebrew install is left to `brew upgrade
+    /// senate`. SENATE_REPO and SENATE_DOWNLOAD_BASE_URL choose where
+    /// releases come from.
+    ///
+    /// --restart has senated install the release itself (its copies, this
+    /// command and Senate.app, verified and pinned) and restart once idle,
+    /// so hosted sessions keep running; with no senated that can, it
+    /// installs here and restarts the service. --machines and --machine
+    /// update compute nodes through this control plane, which goes first.
+    /// --status shows the [update] policy in force; --confirm-policy
+    /// confirms a raised one (Touch ID on macOS).
     #[command(after_help = "Examples:
   senate update --check          Is there a newer release?
   senate update                  Install it (asks first on a terminal)
   senate update --yes            Install it without asking
   senate update --version 0.18.0 Install that release, older ones too
-  senate update --dry-run        Show URLs and install dir, download nothing")]
+  senate update --dry-run        Show URLs and install dir, download nothing
+  senate update --restart        Update everything and restart senated idle
+  senate update --machines       Update this control plane, then its nodes
+  senate update --machine mini   Update one compute node (control plane 1st)
+  senate update --status         Policy in force and where an update stands
+  senate update --confirm-policy Confirm a raised [update] policy")]
     Update(cli_update::Update),
     /// Bind this worktree to a committee, and suggest a session alias.
     ///

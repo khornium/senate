@@ -66,6 +66,9 @@ const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_machine::ipc::PAUSE_T
 /// Ensuring the default secretary may start it: as long as a spawn.
 const SPAWN_TIMEOUT: Duration =
     Duration::from_secs(senate_machine::host::REQUEST_TIMEOUT.as_secs() + 15);
+/// Installing a release: a download of up to a few hundred MiB, its
+/// checks and the swap, on the daemon's side.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 tokio::task_local! {
     /// The person verified themselves on this device (Face ID, Touch ID)
@@ -245,7 +248,9 @@ impl Link {
             | Request::OrderRunNow { .. }
             | Request::OrderStatePut { .. }
             | Request::OrderMatterDelete { .. }
-            | Request::OrderTokenManage { .. } => WRITE_TIMEOUT,
+            | Request::OrderTokenManage { .. }
+            | Request::UpdatePolicyConfirm { .. } => WRITE_TIMEOUT,
+            Request::UpdateApply { .. } => UPDATE_TIMEOUT,
             // It waits for the agent's checkpoint (30 s by default) and snapshot.
             Request::Pause { .. } => PAUSE_TIMEOUT,
             Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,

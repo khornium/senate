@@ -470,6 +470,21 @@ impl Shared {
         self.save_order_runs(&snapshot);
     }
 
+    /// What keeps the daemon from restarting onto an update ([`super::update`]):
+    /// runs being launched (no session yet: a restart would strand the
+    /// launch), and runs that reported but are not retired yet (a restart
+    /// would leave their retirement to the reaper's two hours).
+    #[cfg_attr(not(any(feature = "updater", test)), allow(dead_code))]
+    pub(crate) fn order_run_blockers(&self) -> (usize, usize) {
+        let runs = self.order_runs_now();
+        (
+            runs.iter()
+                .filter(|run| run.session_id.is_none() && run.report.is_none())
+                .count(),
+            runs.iter().filter(|run| run.report.is_some()).count(),
+        )
+    }
+
     /// The run `session` works on, when it is a run session.
     pub(super) fn order_run_of(&self, session: &Session) -> Option<ActiveLocalOrderRun> {
         self.order_runs_now().into_iter().find(|run| {
@@ -821,7 +836,11 @@ impl Shared {
 /// Claim and run this machine's worktree runs until shutdown.
 pub(super) async fn run(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
-        Box::pin(shared.claim_order_runs()).await;
+        // Draining toward a restart onto an update: nothing new is
+        // claimed; what runs is still reaped.
+        if !shared.update_draining.load(Ordering::SeqCst) {
+            Box::pin(shared.claim_order_runs()).await;
+        }
         shared.reap_order_runs().await;
         tokio::select! {
             _ = tokio::time::sleep(CLAIM_POLL) => {}

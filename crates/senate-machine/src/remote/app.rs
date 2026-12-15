@@ -133,7 +133,10 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::ProposalGet { .. }
         | Request::Agendas { .. }
         | Request::Orders { .. }
-        | Request::OrderMatters { .. } => Read,
+        | Request::OrderMatters { .. }
+        // What is installed, what is known, and the `[update]` policy in
+        // force here. Looks nothing up on the network.
+        | Request::UpdateStatus => Read,
 
         Request::ThreadMutate { operation, .. } if operation.requires_execution_authority() => {
             Speaker
@@ -232,7 +235,12 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::ProposalResolve { .. }
         | Request::AgendaPut { .. }
         | Request::OrderStatePut { .. }
-        | Request::OrderTokenManage { .. } => Speaker,
+        | Request::OrderTokenManage { .. }
+        // Replacing Senate's own programs and restarting the daemon, and
+        // raising what the daemon may do on its own: the person, verified
+        // on the device. The daemon then asks for Touch ID here as well.
+        | Request::UpdateApply { .. }
+        | Request::UpdatePolicyConfirm { .. } => Speaker,
 
         // Notably `session_drop` (an upload connection whose reply is a
         // path on this Mac's disk) and `remote_control` (pairing).
@@ -444,6 +452,48 @@ mod tests {
             "op": "order_run_complete", "session": {"session_id": "s"}, "outcome": "clear"
         }));
         assert!(admit(&as_session, &all(), true).is_err());
+    }
+
+    #[test]
+    fn update_status_is_a_read_and_applying_or_confirming_is_a_verified_speaker_act() {
+        let status = request(serde_json::json!({"op": "update_status"}));
+        assert_eq!(required_scope(&status), Some(AppScope::Read));
+        let reader = Scopes {
+            app_read: true,
+            ..Scopes::default()
+        };
+        assert_eq!(admit(&status, &reader, false), Ok(AppScope::Read));
+        assert_eq!(
+            admit(&status, &Scopes::default(), true),
+            Err(Refusal::NoGrant(AppScope::Read))
+        );
+        for value in [
+            serde_json::json!({"op": "update_apply"}),
+            serde_json::json!({"op": "update_apply", "version": "0.38.0", "restart": true}),
+            serde_json::json!({"op": "update_apply", "machines": ["macbook"]}),
+            serde_json::json!({"op": "update_policy_confirm"}),
+            serde_json::json!({
+                "op": "update_policy_confirm", "expected": {"mode": "auto", "remote": true}
+            }),
+        ] {
+            let req = request(value.clone());
+            assert_eq!(required_scope(&req), Some(AppScope::Speaker), "{value}");
+            assert_eq!(
+                admit(&req, &all(), false),
+                Err(Refusal::Unverified),
+                "{value}"
+            );
+            assert_eq!(admit(&req, &all(), true), Ok(AppScope::Speaker), "{value}");
+            let controller = Scopes {
+                app_control: true,
+                ..reader
+            };
+            assert_eq!(
+                admit(&req, &controller, true),
+                Err(Refusal::NoGrant(AppScope::Speaker)),
+                "{value}"
+            );
+        }
     }
 
     #[test]
