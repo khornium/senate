@@ -431,6 +431,15 @@ impl Shared {
                 }
                 reply
             }
+            Request::UpdateStatus => wrap(self.on_update_status()),
+            Request::UpdatePolicyConfirm { expected } => {
+                wrap(self.on_update_policy_confirm(expected))
+            }
+            // Wave 2 serves it: the drain, the restart and the fan-out to
+            // compute nodes.
+            Request::UpdateApply { .. } => Reply::err(IpcError::bad_request(
+                "this senated cannot apply updates yet; run `senate update` from your own terminal",
+            )),
             // The front serves these: they span Senates.
             Request::VerifyHostOperator => Reply::ok(&()),
             Request::Machines => Reply::err(IpcError::bad_request(
@@ -1734,4 +1743,41 @@ where
     F: Future<Output = T> + Send + 'a,
 {
     Box::pin(make())
+}
+
+impl Shared {
+    /// [`Request::UpdateStatus`]: the running version, the latest release
+    /// this machine last saw, the `[update]` policy in force, and the
+    /// update record. Looks nothing up on the network.
+    fn on_update_status(&self) -> Result<ipc::UpdateStatusReply, IpcError> {
+        use crate::update::{InstallFacts, UpdateStateRecord, newer_release, policy};
+        let facts = InstallFacts::current(&self.home);
+        let policy = policy::update_policy_status(&self.home, &facts)
+            .map_err(|error| IpcError::internal(format!("{error:#}")))?;
+        let state = UpdateStateRecord::load(&self.home)
+            .map_err(|error| IpcError::internal(format!("{error:#}")))?;
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        let latest_version = state.first_seen.as_ref().map(|seen| seen.version.clone());
+        let update_available = latest_version
+            .as_deref()
+            .is_some_and(|latest| newer_release(latest, &current_version));
+        Ok(ipc::UpdateStatusReply {
+            current_version,
+            latest_version,
+            update_available,
+            policy,
+            state,
+        })
+    }
+
+    /// [`Request::UpdatePolicyConfirm`]: the person confirmed `[update]`
+    /// in `senate.toml` (the guard made sure it is the person).
+    fn on_update_policy_confirm(
+        &self,
+        expected: Option<crate::update::UpdateConfig>,
+    ) -> Result<ipc::UpdatePolicyStatus, IpcError> {
+        let facts = crate::update::InstallFacts::current(&self.home);
+        crate::update::policy::confirm_update_policy(&self.home, expected, &facts)
+            .map_err(|error| IpcError::bad_request(format!("{error:#}")))
+    }
 }

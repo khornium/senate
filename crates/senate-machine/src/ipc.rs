@@ -732,6 +732,17 @@ pub struct MachineInfo {
     /// `None` when unknown (an older node, not a Mac).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<String>,
+    /// It may be updated on its control plane's word: an official install
+    /// whose own `[update] remote` a local person confirmed. `false` for
+    /// an older node, which says nothing.
+    #[serde(default)]
+    pub update_capable: bool,
+    /// A newer Senate release it knows of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+    /// Where its update stands ([`crate::update::UpdatePhase::name`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_phase: Option<String>,
 }
 
 /// `Request::Machines`: this machine (`local`) first, then its nodes.
@@ -2356,6 +2367,34 @@ pub enum Request {
     CallerSession,
     /// Check the operator before a CLI-side host configuration change.
     VerifyHostOperator,
+    /// What Senate version runs, what is known of newer releases, and the
+    /// `[update]` policy in force ([`UpdateStatusReply`]). A read.
+    UpdateStatus,
+    /// Install a Senate release on this machine now, or on `machines` of
+    /// its control plane: the person's own act (Touch ID, or their own
+    /// terminal), never an agent's, never over SSH. Only a semver string
+    /// crosses the wire: no URL, hash, path or binary.
+    UpdateApply {
+        /// A version to install; the latest release when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+        /// Restart the daemon onto it once idle.
+        #[serde(default)]
+        restart: bool,
+        /// Compute nodes to update after this machine (control plane).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        machines: Vec<String>,
+    },
+    /// A local person confirms the `[update]` policy in `senate.toml`, so
+    /// it is in force above what they confirmed before
+    /// ([`crate::update::policy`]). The person's own act, like
+    /// `update_apply`.
+    UpdatePolicyConfirm {
+        /// The policy the person was shown: refused if the file says
+        /// something else now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<crate::update::UpdateConfig>,
+    },
     /// Inspect an identified session after verifying the calling process.
     Whoami {
         session: SessionSelector,
@@ -3040,6 +3079,11 @@ pub struct ReviewModeReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::review_mode::ReviewMode>,
 }
+
+/// Replies to [`Request::UpdateStatus`], [`Request::UpdateApply`] and
+/// [`Request::UpdatePolicyConfirm`] (the latter an
+/// [`crate::update::UpdatePolicyStatus`]).
+pub use crate::update::{UpdateApplyReply, UpdatePolicyStatus, UpdateStatusReply};
 
 /// Reply to [`Request::SetUnsafeMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

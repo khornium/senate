@@ -1743,6 +1743,9 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
             trusted_repos: vec!["/srv/repo".into()],
             session_count: 1,
             hardware: Some("macstudio".into()),
+            update_capable: false,
+            update_available: None,
+            update_phase: None,
         });
     }
     let daemon = FakeDaemon::start(&socket, Arc::clone(&world));

@@ -30,7 +30,8 @@ senate-log = { workspace = true }
 senate-server = { workspace = true }
 senate-speaker = { workspace = true }
 senate-work = { workspace = true }
-senate-machine = { workspace = true }
+# `updater`: the daemon updates itself (`[update]`).
+senate-machine = { workspace = true, features = ["updater"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

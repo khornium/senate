@@ -619,6 +619,9 @@ impl Front {
             trusted_repos: Vec::new(),
             session_count: 0,
             hardware: None,
+            update_capable: false,
+            update_available: None,
+            update_phase: None,
         }];
         machines.extend(mine.machines);
         Reply::ok(&MachinesReply {

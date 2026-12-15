@@ -1007,15 +1007,80 @@ pub fn record_signed_copy(to: &Path, from_bytes: &[u8], signed: bool) -> anyhow:
 /// as the service: on macOS, a `senated` that checks code identity is
 /// signed `dev.senate.daemon` unless it already is. Returns whether it
 /// signed.
+///
+/// On an official install (this program, or the copy at `to` it
+/// replaces, is signed with Senate's Developer ID) nothing is ever signed
+/// ad hoc: the staged `senated` or `senate` must itself carry Senate's
+/// Developer ID signature, or it is refused and nothing is replaced. Only
+/// a `self-built` build or `[security] unsafe_allow_mixed_app` signs
+/// whatever it is given.
 pub fn prepare_staged_program(staged: &Path, to: &Path) -> anyhow::Result<bool> {
     #[cfg(target_os = "macos")]
-    if crate::app_confirmation::code_identity()
-        && to.file_name().is_some_and(|name| name == "senated")
-    {
-        return crate::app_confirmation::macos::ensure_daemon_code_identity(staged);
+    if crate::app_confirmation::code_identity() {
+        use crate::app_confirmation::macos;
+        let identifier = to
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(staged_identifier);
+        if let Some(identifier) = identifier {
+            let official = !crate::app_confirmation::SELF_BUILT
+                && !crate::app_confirmation::unsafe_mixed_app()
+                && (macos::running_developer_id() || macos::is_developer_id(to, identifier));
+            match staged_check(identifier, official) {
+                StagedCheck::DeveloperId => {
+                    macos::verify_developer_id(staged, identifier).with_context(|| {
+                        format!(
+                            "{} replaces Senate's Developer ID signed {}, so it must be one too",
+                            staged.display(),
+                            to.display()
+                        )
+                    })?;
+                    return Ok(false);
+                }
+                StagedCheck::SignDaemon => {
+                    return macos::ensure_daemon_code_identity(staged);
+                }
+                StagedCheck::AsIs => {}
+            }
+        }
     }
     let _ = (staged, to);
     Ok(false)
+}
+
+/// What a staged program copy needs before it replaces the service's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedCheck {
+    /// Senate's Developer ID signature, checked; never signed here.
+    DeveloperId,
+    /// The daemon's identity, signed ad hoc if it has none.
+    SignDaemon,
+    /// Nothing.
+    AsIs,
+}
+
+/// The signing identifier the service's copy named `name` carries.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn staged_identifier(name: &str) -> Option<&'static str> {
+    match name {
+        "senated" => Some(crate::app_confirmation::DAEMON_IDENTIFIER),
+        "senate" => Some(crate::app_confirmation::CLI_IDENTIFIER),
+        _ => None,
+    }
+}
+
+/// [`StagedCheck`] for a copy signed `identifier`, on an `official`
+/// install or not.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn staged_check(identifier: &str, official: bool) -> StagedCheck {
+    if official {
+        StagedCheck::DeveloperId
+    } else if identifier == crate::app_confirmation::DAEMON_IDENTIFIER {
+        StagedCheck::SignDaemon
+    } else {
+        StagedCheck::AsIs
+    }
 }
 
 /// The service stages the daemon, its Windows launcher, and the sibling
@@ -2004,6 +2069,26 @@ pub fn current_windows_user() -> Option<String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// An official install never signs a staged copy ad hoc: it must carry
+    /// Senate's Developer ID, daemon and command alike. Elsewhere only the
+    /// daemon is given its identity.
+    #[test]
+    fn an_official_install_checks_staged_copies_and_never_signs_them() {
+        use crate::app_confirmation::{CLI_IDENTIFIER, DAEMON_IDENTIFIER};
+        assert_eq!(staged_identifier("senated"), Some(DAEMON_IDENTIFIER));
+        assert_eq!(staged_identifier("senate"), Some(CLI_IDENTIFIER));
+        assert_eq!(staged_identifier("senated.exe"), None);
+        assert_eq!(staged_identifier("README.md"), None);
+        for identifier in [DAEMON_IDENTIFIER, CLI_IDENTIFIER] {
+            assert_eq!(staged_check(identifier, true), StagedCheck::DeveloperId);
+        }
+        assert_eq!(
+            staged_check(DAEMON_IDENTIFIER, false),
+            StagedCheck::SignDaemon
+        );
+        assert_eq!(staged_check(CLI_IDENTIFIER, false), StagedCheck::AsIs);
+    }
 
     #[test]
     fn the_brief_status_says_whether_it_runs_and_what_to_do_when_it_does_not() {
