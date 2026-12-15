@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "senate"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "senate-a2a"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2686,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "senate-acp"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2698,7 +2698,7 @@ dependencies = [
 
 [[package]]
 name = "senate-app-core"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "senate-bridge"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "senate-core"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "senate-e2e"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "senate-ipc"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "agentamer",
  "anyhow",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "senate-log"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2845,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "senate-machine"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "agentamer",
  "anyhow",
@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "senate-markdown"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "comrak",
  "senate-core",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-client"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-protocol"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -2973,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "senate-remote-admin"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "senate-scene"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "hex",
  "rustix",
@@ -3003,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "senate-server"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "senate-speaker"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "basis",
@@ -3058,14 +3058,14 @@ dependencies = [
 
 [[package]]
 name = "senate-uniffi-bindgen"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "senate-work"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "senate-core",
@@ -3080,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "senated"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "async-trait",
