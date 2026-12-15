@@ -137,6 +137,17 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
         .get("command")
         .and_then(Item::as_str)
         .map(str::to_string);
+    if present
+        && (server.contains_key("url")
+            || server
+                .get("type")
+                .is_some_and(|v| v.as_str() != Some("stdio"))
+            || !command
+                .as_deref()
+                .is_some_and(|cmd| cmd == exe || super::senate_name(cmd)))
+    {
+        return Err("mcp_servers.senate belongs to another server / 同名 MCP 服务冲突".into());
+    }
     let args: Option<Vec<String>> = server.get("args").and_then(Item::as_array).map(|a| {
         a.iter()
             .filter_map(Value::as_str)
@@ -174,12 +185,7 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
 
     let previous_exe = command
         .as_deref()
-        .filter(|path| {
-            matches!(
-                Path::new(path).file_name().and_then(|name| name.to_str()),
-                Some("senate" | "senate-bridge")
-            )
-        })
+        .filter(|path| super::senate_name(path))
         .unwrap_or(exe);
     // [[hooks.<Event>]]
     let hooks = root

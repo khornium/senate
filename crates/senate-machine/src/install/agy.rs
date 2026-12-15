@@ -6,7 +6,7 @@
 //!   A server here keeps its name; one inside an agy plugin would be renamed
 //!   `<plugin>_senate`.
 //! - `config/hooks.json`, agy's global hooks, under one named hook `senate`
-//!   that Senate owns whole: `SessionStart` → `hook session-start --runtime agy`
+//!   with these handlers: `SessionStart` → `hook session-start --runtime agy`
 //!   and `PreInvocation` (before each model call) → `hook user-prompt-submit
 //!   --runtime agy`, and `Stop` (the end of a turn) → `hook stop --runtime
 //!   agy`, which keeps the agent going when messages arrived during the
@@ -109,6 +109,14 @@ pub fn merge_mcp(config: &mut Value, exe: &str) -> Result<Vec<String>, String> {
     let servers = object(servers, "`mcpServers` in mcp_config.json")?;
     let present = servers.contains_key(SERVER_NAME);
     let server = servers.entry(SERVER_NAME).or_insert_with(|| json!({}));
+    if present
+        && (!super::stdio_entry(server)
+            || !server["command"]
+                .as_str()
+                .is_some_and(|cmd| cmd == exe || super::senate_name(cmd)))
+    {
+        return Err("mcpServers.senate belongs to another server / 同名 MCP 服务冲突".into());
+    }
     let server = object(server, "`mcpServers.senate` in mcp_config.json")?;
     let args = json!(mcp_args());
     let want = format!("{exe} {}", mcp_args().join(" "));
@@ -158,26 +166,49 @@ pub fn hook_entry(exe: &str) -> Value {
     Value::Object(hook)
 }
 
-/// The named hook `senate`, whole; other named hooks are not touched.
+/// Refresh only Senate handlers, preserving unrelated fields and commands.
 pub fn merge_hooks(hooks: &mut Value, exe: &str) -> Result<Vec<String>, String> {
     let hooks = object(hooks, "hooks.json")?;
+    let change = if hooks.contains_key(HOOK_NAME) {
+        '~'
+    } else {
+        '+'
+    };
+    let target = object(
+        hooks.entry(HOOK_NAME).or_insert_with(|| json!({})),
+        "senate",
+    )?;
     let want = hook_entry(exe);
-    match hooks.get(HOOK_NAME) {
-        Some(current) if *current == want => Ok(Vec::new()),
-        current => {
-            let change = if current.is_some() { '~' } else { '+' };
-            hooks.insert(HOOK_NAME.into(), want);
-            Ok(HOOKS
-                .iter()
-                .map(|(event, sub)| {
-                    format!(
-                        "{change} {HOOK_NAME}.{event}: {}",
-                        runtime_hook_command(exe, sub, "agy")
-                    )
-                })
-                .collect())
+    let mut changes = Vec::new();
+    for (event, sub) in HOOKS {
+        let handlers = target
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("invalid agy hook list")?;
+        let command = runtime_hook_command(exe, sub, "agy");
+        if let Some(handler) = handlers.iter_mut().find(|h| {
+            h["command"] == command
+                || h["command"]
+                    .as_str()
+                    .is_some_and(|c| super::is_runtime_hook(c, sub, "agy"))
+        }) {
+            if handler["command"] == command {
+                continue;
+            }
+            handler["command"] = json!(command);
+            if handler.get("type").is_none() {
+                handler["type"] = json!("command");
+            }
+            if handler.get("timeout").is_none() {
+                handler["timeout"] = json!(HOOK_TIMEOUT_SECS);
+            }
+        } else {
+            handlers.push(want[event][0].clone());
         }
+        changes.push(format!("{change} {HOOK_NAME}.{event}: {command}"));
     }
+    Ok(changes)
 }
 
 /// `mcp(senate/*)` in `permissions.allow`.

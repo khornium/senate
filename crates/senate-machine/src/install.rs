@@ -48,6 +48,15 @@ use serde_json::{Map, Value, json};
 
 use crate::mcp::SERVER_NAME;
 
+/// Build private harness registrations without applying a global install.
+pub mod scoped {
+    pub use crate::host::scoped::{
+        agy_permissions, claude_session_for_home, codex_config_for_home, native_agy_ready,
+    };
+    pub use senate_host::harness::codex::command_hash;
+    pub use senate_host::pty::Launch;
+}
+
 pub mod agy;
 pub mod codex;
 mod harness;
@@ -390,22 +399,57 @@ pub fn hook_command(exe: &str, subcommand: &str) -> String {
     format!("{} hook {subcommand}", command_word(exe))
 }
 
-/// Whether `command` runs one of our binaries: `senate`, or `senate-bridge`
-/// as an install before the rename wrote it, at any path.
-pub(crate) fn runs_senate(command: &str) -> bool {
-    // A quoted program may hold spaces (`"C:/Program Files/…"`).
-    let command = command.trim_start();
-    let program = match command.chars().next() {
-        Some(quote @ ('\'' | '"')) => command[1..].split(quote).next().unwrap_or_default(),
-        _ => command.split_whitespace().next().unwrap_or_default(),
-    };
-    // Windows paths take either separator and end in `.exe`.
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+/// Parse the literal words emitted by command_word. No evaluation, shell
+/// operators, command substitution, redirections or unterminated quotes.
+pub(crate) fn command_words(command: &str) -> Option<Vec<String>> {
+    let mut chars = command.trim().chars().peekable();
+    let mut words = Vec::new();
+    while chars.peek().is_some() {
+        let mut word = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, ' ' | '\t') => break,
+                (None, '\\') if chars.peek() == Some(&'\'') => word.push(chars.next()?),
+                (_, '\n' | '\r' | '\0') => return None,
+                (None, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | '#') => {
+                    return None;
+                }
+                (None | Some('"'), '$' | '`') => return None,
+                _ => word.push(c),
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        words.push(word);
+        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+    }
+    Some(words)
+}
+
+pub(crate) fn senate_name(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
     let name = name
         .strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".EXE"))
         .unwrap_or(name);
-    name == "senate" || name == "senate-bridge"
+    matches!(name, "senate" | "senate-bridge")
+}
+
+#[cfg(test)]
+fn runs_senate(command: &str) -> bool {
+    command_words(command)
+        .and_then(|v| v.into_iter().next())
+        .is_some_and(|exe| senate_name(&exe))
+}
+
+pub(crate) fn stdio_entry(entry: &Value) -> bool {
+    entry.get("url").is_none()
+        && entry.get("serverUrl").is_none()
+        && entry.get("type").is_none_or(|v| v == "stdio")
 }
 
 /// The hook `install` writes for `runtime` (`claude`, `codex`, `agy`).
@@ -417,14 +461,13 @@ pub fn runtime_hook_command(exe: &str, subcommand: &str, runtime: &str) -> Strin
 /// another path, by the binary's old name, or with the runtime flag of an
 /// earlier release (none for Claude Code, `--codex`, `--agy`).
 pub(crate) fn is_runtime_hook(command: &str, subcommand: &str, runtime: &str) -> bool {
-    let command = command.trim_end();
-    let old = match runtime {
-        "claude" => format!("hook {subcommand}"),
-        other => format!("hook {subcommand} --{other}"),
+    let Some(words) = command_words(command) else {
+        return false;
     };
-    runs_senate(command)
-        && (command.ends_with(&old)
-            || command.ends_with(&format!("hook {subcommand} --runtime {runtime}")))
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    matches!(words.as_slice(), [exe, "hook", sub, flags @ ..] if senate_name(exe) && *sub == subcommand &&
+        (flags == ["--runtime", runtime] || (runtime == "claude" && flags.is_empty()) ||
+        (runtime != "claude" && flags == [format!("--{runtime}")])))
 }
 
 fn is_ours(command: &str, subcommand: &str) -> bool {
@@ -505,13 +548,13 @@ pub(crate) fn claude_mcp_matches(entry: &Value, exe: &Path) -> bool {
         && entry["args"] == json!(["mcp"])
 }
 
-fn mcp_plan(opts: &InstallOptions) -> McpPlan {
+fn mcp_plan(opts: &InstallOptions) -> anyhow::Result<McpPlan> {
     let Some(entry) = std::fs::read_to_string(&opts.user_config)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("mcpServers")?.get(SERVER_NAME).cloned())
     else {
-        return McpPlan::Add;
+        return Ok(McpPlan::Add);
     };
     let command = entry.get("command").and_then(Value::as_str).unwrap_or("");
     let args: Vec<&str> = entry
@@ -519,13 +562,17 @@ fn mcp_plan(opts: &InstallOptions) -> McpPlan {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if claude_mcp_matches(&entry, &opts.exe) {
+    anyhow::ensure!(
+        stdio_entry(&entry) && (senate_name(command) || Some(command) == opts.exe.to_str()),
+        "mcpServers.senate belongs to another server / 同名 MCP 服务冲突"
+    );
+    Ok(if claude_mcp_matches(&entry, &opts.exe) {
         McpPlan::Present
     } else {
         McpPlan::Replace {
             current: format!("{command} {}", args.join(" ")).trim().to_string(),
         }
-    }
+    })
 }
 
 fn add_args(opts: &InstallOptions) -> Vec<String> {
@@ -1083,6 +1130,14 @@ mod tests {
 
     #[test]
     fn quoting() {
+        for path in ["/a b/it's/汉字/senate", "/opt/bin/senate.exe"] {
+            let cmd = format!("{} hook stop --runtime claude", shell_quote(path));
+            assert_eq!(command_words(&cmd).unwrap()[0], path);
+            assert!(is_runtime_hook(&cmd, "stop", "claude"));
+            for chain in [";", "&&", "||", "|", "\n"] {
+                assert!(!runs_senate(&format!("{cmd}{chain}echo unsafe")));
+            }
+        }
         assert_eq!(shell_quote("/usr/bin/x"), "/usr/bin/x");
         assert_eq!(shell_quote("/a b/x"), "'/a b/x'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");

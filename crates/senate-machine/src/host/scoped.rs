@@ -40,128 +40,517 @@ fn codex_user(path: &Path) -> Result<Value> {
     }))
 }
 
-fn claude_mcp_installed(opts: &install::InstallOptions) -> Result<bool> {
+fn default_home() -> Option<PathBuf> {
+    dirs::home_dir().map(|p| p.join(".senate"))
+}
+
+fn is_default(home: &Path) -> bool {
+    default_home().is_some_and(|p| crate::paths::same_home(&p, home))
+}
+
+fn equivalent(current: &Path, exe: &Path, home: &Path) -> bool {
+    if ![current, exe]
+        .iter()
+        .all(|p| p.is_absolute() && super::executable(p))
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (current.metadata(), exe.metadata())
+            && (a.dev(), a.ino()) == (b.dev(), b.ino())
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if crate::paths::same_home(current, exe) {
+        return true;
+    }
+
+    let managed = |bin: &Path| {
+        ["senate", "senate.exe"]
+            .iter()
+            .any(|name| exe == bin.join(name))
+    };
+    if managed(&home.join("bin")) {
+        return true;
+    }
+    if !is_default(home) {
+        return false;
+    }
+    dirs::home_dir().is_some_and(|root| {
+        managed(&root.join(".local/bin"))
+            || managed(&root.join(".senate/bin"))
+            || (cfg!(target_os = "macos")
+                && (managed(&root.join("Library/Application Support/dev.senate.Senate/bin"))
+                    || managed(Path::new("/Applications/Senate.app/Contents/MacOS"))
+                    || managed(Path::new("/Applications/Senate.app/Contents/Helpers"))))
+    })
+}
+
+fn disabled(entry: &Value) -> bool {
+    entry["enabled"] == false || entry["disabled"] == true
+}
+
+fn env_matches(env: &Value, home: &Path) -> bool {
+    env.get("SENATE_HOME").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|s| crate::paths::same_home(Path::new(s), home))
+    })
+}
+
+fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a str]) {
+    match args {
+        ["--home", dir, rest @ ..] => (Some(Path::new(dir)), rest),
+        [flag, rest @ ..] if flag.starts_with("--home=") => (Some(Path::new(&flag[7..])), rest),
+        _ => (None, args),
+    }
+}
+
+fn registered_bridge(
+    server: &Value,
+    current: &Path,
+    args: &[&str],
+    home: &Path,
+    neutral: bool,
+) -> bool {
+    let Some(words) = server["args"]
+        .as_array()
+        .and_then(|v| v.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let (pin, rest) = split_home(&words);
+    install::stdio_entry(server)
+        && !disabled(server)
+        && rest == args
+        && pin.map_or_else(
+            || {
+                (neutral || server["env"].get("SENATE_HOME").is_some())
+                    && env_matches(&server["env"], home)
+            },
+            |p| crate::paths::same_home(p, home),
+        )
+        && server["command"]
+            .as_str()
+            .is_some_and(|exe| equivalent(current, Path::new(exe), home))
+}
+
+fn claude_mcp_installed(opts: &install::InstallOptions, home: &Path) -> Result<bool> {
     let user = json(&opts.user_config)?;
+    if user["disabledMcpServers"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|s| s == SERVER_NAME))
+    {
+        anyhow::bail!(
+            "{}",
+            opts.locale.pick(
+                "Claude 已禁用 Senate MCP，请检查 disabledMcpServers。",
+                "Claude disabled Senate MCP. Check disabledMcpServers."
+            )
+        );
+    }
     let Some(entry) = user["mcpServers"].get(SERVER_NAME) else {
         return Ok(false);
     };
-    anyhow::ensure!(install::claude_mcp_matches(entry, &opts.exe), "{}", opts.locale.pick(
-        "Claude 的用户级 mcpServers.senate 命令或参数与当前 Senate 不匹配。请运行 senate setup install --yes 刷新，或运行 senate setup uninstall --yes 移除旧配置。",
-        "Claude's user-level mcpServers.senate command or arguments differ from this Senate installation. Run senate setup install --yes to refresh or senate setup uninstall --yes to remove the stale entry."
+    let senate = entry["command"].as_str().is_some_and(|cmd| {
+        install::senate_name(cmd) || equivalent(&opts.exe, Path::new(cmd), home)
+    });
+    anyhow::ensure!(install::stdio_entry(entry) && senate, "{}", opts.locale.pick(
+        "Claude 的 mcpServers.senate 已被其他服务占用，请先重命名。",
+        "Claude mcpServers.senate belongs to another server. Rename the conflicting entry first."
     ));
-    Ok(true)
+    anyhow::ensure!(
+        !disabled(entry),
+        "{}",
+        opts.locale.pick(
+            "Claude 已禁用 mcpServers.senate。",
+            "Claude mcpServers.senate is disabled by the user."
+        )
+    );
+    Ok(registered_bridge(
+        entry,
+        &opts.exe,
+        &["mcp"],
+        home,
+        is_default(home),
+    ))
 }
 
-fn claude_commands<'a>(hooks: &'a Value, event: &str) -> impl Iterator<Item = &'a str> {
-    hooks[event]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-        .filter(|handler| handler["type"] == "command")
-        .filter_map(|handler| handler["command"].as_str())
+#[derive(Debug, PartialEq)]
+enum HookStatus {
+    ExactAndEffective,
+    Incompatible(&'static str),
+    DisabledByUser,
+    Stale,
+    Missing,
+    Unknown,
 }
 
-// Only the unconditional synchronous command form has the identity built
-// by command_hash. A matcher or extra handler fields can change that hash.
-fn codex_installed(hooks: &Value, event: &str, sub: &str, want: &str, path: &Path) -> bool {
-    let label = sub.replace('-', "_");
-    for (group, entry) in hooks[event].as_array().into_iter().flatten().enumerate() {
-        if entry.get("matcher").is_some() {
-            continue;
-        }
-        for (index, handler) in entry["hooks"].as_array().into_iter().flatten().enumerate() {
-            if handler["type"] != "command"
-                || handler["command"] != want
-                || handler.get("async").is_some_and(|a| a != false)
-                || handler.as_object().is_some_and(|obj| {
-                    obj.keys()
-                        .any(|k| !matches!(k.as_str(), "type" | "command" | "timeout" | "async"))
-                })
-            {
+fn classify_claude(
+    settings: &Value,
+    event: &str,
+    sub: &str,
+    exe: &Path,
+    home: &Path,
+) -> HookStatus {
+    use HookStatus::*;
+    if settings["disableAllHooks"] == true {
+        return DisabledByUser;
+    }
+    let mut status = Missing;
+    for group in settings["hooks"][event].as_array().into_iter().flatten() {
+        for handler in group["hooks"].as_array().into_iter().flatten() {
+            let Some(cmd) = handler["command"].as_str() else {
+                continue;
+            };
+            let Some(words) = install::command_words(cmd) else {
+                if cmd.contains("senate") && cmd.contains(" hook ") {
+                    return Unknown;
+                }
+                continue;
+            };
+            let Some(program) = words.first() else {
+                continue;
+            };
+            let path = Path::new(program);
+            let exact = equivalent(exe, path, home);
+            if !exact && !install::senate_name(program) {
                 continue;
             }
-            let key = format!("{}:{label}:{group}:{index}", path.display());
-            let state = &hooks["state"][key];
-            let timeout = handler["timeout"].as_i64().unwrap_or(600).max(1);
-            if state["enabled"] != false
-                && state["trusted_hash"] == codex::command_hash(&label, want, timeout)
-            {
-                return true;
+            let args: Vec<_> = words[1..].iter().map(String::as_str).collect();
+            let (pin, rest) = split_home(&args);
+            if !rest.contains(&"hook") {
+                continue;
             }
+            if disabled(group) || disabled(handler) {
+                if status != ExactAndEffective {
+                    status = DisabledByUser;
+                }
+                continue;
+            }
+            if !exact && path.is_absolute() && !super::executable(path) {
+                if status == Missing {
+                    status = Stale;
+                }
+                continue;
+            }
+            if !exact {
+                return Incompatible("command");
+            }
+            if status == ExactAndEffective {
+                return Incompatible("duplicate");
+            }
+            if !matches!(rest, ["hook",s] | ["hook",s,"--runtime","claude"] | ["hook",s,"--runtime=claude"] if *s == sub)
+            {
+                return Incompatible("argv");
+            }
+            if !pin.map_or_else(
+                || env_matches(&settings["env"], home),
+                |p| crate::paths::same_home(p, home),
+            ) {
+                return Incompatible("SENATE_HOME");
+            }
+            if group.get("matcher").is_some_and(|m| m != "*") {
+                return Incompatible("matcher");
+            }
+            if handler.get("async").is_some_and(|a| a != false) {
+                return Incompatible("async");
+            }
+            let min = match event {
+                "SessionStart" => 10,
+                "SessionEnd" => 3,
+                _ => 5,
+            };
+            if handler
+                .get("timeout")
+                .is_some_and(|t| t.as_u64().is_none_or(|v| v < min))
+            {
+                return Incompatible("timeout");
+            }
+            if handler["type"] != "command"
+                || group.as_object().is_some_and(|obj| {
+                    obj.keys().any(|k| {
+                        !matches!(k.as_str(), "hooks" | "matcher" | "enabled" | "disabled")
+                    })
+                })
+                || handler.as_object().is_some_and(|obj| {
+                    obj.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "command" | "type" | "async" | "timeout" | "enabled" | "disabled"
+                        )
+                    })
+                })
+            {
+                return Incompatible("handler");
+            }
+            status = ExactAndEffective;
         }
     }
-    false
+    status
 }
 
-// A service can use a managed copy of the CLI while the user installed
-// their integration with another working Senate executable.
-fn registered_bridge<'a>(server: &'a Value, current: &Path, args: &[&str]) -> Option<&'a str> {
-    if server["enabled"] == false
-        || server["disabled"] == true
-        || server["args"] != serde_json::json!(args)
-    {
-        return None;
+struct ClaudePlan {
+    lifecycle: Vec<(&'static str, String)>,
+    warning: Option<String>,
+    installed: bool,
+}
+
+fn scoped_command(exe: &str, home: &str, sub: &str) -> String {
+    format!(
+        "{} --home {} hook {sub}",
+        install::command_word(exe),
+        install::command_word(home)
+    )
+}
+
+fn claude_plan(opts: &install::InstallOptions, home: &Path) -> Result<ClaudePlan> {
+    let settings = json(&opts.settings_path())?;
+    let installed = claude_mcp_installed(opts, home)?;
+    let mut lifecycle = Vec::new();
+    let mut warning = None;
+    let locale = opts.locale;
+    for (event, sub) in install::HOOKS {
+        match classify_claude(&settings, event, sub, &opts.exe, home) {
+            HookStatus::ExactAndEffective => continue,
+            HookStatus::DisabledByUser => {
+                warning = Some(
+                    locale
+                        .pick(
+                            "Claude 已禁用钩子，请检查 disableAllHooks 或 enabled。",
+                            "Claude hooks disabled by user. Check disableAllHooks or enabled.",
+                        )
+                        .to_owned(),
+                );
+                continue;
+            }
+            HookStatus::Missing => {}
+            HookStatus::Stale => {
+                warning = Some(
+                    locale
+                        .pick(
+                            "Claude 的旧 Senate 钩子程序不可用，将使用会话钩子。",
+                            "A stale Claude Senate executable is unavailable. Using a scoped hook.",
+                        )
+                        .to_owned(),
+                )
+            }
+            status => {
+                let field = if let HookStatus::Incompatible(field) = status {
+                    field
+                } else {
+                    "command"
+                };
+                anyhow::bail!("{}",locale.pick(
+                    format!("Claude {event} 的 Senate 钩子冲突（{field}），请检查 settings.json 以免重复触发。"),
+                    format!("Conflicting Claude Senate {event} hook ({field}). Check settings.json to avoid duplicate execution.")));
+            }
+        }
+        let cmd = scoped_command(
+            opts.exe.to_str().context("non-UTF-8 bridge")?,
+            home.to_str().context("non-UTF-8 home")?,
+            sub,
+        );
+        lifecycle.push((event, format!("{cmd} --runtime claude")));
     }
-    let exe = server["command"].as_str()?;
-    let path = Path::new(exe);
-    (path == current
-        || (path.is_absolute()
-            && install::runs_senate(&install::command_word(exe))
-            && super::executable(path)))
-    .then_some(exe)
+    Ok(ClaudePlan {
+        lifecycle,
+        warning,
+        installed,
+    })
 }
 
 const CODEX_ARGS: &[&str] = &["mcp", "--runtime", "codex"];
 
 fn hosted_codex_hooks() -> impl Iterator<Item = (&'static str, &'static str)> {
-    // The host sends HostedSessionEnd even on crash. Prompt submission
-    // still drives checks.alive and Working, independently of WS delivery.
     install::HOOKS
         .into_iter()
         .filter(|(event, _)| *event != "SessionEnd")
 }
 
-pub(crate) fn shared_codex_ready(path: &Path, bridge: &Path) -> Result<bool> {
-    let user = codex_user(path)?;
-    let Some(exe) = registered_bridge(&user["mcp_servers"][SERVER_NAME], bridge, CODEX_ARGS) else {
-        return Ok(false);
-    };
-    Ok(hosted_codex_hooks().all(|(event, sub)| {
-        codex_installed(
-            &user["hooks"],
-            event,
-            sub,
-            &install::codex::hook_command(exe, sub),
-            path,
-        )
-    }))
+struct CodexUser<'a> {
+    user: &'a Value,
+    path: &'a Path,
+    bridge: &'a Path,
+    home: &'a Path,
+    neutral: bool,
 }
 
-fn native_agy_ready(gemini: &Path, bridge: &Path) -> Result<bool> {
+impl CodexUser<'_> {
+    fn installed(&self, event: &str, sub: &str) -> Result<Option<codex::ExpectedHook>> {
+        let label = sub.replace('-', "_");
+        let hooks = &self.user["hooks"];
+        let mut found = None;
+        for (group, entry) in hooks[event].as_array().into_iter().flatten().enumerate() {
+            for (index, handler) in entry["hooks"].as_array().into_iter().flatten().enumerate() {
+                let Some(cmd) = handler["command"].as_str() else {
+                    continue;
+                };
+                let key = format!("{}:{label}:{group}:{index}", self.path.display());
+                let state = &hooks["state"][&key];
+                let Some(words) = install::command_words(cmd) else {
+                    if cmd.contains("senate")
+                        && cmd.contains(" hook ")
+                        && state["enabled"] != false
+                        && state["trusted_hash"].is_string()
+                    {
+                        anyhow::bail!(
+                            "Conflicting Codex {event} Senate command / Codex {event} 的 Senate 命令冲突"
+                        );
+                    }
+                    continue;
+                };
+                let Some(program) = words.first() else {
+                    continue;
+                };
+                let path = Path::new(program);
+                let exact = equivalent(self.bridge, path, self.home);
+                if !exact
+                    && (!install::senate_name(program)
+                        || (path.is_absolute() && !super::executable(path)))
+                {
+                    continue;
+                }
+                let args: Vec<_> = words[1..].iter().map(String::as_str).collect();
+                let (pin, rest) = split_home(&args);
+                if !rest.contains(&"hook") || handler["type"] != "command" {
+                    continue;
+                }
+                let timeout = handler["timeout"].as_i64().unwrap_or(600);
+                let hash = codex::command_hash(&label, cmd, timeout);
+                let matches = pin.map_or_else(
+                    || {
+                        self.neutral
+                            && [
+                                &self.user["mcp_servers"][SERVER_NAME]["env"],
+                                &self.user["shell_environment_policy"]["set"],
+                                &self.user["env"],
+                            ]
+                            .iter()
+                            .all(|env| env_matches(env, self.home))
+                    },
+                    |p| crate::paths::same_home(p, self.home),
+                );
+                let correct_argv = matches!(rest,
+                    ["hook",s,"--runtime","codex"] | ["hook",s,"--codex"] |
+                    ["hook",s,"--runtime=codex"] if *s==sub);
+                let valid = exact
+                    && matches
+                    && correct_argv
+                    && entry.get("matcher").is_none()
+                    && handler.get("async").is_none_or(|a| a == false)
+                    && handler.get("timeout").is_none_or(|t| {
+                        t.as_i64()
+                            .is_some_and(|v| v >= install::codex::timeout_for(event))
+                    })
+                    && handler.as_object().is_some_and(|obj| {
+                        obj.keys()
+                            .all(|k| matches!(k.as_str(), "type" | "command" | "timeout" | "async"))
+                    });
+                if state["enabled"] == false {
+                    if !matches || !correct_argv || !exact {
+                        continue;
+                    }
+                } else if valid {
+                    if state["trusted_hash"] != hash {
+                        continue;
+                    }
+                } else if !state["trusted_hash"].is_string() {
+                    continue;
+                } else {
+                    anyhow::bail!(
+                        "Conflicting Codex {event} Senate hook. Check command, home, matcher, async and timeout / Codex {event} 的 Senate 钩子冲突，请检查命令、目录、匹配和超时。"
+                    );
+                }
+                anyhow::ensure!(
+                    found.is_none(),
+                    "Duplicate Codex {event} Senate hooks / Codex {event} 的 Senate 钩子重复"
+                );
+                found = Some(codex::ExpectedHook {
+                    event: event.into(),
+                    source: codex::ExpectedHookSource::User,
+                    key: Some(key),
+                    expected_hash: hash,
+                    timeout_sec: timeout.max(1) as u64,
+                });
+            }
+        }
+        Ok(found)
+    }
+}
+
+pub(crate) fn shared_codex_ready(path: &Path, bridge: &Path) -> Result<bool> {
+    let user = codex_user(path)?;
+    let paths = crate::Paths::from_env()?;
+    let home = paths.home();
+    let neutral = is_default(home);
+    if !registered_bridge(
+        &user["mcp_servers"][SERVER_NAME],
+        bridge,
+        CODEX_ARGS,
+        home,
+        neutral,
+    ) {
+        return Ok(false);
+    }
+    let profile = CodexUser {
+        user: &user,
+        path,
+        bridge,
+        home,
+        neutral,
+    };
+    for (event, sub) in hosted_codex_hooks() {
+        let Some(hook) = profile.installed(event, sub)? else {
+            return Ok(false);
+        };
+        if user["hooks"]["state"][hook.key.unwrap_or_default()]["enabled"] == false {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Report native hook and MCP readiness independently, in that order.
+pub fn native_agy_ready(gemini: &Path, bridge: &Path, home: &Path) -> Result<(bool, bool)> {
     let config = gemini.join("config");
     let servers = json(&config.join("mcp_config.json"))?;
-    let Some(exe) = registered_bridge(
+    let mcp = registered_bridge(
         &servers["mcpServers"][SERVER_NAME],
         bridge,
         &install::agy::mcp_args(),
-    ) else {
-        return Ok(false);
-    };
+        home,
+        true,
+    );
     let hooks = json(&config.join("hooks.json"))?;
-    if hooks[SERVER_NAME]["enabled"] == false || hooks[SERVER_NAME]["disabled"] == true {
-        return Ok(false);
-    }
-    Ok(install::agy::HOOKS.into_iter().all(|(event, sub)| {
-        let want = install::runtime_hook_command(exe, sub, "agy");
-        hooks[SERVER_NAME][event]
-            .as_array()
-            .is_some_and(|handlers| {
+    let target = &hooks[SERVER_NAME];
+    let ready = !disabled(target)
+        && env_matches(&target["env"], home)
+        && install::agy::HOOKS.into_iter().all(|(event, sub)| {
+            target[event].as_array().is_some_and(|handlers| {
                 handlers.iter().any(|h| {
-                    h["type"] == "command" && h["command"] == want && h["enabled"] != false
+                    let Some(cmd) = h["command"].as_str() else {
+                        return false;
+                    };
+                    let Some(words) = install::command_words(cmd) else {
+                        return false;
+                    };
+                    let Some(exe) = words.first() else {
+                        return false;
+                    };
+                    h["type"] == "command"
+                        && !disabled(h)
+                        && env_matches(&h["env"], home)
+                        && equivalent(bridge, Path::new(exe), home)
+                        && cmd == install::runtime_hook_command(exe, sub, "agy")
                 })
             })
-    }))
+        });
+    Ok((ready, mcp))
 }
 
 /// Run in the daemon before spawning a backend, opening a thread or
@@ -182,36 +571,30 @@ pub(crate) fn preflight(
                 Some(program.to_owned()),
             )?
             .with_locale(locale);
-            claude_mcp_installed(&opts)?;
-            let settings = json(&opts.settings_path())?;
-            let exe = opts.exe.to_str().context("non-UTF-8 Claude bridge path")?;
-            for (event, sub) in install::HOOKS {
-                let want = install::runtime_hook_command(exe, sub, "claude");
-                if claude_commands(&settings["hooks"], event)
-                    .any(|cmd| cmd != want && install::is_runtime_hook(cmd, sub, "claude"))
-                {
-                    let message = locale.pick(
-                        format!("Claude 的旧 Senate {event} 钩子仍在配置中。若旧程序仍可运行，事件可能重复触发。请运行 senate setup install --yes 或 senate setup uninstall --yes。"),
-                        format!("A stale Claude {event} hook may fire twice if the old Senate binary still exists. Run senate setup install --yes or senate setup uninstall --yes.")
-                    );
-                    tracing::warn!("{message}");
-                    return Ok(Some(message));
-                }
-            }
+            return Ok(claude_plan(&opts, crate::Paths::from_env()?.home())?.warning);
         }
         HostedRuntime::Agy => {
-            let gemini = gemini_dir(fixture)?;
-            let help = locale.pick(
-                "原生 agy TUI 需要 ~/.gemini/config/hooks.json 和 mcp_config.json 中的 Senate 集成。请运行 senate setup install --yes，或使用无需全局配置的 senate acp agy。",
-                "Native agy TUI requires Senate hooks and MCP in ~/.gemini/config/hooks.json and mcp_config.json. Run senate setup install --yes or use senate acp agy without global setup."
-            );
-            anyhow::ensure!(native_agy_ready(&gemini, bridge).context(help)?, "{help}");
+            let (hooks, mcp) = native_agy_ready(
+                &gemini_dir(fixture)?,
+                bridge,
+                crate::Paths::from_env()?.home(),
+            )?;
+            let missing = match (hooks, mcp) {
+                (true, true) => return Ok(None),
+                (false, true) => "hooks.json",
+                (true, false) => "mcp_config.json",
+                _ => "hooks.json + mcp_config.json",
+            };
+            anyhow::bail!("{}",locale.pick(
+                format!("原生 agy 的 {missing} 缺失、无效或目录冲突。全局设置无法隔离多个 SENATE_HOME，请运行 senate setup install --yes 或 senate acp agy。"),
+                format!("Native agy {missing} missing, invalid or conflicting. Global agy cannot isolate multiple SENATE_HOME instances. Run senate setup install --yes or use senate acp agy.")));
         }
         HostedRuntime::Codex => {
             let home =
                 install::codex::home(fixture.map(|home| home.join("fixture-codex-profile")))?;
             let path = home.join("config.toml");
             if mode == HostedAppServer::Dedicated {
+                codex_config(bridge, &path)?;
                 // The detached supervisor has no stderr. Report malformed
                 // input here and let it prepare the complete session flags.
                 return Ok(codex_user(&path)?.is_null().then(|| locale.pick(
@@ -220,8 +603,8 @@ pub(crate) fn preflight(
                 ).to_owned()));
             }
             let help = locale.pick(
-                "共享 Codex app-server 需要在 CODEX_HOME/config.toml 中启用 Senate MCP 及受信任的钩子。请运行 senate setup install --yes 并检查启用状态，或改用 dedicated 模式。",
-                "Shared Codex requires enabled Senate MCP and trusted hooks in CODEX_HOME/config.toml. Run senate setup install --yes and check they are enabled, or use dedicated mode."
+                "共享 Codex 无法隔离多个 SENATE_HOME。共享 Codex app-server 需要在 CODEX_HOME/config.toml 中启用 Senate MCP 及受信任的钩子。请运行 senate setup install --yes 并检查启用状态，或改用 dedicated 模式。",
+                "Shared Codex cannot isolate multiple SENATE_HOME instances. Shared Codex requires enabled Senate MCP and trusted hooks in CODEX_HOME/config.toml. Run senate setup install --yes and check they are enabled, or use dedicated mode."
             );
             anyhow::ensure!(shared_codex_ready(&path, bridge).context(help)?, "{help}");
         }
@@ -240,7 +623,7 @@ pub(super) fn gemini_dir(fixture: Option<&Path>) -> Result<PathBuf> {
 
 /// Session settings replace a field in agy. Keep allow, deny and any
 /// other permission rules together, without copying workspace trust.
-pub(super) fn agy_permissions(gemini: &Path) -> Result<serde_json::Map<String, Value>> {
+pub fn agy_permissions(gemini: &Path) -> Result<serde_json::Map<String, Value>> {
     let path = gemini.join("antigravity-cli/settings.json");
     let text = read(&path)?;
     let mut settings = if text.trim().is_empty() {
@@ -262,24 +645,32 @@ pub(super) fn claude_session(
     dir: &Path,
     opts: &install::InstallOptions,
 ) -> Result<Launch> {
+    claude_session_for_home(cmd, id, resume, dir, opts, crate::Paths::from_env()?.home())
+}
+
+/// Create Claude's private launch files and arguments for an explicit instance.
+pub fn claude_session_for_home(
+    cmd: Launch,
+    id: &str,
+    resume: bool,
+    dir: &Path,
+    opts: &install::InstallOptions,
+    home: &Path,
+) -> Result<Launch> {
     let exe = opts.exe.to_str().context("non-UTF-8 Claude bridge path")?;
-    let settings = json(&opts.settings_path())?;
-    let lifecycle: Vec<_> = install::HOOKS
-        .into_iter()
-        .filter_map(|(event, sub)| {
-            let command = install::runtime_hook_command(exe, sub, "claude");
-            (!claude_commands(&settings["hooks"], event).any(|cmd| cmd == command))
-                .then_some((event, command))
-        })
-        .collect();
-    let observer = install::hook_command(exe, "hosted-approval");
+    let home = std::path::absolute(home)?;
+    let plan = claude_plan(opts, &home)?;
+    let home = home.to_str().context("non-UTF-8 Senate home")?;
+    let observer = scoped_command(exe, home, "hosted-approval");
     #[cfg(unix)]
     let observer = format!("{observer} >/dev/null 2>&1 || :");
-    let server = (!claude_mcp_installed(opts)?).then_some(StdioServer {
+    let args = ["--home", home, "mcp"];
+    let env = [("SENATE_HOME", home)];
+    let server = (!plan.installed).then_some(StdioServer {
         name: SERVER_NAME,
         command: exe,
-        args: &["mcp"],
-        env: &[],
+        args: &args,
+        env: &env,
     });
     Ok(claude::session_with_config(
         cmd,
@@ -289,63 +680,68 @@ pub(super) fn claude_session(
         claude::SessionConfig {
             observer: &observer,
             accept_inbound: true,
-            lifecycle: &lifecycle,
+            lifecycle: &plan.lifecycle,
             timeout: install::HOOK_TIMEOUT_SECS,
-            env: &[],
+            env: &[("SENATE_HOME", home), ("SENATE_HOSTED_HOME", home)],
             server,
         },
     )?)
 }
 
 pub(super) fn codex_config(exe: &Path, path: &Path) -> Result<codex::SessionConfig> {
-    Ok(codex_config_for_home(exe, path, None)?.0)
+    Ok(codex_config_for_home(exe, path, Some(crate::Paths::from_env()?.home()))?.0)
 }
 
-pub(super) fn codex_config_for_home(
+pub fn codex_config_for_home(
     exe: &Path,
     path: &Path,
-    _senate_home: Option<&Path>,
+    senate_home: Option<&Path>,
 ) -> Result<(codex::SessionConfig, Vec<codex::ExpectedHook>)> {
     let user = codex_user(path)?;
-    let installed = registered_bridge(&user["mcp_servers"][SERVER_NAME], exe, CODEX_ARGS);
+    let default = default_home();
+    let home = senate_home
+        .or(default.as_deref())
+        .context("missing Senate home")?;
+    let profile = CodexUser {
+        user: &user,
+        path,
+        bridge: exe,
+        home,
+        neutral: senate_home.is_none() || is_default(home),
+    };
+    let pin = senate_home
+        .map(|p| p.to_str().context("non-UTF-8 Senate home"))
+        .transpose()?;
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    if let Some(dir) = pin {
+        args.extend(["--home", dir]);
+        env.push(("SENATE_HOME", dir));
+    }
+    args.extend_from_slice(CODEX_ARGS);
     let exe = exe.to_str().context("non-UTF-8 Codex bridge path")?;
     let mut config = codex::SessionConfig::default();
     config.stdio(
         StdioServer {
             name: SERVER_NAME,
             command: exe,
-            args: CODEX_ARGS,
-            env: &[],
+            args: &args,
+            env: &env,
         },
         "approve",
     );
     let mut expected = Vec::new();
     for (event, sub) in hosted_codex_hooks() {
-        let label = sub.replace('-', "_");
-        let timeout = install::codex::timeout_for(event);
-        let timeout_sec = u64::try_from(timeout.max(1)).unwrap_or(10);
-        let command = install::codex::hook_command(exe, sub);
-        let matches = |cmd: &str| codex_installed(&user["hooks"], event, sub, cmd, path);
-        if matches(&command) {
-            expected.push(codex::ExpectedHook {
-                event: event.to_owned(),
-                source: codex::ExpectedHookSource::User,
-                key: None,
-                expected_hash: codex::command_hash(&label, &command, timeout),
-                timeout_sec,
-            });
-        } else if let Some(other) = installed
-            .filter(|other| *other != exe && matches(&install::codex::hook_command(other, sub)))
-        {
-            let other_cmd = install::codex::hook_command(other, sub);
-            expected.push(codex::ExpectedHook {
-                event: event.to_owned(),
-                source: codex::ExpectedHookSource::User,
-                key: None,
-                expected_hash: codex::command_hash(&label, &other_cmd, timeout),
-                timeout_sec,
-            });
+        if let Some(hook) = profile.installed(event, sub)? {
+            expected.push(hook);
         } else {
+            let label = sub.replace('-', "_");
+            let timeout = install::codex::timeout_for(event);
+            let timeout_sec = timeout as u64;
+            let command = match pin {
+                Some(dir) => format!("{} --runtime codex", scoped_command(exe, dir, sub)),
+                None => install::codex::hook_command(exe, sub),
+            };
             config.hook(event, &label, &command, timeout);
             expected.push(codex::ExpectedHook {
                 event: event.to_owned(),
@@ -379,14 +775,39 @@ mod tests {
         )?;
         fs::create_dir_all(&opts.claude_dir)?;
         fs::create_dir_all(opts.codex_config.as_ref().unwrap().parent().unwrap())?;
+        fs::create_dir_all(opts.exe.parent().unwrap())?;
+        fs::hard_link(std::env::current_exe()?, &opts.exe)?;
         Ok(opts)
     }
 
     fn overrides(opts: &install::InstallOptions) -> Result<Value> {
-        let config = codex_config(&opts.exe, opts.codex_config.as_ref().unwrap())?;
+        let config = codex_config_for_home(&opts.exe, opts.codex_config.as_ref().unwrap(), None)?.0;
         Ok(toml::from_str(
             &config.overrides().collect::<Vec<_>>().join("\n"),
         )?)
+    }
+
+    #[test]
+    fn scoped_identity_is_bound_to_a_file_or_the_target_managed_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("one");
+        let current = std::env::current_exe()?;
+        let candidate = home
+            .join("bin")
+            .join(format!("senate{}", std::env::consts::EXE_SUFFIX));
+        fs::create_dir_all(candidate.parent().unwrap())?;
+        fs::write(&candidate, b"fixture")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!equivalent(&current, &candidate, &home));
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))?;
+        }
+        assert!(equivalent(&current, &candidate, &home));
+        assert!(!equivalent(&current, &candidate, &root.path().join("two")));
+        assert!(!equivalent(Path::new("senate"), &candidate, &home));
+        assert!(!equivalent(&current, Path::new("senate"), &home));
+        Ok(())
     }
 
     #[test]
@@ -414,7 +835,7 @@ mod tests {
             codex::command_hash("stop", &command, 17).into();
         assert!(!injected(&user)?);
         user["hooks"]["Stop"][1]["hooks"][0]["async"] = true.into();
-        assert!(injected(&user)?);
+        assert!(injected(&user).is_err());
         let old = install::codex::hook_command("/missing/senate", "stop");
         user["hooks"]["Stop"][1]["hooks"][0] =
             serde_json::json!({"type":"command","command":old,"timeout":17});
@@ -444,11 +865,7 @@ mod tests {
         let mut settings = serde_json::json!({});
         install::merge_settings(&mut settings, "/missing/senate").unwrap();
         fs::write(claude.join("settings.json"), settings.to_string())?;
-        assert!(
-            check(HostedRuntime::Claude)?
-                .unwrap()
-                .contains("fire twice")
-        );
+        assert!(check(HostedRuntime::Claude)?.unwrap().contains("stale"));
         let codex = root.path().join("fixture-codex-profile");
         fs::create_dir_all(&codex)?;
         fs::write(codex.join("config.toml"), "[broken")?;
@@ -481,11 +898,13 @@ mod tests {
         let plan = install::agy::plan(&gemini, exe.to_str().unwrap())?;
         fs::create_dir_all(gemini.join("config"))?;
         fs::write(&plan.mcp.path, plan.mcp.after.to_string())?;
-        assert!(check(HostedRuntime::Agy).is_err());
+        let error = check(HostedRuntime::Agy).unwrap_err().to_string();
+        assert!(error.contains("hooks.json") && !error.contains("mcp_config.json"));
         fs::write(&plan.hooks.path, plan.hooks.after.to_string())?;
         assert!(check(HostedRuntime::Agy)?.is_none());
         fs::write(&plan.mcp.path, "{}")?;
-        assert!(check(HostedRuntime::Agy).is_err());
+        let error = check(HostedRuntime::Agy).unwrap_err().to_string();
+        assert!(error.contains("mcp_config.json") && !error.contains("hooks.json"));
         assert!(!plan.settings.path.exists());
         Ok(())
     }
@@ -524,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_claude_server_is_actionable_and_never_overwritten() -> Result<()> {
+    fn stale_claude_server_is_shadowed_and_never_overwritten() -> Result<()> {
         let root = tempfile::tempdir()?;
         let opts = profile(root.path())?;
         for server in [
@@ -534,16 +953,10 @@ mod tests {
         ] {
             let user = serde_json::json!({"mcpServers":{"senate":server}}).to_string();
             fs::write(&opts.user_config, &user)?;
-            let err = claude_session(Launch::new("fixture"), "id", false, root.path(), &opts)
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(
-                err.contains("senate setup install --yes")
-                    && err.contains("senate setup uninstall --yes")
-            );
+            let dir = tempfile::tempdir()?;
+            let launch = claude_session(Launch::new("fixture"), "id", false, dir.path(), &opts)?;
+            assert!(launch.arguments().iter().any(|arg| arg == "--mcp-config"));
             assert_eq!(read(&opts.user_config)?, user);
-            assert!(!root.path().join("approval-hooks.json").exists());
         }
         Ok(())
     }
@@ -599,14 +1012,20 @@ mod tests {
         let launch = || -> Result<_> {
             let dir = tempfile::tempdir()?;
             let cmd = claude_session(Launch::new("fixture"), "id", true, dir.path(), &opts)?;
-            assert!(!cmd.arguments().iter().any(|arg| arg == "--mcp-config"));
+            assert_eq!(
+                cmd.arguments().iter().any(|arg| arg == "--mcp-config"),
+                !is_default(crate::Paths::from_env()?.home())
+            );
             let settings = json(&dir.path().join("approval-hooks.json"))?;
             Ok((settings["hooks"].clone(), overrides(&opts)?))
         };
         let (claude, codex) = launch()?;
         assert_eq!(claude.as_object().unwrap().len(), 4);
         assert!(codex.get("hooks").is_none());
-        assert!(shared_codex_ready(path, &opts.exe)?);
+        assert_eq!(
+            shared_codex_ready(path, &opts.exe)?,
+            is_default(crate::Paths::from_env()?.home())
+        );
         assert!(install::plan(&opts)?.is_noop());
         let mut settings = json(&opts.settings_path())?;
         settings["hooks"]["Stop"][0]["hooks"][0]["command"] =
@@ -623,8 +1042,7 @@ mod tests {
         assert_eq!(claude.as_object().unwrap().len(), 5);
         assert!(claude["Stop"].is_array());
         assert!(!shared_codex_ready(path, &opts.exe)?);
-        assert!(codex["hooks"]["Stop"].is_array());
-        assert_eq!(codex["hooks"]["state"].as_object().unwrap().len(), 1);
+        assert!(codex.get("hooks").is_none());
         Ok(())
     }
 }

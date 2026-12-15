@@ -9,8 +9,8 @@
 //! - Codex: `[mcp_servers.senate]` when it runs a Senate binary, Senate's
 //!   hooks, and the trust records of those hooks. A user hook whose group
 //!   index moves up keeps its trust record, re-keyed to the new index.
-//! - agy: `mcpServers.senate`, the named hook `senate` when every command
-//!   in it is Senate's, and the `mcp(senate/*)` grant.
+//! - agy: `mcpServers.senate`, Senate handlers in the named hook `senate`,
+//!   and the `mcp(senate/*)` grant.
 //!
 //! A `senate` entry that does not run Senate is someone else's: it is
 //! reported as foreign and left alone. Every other key, hook, server and
@@ -265,7 +265,7 @@ fn server_entry(entry: &Value) -> Entry {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let shown = format!("{command} {}", args.join(" ")).trim().to_owned();
-    if !command.is_empty() && runs_senate(&command_word(command)) {
+    if stdio_entry(entry) && senate_name(command) {
         Entry::Ours(shown)
     } else {
         Entry::Foreign(shown)
@@ -500,7 +500,12 @@ pub fn strip_codex(
                 })
                 .unwrap_or_default();
             let shown = format!("{command} {}", args.join(" ")).trim().to_owned();
-            if !command.is_empty() && runs_senate(&command_word(&command)) {
+            if server.get("url").is_none()
+                && server
+                    .get("type")
+                    .is_none_or(|v| v.as_str() == Some("stdio"))
+                && senate_name(&command)
+            {
                 servers.remove(SERVER_NAME);
                 removed.push(format!("- mcp_servers.{SERVER_NAME}: {shown}"));
                 mcp = Entry::Ours(shown);
@@ -613,38 +618,44 @@ fn strip_agy_mcp(config: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<St
     }
 }
 
-/// The named hook `senate`, when every command in it is Senate's.
+/// Remove only our lifecycle commands. A named group may have acquired
+/// user commands, disabled flags, or entirely new events since install.
 fn strip_agy_hooks(hooks: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<String>, String> {
     let obj = hooks
         .as_object_mut()
         .ok_or("hooks.json is not a JSON object")?;
-    let Some(hook) = obj.get(agy::HOOK_NAME) else {
+    let Some(entry) = obj.get_mut(agy::HOOK_NAME) else {
         return Ok(Vec::new());
     };
-    let mut commands = Vec::new();
-    if let Some(events) = hook.as_object() {
-        for (event, list) in events {
-            for entry in list.as_array().into_iter().flatten() {
-                commands.push((
-                    event.clone(),
-                    entry
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                ));
+    let mut removed = Vec::new();
+    if let Some(events) = entry.as_object_mut() {
+        for (event, sub) in agy::HOOKS {
+            let Some(list) = events.get_mut(event).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = list.len();
+            list.retain(|h| {
+                if let Some(cmd) = h["command"].as_str()
+                    && is_runtime_hook(cmd, sub, "agy")
+                {
+                    removed.push(format!("- {}.{event}: {cmd}", agy::HOOK_NAME));
+                    return false;
+                }
+                true
+            });
+            if before > 0 && list.is_empty() {
+                events.remove(event);
             }
         }
+        if events.is_empty() && !removed.is_empty() {
+            obj.remove(agy::HOOK_NAME);
+            return Ok(removed);
+        }
     }
-    if commands.is_empty() || !commands.iter().all(|(_, c)| runs_senate(c)) {
+    if removed.is_empty() {
         foreign.push(format!("hooks.json: {}", agy::HOOK_NAME));
-        return Ok(Vec::new());
     }
-    obj.remove(agy::HOOK_NAME);
-    Ok(commands
-        .into_iter()
-        .map(|(event, command)| format!("- {}.{event}: {command}", agy::HOOK_NAME))
-        .collect())
+    Ok(removed)
 }
 
 fn strip_agy_grant(settings: &mut Value) -> Result<Vec<String>, String> {
@@ -926,12 +937,8 @@ impl HarnessState {
         }
     }
 
-    fn of(detected: bool, foreign: bool, current: bool, found: bool) -> Self {
-        if !detected {
-            Self::NotInstalled
-        } else if foreign {
-            Self::Foreign
-        } else if current {
+    fn of(current: bool, found: bool) -> Self {
+        if current {
             Self::Current
         } else if !found {
             Self::Missing
@@ -963,14 +970,12 @@ pub fn statuses(opts: &InstallOptions) -> Vec<HarnessStatus> {
         state: match claude_here {
             false => Ok(HarnessState::NotInstalled),
             true => (|| -> anyhow::Result<HarnessState> {
-                let install = ClaudePlan::config_plan(&opts.claude_dir, opts)?;
                 let removal = plan_claude(opts)?;
-                Ok(HarnessState::of(
-                    true,
-                    matches!(removal.mcp, Entry::Foreign(_)),
-                    !install.changed(),
-                    removal.found(),
-                ))
+                if matches!(removal.mcp, Entry::Foreign(_)) {
+                    return Ok(HarnessState::Foreign);
+                }
+                let install = ClaudePlan::config_plan(&opts.claude_dir, opts)?;
+                Ok(HarnessState::of(!install.changed(), removal.found()))
             })()
             .map_err(|e| format!("{e:#}")),
         },
@@ -985,11 +990,12 @@ pub fn statuses(opts: &InstallOptions) -> Vec<HarnessStatus> {
             harness: Harness::Codex,
             location: path.display().to_string(),
             state: (|| -> anyhow::Result<HarnessState> {
-                let install = codex::plan(path, &opts.exe_str())?;
                 let removal = plan_codex(path)?;
+                if matches!(removal.mcp, Entry::Foreign(_)) {
+                    return Ok(HarnessState::Foreign);
+                }
+                let install = codex::plan(path, &opts.exe_str())?;
                 Ok(HarnessState::of(
-                    true,
-                    matches!(removal.mcp, Entry::Foreign(_)),
                     install.changes.is_empty(),
                     removal.found(),
                 ))
@@ -1007,11 +1013,12 @@ pub fn statuses(opts: &InstallOptions) -> Vec<HarnessStatus> {
             harness: Harness::Agy,
             location: dir.display().to_string(),
             state: (|| -> anyhow::Result<HarnessState> {
-                let install = agy::plan(dir, &opts.exe_str())?;
                 let removal = plan_agy(dir)?;
+                if !removal.foreign.is_empty() {
+                    return Ok(HarnessState::Foreign);
+                }
+                let install = agy::plan(dir, &opts.exe_str())?;
                 Ok(HarnessState::of(
-                    true,
-                    !removal.foreign.is_empty(),
                     install.hooks.changes.is_empty() && install.mcp.changes.is_empty(),
                     removal.found(),
                 ))
