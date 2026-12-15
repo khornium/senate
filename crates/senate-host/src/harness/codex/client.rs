@@ -272,19 +272,48 @@ fn event_names(event: &str) -> (&'static str, &'static str) {
 // A changed command is evidence of drift only when we can identify the
 // handler. Never use a command prefix as positive evidence of trust.
 fn senate_hook(command: &str) -> bool {
-    let command = command.trim_start();
-    let parts = match command.chars().next() {
-        Some(quote @ ('"' | '\'')) => command[1..].split_once(quote),
-        _ => command.split_once(char::is_whitespace),
-    };
-    let Some((program, args)) = parts else {
+    // Only recognize the literal forms used by the launchers, including
+    // quoted home directories and Windows executable paths.
+    fn word(input: &str) -> Option<(String, &str)> {
+        let input = input.trim_start();
+        let mut out = String::new();
+        let mut quote = None;
+        let mut chars = input.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match quote {
+                Some(q) if q == c => quote = None,
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None if c.is_whitespace() => return Some((out, &input[i..])),
+                None if c == '\\' && chars.as_str().starts_with('\'') => out.push(chars.next()?.1),
+                _ => out.push(c),
+            }
+        }
+        (quote.is_none() && !out.is_empty()).then_some((out, ""))
+    }
+    let Some((program, args)) = word(command) else {
         return false;
     };
     let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
-    matches!(
+    if !matches!(
         name.to_ascii_lowercase().as_str(),
         "senate" | "senate.exe" | "senate-bridge" | "senate-bridge.exe"
-    ) && args.split_whitespace().next() == Some("hook")
+    ) {
+        return false;
+    }
+    let Some((flag, rest)) = word(args) else {
+        return false;
+    };
+    let args = if flag == "--home" {
+        let Some((_, args)) = word(rest) else {
+            return false;
+        };
+        args
+    } else if flag.starts_with("--home=") {
+        rest
+    } else {
+        return flag == "hook";
+    };
+    word(args).is_some_and(|(sub, _)| sub == "hook")
 }
 
 fn check_event(expected: &ExpectedHook, hooks: &[Value]) -> EventHookCoverage {
@@ -302,6 +331,11 @@ fn check_event(expected: &ExpectedHook, hooks: &[Value]) -> EventHookCoverage {
         ExpectedHookSource::SessionFlags => "sessionFlags",
         ExpectedHookSource::User => "user",
     };
+    if expected.source == ExpectedHookSource::User
+        && expected.key.as_deref().is_none_or(str::is_empty)
+    {
+        return outcome(Unknown, "missing user hook key");
+    }
     let mut runnable = 0;
     let mut best = None;
     for h in hooks {
@@ -324,8 +358,8 @@ fn check_event(expected: &ExpectedHook, hooks: &[Value]) -> EventHookCoverage {
             continue;
         }
         let pinned = match (&expected.key, h.get("key")) {
-            (Some(key), Some(actual)) if actual != key => continue,
-            (Some(_), Some(_)) => true,
+            (Some(key), Some(actual)) if actual == key => true,
+            (Some(_), _) => continue,
             _ => false,
         };
         if !ours && !pinned {
@@ -361,15 +395,19 @@ fn check_event(expected: &ExpectedHook, hooks: &[Value]) -> EventHookCoverage {
 
 fn hook_row<'a>(result: &'a Value, by_thread: bool, cwd: Option<&Path>) -> Option<&'a Value> {
     let rows = result["data"].as_array()?;
-    if by_thread {
+    if by_thread && rows.len() != 1 {
+        return None;
+    }
+    let Some(cwd) = cwd else {
         return (rows.len() == 1).then(|| &rows[0]);
-    }
-    if let [row] = rows.as_slice()
-        && (cwd.is_none() || row.get("cwd").is_none())
+    };
+    if rows
+        .iter()
+        .any(|row| row["cwd"].as_str().is_none_or(str::is_empty))
     {
-        return Some(row);
+        return None;
     }
-    let target = canonical_plain_path(cwd?);
+    let target = canonical_plain_path(cwd);
     let mut matches = rows.iter().filter(|row| {
         row["cwd"]
             .as_str()
@@ -757,7 +795,7 @@ mod tests {
         let expected: [_; 3] = std::array::from_fn(|i| ExpectedHook {
             event: events[i].into(),
             source: sources[i],
-            key: (sources[i] == SessionFlags).then(|| format!("/private/{i}")),
+            key: Some(format!("/private/{i}")),
             expected_hash: format!("hash{i}"),
             timeout_sec: 10,
         });
@@ -863,6 +901,7 @@ mod tests {
             let mut other = list["data"][0]["hooks"][0].clone();
             other["source"] = source.into();
             if source == "user" {
+                other["key"] = "unrelated".into();
                 other["command"] = "unrelated".into();
                 other["currentHash"] = "other".into();
             }
@@ -995,6 +1034,60 @@ mod tests {
         assert_eq!(by_cwd(&list), Unknown);
         list["data"][1]["cwd"] = "/elsewhere".into();
         assert_eq!(by_cwd(&list), Unknown);
+    }
+
+    #[test]
+    fn thread_and_workspace_queries_require_consistent_cwd() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        for cwd in [json!("/different"), Value::Null] {
+            list["data"][0]["cwd"] = cwd;
+            for thread in [true, false] {
+                assert_eq!(
+                    verify_hook_coverage(&list, thread, Some(Path::new("/work")), &expected)
+                        .overall,
+                    Unknown
+                );
+            }
+        }
+        list["data"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"cwd":"/work","hooks":[]}));
+        assert_eq!(
+            verify_hook_coverage(&list, false, Some(Path::new("/work")), &expected).overall,
+            Unknown
+        );
+    }
+
+    #[test]
+    fn user_layer_requires_matching_key_even_with_exact_hash() {
+        let (mut expected, mut list) = fixture([User; 3]);
+        list["data"][0]["hooks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("key");
+        assert_ne!(coverage(&expected, &list), Verified);
+        list["data"][0]["hooks"][0]["key"] = json!("different");
+        assert_ne!(coverage(&expected, &list), Verified);
+        expected[0].key = None;
+        assert_eq!(coverage(&expected, &list), Unknown);
+    }
+
+    #[test]
+    fn pinned_duplicate_conflicts_even_with_a_different_home() {
+        for pin in ["--home '/other instance'", "--home=/different"] {
+            let (expected, mut list) = fixture([User; 3]);
+            let mut duplicate = list["data"][0]["hooks"][0].clone();
+            duplicate["command"] =
+                format!("/bin/senate {pin} hook session-start --runtime codex").into();
+            duplicate["currentHash"] = "different".into();
+            duplicate["key"] = "different".into();
+            list["data"][0]["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate);
+            assert_eq!(coverage(&expected, &list), Unknown);
+        }
     }
 
     #[test]

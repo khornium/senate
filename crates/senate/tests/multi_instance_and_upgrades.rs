@@ -636,3 +636,77 @@ async fn uninstall_spawn_survival_and_restore_preserve_home() -> Result<()> {
     h.stop().await;
     Ok(())
 }
+
+#[test]
+fn install_and_uninstall_preserve_foreign_and_other_instance_registrations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let opts = options(root)?;
+    let other = root.join("other instance");
+    let foreign = root.join("senate");
+    script(&foreign, "exit 1")?;
+    let codex = opts.codex_config.as_ref().unwrap();
+    let agy = opts.gemini_dir.as_ref().unwrap().join("config");
+    fs::create_dir_all(codex.parent().unwrap())?;
+    fs::create_dir_all(&agy)?;
+    for (entry, hook) in [
+        (
+            json!({"command":foreign,"args":["mcp"]}),
+            install::command_word(foreign.to_str().unwrap()),
+        ),
+        (
+            json!({"command":BIN,"args":["--home",other,"mcp"]}),
+            format!(
+                "{BIN} --home {}",
+                install::command_word(other.to_str().unwrap())
+            ),
+        ),
+        (
+            json!({"command":BIN,"args":[format!("--home={}",other.display()),"mcp"]}),
+            format!(
+                "{BIN} --home={}",
+                install::command_word(other.to_str().unwrap())
+            ),
+        ),
+        (
+            json!({"command":BIN,"args":["mcp"],"env":{"SENATE_HOME":other}}),
+            format!(
+                "{BIN} --home {}",
+                install::command_word(other.to_str().unwrap())
+            ),
+        ),
+    ] {
+        let mcp = json!({"mcpServers":{"senate":entry}}).to_string();
+        let handler = |runtime: &str| json!({"type":"command","command":format!("{hook} hook stop --runtime {runtime}")});
+        let groups = |runtime: &str| json!({"Stop":[{"hooks":[handler(runtime)]}]});
+        let files = [
+            (opts.user_config.clone(), mcp.clone()),
+            (
+                opts.settings_path(),
+                json!({"hooks":groups("claude")}).to_string(),
+            ),
+            (
+                codex.clone(),
+                toml::to_string(&json!({"mcp_servers":{"senate":entry},"hooks":groups("codex")}))?,
+            ),
+            (agy.join("mcp_config.json"), mcp),
+            (
+                agy.join("hooks.json"),
+                json!({"senate":{"Stop":[handler("agy")]}}).to_string(),
+            ),
+        ];
+        for (path, content) in &files {
+            fs::write(path, content)?;
+        }
+        assert!(install::plan(&opts).is_err());
+        assert!(install::codex::plan(codex, BIN).is_err());
+        assert!(install::agy::plan(opts.gemini_dir.as_ref().unwrap(), BIN).is_err());
+        let removal = install::uninstall::plan(&opts, true)?;
+        assert!(removal.is_noop(), "{removal:?}");
+        install::uninstall::apply(&removal, &opts)?;
+        for (path, content) in files {
+            assert_eq!(fs::read_to_string(path)?, content);
+        }
+    }
+    Ok(())
+}

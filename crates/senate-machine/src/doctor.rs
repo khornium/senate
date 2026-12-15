@@ -200,7 +200,7 @@ pub struct Local<'a> {
 }
 
 /// Hosted Codex sessions whose worktree keeps its git data where Codex's
-/// sandbox cannot write ([`worktree`]). Asks git, so after [`gather`].
+/// sandbox cannot write (`worktree`). Asks git, so after [`gather`].
 pub fn worktree_checks(live: &Live, install: Option<&InstallOptions>, l: Locale) -> Vec<Check> {
     let Some(sessions) = &live.sessions else {
         return Vec::new();
@@ -653,7 +653,7 @@ fn registration_checks(
         Ok((plan, existing))
     }) {
         Ok(pair) => pair,
-        Err(error) => return vec![Check::fail("install", format!("{error:#}"), None::<String>)],
+        Err(error) => return vec![Check::fail("install", error.to_string(), None::<String>)],
     };
     let mut checks = Vec::new();
     if let Some(client) = plan.claude

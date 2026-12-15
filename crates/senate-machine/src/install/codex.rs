@@ -52,9 +52,21 @@ enum Seen {
 
 /// Look through one group's `hooks` list for ours; point a stale one at
 /// `want`.
-fn scan_group(group_hooks: Option<&mut Item>, sub: &str, want: &str, previous_exe: &str) -> Seen {
+fn scan_group(
+    group_hooks: Option<&mut Item>,
+    original: &serde_json::Value,
+    sub: &str,
+    want: &str,
+    previous_exe: &str,
+) -> Seen {
+    if !super::local_env(original) {
+        return Seen::Absent;
+    }
     let mut seen = Seen::Absent;
-    let mut check = |command: Option<&str>| -> Option<String> {
+    let mut check = |index: usize, command: Option<&str>| -> Option<String> {
+        if !super::local_env(&original["hooks"][index]) {
+            return None;
+        }
         let command = command?;
         if command == want {
             seen = Seen::Present;
@@ -70,16 +82,16 @@ fn scan_group(group_hooks: Option<&mut Item>, sub: &str, want: &str, previous_ex
     };
     match group_hooks {
         Some(Item::ArrayOfTables(list)) => {
-            for hook in list.iter_mut() {
-                if let Some(new) = check(hook.get("command").and_then(Item::as_str)) {
+            for (index, hook) in list.iter_mut().enumerate() {
+                if let Some(new) = check(index, hook.get("command").and_then(Item::as_str)) {
                     hook["command"] = value(new);
                 }
             }
         }
         Some(Item::Value(Value::Array(list))) => {
-            for hook in list.iter_mut() {
+            for (index, hook) in list.iter_mut().enumerate() {
                 if let Value::InlineTable(hook) = hook
-                    && let Some(new) = check(hook.get("command").and_then(Value::as_str))
+                    && let Some(new) = check(index, hook.get("command").and_then(Value::as_str))
                 {
                     hook.insert("command", Value::from(new));
                 }
@@ -111,10 +123,32 @@ fn hook_table(want: &str, event: &str) -> Table {
     hook
 }
 
+pub(super) fn user_config(doc: &DocumentMut) -> Result<serde_json::Value, String> {
+    toml::from_str(&doc.to_string()).map_err(|_| "Invalid Codex config.toml".into())
+}
+
+pub(super) fn local_hook_env(user: &serde_json::Value) -> bool {
+    super::local_env(user)
+        && crate::Paths::from_env().is_ok_and(|paths| {
+            super::env_matches(&user["shell_environment_policy"]["set"], paths.home())
+        })
+}
+
 /// Merge the `senate` MCP server and the four hooks into `doc`. One line
 /// per change; empty when already up to date.
 pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
     let mut changes = Vec::new();
+    let user = user_config(doc)?;
+    if !local_hook_env(&user) {
+        return Err("Codex SENATE_HOME belongs to another instance".into());
+    }
+    if let Some(server) = user["mcp_servers"].get(SERVER_NAME)
+        && !super::owns_mcp(server, Path::new(exe), "codex")
+    {
+        return Err(
+            "mcp_servers.senate belongs to another server or instance / 同名 MCP 服务冲突".into(),
+        );
+    }
     let root = doc.as_table_mut();
 
     // [mcp_servers.senate]
@@ -137,17 +171,6 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
         .get("command")
         .and_then(Item::as_str)
         .map(str::to_string);
-    if present
-        && (server.contains_key("url")
-            || server
-                .get("type")
-                .is_some_and(|v| v.as_str() != Some("stdio"))
-            || !command
-                .as_deref()
-                .is_some_and(|cmd| cmd == exe || super::senate_name(cmd)))
-    {
-        return Err("mcp_servers.senate belongs to another server / 同名 MCP 服务冲突".into());
-    }
     let args: Option<Vec<String>> = server.get("args").and_then(Item::as_array).map(|a| {
         a.iter()
             .filter_map(Value::as_str)
@@ -162,11 +185,7 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
         server.insert("command", value(exe));
         server.insert("args", value(Array::from_iter(want_args)));
         changes.push(if present {
-            format!(
-                "~ mcp_servers.{SERVER_NAME}: {} {}  →  {want}",
-                command.as_deref().unwrap_or_default(),
-                args.unwrap_or_default().join(" ")
-            )
+            format!("~ mcp_servers.{SERVER_NAME}: command and args → {want}")
         } else {
             format!("+ mcp_servers.{SERVER_NAME}: {want}")
         });
@@ -178,15 +197,12 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
     if approval.as_deref() != Some(APPROVE) {
         server.insert(APPROVAL_KEY, value(APPROVE));
         changes.push(match approval {
-            Some(was) => format!("~ mcp_servers.{SERVER_NAME}.{APPROVAL_KEY}: {was}  →  {APPROVE}"),
+            Some(_) => format!("~ mcp_servers.{SERVER_NAME}.{APPROVAL_KEY} → {APPROVE}"),
             None => format!("+ mcp_servers.{SERVER_NAME}.{APPROVAL_KEY} = \"{APPROVE}\""),
         });
     }
 
-    let previous_exe = command
-        .as_deref()
-        .filter(|path| super::senate_name(path))
-        .unwrap_or(exe);
+    let previous_exe = command.as_deref().unwrap_or(exe);
     // [[hooks.<Event>]]
     let hooks = root
         .entry("hooks")
@@ -213,18 +229,30 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
                 hooks.insert(event, Item::ArrayOfTables(ArrayOfTables::new()));
             }
             Some(Item::ArrayOfTables(groups)) => {
-                for group in groups.iter_mut() {
-                    let seen = scan_group(group.get_mut("hooks"), sub, &want, previous_exe);
+                for (index, group) in groups.iter_mut().enumerate() {
+                    let seen = scan_group(
+                        group.get_mut("hooks"),
+                        &user["hooks"][event][index],
+                        sub,
+                        &want,
+                        previous_exe,
+                    );
                     note(seen, &mut changes);
                 }
             }
             Some(Item::Value(Value::Array(groups))) => {
-                for group in groups.iter_mut() {
+                for (index, group) in groups.iter_mut().enumerate() {
                     let Value::InlineTable(group) = group else {
                         continue;
                     };
                     let mut list = group.get("hooks").cloned().map(Item::Value);
-                    let seen = scan_group(list.as_mut(), sub, &want, previous_exe);
+                    let seen = scan_group(
+                        list.as_mut(),
+                        &user["hooks"][event][index],
+                        sub,
+                        &want,
+                        previous_exe,
+                    );
                     if let Seen::Moved(_) = &seen
                         && let Some(Item::Value(v)) = list
                     {
@@ -265,7 +293,8 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
 /// Codex hashes sorted compact JSON of its normalized handler, including
 /// the default async=false. Local command hooks have no plugin content hash.
 fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::Result<Vec<String>> {
-    let parsed: toml::Value = toml::from_str(&doc.to_string())?;
+    let parsed: toml::Value = toml::from_str(&doc.to_string())
+        .map_err(|_| anyhow::anyhow!("Invalid hooks in {}", path.display()))?;
     let hooks = doc["hooks"].as_table_mut().expect("merge created hooks");
     let mut changes = Vec::new();
     for (event, sub) in HOOKS {
@@ -277,7 +306,10 @@ fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::R
         // Compare the complete group, including all handler fields, before
         // using Codex's normalized identity. Both inline and table arrays
         // deserialize to the same group.
-        let groups: Vec<serde_json::Value> = parsed["hooks"][event].clone().try_into()?;
+        let groups: Vec<serde_json::Value> = parsed["hooks"][event]
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid hooks.{event} in {}", path.display()))?;
         for (index, _) in groups
             .iter()
             .enumerate()
@@ -354,8 +386,8 @@ pub fn plan(path: &Path, exe: &str) -> anyhow::Result<CodexPlan> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut doc: DocumentMut = text.parse().with_context(|| {
-        format!(
+    let mut doc: DocumentMut = text.parse().map_err(|_| {
+        anyhow::anyhow!(
             "{} is not valid TOML; fix it first (nothing was changed)",
             path.display()
         )
@@ -648,7 +680,7 @@ trusted_hash = "sha256:abc"
         // The hooks are new here too; the server's command was already ours.
         assert_eq!(
             dry.changes[0],
-            "~ mcp_servers.senate.default_tools_approval_mode: prompt  →  approve"
+            "~ mcp_servers.senate.default_tools_approval_mode → approve"
         );
         assert!(
             dry.changes[1..].iter().all(|c| c.starts_with("+ hooks.")),
@@ -658,7 +690,7 @@ trusted_hash = "sha256:abc"
         let mut out = String::new();
         render(&dry, EXE, false, Locale::En, &mut out);
         assert!(
-            out.contains("~ mcp_servers.senate.default_tools_approval_mode: prompt  →  approve"),
+            out.contains("~ mcp_servers.senate.default_tools_approval_mode → approve"),
             "{out}"
         );
         assert!(
@@ -681,7 +713,7 @@ trusted_hash = "sha256:abc"
 
     #[test]
     fn inline_hook_arrays_are_understood() {
-        let mut doc: DocumentMut = "mcp_servers.senate.command = \"/old/senate\"\nhooks.SessionStart = [{ hooks = [{ type = \"command\", \
+        let mut doc: DocumentMut = "mcp_servers.senate.command = \"/old/senate\"\nmcp_servers.senate.args = [\"mcp\"]\nhooks.SessionStart = [{ hooks = [{ type = \"command\", \
              command = \"/old/senate hook session-start --codex\" }] }]\n"
             .parse()
             .unwrap();
@@ -710,7 +742,7 @@ trusted_hash = "sha256:abc"
         let changes = merge(&mut doc, EXE).unwrap();
         assert_eq!(
             changes[0],
-            "~ mcp_servers.senate: /opt/bin/senate mcp  →  /opt/bin/senate mcp --runtime codex"
+            "~ mcp_servers.senate: command and args → /opt/bin/senate mcp --runtime codex"
         );
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(
@@ -721,6 +753,20 @@ trusted_hash = "sha256:abc"
             parsed["mcp_servers"]["senate"]["startup_timeout_sec"].as_integer(),
             Some(20)
         );
+    }
+
+    #[test]
+    fn configuration_errors_never_echo_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for text in [
+            "secret = [private-token",
+            "[mcp_servers.senate]\ncommand='senate'\nargs=['private-token']",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = plan(&path, EXE).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-token"));
+        }
     }
 
     #[test]

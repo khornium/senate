@@ -79,7 +79,7 @@ fn claude_hooks_go_and_the_persons_stay() {
             "PreToolUse": [{"hooks": [{"type": "command", "command": "/opt/bin/senate hook session-start"}]}]
         }
     });
-    let removed = strip_claude_hooks(&mut settings).unwrap();
+    let removed = strip_claude_hooks(&mut settings, Path::new(EXE)).unwrap();
     assert_eq!(removed.len(), 2, "{removed:?}");
     assert_eq!(
         settings["hooks"]["SessionStart"],
@@ -95,7 +95,11 @@ fn claude_hooks_go_and_the_persons_stay() {
         "only the events Senate installs are touched"
     );
     assert_eq!(settings["model"], "opus");
-    assert!(strip_claude_hooks(&mut settings).unwrap().is_empty());
+    assert!(
+        strip_claude_hooks(&mut settings, Path::new(EXE))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -263,13 +267,12 @@ fn foreign_senate_entries_are_left_alone() {
     let plan = plan(&opts, true).unwrap();
     assert!(plan.is_noop(), "{plan:#?}");
     let text = render(&plan, &opts, false);
+    assert!(text.contains("kept mcp_servers.senate"), "{text}");
+    assert!(text.contains("kept MCP server `senate`"), "{text}");
     assert!(
-        text.contains("kept mcp_servers.senate (/usr/bin/other-senate-tool)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("kept MCP server `senate` (npx senate-mcp)"),
-        "{text}"
+        !text.contains("other-senate-tool")
+            && !text.contains("npx")
+            && !text.contains("senate-mcp")
     );
     assert!(text.contains("kept hooks.json: senate"), "{text}");
     apply(&plan, &opts).unwrap();
@@ -304,7 +307,7 @@ fn a_user_hook_after_senates_keeps_its_codex_trust() {
         "install trusted its own hook"
     );
 
-    let removal = plan_codex(&path).unwrap();
+    let removal = plan_codex(&path, Path::new(EXE)).unwrap();
     assert!(
         removal
             .trust
@@ -397,5 +400,39 @@ fn the_claude_server_is_removed_through_its_cli() {
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
         "mcp remove --scope user senate\n"
+    );
+}
+
+#[test]
+fn hooks_with_other_home_environment_are_never_migrated_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    let other = dir.path().join("other");
+    let handler = |runtime: &str| {
+        json!({
+            "type": "command",
+            "command": runtime_hook_command("/old/senate", "stop", runtime),
+            "env": {"SENATE_HOME":other}
+        })
+    };
+    let mut claude = json!({"hooks":{"Stop":[{"hooks":[handler("claude")]}]}});
+    let mut agy = json!({"senate":{"Stop":[handler("agy")]}});
+    let mut codex: DocumentMut = toml::to_string(&json!({
+        "hooks":{"Stop":[{"hooks":[handler("codex")]}]}
+    }))
+    .unwrap()
+    .parse()
+    .unwrap();
+    merge_settings(&mut claude, EXE).unwrap();
+    agy::merge_hooks(&mut agy, EXE).unwrap();
+    codex::merge(&mut codex, EXE).unwrap();
+    strip_claude_hooks(&mut claude, &opts.exe).unwrap();
+    strip_agy_hooks(&opts.exe, &mut agy, &mut vec![]).unwrap();
+    strip_codex_for(&mut codex, "config.toml", &opts.exe).unwrap();
+    assert_eq!(claude["hooks"]["Stop"][0]["hooks"][0], handler("claude"));
+    assert_eq!(agy["senate"]["Stop"][0], handler("agy"));
+    assert_eq!(
+        codex::user_config(&codex).unwrap()["hooks"]["Stop"][0]["hooks"][0],
+        handler("codex")
     );
 }

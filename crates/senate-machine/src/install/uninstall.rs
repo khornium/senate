@@ -2,7 +2,7 @@
 //! `setup install` put in, and nothing else.
 //!
 //! - Claude Code: Senate's hooks in `settings.json` (recognised as
-//!   [`super::is_runtime_hook`] recognises them, so an older install's are
+//!   `is_runtime_hook` recognises them, so an older install's are
 //!   found too), `crossSessionInbound` when Senate set it, the user-scope
 //!   MCP server `senate` when it runs a Senate binary (through
 //!   `claude mcp remove`), and `commands/senate.md` when Senate wrote it.
@@ -190,7 +190,7 @@ impl UninstallPlan {
 
 /// Drop Senate's hook entries from Claude Code's `settings.json` value. A
 /// group left empty by that goes, then an event left empty, then `hooks`.
-fn strip_claude_hooks(settings: &mut Value) -> Result<Vec<String>, String> {
+fn strip_claude_hooks(settings: &mut Value, exe: &Path) -> Result<Vec<String>, String> {
     let obj = settings
         .as_object_mut()
         .ok_or("settings.json is not a JSON object")?;
@@ -210,12 +210,17 @@ fn strip_claude_hooks(settings: &mut Value) -> Result<Vec<String>, String> {
             .ok_or_else(|| format!("`hooks.{event}` in settings.json is not an array"))?;
         let mut emptied = BTreeSet::new();
         for (index, group) in groups.iter_mut().enumerate() {
+            if !local_env(group) {
+                continue;
+            }
             let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 continue;
             };
             let before = list.len();
             list.retain(|hook| match hook.get("command").and_then(Value::as_str) {
-                Some(command) if is_runtime_hook(command, sub, "claude") => {
+                Some(command)
+                    if local_env(hook) && is_runtime_hook(command, sub, "claude", exe) =>
+                {
                     removed.push(format!("- hooks.{event}: {command}"));
                     false
                 }
@@ -252,12 +257,15 @@ fn claude_mcp(opts: &InstallOptions) -> Entry {
     else {
         return Entry::Absent;
     };
-    server_entry(&entry)
+    server_entry(&entry, &opts.exe, "claude")
 }
 
 /// A JSON MCP server entry (`{"command", "args"}`): Senate's when its
 /// command runs a Senate binary.
-fn server_entry(entry: &Value) -> Entry {
+fn server_entry(entry: &Value, exe: &Path, runtime: &str) -> Entry {
+    if !owns_mcp(entry, exe, runtime) {
+        return Entry::Foreign("conflicting registration".into());
+    }
     let command = entry.get("command").and_then(Value::as_str).unwrap_or("");
     let args: Vec<&str> = entry
         .get("args")
@@ -265,11 +273,7 @@ fn server_entry(entry: &Value) -> Entry {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let shown = format!("{command} {}", args.join(" ")).trim().to_owned();
-    if stdio_entry(entry) && senate_name(command) {
-        Entry::Ours(shown)
-    } else {
-        Entry::Foreign(shown)
-    }
+    Entry::Ours(shown)
 }
 
 fn claude_command(opts: &InstallOptions) -> Entry {
@@ -288,7 +292,10 @@ fn plan_claude(opts: &InstallOptions) -> anyhow::Result<ClaudeRemoval> {
     let command = claude_command(opts);
     let others = mcp.is_ours() || command.is_ours();
     let settings = JsonEdit::read(opts.settings_path(), |value| {
-        let mut removed = strip_claude_hooks(value)?;
+        if !local_env(value) {
+            return Ok(Vec::new());
+        }
+        let mut removed = strip_claude_hooks(value, &opts.exe)?;
         // Only Senate's install sets this for Senate's sake; leave a value
         // the person set with no Senate entry beside it.
         if (others || !removed.is_empty())
@@ -315,6 +322,8 @@ type Slot = (usize, usize);
 /// Take Senate's hooks out of one event's groups. Returns the slots taken
 /// and the groups emptied (and so removed).
 fn strip_codex_groups(
+    original: &Value,
+    exe: &Path,
     groups: &mut Item,
     sub: &str,
     removed: &mut Vec<String>,
@@ -323,8 +332,11 @@ fn strip_codex_groups(
     let mut slots = BTreeSet::new();
     let mut emptied = BTreeSet::new();
     let mut take = |g: usize, h: usize, command: Option<&str>| -> bool {
+        if !local_env(&original[g]) || !local_env(&original[g]["hooks"][h]) {
+            return false;
+        }
         match command {
-            Some(command) if is_runtime_hook(command, sub, "codex") => {
+            Some(command) if is_runtime_hook(command, sub, "codex", exe) => {
                 removed.push(format!("- hooks.{event}: {command}"));
                 slots.insert((g, h));
                 true
@@ -474,6 +486,16 @@ pub fn strip_codex(
     doc: &mut DocumentMut,
     path: &str,
 ) -> Result<(Vec<String>, Vec<String>, Entry), String> {
+    let exe = std::env::current_exe().map_err(|_| "Cannot identify Senate executable")?;
+    strip_codex_for(doc, path, &exe)
+}
+
+fn strip_codex_for(
+    doc: &mut DocumentMut,
+    path: &str,
+    exe: &Path,
+) -> Result<(Vec<String>, Vec<String>, Entry), String> {
+    let user = codex::user_config(doc)?;
     let mut removed = Vec::new();
     let mut trust = Vec::new();
     let root = doc.as_table_mut();
@@ -483,34 +505,11 @@ pub fn strip_codex(
         let servers = servers
             .as_table_like_mut()
             .ok_or("`mcp_servers` in config.toml is not a table")?;
-        if let Some(server) = servers.get(SERVER_NAME) {
-            let command = server
-                .get("command")
-                .and_then(Item::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let args: Vec<String> = server
-                .get("args")
-                .and_then(Item::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(TomlValue::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let shown = format!("{command} {}", args.join(" ")).trim().to_owned();
-            if server.get("url").is_none()
-                && server
-                    .get("type")
-                    .is_none_or(|v| v.as_str() == Some("stdio"))
-                && senate_name(&command)
-            {
+        if let Some(server) = user["mcp_servers"].get(SERVER_NAME) {
+            mcp = server_entry(server, exe, "codex");
+            if let Entry::Ours(shown) = &mcp {
                 servers.remove(SERVER_NAME);
                 removed.push(format!("- mcp_servers.{SERVER_NAME}: {shown}"));
-                mcp = Entry::Ours(shown);
-            } else {
-                mcp = Entry::Foreign(shown);
             }
         }
         if mcp.is_ours() && servers.is_empty() {
@@ -518,6 +517,9 @@ pub fn strip_codex(
         }
     }
 
+    if !codex::local_hook_env(&user) {
+        return Ok((removed, trust, mcp));
+    }
     let Some(hooks) = root.get_mut("hooks") else {
         return Ok((removed, trust, mcp));
     };
@@ -529,7 +531,8 @@ pub fn strip_codex(
         let Some(groups) = hooks.get_mut(event) else {
             continue;
         };
-        let (slots, emptied) = strip_codex_groups(groups, sub, &mut removed, event)?;
+        let (slots, emptied) =
+            strip_codex_groups(&user["hooks"][event], exe, groups, sub, &mut removed, event)?;
         if slots.is_empty() {
             continue;
         }
@@ -562,20 +565,20 @@ pub fn strip_codex(
     Ok((removed, trust, mcp))
 }
 
-fn plan_codex(path: &Path) -> anyhow::Result<CodexRemoval> {
+fn plan_codex(path: &Path, exe: &Path) -> anyhow::Result<CodexRemoval> {
     let (existed, text) = match std::fs::read_to_string(path) {
         Ok(text) => (true, text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (false, String::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut doc: DocumentMut = text.parse().with_context(|| {
-        format!(
+    let mut doc: DocumentMut = text.parse().map_err(|_| {
+        anyhow::anyhow!(
             "{} is not valid TOML; fix it first (nothing was changed)",
             path.display()
         )
     })?;
     let key_path = std::path::absolute(path)?.display().to_string();
-    let (removed, trust, mcp) = strip_codex(&mut doc, &key_path)
+    let (removed, trust, mcp) = strip_codex_for(&mut doc, &key_path, exe)
         .map_err(|e| anyhow::anyhow!("{}: {e}; nothing was changed", path.display()))?;
     Ok(CodexRemoval {
         path: path.to_owned(),
@@ -589,7 +592,11 @@ fn plan_codex(path: &Path) -> anyhow::Result<CodexRemoval> {
 
 // ---- agy -------------------------------------------------------------------
 
-fn strip_agy_mcp(config: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<String>, String> {
+fn strip_agy_mcp(
+    exe: &Path,
+    config: &mut Value,
+    foreign: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
     let obj = config
         .as_object_mut()
         .ok_or("mcp_config.json is not a JSON object")?;
@@ -602,7 +609,7 @@ fn strip_agy_mcp(config: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<St
     let Some(server) = servers.get(SERVER_NAME) else {
         return Ok(Vec::new());
     };
-    match server_entry(server) {
+    match server_entry(server, exe, "agy") {
         Entry::Ours(shown) => {
             servers.remove(SERVER_NAME);
             if servers.is_empty() {
@@ -620,7 +627,11 @@ fn strip_agy_mcp(config: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<St
 
 /// Remove only our lifecycle commands. A named group may have acquired
 /// user commands, disabled flags, or entirely new events since install.
-fn strip_agy_hooks(hooks: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<String>, String> {
+fn strip_agy_hooks(
+    exe: &Path,
+    hooks: &mut Value,
+    foreign: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
     let obj = hooks
         .as_object_mut()
         .ok_or("hooks.json is not a JSON object")?;
@@ -628,7 +639,9 @@ fn strip_agy_hooks(hooks: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<S
         return Ok(Vec::new());
     };
     let mut removed = Vec::new();
-    if let Some(events) = entry.as_object_mut() {
+    if local_env(entry)
+        && let Some(events) = entry.as_object_mut()
+    {
         for (event, sub) in agy::HOOKS {
             let Some(list) = events.get_mut(event).and_then(Value::as_array_mut) else {
                 continue;
@@ -636,7 +649,8 @@ fn strip_agy_hooks(hooks: &mut Value, foreign: &mut Vec<String>) -> Result<Vec<S
             let before = list.len();
             list.retain(|h| {
                 if let Some(cmd) = h["command"].as_str()
-                    && is_runtime_hook(cmd, sub, "agy")
+                    && local_env(h)
+                    && is_runtime_hook(cmd, sub, "agy", exe)
                 {
                     removed.push(format!("- {}.{event}: {cmd}", agy::HOOK_NAME));
                     return false;
@@ -688,14 +702,14 @@ fn strip_agy_grant(settings: &mut Value) -> Result<Vec<String>, String> {
     Ok(vec![format!("- permissions.allow: {}", agy::GRANT)])
 }
 
-fn plan_agy(gemini: &Path) -> anyhow::Result<AgyRemoval> {
+fn plan_agy(gemini: &Path, exe: &Path) -> anyhow::Result<AgyRemoval> {
     let config = gemini.join("config");
     let mut foreign = Vec::new();
     let mcp = JsonEdit::read(config.join("mcp_config.json"), |v| {
-        strip_agy_mcp(v, &mut foreign)
+        strip_agy_mcp(exe, v, &mut foreign)
     })?;
     let hooks = JsonEdit::read(config.join("hooks.json"), |v| {
-        strip_agy_hooks(v, &mut foreign)
+        strip_agy_hooks(exe, v, &mut foreign)
     })?;
     let mut settings = JsonEdit::read(
         gemini.join("antigravity-cli").join("settings.json"),
@@ -703,7 +717,7 @@ fn plan_agy(gemini: &Path) -> anyhow::Result<AgyRemoval> {
     )?;
     // The grant approves Senate's tools; with no Senate server or hook
     // beside it, it may be the person's own.
-    if mcp.removed.is_empty() && hooks.removed.is_empty() {
+    if !foreign.is_empty() || (mcp.removed.is_empty() && hooks.removed.is_empty()) {
         settings.removed.clear();
     }
     Ok(AgyRemoval {
@@ -721,8 +735,16 @@ fn plan_agy(gemini: &Path) -> anyhow::Result<AgyRemoval> {
 pub fn plan(opts: &InstallOptions, claude: bool) -> anyhow::Result<UninstallPlan> {
     Ok(UninstallPlan {
         claude: claude.then(|| plan_claude(opts)).transpose()?,
-        codex: opts.codex_config.as_deref().map(plan_codex).transpose()?,
-        agy: opts.gemini_dir.as_deref().map(plan_agy).transpose()?,
+        codex: opts
+            .codex_config
+            .as_deref()
+            .map(|path| plan_codex(path, &opts.exe))
+            .transpose()?,
+        agy: opts
+            .gemini_dir
+            .as_deref()
+            .map(|dir| plan_agy(dir, &opts.exe))
+            .transpose()?,
     })
 }
 
@@ -777,8 +799,8 @@ fn render_foreign(what: &str, l: Locale, out: &mut String) {
         out,
         "   {}",
         l.pick(
-            format!("保留 {what}：它不运行 Senate，不是 Senate 的"),
-            format!("kept {what}: it does not run Senate, so it is not Senate's"),
+            format!("保留 {what}，无法确认它属于当前 Senate 实例"),
+            format!("kept {what} because ownership by this Senate instance could not be verified"),
         )
     );
 }
@@ -990,7 +1012,7 @@ pub fn statuses(opts: &InstallOptions) -> Vec<HarnessStatus> {
             harness: Harness::Codex,
             location: path.display().to_string(),
             state: (|| -> anyhow::Result<HarnessState> {
-                let removal = plan_codex(path)?;
+                let removal = plan_codex(path, &opts.exe)?;
                 if matches!(removal.mcp, Entry::Foreign(_)) {
                     return Ok(HarnessState::Foreign);
                 }
@@ -1013,7 +1035,7 @@ pub fn statuses(opts: &InstallOptions) -> Vec<HarnessStatus> {
             harness: Harness::Agy,
             location: dir.display().to_string(),
             state: (|| -> anyhow::Result<HarnessState> {
-                let removal = plan_agy(dir)?;
+                let removal = plan_agy(dir, &opts.exe)?;
                 if !removal.foreign.is_empty() {
                     return Ok(HarnessState::Foreign);
                 }

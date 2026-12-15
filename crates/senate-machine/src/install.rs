@@ -27,7 +27,7 @@
 //! else `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 //!
 //! `settings.json` is rewritten with its keys in their original order
-//! ([`order`]: recorded from the file and written back, at every depth; keys
+//! (`order`: recorded from the file and written back, at every depth; keys
 //! `install` adds follow them). A
 //! symlinked `settings.json` (a dotfiles checkout, say) stays a symlink: the
 //! file it points to is replaced, atomically, with the same permission mode,
@@ -53,7 +53,7 @@ pub mod scoped {
     pub use crate::host::scoped::{
         agy_permissions, claude_session_for_home, codex_config_for_home, native_agy_ready,
     };
-    pub use senate_host::harness::codex::command_hash;
+    pub use senate_host::harness::codex::{command_hash, projects_trust_override};
     pub use senate_host::pty::Launch;
 }
 
@@ -430,6 +430,119 @@ pub(crate) fn command_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+pub(crate) fn equivalent(current: &Path, exe: &Path, home: &Path) -> bool {
+    if ![current, exe]
+        .iter()
+        .all(|p| p.is_absolute() && crate::host::executable(p))
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (current.metadata(), exe.metadata())
+            && (a.dev(), a.ino()) == (b.dev(), b.ino())
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if crate::paths::same_home(current, exe) {
+        return true;
+    }
+
+    let managed = |bin: &Path| {
+        ["senate", "senate.exe"]
+            .iter()
+            .any(|name| exe == bin.join(name))
+    };
+    let recognized = managed(&home.join("bin"))
+        || dirs::home_dir().is_some_and(|root| {
+            crate::paths::same_home(&root.join(".senate"), home)
+                && (managed(&root.join(".local/bin"))
+                    || managed(&root.join(".senate/bin"))
+                    || (cfg!(target_os = "macos")
+                        && (managed(
+                            &root.join("Library/Application Support/dev.senate.Senate/bin"),
+                        ) || managed(Path::new("/Applications/Senate.app/Contents/MacOS"))
+                            || managed(Path::new("/Applications/Senate.app/Contents/Helpers")))))
+        });
+    fn digest(path: &Path) -> io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+        Ok(hash.finalize().into())
+    }
+    recognized && matches!((digest(current), digest(exe)), (Ok(a), Ok(b)) if a == b)
+}
+
+pub(crate) fn env_matches(env: &Value, home: &Path) -> bool {
+    env.get("SENATE_HOME").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|s| crate::paths::same_home(Path::new(s), home))
+    })
+}
+
+pub(crate) fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a str]) {
+    match args {
+        ["--home", dir, rest @ ..] => (Some(Path::new(dir)), rest),
+        [flag, rest @ ..] if flag.starts_with("--home=") => (Some(Path::new(&flag[7..])), rest),
+        _ => (None, args),
+    }
+}
+
+// A missing legacy install can be migrated only with the original argv.
+// A live file (including a symlink) must prove its identity.
+fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
+    let path = Path::new(command);
+    equivalent(current, path, home)
+        || (path.has_root()
+            && senate_name(command)
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+}
+
+fn runtime_flags(flags: &[&str], runtime: &str) -> bool {
+    flags == ["--runtime", runtime]
+        || flags == [format!("--runtime={runtime}")]
+        || (runtime != "claude" && flags == [format!("--{runtime}")])
+}
+
+pub(crate) fn senate_mcp(
+    entry: &Value,
+    current: &Path,
+    home: &Path,
+    runtime: &str,
+    overlay: bool,
+) -> bool {
+    let Some(args) = entry["args"]
+        .as_array()
+        .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let (pin, rest) = split_home(&args);
+    stdio_entry(entry)
+        && matches!(rest, ["mcp", flags @ ..] if flags.is_empty() || runtime_flags(flags, runtime))
+        && (overlay
+            || (pin.is_none_or(|p| crate::paths::same_home(home, p))
+                && env_matches(&entry["env"], home)))
+        && entry["command"]
+            .as_str()
+            .is_some_and(|cmd| senate_program(current, cmd, home))
+}
+
+fn owns_mcp(entry: &Value, current: &Path, runtime: &str) -> bool {
+    crate::Paths::from_env()
+        .is_ok_and(|paths| senate_mcp(entry, current, paths.home(), runtime, false))
+}
+
+fn local_env(entry: &Value) -> bool {
+    crate::Paths::from_env().is_ok_and(|paths| env_matches(&entry["env"], paths.home()))
+}
+
 pub(crate) fn senate_name(program: &str) -> bool {
     let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
     let name = name
@@ -460,23 +573,32 @@ pub fn runtime_hook_command(exe: &str, subcommand: &str, runtime: &str) -> Strin
 /// A hook command an earlier install wrote for `runtime`, perhaps for
 /// another path, by the binary's old name, or with the runtime flag of an
 /// earlier release (none for Claude Code, `--codex`, `--agy`).
-pub(crate) fn is_runtime_hook(command: &str, subcommand: &str, runtime: &str) -> bool {
-    let Some(words) = command_words(command) else {
+pub(crate) fn is_runtime_hook(
+    command: &str,
+    subcommand: &str,
+    runtime: &str,
+    current: &Path,
+) -> bool {
+    let (Some(words), Ok(paths)) = (command_words(command), crate::Paths::from_env()) else {
         return false;
     };
-    let words: Vec<_> = words.iter().map(String::as_str).collect();
-    matches!(words.as_slice(), [exe, "hook", sub, flags @ ..] if senate_name(exe) && *sub == subcommand &&
-        (flags == ["--runtime", runtime] || (runtime == "claude" && flags.is_empty()) ||
-        (runtime != "claude" && flags == [format!("--{runtime}")])))
-}
-
-fn is_ours(command: &str, subcommand: &str) -> bool {
-    is_runtime_hook(command, subcommand, "claude")
+    let Some((exe, args)) = words.split_first() else {
+        return false;
+    };
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (pin, rest) = split_home(&args);
+    matches!(rest, ["hook", sub, flags @ ..] if *sub == subcommand &&
+        (runtime_flags(flags, runtime) || (runtime == "claude" && flags.is_empty())))
+        && pin.is_none_or(|p| crate::paths::same_home(p, paths.home()))
+        && senate_program(current, exe, paths.home())
 }
 
 /// Merge the bridge's hooks and `crossSessionInbound` into `settings`.
 /// Returns one line per change; empty when already up to date.
 pub fn merge_settings(settings: &mut Value, exe: &str) -> Result<Vec<String>, String> {
+    if !local_env(settings) {
+        return Err("settings.json env.SENATE_HOME belongs to another instance".into());
+    }
     let obj = settings
         .as_object_mut()
         .ok_or("settings.json is not a JSON object")?;
@@ -495,6 +617,9 @@ pub fn merge_settings(settings: &mut Value, exe: &str) -> Result<Vec<String>, St
             .ok_or_else(|| format!("`hooks.{event}` in settings.json is not an array"))?;
         let mut found = false;
         for group in groups.iter_mut() {
+            if !local_env(group) {
+                continue;
+            }
             let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 continue;
             };
@@ -505,7 +630,9 @@ pub fn merge_settings(settings: &mut Value, exe: &str) -> Result<Vec<String>, St
                 let command = command.to_string();
                 if command == want {
                     found = true;
-                } else if is_ours(&command, sub) {
+                } else if local_env(hook)
+                    && is_runtime_hook(&command, sub, "claude", Path::new(exe))
+                {
                     hook["command"] = Value::String(want.clone());
                     changes.push(format!("~ hooks.{event}: {command}  →  {want}"));
                     found = true;
@@ -563,8 +690,8 @@ fn mcp_plan(opts: &InstallOptions) -> anyhow::Result<McpPlan> {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     anyhow::ensure!(
-        stdio_entry(&entry) && (senate_name(command) || Some(command) == opts.exe.to_str()),
-        "mcpServers.senate belongs to another server / 同名 MCP 服务冲突"
+        owns_mcp(&entry, &opts.exe, "claude"),
+        "mcpServers.senate belongs to another server or instance / 同名 MCP 服务冲突"
     );
     Ok(if claude_mcp_matches(&entry, &opts.exe) {
         McpPlan::Present
@@ -1133,7 +1260,7 @@ mod tests {
         for path in ["/a b/it's/汉字/senate", "/opt/bin/senate.exe"] {
             let cmd = format!("{} hook stop --runtime claude", shell_quote(path));
             assert_eq!(command_words(&cmd).unwrap()[0], path);
-            assert!(is_runtime_hook(&cmd, "stop", "claude"));
+            assert!(is_runtime_hook(&cmd, "stop", "claude", Path::new(path)));
             for chain in [";", "&&", "||", "|", "\n"] {
                 assert!(!runs_senate(&format!("{cmd}{chain}echo unsafe")));
             }
@@ -1219,22 +1346,26 @@ mod tests {
         assert!(is_runtime_hook(
             "/x/senate hook session-end --agy",
             "session-end",
-            "agy"
+            "agy",
+            Path::new("/x/senate")
         ));
         assert!(is_runtime_hook(
             "/x/senate hook session-end --runtime agy",
             "session-end",
-            "agy"
+            "agy",
+            Path::new("/x/senate")
         ));
         assert!(!is_runtime_hook(
             "/x/senate hook session-end --codex",
             "session-end",
-            "claude"
+            "claude",
+            Path::new("/x/senate")
         ));
         assert!(!is_runtime_hook(
             "/x/senate hook session-end --runtime codex",
             "session-end",
-            "claude"
+            "claude",
+            Path::new("/x/senate")
         ));
     }
 

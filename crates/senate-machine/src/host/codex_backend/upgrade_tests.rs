@@ -18,6 +18,9 @@ fn command(program: &Path, paths: &Paths, id: &EventId, role: &str) -> Command {
         .env("CODEX_HOME", paths.home().join(".codex"))
         .env(crate::paths::HOME_ENV, paths.home())
         .env("SENATE_CODEX_UPGRADE_HOST", id.to_string());
+    if role == "supervisor" {
+        bind_backend_home(&mut command, paths);
+    }
     command
 }
 
@@ -72,14 +75,16 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nprintf 'listening on: ws://{}\\n' >&2\nexec /bin/sleep 120\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$SENATE_HOME\" \"$SENATE_HOSTED_HOME\" > homes\nprintf '%s\\n' \"$@\" > args\nprintf 'listening on: ws://{}\\n' >&2\nexec /bin/sleep 120\n",
                 upstream.local_addr().unwrap()
             ),
         )
         .unwrap();
         std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let terminal = Listener::bind(paths.home().join("terminal-exit")).unwrap();
+        let foreign_home = paths.home().join("foreign");
         let mut old = command(&daemon, &paths, &id, "daemon")
+            .env(crate::paths::HOSTED_HOME_ENV, &foreign_home)
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
@@ -94,6 +99,8 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
             .collect::<Vec<_>>().join("\n")).unwrap();
         let server = &flags["mcp_servers"]["senate"];
         let home_str = paths.home().to_str().unwrap();
+        let inherited = std::fs::read_to_string(paths.home().join("homes")).unwrap();
+        assert_eq!(inherited.lines().collect::<Vec<_>>(), [home_str, home_str]);
         assert_eq!(server["command"].as_str(), daemon.to_str());
         assert_eq!(server["args"][0].as_str(), Some("--home"));
         assert_eq!(server["args"][1].as_str(), Some(home_str));

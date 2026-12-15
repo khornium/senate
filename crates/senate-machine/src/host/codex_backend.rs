@@ -14,7 +14,6 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::ChildStdin;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use tokio::process::Command;
 
 use crate::Paths;
@@ -85,6 +84,13 @@ use senate_host::harness::codex::background_command;
 pub(crate) use senate_host::harness::codex::canonical_plain_path;
 pub use senate_host::harness::codex::{codex_trust_keys, projects_trust_override};
 
+// The supervisor and its app-server must agree on the instance even
+// when a global hook is neutral or a different instance launched us.
+fn bind_backend_home(cmd: &mut Command, paths: &Paths) {
+    cmd.env(crate::paths::HOME_ENV, paths.home())
+        .env(crate::paths::HOSTED_HOME_ENV, paths.home());
+}
+
 impl Unpublished {
     pub(crate) async fn start(
         config: &crate::BridgeConfig,
@@ -110,12 +116,12 @@ impl Unpublished {
         #[cfg(not(target_os = "linux"))]
         let mut launcher = background_command(bridge);
         config.remove_webhook_secrets(&mut launcher);
+        bind_backend_home(&mut launcher, paths);
         let mut child = launcher
             .arg("session-codex-backend")
             .arg(id.to_string())
             .arg(program)
             .arg(cwd)
-            .env(crate::paths::HOME_ENV, paths.home())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

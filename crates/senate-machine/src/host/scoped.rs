@@ -1,5 +1,6 @@
 //! Senate policy for process-local harness configuration. Only inspect the
 //! user layer for duplicates. Never promote project hooks to trusted flags.
+use crate::install::{env_matches, equivalent, split_home};
 use crate::{delivery::codex::HostedAppServer, install, ipc::HostedRuntime, mcp::SERVER_NAME};
 use anyhow::{Context, Result};
 use senate_core::Locale;
@@ -48,66 +49,8 @@ fn is_default(home: &Path) -> bool {
     default_home().is_some_and(|p| crate::paths::same_home(&p, home))
 }
 
-fn equivalent(current: &Path, exe: &Path, home: &Path) -> bool {
-    if ![current, exe]
-        .iter()
-        .all(|p| p.is_absolute() && super::executable(p))
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (current.metadata(), exe.metadata())
-            && (a.dev(), a.ino()) == (b.dev(), b.ino())
-        {
-            return true;
-        }
-    }
-    #[cfg(windows)]
-    if crate::paths::same_home(current, exe) {
-        return true;
-    }
-
-    let managed = |bin: &Path| {
-        ["senate", "senate.exe"]
-            .iter()
-            .any(|name| exe == bin.join(name))
-    };
-    if managed(&home.join("bin")) {
-        return true;
-    }
-    if !is_default(home) {
-        return false;
-    }
-    dirs::home_dir().is_some_and(|root| {
-        managed(&root.join(".local/bin"))
-            || managed(&root.join(".senate/bin"))
-            || (cfg!(target_os = "macos")
-                && (managed(&root.join("Library/Application Support/dev.senate.Senate/bin"))
-                    || managed(Path::new("/Applications/Senate.app/Contents/MacOS"))
-                    || managed(Path::new("/Applications/Senate.app/Contents/Helpers"))))
-    })
-}
-
 fn disabled(entry: &Value) -> bool {
     entry["enabled"] == false || entry["disabled"] == true
-}
-
-fn env_matches(env: &Value, home: &Path) -> bool {
-    env.get("SENATE_HOME").is_none_or(|value| {
-        value
-            .as_str()
-            .is_some_and(|s| crate::paths::same_home(Path::new(s), home))
-    })
-}
-
-fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a str]) {
-    match args {
-        ["--home", dir, rest @ ..] => (Some(Path::new(dir)), rest),
-        [flag, rest @ ..] if flag.starts_with("--home=") => (Some(Path::new(&flag[7..])), rest),
-        _ => (None, args),
-    }
 }
 
 fn registered_bridge(
@@ -127,11 +70,9 @@ fn registered_bridge(
     install::stdio_entry(server)
         && !disabled(server)
         && rest == args
+        && env_matches(&server["env"], home)
         && pin.map_or_else(
-            || {
-                (neutral || server["env"].get("SENATE_HOME").is_some())
-                    && env_matches(&server["env"], home)
-            },
+            || neutral || server["env"].get("SENATE_HOME").is_some(),
             |p| crate::paths::same_home(p, home),
         )
         && server["command"]
@@ -156,10 +97,9 @@ fn claude_mcp_installed(opts: &install::InstallOptions, home: &Path) -> Result<b
     let Some(entry) = user["mcpServers"].get(SERVER_NAME) else {
         return Ok(false);
     };
-    let senate = entry["command"].as_str().is_some_and(|cmd| {
-        install::senate_name(cmd) || equivalent(&opts.exe, Path::new(cmd), home)
-    });
-    anyhow::ensure!(install::stdio_entry(entry) && senate, "{}", opts.locale.pick(
+    // A known Senate registration for a different home can be shadowed
+    // by this process's --mcp-config. It is never edited here.
+    anyhow::ensure!(install::senate_mcp(entry, &opts.exe, home, "claude", true), "{}", opts.locale.pick(
         "Claude 的 mcpServers.senate 已被其他服务占用，请先重命名。",
         "Claude mcpServers.senate belongs to another server. Rename the conflicting entry first."
     ));
@@ -429,6 +369,8 @@ impl CodexUser<'_> {
                                 &self.user["mcp_servers"][SERVER_NAME]["env"],
                                 &self.user["shell_environment_policy"]["set"],
                                 &self.user["env"],
+                                &entry["env"],
+                                &handler["env"],
                             ]
                             .iter()
                             .all(|env| env_matches(env, self.home))
@@ -812,12 +754,19 @@ pub fn codex_config_for_home(
     let home = senate_home
         .or(default.as_deref())
         .context("missing Senate home")?;
+    if let Some(entry) = user["mcp_servers"].get(SERVER_NAME) {
+        anyhow::ensure!(
+            install::senate_mcp(entry, exe, home, "codex", true),
+            "Codex mcp_servers.senate belongs to another server"
+        );
+    }
     let profile = CodexUser {
         user: &user,
         path,
         bridge: exe,
         home,
-        neutral: senate_home.is_none() || is_default(home),
+        // Dedicated app-servers inherit both Senate home variables.
+        neutral: true,
     };
     let pin = senate_home
         .map(|p| p.to_str().context("non-UTF-8 Senate home"))
@@ -873,9 +822,13 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn binary_name() -> String {
+        format!("senate{}", std::env::consts::EXE_SUFFIX)
+    }
+
     fn profile(root: &Path) -> Result<install::InstallOptions> {
         let opts = install::InstallOptions::resolve(
-            root.join("my bin/senate"),
+            root.join("my bin").join(binary_name()),
             Some(root.join("claude")),
             Some("claude".into()),
             install::Choice::Yes,
@@ -886,7 +839,8 @@ mod tests {
         fs::create_dir_all(&opts.claude_dir)?;
         fs::create_dir_all(opts.codex_config.as_ref().unwrap().parent().unwrap())?;
         fs::create_dir_all(opts.exe.parent().unwrap())?;
-        fs::hard_link(std::env::current_exe()?, &opts.exe)?;
+        fs::write(&opts.exe, b"current build")?;
+        crate::fsmode::set_mode(&opts.exe, 0o700)?;
         Ok(opts)
     }
 
@@ -901,7 +855,7 @@ mod tests {
     fn scoped_identity_is_bound_to_a_file_or_the_target_managed_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let home = root.path().join("one");
-        let current = std::env::current_exe()?;
+        let current = profile(root.path())?.exe;
         let candidate = home
             .join("bin")
             .join(format!("senate{}", std::env::consts::EXE_SUFFIX));
@@ -913,6 +867,14 @@ mod tests {
             assert!(!equivalent(&current, &candidate, &home));
             fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))?;
         }
+        assert!(!equivalent(&current, &candidate, &home));
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("alias");
+            std::os::unix::fs::symlink(&current, &alias)?;
+            assert!(equivalent(&current, &alias, &home));
+        }
+        fs::copy(&current, &candidate)?;
         assert!(equivalent(&current, &candidate, &home));
         assert!(!equivalent(&current, &candidate, &root.path().join("two")));
         assert!(!equivalent(Path::new("senate"), &candidate, &home));
@@ -944,9 +906,23 @@ mod tests {
         user["hooks"]["state"][&key]["trusted_hash"] =
             codex::command_hash("stop", &command, 17).into();
         assert!(!injected(&user)?);
+        for name in ["custom-a", "custom-b"] {
+            let home = root.path().join(name);
+            let (config, expected) = codex_config_for_home(&opts.exe, path, Some(&home))?;
+            assert!(!config.overrides().any(|arg| arg.contains("hook stop")));
+            assert!(expected.iter().any(|hook| hook.key.as_ref() == Some(&key)
+                && hook.source == codex::ExpectedHookSource::User));
+        }
         user["hooks"]["Stop"][1]["hooks"][0]["async"] = true.into();
         assert!(injected(&user).is_err());
-        let old = install::codex::hook_command("/missing/senate", "stop");
+        let old = install::codex::hook_command(
+            root.path()
+                .join("missing")
+                .join(binary_name())
+                .to_str()
+                .unwrap(),
+            "stop",
+        );
         user["hooks"]["Stop"][1]["hooks"][0] =
             serde_json::json!({"type":"command","command":old,"timeout":17});
         user["hooks"]["state"][&key]["trusted_hash"] = codex::command_hash("stop", &old, 17).into();
@@ -973,7 +949,15 @@ mod tests {
         let claude = root.path().join("fixture-claude-profile");
         fs::create_dir_all(&claude)?;
         let mut settings = serde_json::json!({});
-        install::merge_settings(&mut settings, "/missing/senate").unwrap();
+        install::merge_settings(
+            &mut settings,
+            root.path()
+                .join("missing")
+                .join(binary_name())
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
         fs::write(claude.join("settings.json"), settings.to_string())?;
         assert!(check(HostedRuntime::Claude)?.unwrap().contains("stale"));
         let codex = root.path().join("fixture-codex-profile");
@@ -1098,13 +1082,35 @@ mod tests {
     }
 
     #[test]
-    fn stale_claude_server_is_shadowed_and_never_overwritten() -> Result<()> {
+    fn foreign_claude_servers_cannot_be_shadowed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let opts = profile(root.path())?;
+        let foreign = root.path().join(binary_name());
+        fs::write(&foreign, b"foreign")?;
+        crate::fsmode::set_mode(&foreign, 0o700)?;
+        for server in [
+            serde_json::json!({"command":foreign,"args":["mcp"]}),
+            serde_json::json!({"command":opts.exe,"args":["other"]}),
+            serde_json::json!({"command":opts.exe,"args":["mcp","--runtime","codex"]}),
+            serde_json::json!({"command":opts.exe,"args":["mcp", 42]}),
+        ] {
+            let user = serde_json::json!({"mcpServers":{"senate":server}}).to_string();
+            fs::write(&opts.user_config, &user)?;
+            assert!(claude_mcp_installed(&opts, root.path()).is_err());
+            assert!(install::plan(&opts).is_err());
+            assert!(install::uninstall::plan(&opts, true)?.is_noop());
+            assert_eq!(read(&opts.user_config)?, user);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_and_other_instance_claude_servers_are_shadowed_without_writes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let opts = profile(root.path())?;
         for server in [
-            serde_json::json!({"command":"/missing/senate","args":["mcp"]}),
-            serde_json::json!({"command":opts.exe,"args":["mcp","--runtime","codex"]}),
-            serde_json::json!({"command":opts.exe,"args":["mcp", 42]}),
+            serde_json::json!({"command":root.path().join("missing").join(binary_name()),"args":["mcp"]}),
+            serde_json::json!({"command":opts.exe,"args":["mcp"],"env":{"SENATE_HOME":root.path().join("other")}}),
         ] {
             let user = serde_json::json!({"mcpServers":{"senate":server}}).to_string();
             fs::write(&opts.user_config, &user)?;
@@ -1183,8 +1189,16 @@ mod tests {
         );
         assert!(install::plan(&opts)?.is_noop());
         let mut settings = json(&opts.settings_path())?;
-        settings["hooks"]["Stop"][0]["hooks"][0]["command"] =
-            install::runtime_hook_command("/deleted/senate", "stop", "claude").into();
+        settings["hooks"]["Stop"][0]["hooks"][0]["command"] = install::runtime_hook_command(
+            root.path()
+                .join("deleted")
+                .join(binary_name())
+                .to_str()
+                .unwrap(),
+            "stop",
+            "claude",
+        )
+        .into();
         fs::write(opts.settings_path(), settings.to_string())?;
         let key = format!("{}:stop:0:0", path.display());
         let mut user: toml::Table = toml::from_str(&read(path)?)?;

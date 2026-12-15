@@ -109,13 +109,10 @@ pub fn merge_mcp(config: &mut Value, exe: &str) -> Result<Vec<String>, String> {
     let servers = object(servers, "`mcpServers` in mcp_config.json")?;
     let present = servers.contains_key(SERVER_NAME);
     let server = servers.entry(SERVER_NAME).or_insert_with(|| json!({}));
-    if present
-        && (!super::stdio_entry(server)
-            || !server["command"]
-                .as_str()
-                .is_some_and(|cmd| cmd == exe || super::senate_name(cmd)))
-    {
-        return Err("mcpServers.senate belongs to another server / 同名 MCP 服务冲突".into());
+    if present && !super::owns_mcp(server, Path::new(exe), "agy") {
+        return Err(
+            "mcpServers.senate belongs to another server or instance / 同名 MCP 服务冲突".into(),
+        );
     }
     let server = object(server, "`mcpServers.senate` in mcp_config.json")?;
     let args = json!(mcp_args());
@@ -174,10 +171,11 @@ pub fn merge_hooks(hooks: &mut Value, exe: &str) -> Result<Vec<String>, String> 
     } else {
         '+'
     };
-    let target = object(
-        hooks.entry(HOOK_NAME).or_insert_with(|| json!({})),
-        "senate",
-    )?;
+    let target = hooks.entry(HOOK_NAME).or_insert_with(|| json!({}));
+    if !super::local_env(target) {
+        return Err("hooks.json senate.env.SENATE_HOME belongs to another instance".into());
+    }
+    let target = object(target, "senate")?;
     let want = hook_entry(exe);
     let mut changes = Vec::new();
     for (event, sub) in HOOKS {
@@ -189,9 +187,9 @@ pub fn merge_hooks(hooks: &mut Value, exe: &str) -> Result<Vec<String>, String> 
         let command = runtime_hook_command(exe, sub, "agy");
         if let Some(handler) = handlers.iter_mut().find(|h| {
             h["command"] == command
-                || h["command"]
-                    .as_str()
-                    .is_some_and(|c| super::is_runtime_hook(c, sub, "agy"))
+                || h["command"].as_str().is_some_and(|c| {
+                    super::local_env(h) && super::is_runtime_hook(c, sub, "agy", Path::new(exe))
+                })
         }) {
             if handler["command"] == command {
                 continue;
