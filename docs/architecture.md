@@ -744,6 +744,7 @@ Chinese and English are both first-class.
 | `senate-server` | The supervision tree over the log, the HTTP/SSE API, authentication, seating, the boundary rule, name resolution, chairs, secretaries and child Senates. |
 | `senate-speaker` | The built-in session: the engine on a model that works the Speaker's desk as its secretary (or is the Speaker of an unattended root). |
 | `senate-work` | The Speaker's hands: coding work on request, in a container, delivered as a branch or PR. |
+| `senate-host` | [Reusable local runtime](host-runtime.md) for agent launch, native protocols, process identity, supervision, PTY/ConPTY and terminal state. The embedding application owns policy, private directories and executable selection. |
 | `senate-ipc` | What every client of a developer machine shares and nothing above depends back on: where the machine's files live (`paths`), the local transport to its daemon (`local`: a Unix socket, a named pipe on Windows) and the HTTP/SSE client of a Senate server (`client`). No daemon, terminal, MCP or command-line dependency. |
 | `senate-machine` | The developer-machine side: the daemon `senated --machine` runs, its IPC protocol (`ipc`), sessions, delivery, hosted terminals, MCP tools (the presiding and chair ones too) and hooks, over the Senate a machine serves. Re-exports senate-ipc's modules under their own names. |
 | `senate-bridge` | The `senate` command (`cli`, `update`, `init`, `speak`): the only crate with `clap`, completions, the updater's archive formats and QR codes. Re-exports every senate-machine module under its own name. |
@@ -751,11 +752,14 @@ Chinese and English are both first-class.
 | `senate-app-core` | The native apps' shared core: a client of `senated --machine` over `bridge.sock`, exposed to Swift with UniFFI. It folds the daemon's `watch` stream and reads (inbox per agent, approvals, docket) into one snapshot, writes the sentences built from data for the app's `Locale`, and maps the person's actions (reply, take, close, approve) to IPC requests. The macOS app (`apps/macos`) renders it. The docket is read-only: routing and covering are the desk's own tools. |
 | `senate-e2e` | End-to-end tests: the real server, Speaker and bridges, assembled by `senated`, against the fake chat platform and the fake runner and forge. |
 
-Dependency direction: every crate depends on `senate-core`. The Speaker and
-any gateway reach the log only through the `Hub` seam in `senate-core`. Only
-`senated` assembles them. On a developer machine the order is
-`senate-ipc` ← `senate-machine` ← {`senated`, `senate-app-core`,
-`senate-bridge`}: the daemon and the apps never build the command line.
+The Speaker and gateways reach the log only through the `Hub` seam in
+`senate-core`. Only `senated` assembles them. On a developer machine,
+`senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
+combines `senate-ipc` and `senate-host`. On Windows, IPC also uses the
+host library's Windows primitives with default features disabled.
+`senate-host` depends on no Senate crate. The machine adapter owns the
+detached helper protocol, admission, recovery, approvals and delivery.
+The daemon and apps never build the command line.
 
 ```text
    developer machine: senated --machine          senated --config

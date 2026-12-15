@@ -1,0 +1,356 @@
+# Local agent hosting
+
+A host owns a process, the master terminal and the state needed to interpret
+its output. A machine owns the right to start that process, the assignment
+to a seat, the persisted session and the right to reconnect or send input.
+A native thread can outlive its terminal. Closing a viewer has no effect on
+the process. These distinctions determine the library boundary.
+
+## Audit and dependency direction
+
+The starting point was a clean local main at `1e2e00ac` after PostgreSQL
+removal and the release profile change. The original host was distributed
+across terminal code, kernel inspection, delivery and hooks. In particular,
+moving the entire `host` module would pull the following cycle across the
+crate boundary.
+
+```text
+daemon/hosts, host_policy, session_ops -> host::start / session-host
+host::run -> session, ipc, paths, fsmode, install, host_approval
+host/codex_backend -> BridgeConfig, delivery::codex, linux_scope
+host/view, control, look, paste -> daemon, state, remote, transfer,
+                                 format, approvals, app_confirmation
+daemon -> host (admission, publication, control and reconciliation)
+```
+
+The implemented dependency graph below shows normal local hosting paths.
+Server assembly and other independent dependencies are omitted.
+
+```text
+senate -> senate-bridge -> senate-machine
+senated                 -> senate-machine
+senate-app-core (UniFFI) -> senate-machine
+senate-machine -> senate-ipc -> senate-a2a, senate-core, HTTP/SSE
+               -> senate-acp
+               -> senate-host (runtime) -> third-party crates only
+senate-ipc     -> senate-host (Windows only, default features off)
+independent-consumer -> senate-host (runtime)
+```
+
+The CLI, service, app and end-to-end fixtures keep their existing entry
+points. No extra ABI crosses UniFFI. `senate-core` still defines the domain.
+The host crate has no path back to it, even for names, locale or approval
+policy. The machine adapter translates native choices, times and evidence
+into domain types. Rust types shared with the old API use re-exports, including
+the Windows helpers, Claude permission observations, Codex WebSocket module,
+trust functions and terminal program status. Existing `senate_machine::host`
+and bridge re-exports remain. There is no new wire format or SQLite migration.
+
+## What moved and who owns it
+
+| Original code | Destination under `senate-host/src` | What the adapter still owns |
+| --- | --- | --- |
+| `kernel_process.rs`, PID probing in `host.rs`, macOS boot query | `process.rs` | Machine scopes, platform signing, path pins and admission using PID, birth and boot identity |
+| `senate-ipc/src/win.rs` and Windows path normalization | `win.rs`, re-exported by IPC | Named pipe transport and machine-specific job naming and recovery |
+| `host.rs`, `host/conpty.rs`, Unix spawn in `host/scratch.rs` | `pty.rs`, `pty/conpty.rs` | Scratch ownership, command policy, startup and shutdown protocols |
+| `host.rs` output pump and mode state, `host/{emulation,input,keyboard,keys,scroll,vt}.rs` | `terminal.rs` and corresponding files in `terminal/` | `host/terminal.rs`, `view/`, picker, title, viewer activity and local terminal attachment |
+| `host/watch.rs`, `prompt.rs`, `evidence.rs`, clock in `host_approval.rs` | `terminal/{screen,prompt}.rs`, `terminal.rs` | Watcher wire protocol, marker lookup by host ID, attention tiers, authorization and activity folding |
+| `configure_runtime_command` | `harness.rs`, `harness/{codex,claude,agy}.rs` | Choose runtime, executable, model, effort, review policy, seat name, environment markers and quoted observer command |
+| `host/codex_backend.rs`, `delivery/codex.rs`, `delivery/codex/ws.rs`, native sandbox names | `harness/codex.rs`, `harness/codex/{client,ws}.rs` | Dedicated broker, authenticated relay, proxy selection, approvals, mode enforcement, injection content, retries and delivery outcomes |
+| `delivery/inbox.rs`, `hook.rs`, `host_approval.rs` | `harness/claude/inbox.rs`, `harness/claude.rs` | Confinement, registration, hook trust and responses, redelivery, who can grant permission |
+| `session.rs` conversation ID and presence checks | `harness/agy.rs` | Session binding, subagent rejection, naming deadline, conversation replacement and wake policy |
+
+`daemon.rs` and `daemon/{hosts,host_policy,hosted_approvals,session_ops,auto_resume}.rs`
+own the machine's orchestration and reconciliation. `session.rs`, `sessions.rs`,
+`state.rs` and `ipc.rs` continue to own persistent identity, public listings,
+queues, epochs and requests. `hook/`, `install/`, `delivery/` and `review_mode.rs`
+retain installation, policy, routing and bilingual messages. `terminal.rs`,
+`transfer.rs`, `remote/` and `worktree.rs` retain remote and local commands,
+upload and file access checks, and worktree authorization. Linux, macOS and
+Windows scope modules enforce official containment. Moving those choices into
+the runtime would require the caller's machine configuration or its full
+security model. Only the common kernel and process operations moved.
+
+The ACP protocol already has its own client in `senate-acp`. Machine's
+`acp/` and managed ACP support own the official UI, session, prompt, resume,
+permission, MCP and shutdown flows. The host launches their supplied
+executable on the same PTY. An embedder can select another ACP client.
+There is no second ACP implementation or bundled ACP backend in this library.
+
+## Process lifecycle and recovery
+
+1. The daemon checks seat, capacity, review, workspace and operator policy.
+   Its default helper is a sibling `senate` with the platform executable
+   suffix. The existing start functions with `host_binary` accept explicit
+   paths. On Windows `senatedw.exe` starts `senated.exe`, which still resolves
+   the CLI. A dedicated Codex supervisor may be started before the TUI.
+2. Machine launches `session-host` through its platform scope and removes
+   configured secrets. The bridge dispatches to `host::run`. The helper
+   owns the directory lock, process record, private endpoints and protocol
+   file. It detaches on Unix. The host runtime spawns the TUI with its own
+   process group or assigns the suspended ConPTY process to a job before
+   resuming it. The adapter records the actor and registers any backend lease.
+3. The terminal pump drains continuously. Startup failure before publication
+   rolls back the launch. The existing READY/PUBLISHED exchange distinguishes
+   provisional and committed launches. The detached helper survives loss of a
+   daemon after publication. The library by itself provides no such daemon.
+4. A replacement daemon rediscovers the helper using persisted identity,
+   process birth and boot, the live daemon socket and peer checks. The
+   existing protocol version, signed helper checks where applicable, ticket
+   nonce, expiry, viewer identity and write permissions still apply. A viewer
+   can be replaced. A watcher gets snapshots and fit requests only. Joining or
+   resynchronizing uses the output gate so a snapshot cannot split a batch.
+5. The adapter distinguishes stop, loss of a backend lease, TUI death,
+   interrupted turns, unloaded or switched native threads, and temporary
+   disconnection. It audits stops and owns restore after a daemon restart.
+   Unix stop signals the whole group before reaping the leader, guarding
+   against PID reuse. Windows termination uses the job. Dropping an unreaped
+   child during failed publication also requests cleanup. A child that has
+   independently detached from its group needs the caller's OS containment.
+
+## Rust surface and configuration contract
+
+See the [crate README](../crates/senate-host/README.md) and
+[standalone fixture](../crates/senate-host/tests/standalone.rs). The
+concrete `pty::Launch` accepts a program, OS-native arguments, environment
+overrides/removals and a working directory. `spawn` returns independent
+reader and writer halves plus `HostedChild` with `identity`, `try_wait`,
+`wait` and `stop_group`. Keep the child until reaped. `process::BoundProcess`
+provides liveness and ancestry checks. `terminal::Tty` handles output, resize
+and rejoin. `terminal::screen` maintains a bounded VT mirror, changes and
+snapshots. Input and prompt classifiers produce observations only.
+
+* `harness::command` clears inherited native session identifiers and applies
+  terminal defaults. The caller controls all other inherited environment and
+  must strip application credentials before spawning. The launch object has
+  no Debug implementation. Command inspection and sink fixtures are enabled
+  only by `test-support`.
+* `codex::Server` starts and observes a dedicated loopback app-server with a
+  caller-provided token digest. The official broker issues the capability,
+  verifies ownership and supplies authentication to the local relay. An
+  explicitly supplied TUI token travels via the named environment variable.
+  `codex::client::Client` handles initialization, model discovery, thread
+  start/resume, native settings, context injection, start, steer, interrupt
+  and archive. Machine still checks the effective native reply on creation
+  and restore, updates already-loaded threads and rejects unreviewed modes.
+  The command channel skips unrelated notifications. The separate event
+  connection and approval responders remain in Machine. The lightweight
+  WebSocket framing assumes a trusted local stream.
+* `claude::session` takes a quoted observer command and emits the four
+  existing approval events through a private settings file. Machine still
+  obtains that command from the running helper. Inbox framing is local,
+  undocumented and bounded. Registration and transcript association stay in
+  Machine. `agy::session` selects interactive prompt or conversation resume.
+  Its settings trust only the selected workspace. Presence discovery on macOS
+  checks unique descriptors and lock ownership against a live actor.
+* A trusted caller provides a fresh private session directory. Files are
+  exclusive creations with mode 0600 on Unix. The caller retains them for
+  the lifetime of the process and cleans up even on launch failure. The
+  official helper uses its directory guard. Raw Unix paths stay OS strings.
+  Unrepresentable JSON workspace paths are rejected. Lossy names cannot
+  become Codex project trust entries. ConPTY rejects invalid arguments and
+  applies Windows quoting and case-insensitive environment rules.
+
+A new trait hierarchy, global event bus and embedded daemon were unnecessary.
+A synchronous stopping hook must return a decision before the turn ends.
+A completed turn is already history. The current channels preserve this
+distinction, including late hooks, without synthesizing a second turn.
+Native permission requests remain separate from approval decisions.
+
+## Measurements and ablation
+
+Measurements are from an Apple Silicon Mac, Rust 1.100.1,
+`aarch64-apple-darwin`, with unchanged defaults and the workspace lockfile.
+For each root, `cargo tree --locked -p PACKAGE -e normal --prefix depth
+--format "{p}|{f}"` was counted by unique package name and version, excluding
+the root. Direct means depth one. Indirect excludes all direct packages.
+The last column counts workspace dependencies, including the packaged host
+for the external consumer.
+
+| Root | Direct before → after | Indirect before → after | Total before → after | Local before → after |
+| --- | ---: | ---: | ---: | ---: |
+| senate-machine | 48 → 48 | 186 → 187 | 234 → 235 | 8 → 9 |
+| senate | 1 → 1 | 268 → 269 | 269 → 270 | 12 → 13 |
+| senated | 23 → 23 | 281 → 282 | 304 → 305 | 13 → 14 |
+| senate-host | 14 | 40 | 54 | 0 |
+| independent-consumer | 3 | 55 | 58 | 1 |
+
+Machine replaces its normal direct `pty-process` edge with the host library
+and keeps a Unix test dependency. All three existing roots added just one
+package. Feature sets of pre-existing packages and duplicate-version names
+were unchanged. The host has two versions of `syn` through proc macros.
+There is no Basis, MCP framework, clap, SQLite, HTTP/SSE client, Observe
+service or Senate domain crate in the consumer's normal dependency graph.
+The small new graph is a benefit for independent consumers.
+
+Two clean target directories were used for the baseline and final
+`cargo build --locked --release -p senate -p senated`. Both used ThinLTO,
+one codegen unit, opt-level `s` and stripped symbols.
+
+| Executable | Before (bytes) | After (bytes) | Difference |
+| --- | ---: | ---: | ---: |
+| senate | 30,245,648 | 30,308,800 | +63,152 (+0.209%) |
+| senated | 48,165,488 | 48,190,384 | +24,896 (+0.052%) |
+
+Clean elapsed times were 149.88 s and 152.54 s. Another build during the
+extraction took 148.56 s. Concurrent checks, filesystem caches and one sample
+per revision limit timing conclusions. The official binaries grew slightly.
+No symbol-level attribution was attempted. An isolated host test build took
+5.97 s. The external fixture compiled in 4.63 s and its debug test executable
+was 4,698,616 bytes. This includes libtest and uses a different profile so it
+cannot measure a release application size saving.
+
+| Variant | Evidence | What is gained or lost |
+| --- | --- | --- |
+| A. Original Machine | Built, measured and tested at `1e2e00ac` | Detached recovery works with the official protocol. Consumers inherit the machine graph and configuration. The baseline host filter passed 286 tests when run with fixture process access and the Keychain case excluded. |
+| B. Move all of `host/` | Static dependency analysis | Direct calls back into daemon and state form a cycle. Bringing along IPC, transfers, approval, worktrees and viewer commands would reproduce the machine and its authorization dependencies. No viable build or size estimate. |
+| C. Launcher only | Static comparison | A command builder could isolate flags. The child, job, authenticated app-server, native session probes, terminal and rejoin state would still need Machine. No independent stop or restore test would be possible with that API alone. |
+| D. Runtime and adapters | Built and measured above | Native mechanisms and process identity are independently testable. Official admission, rollback, reattach, protocol and lifecycle survive in the adapter. A machine-free consumer supplies its own lifecycle if it needs detached persistence. |
+| E. Consumer outside workspace | Built and executed from Cargo's normalized package | Concurrent PTYs, explicit helper, identity, output, input, resize, failure, cancellation and cleanup work without any domain crate. This exercises a local host and does not claim official daemon recovery. |
+
+Without the kernel code an embedder could only compare untrusted PIDs.
+Without the terminal pump and mirror it would lose consistent rejoin and
+mode handling. Without the native protocol adapters it would need to
+recreate authentication framing, session selection and thread calls.
+Sharing the Windows primitives avoids duplicating unsafe OS code or pulling
+the IPC client into Host. With default features off the Windows tree was
+just `windows-sys` and `windows-link`. On Unix this mode offers no runtime.
+Production Machine requests `runtime` explicitly. No per-agent feature is
+advertised. A future headless client could separate VT, Unicode width,
+ConPTY and Unix PTY from process supervision and RPC. Codex uses TOML for
+trust overrides and Claude uses SHA-256 for permission fingerprints.
+Recheck actual feature unification before splitting them. ACP already
+remains optional through the caller. Platform code is target-gated.
+
+## Scoped integration follow-up
+
+The following are design references only. No source was imported from
+[T3 Code](https://github.com/pingdotgg/t3code),
+[Orca](https://github.com/stablyai/orca) or
+[cmux](https://github.com/manaflow-ai/cmux). Recheck their respective
+licenses before considering any future reuse.
+
+* The [T3 Codex adapter](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L1917)
+  associates thread-specific MCP environment with a shared server. It
+  correlates requests by thread and turn. Login belongs to the server.
+  Loaded threads can retain old overrides. Its close/unload, resume,
+  `thread/inject_items`, start and steer flows illustrate why a caller must
+  verify the effective thread configuration. The [Claude SDK adapter](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L3065)
+  coordinates hook callbacks and `canUseTool` to avoid answering the same
+  permission twice. These SDK capabilities have no automatic PTY equivalent.
+* Orca separates [managed home rules](https://github.com/stablyai/orca/blob/main/src/main/codex/configuration/homes/codex-managed-home-rules.ts),
+  [pane ownership](https://github.com/stablyai/orca/blob/main/src/main/codex/configuration/homes/codex-pane-account-registry.ts),
+  [reconciliation](https://github.com/stablyai/orca/blob/main/src/main/codex/hooks/reconciliation/codex-hook-reconcile.ts)
+  and [exact hook hashes](https://github.com/stablyai/orca/blob/main/src/main/codex/trust/hooks/codex-hook-orca-approvals.ts#L110).
+  A stable [endpoint lifecycle](https://github.com/stablyai/orca/blob/main/src/main/agent-hooks/server/server-lifecycle.ts#L53)
+  helps reconnect old sessions. Its [Claude plugin](https://github.com/stablyai/orca/blob/main/src/main/claude/hooks/claude-hook-plugin.ts)
+  and [shell injection](https://github.com/stablyai/orca/blob/main/src/shared/shell/launch/agents/claude-shell-function.ts)
+  illustrate duplicate detection. Its [agy home](https://github.com/stablyai/orca/blob/main/src/main/antigravity/antigravity-agy-orca-home.ts#L75),
+  [ACP launch](https://github.com/stablyai/orca/blob/main/src/main/antigravity/antigravity-acp-launch-spec.ts#L216)
+  and [hook command](https://github.com/stablyai/orca/blob/main/src/main/antigravity/hook-command.ts)
+  tie `GEMINI_HOME`, `--gemini-dir`, `--app-data-dir` and process ownership
+  to an account. That approach incurs migration, symlink, login and recovery
+  work for each runtime version.
+* The [cmux Codex wrapper](https://github.com/manaflow-ai/cmux/blob/main/Resources/bin/cmux-codex-wrapper)
+  and [hook documentation](https://github.com/manaflow-ai/cmux/blob/main/docs/agent-hooks.md#L175)
+  show how process flags can coexist with user and trusted project layers.
+  Same-layer keys may collide. The [Claude wrapper](https://github.com/manaflow-ai/cmux/blob/main/Resources/bin/cmux-claude-wrapper#L1229)
+  retains settings paths across resume. Its [Codex tests](https://github.com/manaflow-ai/cmux/blob/main/tests/test_codex_wrapper_hook_append.py#L370)
+  demonstrate a real executable against a fake provider.
+
+The official installer still registers a resolved CLI for global hooks and
+MCP. Claude hosted approvals still use the running helper. Managed ACP uses
+the machine's explicit binary. No installed hooks or trust records were
+migrated. Machine's `ensure_claude_workspace_trusted` can still write the
+user configuration for an official launch. Removing this behavior is a
+separate compatibility decision.
+
+1. Establish versioned fixtures with private homes and fake providers.
+   Measure both startup and resume with existing user and project hooks.
+   Refuse duplicate registration. Keep the installer available as the
+   explicit compatibility route until parity is established.
+2. Prefer native Codex thread operations and verify per-thread MCP identity
+   on shared servers. Test process flags on the correct server process.
+   The inspected Codex fork's `hooks/src/engine/discovery.rs` and
+   `hooks/src/config_rules.rs` show that SessionFlags do not confer trust.
+   Recognize only exact owned declarations and preserve all other trust
+   decisions. Never enable process-wide hook trust. Test stopping decisions
+   separately from `turn/started` and `turn/completed`.
+3. Evaluate Claude session-scoped settings, plugin and MCP options with
+   pre-prompt input, synchronous Stop, pending permissions, inbox token and
+   transcript recovery. Where resume reuses a settings path, hold a private
+   stable file until the last reference expires. Deduplicate SDK and hook
+   responses by native request identity before considering SDK support.
+4. Test agy workspace hooks separately from settings, then compare an
+   opt-in isolated home, native protocol and ACP. Verify SessionStart,
+   PreInvocation, Stop, the 15-second naming window, lock ownership, child
+   isolation, switching and idle wake. Never clone a home, credential store
+   or history by default. No scoped MCP or zero-global mode is claimed here.
+
+## Verification record
+
+On macOS all builds used temporary HOME and SENATE_HOME directories,
+with the three inherited `SENATE_HOSTED_*` markers removed, native session
+and inbox variables cleared, and the toolchain and Cargo cache preserved.
+The agent sandbox denied some process and socket operations. Fixture runs
+used local process access with the same temporary homes.
+
+* Formatting, a locked workspace build, all-target checks, strict workspace
+  Clippy, host rustdoc with warnings denied, the version consistency check
+  and local package verification passed. Cargo warned that the lockfile's
+  serde, serde_core and serde_derive 1.0.229 are yanked. The lockfile only
+  adds the new package and edges. The debug macOS linker also warned about
+  the senated unwind table size.
+* The isolated library run passed 76 unit tests and six integration tests.
+  `scripts/test-host-package.sh` creates a separate Cargo workspace beside
+  the unpacked package, checks the locked consumer dependency tree and runs
+  all six tests against that package. The helper is the consumer's own test
+  executable. It exercises two simultaneous independent homes, cwd, argument
+  and environment handling, a bound PID, resize, terminal I/O, normal stop,
+  an exit code of 23, a nonexistent executable, dropping a provisional
+  session, exclusive overlays and a workspace that cannot be encoded as UTF-8.
+* The locked workspace run with four test threads and no fail-fast passed
+  3,567 tests, failed 17, ignored 12 and explicitly filtered one. Counts use
+  each test executable's final result so nested fixture subprocesses do not
+  count twice. Machine passed 1,063, Bridge 174, the app core 175, IPC 18,
+  ACP 20, senated 125 and end-to-end 133. All failures were in the CLI suite.
+  The signed native Codex executable test separately skips itself on macOS.
+* Exercised fixtures include scratch terminals, PID reuse, viewer takeover,
+  stale host and actor replacement, admission, reconnect, daemon restart,
+  stop audits, Codex thread creation, restore, model and review updates,
+  steer, injection and approval, Claude inbox and late hook handling,
+  agy lock and conversation changes, naming timeout, subagent exclusion and
+  idle wake, plus ACP prompting, approval, cancellation and resume. The Codex
+  delivery test now observes both publication and clearing the local stuck
+  marker within its original deadline. The daemon appends the note before
+  clearing that marker in `daemon/delivery_check.rs`, so immediate inspection
+  could race. No additional retry, longer timeout or production change was
+  needed.
+* The same 17 failures reproduced in an archive of the starting revision.
+  Nine CLI setup/initialization cases, three `follow::free` cases and the
+  updater encounter the host operator guard from this process tree.
+  `remote_machines_loopback` fails to obtain a pairing comparison code after
+  the same refusal in its child. The other three compare desktop notifications
+  in a fixture that also receives pre-existing system remote administration
+  history. Re-running all 30 `speak` cases under a private `/tmp` root with
+  matching `TMPDIR` and `SENATE_CONFINE_TO` passed. No guard was disabled.
+  The filtered `remote::tests::prepare_enable_creates_private_host_identity_in_custom_home`
+  attempted macOS Keychain storage in the baseline despite the custom home
+  and failed. It was excluded from subsequent runs to avoid a real key store.
+* Rust checked Host and Machine with all targets for x86_64 Windows GNU and
+  x86_64 Linux GNU using Zig for C dependencies, plus Host for aarch64 Linux
+  GNU. The minimal Windows feature configuration also checked. The Windows
+  Machine test build warned about an unused Unix-only test helper in
+  `host/view/relist.rs`. Neither Windows ConPTY nor Linux containment was
+  executed on its native OS. Native GUI, signing, installed service upgrades,
+  production credentials and live model calls were outside these tests.
+
+To reproduce the independent check from a clean working tree and a Cargo
+cache populated by the workspace build, run the following under the isolated
+environment described above.
+
+```sh
+cargo test --locked -p senate-host
+cargo package --locked --offline -p senate-host
+./scripts/test-host-package.sh
+```
