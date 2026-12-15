@@ -133,6 +133,9 @@ struct Cli {
         value_parser = clap::builder::FalseyValueParser::new()
     )]
     verbose: bool,
+    /// Senate instance directory (overrides SENATE_HOME).
+    #[arg(long, global = true, value_name = "DIR")]
+    home: Option<PathBuf>,
     /// Open watch with an initial prompt for the secretary.
     prompt: Option<String>,
     #[command(subcommand)]
@@ -1091,14 +1094,64 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
     }
 }
 
+/// Recognize only the installer grammar. Leave diagnostics, help and
+/// alternate flag order to the full parser. Share its value enums.
+fn fast_hook(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<(Option<PathBuf>, HookKind, Option<Runtime>)> {
+    use clap::ValueEnum;
+    let first = args.next()?;
+    let home = match first.to_str()? {
+        "hook" => None,
+        "--home" => {
+            let dir = args.next()?;
+            if dir.is_empty() || dir.as_encoded_bytes().starts_with(b"-") {
+                return None;
+            }
+            Some(PathBuf::from(dir))
+        }
+        arg => Some(PathBuf::from(
+            arg.strip_prefix("--home=").filter(|v| !v.is_empty())?,
+        )),
+    };
+    if home.is_some() && args.next()? != "hook" {
+        return None;
+    }
+    let event = HookKind::from_str(args.next()?.to_str()?, false).ok()?;
+    let runtime = match args.next() {
+        None => None,
+        Some(flag) => Some(match flag.to_str()? {
+            "--codex" => RuntimeFlag::Codex,
+            "--agy" => RuntimeFlag::Agy,
+            "--runtime" => RuntimeFlag::from_str(args.next()?.to_str()?, false).ok()?,
+            arg => RuntimeFlag::from_str(arg.strip_prefix("--runtime=")?, false).ok()?,
+        }),
+    };
+    args.next()
+        .is_none()
+        .then_some((home, event, RuntimeFlag::chosen(runtime, false, false)))
+}
+
 /// Run the `senate` command with the process's arguments. This is all of
 /// the command: the `senate-bridge` and `senate` packages both install a
 /// binary that only calls it.
 pub fn main() -> ExitCode {
     completion::complete();
     crate::update::remove_aside_beside_self();
+    if let Some((home, event, runtime)) = fast_hook(std::env::args_os().skip(1)) {
+        if home.map(Paths::set_process_home).transpose().is_ok() {
+            run_hook(event, runtime);
+        }
+        return ExitCode::SUCCESS;
+    }
     let terminal = Terminal::stdout();
-    let cli = cli_help::parse(terminal);
+    let mut cli = cli_help::parse(terminal);
+    if let Some(home) = cli.home.take()
+        && let Err(error) = Paths::set_process_home(home)
+    {
+        eprintln!("senate: {error}");
+        return ExitCode::FAILURE;
+    }
     if let Some(Cmd::Hook {
         event,
         runtime,
@@ -1354,5 +1407,77 @@ mod exit_tests {
                 .unwrap_err();
             assert_eq!(error.exit_code(), 2, "{args:?}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fast_hook_matches_clap() {
+    for prefix in ["", "--home foo", "--home=dir"] {
+        for event in [
+            "session-start",
+            "session-end",
+            "stop",
+            "hosted-approval",
+            "pre-invocation",
+            "user-prompt-submit",
+        ] {
+            for suffix in [
+                "",
+                "--runtime codex",
+                "--runtime=codex",
+                "--runtime claude",
+                "--runtime=claude",
+                "--runtime agy",
+                "--runtime=agy",
+                "--codex",
+                "--agy",
+            ] {
+                let line = format!("{prefix} hook {event} {suffix}");
+                let args = line.split_whitespace();
+                let cli =
+                    Cli::try_parse_from(std::iter::once("senate").chain(args.clone())).unwrap();
+                let Some(Cmd::Hook {
+                    event,
+                    runtime,
+                    codex,
+                    agy,
+                }) = cli.command
+                else {
+                    panic!("{line}")
+                };
+                assert_eq!(
+                    fast_hook(args.map(Into::into)),
+                    Some((cli.home, event, RuntimeFlag::chosen(runtime, codex, agy))),
+                    "{line}"
+                );
+            }
+        }
+    }
+    for suffix in [
+        "--runtime x",
+        "--agy --codex",
+        "--codex --runtime=codex",
+        "--runtime claude --agy",
+        "--runtime",
+        "--runtime=codex --runtime codex",
+        "--runtime=agy x",
+        "--other",
+        "--help",
+        "-h",
+        "-V",
+        "--version",
+        "-v",
+        "--verbose",
+    ] {
+        let args = ["hook", "stop"]
+            .into_iter()
+            .chain(suffix.split_whitespace());
+        assert!(fast_hook(args.clone().map(Into::into)).is_none());
+        assert_eq!(
+            Cli::try_parse_from(std::iter::once("senate").chain(args)).is_ok(),
+            matches!(suffix, "-v" | "--verbose"),
+            "{suffix}"
+        );
     }
 }

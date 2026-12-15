@@ -70,6 +70,7 @@ pub const ANCESTOR_DEPTH: usize = 3;
 #[serde(rename_all = "snake_case")]
 pub enum HookKind {
     SessionStart,
+    #[cfg_attr(feature = "clap", value(alias = "pre-invocation"))]
     UserPromptSubmit,
     SessionEnd,
     HostedApproval,
@@ -336,7 +337,7 @@ async fn turn_end(
     runtime: Option<Runtime>,
     timeouts: HookTimeouts,
 ) -> Option<String> {
-    if std::env::var_os(crate::companion::ENV_COMPANION).is_some() {
+    if skip_hook(daemon_socket) {
         return None;
     }
     let session_id = if runtime == Some(Runtime::Agy) {
@@ -344,7 +345,7 @@ async fn turn_end(
         session::agy_session_key(&input.conversation_id)?
     } else {
         let raw: Value = serde_json::from_str(stdin).ok()?;
-        let input: HookInput = serde_json::from_value(raw.clone()).ok()?;
+        let input: HookInput = HookInput::deserialize(&raw).ok()?;
         let detected = runtime.unwrap_or_else(|| detect_runtime(&input));
         if is_subagent_hook(&raw, detected, input.transcript_path.as_deref()) {
             return None;
@@ -380,6 +381,17 @@ async fn turn_end(
     })
 }
 
+fn skip_hook(socket: &Path) -> bool {
+    std::env::var_os(crate::companion::ENV_COMPANION).is_some()
+        || std::env::var_os(crate::paths::HOSTED_HOME_ENV)
+            .filter(|v| !v.is_empty())
+            .is_some_and(|owner| {
+                socket
+                    .parent()
+                    .is_none_or(|home| !crate::paths::same_home(Path::new(&owner), home))
+            })
+}
+
 /// Run one hook against the daemon at `daemon_socket`. Returns the line to
 /// print on stdout, or `None` (print nothing). Never fails.
 pub async fn run(
@@ -403,6 +415,9 @@ pub async fn run_as(
     runtime: Option<Runtime>,
     timeouts: HookTimeouts,
 ) -> Option<String> {
+    if skip_hook(daemon_socket) {
+        return None;
+    }
     if kind == HookKind::Stop {
         return turn_end(daemon_socket, stdin, runtime, timeouts).await;
     }
@@ -449,7 +464,7 @@ pub async fn prepare(
 ) -> Option<Request> {
     // A companion session (a headless fork the daemon runs) is not an
     // interactive session: it must not register, nor take pushes.
-    if std::env::var_os(crate::companion::ENV_COMPANION).is_some() {
+    if skip_hook(daemon_socket) {
         return None;
     }
     if kind == HookKind::HostedApproval {
@@ -490,7 +505,7 @@ pub async fn prepare(
         (input, None)
     } else {
         let raw: Value = serde_json::from_str(stdin).ok()?;
-        let input: HookInput = serde_json::from_value(raw.clone()).ok()?;
+        let input: HookInput = HookInput::deserialize(&raw).ok()?;
         (input, Some(raw))
     };
     let runtime = runtime.unwrap_or_else(|| detect_runtime(&input));
