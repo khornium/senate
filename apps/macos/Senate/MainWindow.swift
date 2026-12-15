@@ -699,7 +699,7 @@ private struct Sidebar: View {
     /// The store's committees in their bands (`senate-app-core`'s rule,
     /// the TUI's too).
     private var workingSet: WorkingSet {
-        sidebarWorkingSet(groups: store.sidebarGroups, pinned: FocusPins.list(pins))
+        store.workingSet(pinned: FocusPins.list(pins))
     }
 
     /// While searching, every match shows.

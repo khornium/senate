@@ -366,6 +366,13 @@ final class CoreStore {
     @ObservationIgnored private(set) var closed = false
     /// The core's last warning as this window last saw it.
     @ObservationIgnored private var seenCoreError: String?
+    /// The sidebar's projections, by what they were made from.
+    @ObservationIgnored private var sidebarCache: (key: SidebarKey, groups: [SessionGroup])?
+    @ObservationIgnored private var workingSetCache: (key: SidebarKey, pinned: [String], set: WorkingSet)?
+    @ObservationIgnored private var inboxFeedCache: (key: String, feed: InboxFeed)?
+    /// The open conference as last read: its summary then, and when.
+    @ObservationIgnored private var conferenceSeen: (id: String, summary: ConferenceSummaryView?,
+                                                     at: ContinuousClock.Instant)?
 
     /// A window's store over the app's model, opened on `place` (else the
     /// Inbox).
@@ -738,9 +745,43 @@ final class CoreStore {
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
+    /// What the sidebar's projections are computed from; a projection is
+    /// made again only when one of these changes, not on every `body`.
+    struct SidebarKey: Equatable {
+        var generation: Int
+        var showInactive: Bool
+        var query: String
+        var secretaryCommittee: String
+    }
+
+    private var sidebarKey: SidebarKey {
+        SidebarKey(generation: app.stateGeneration, showInactive: showInactive, query: query,
+                   secretaryCommittee: secretaryCommittee)
+    }
+
     /// The sidebar's committees, with temporary delegates filed under their
     /// active conference. The full session tree still backs SessionPage.
+    /// Cached: the core's projection (a call into the core over every
+    /// session) is made once per state and filter, not per `body`.
     var sidebarGroups: [SessionGroup] {
+        let key = sidebarKey
+        if let cached = sidebarCache, cached.key == key { return cached.groups }
+        let groups = projectSidebarGroups()
+        sidebarCache = (key, groups)
+        return groups
+    }
+
+    /// The sidebar's committees in their bands for `pinned` (the core's
+    /// rule, the TUI's too), cached as `sidebarGroups` is.
+    func workingSet(pinned: [String]) -> WorkingSet {
+        let key = sidebarKey
+        if let cached = workingSetCache, cached.key == key, cached.pinned == pinned { return cached.set }
+        let set = sidebarWorkingSet(groups: sidebarGroups, pinned: pinned)
+        workingSetCache = (key, pinned, set)
+        return set
+    }
+
+    private func projectSidebarGroups() -> [SessionGroup] {
         let delegates = Set(state.conferences.lazy.filter(\.isActive)
             .flatMap(\.seats).filter(\.ephemeral).compactMap(\.participant))
         let groups = delegates.isEmpty ? state.groups : state.groups.map { group in
@@ -763,15 +804,20 @@ final class CoreStore {
     }
 
     /// Canonical prioritized, deduplicated unified Inbox projection from `senate-app-core`.
+    /// Filtered ones cached per state and filter, like `sidebarGroups`.
     var inboxFeed: InboxFeed {
         if agentFilter == nil && query.isEmpty {
             return state.inboxFeed
         }
-        return projectInboxFeed(
+        let key = "\(app.stateGeneration)\u{1}\(agentFilter ?? "")\u{1}\(query)"
+        if let cached = inboxFeedCache, cached.key == key { return cached.feed }
+        let feed = projectInboxFeed(
             state: state,
             agentFilter: agentFilter,
             query: query.isEmpty ? nil : query
         )
+        inboxFeedCache = (key, feed)
+        return feed
     }
 
     /// Active conferences and, with Show inactive, their archives.
@@ -864,7 +910,7 @@ final class CoreStore {
             timeline.working = line.working || timeline.working && line.status == .working
         }
         if case .secretary = place { syncTimeline() }
-        if case let .conference(id) = place {
+        if case let .conference(id) = place, conferenceChanged(id) {
             Task { await loadConference(id) }
         }
         if hidePrivate { redirectAwayFromHiddenPrivate() }
@@ -1343,6 +1389,21 @@ final class CoreStore {
         }
     }
 
+    /// Whether the open conference is to be read again on a new state: its
+    /// summary changed (a round, a seat, its state, a report), or it was
+    /// last read a while ago (a post the summary does not carry). Not on
+    /// every snapshot of unrelated sessions.
+    private func conferenceChanged(_ id: String) -> Bool {
+        let summary = state.conferences.first { $0.id == id }
+        let now = ContinuousClock.now
+        if let seen = conferenceSeen, seen.id == id, seen.summary == summary,
+           now - seen.at < .seconds(5) {
+            return false
+        }
+        conferenceSeen = (id, summary, now)
+        return true
+    }
+
     func loadConference(_ id: String) async {
         guard let core else { return }
         do {
@@ -1686,15 +1747,27 @@ enum CoreEvent: Sendable {
 }
 
 /// The core's listener: called on the core's threads, it only yields each
-/// callback into the stream `CoreStore` reads on the main actor.
+/// callback into the stream `CoreStore` reads on the main actor. States
+/// newest-only: one that arrives while another waits replaces it
+/// (`Latest`), so a main actor busy with a frame never works through a
+/// backlog of stale snapshots one by one.
 nonisolated final class CoreEvents: CoreListener {
     private let continuation: AsyncStream<CoreEvent>.Continuation
+    private let latest = Latest<AppState>()
 
     init(_ continuation: AsyncStream<CoreEvent>.Continuation) {
         self.continuation = continuation
     }
 
-    func onState(state: AppState) { continuation.yield(.state(state)) }
+    /// The event to act on for `event`: a state is the newest one given.
+    func newest(_ event: CoreEvent) -> CoreEvent {
+        guard case let .state(state) = event else { return event }
+        return .state(latest.take() ?? state)
+    }
+
+    func onState(state: AppState) {
+        if latest.put(state) { continuation.yield(.state(state)) }
+    }
     func onApprovalRequested(approval: ApprovalRequest) { continuation.yield(.approval(approval)) }
     func onForPerson(note: PersonNote) { continuation.yield(.person(note)) }
     func onPromptWaiting(session: HostedSession) { continuation.yield(.prompt(session)) }
