@@ -285,6 +285,7 @@ mod tests {
             alias,
             duty,
             private,
+            ..
         }) = join.command
         else {
             panic!("not a join");
@@ -302,6 +303,7 @@ mod tests {
                 alias: None,
                 duty: None,
                 private: false,
+                ..
             })
         ));
         assert_eq!(

@@ -76,6 +76,12 @@ mod cli_session;
 mod cli_setup;
 #[path = "cli_thread.rs"]
 mod cli_thread;
+#[path = "cli_commons.rs"]
+mod commons;
+#[path = "cli_enroll.rs"]
+mod enroll;
+#[path = "cli_workspace.rs"]
+mod workspace;
 
 use cli_attach::*;
 use cli_committee::*;
@@ -228,6 +234,8 @@ enum Cmd {
   senate senator alias reviewer --session <id>
                                  Name a session from another terminal")]
     Join {
+        #[command(flatten)]
+        workspace: workspace::Options,
         /// The committee (default: derived from repository and branch).
         #[arg(add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
@@ -942,11 +950,12 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             onboarding,
         } => onboarding::run(onboarding, output),
         Cmd::Join {
+            workspace,
             committee,
             alias,
             duty,
             private,
-        } => run_join(committee, alias, duty, private, output),
+        } => workspace::join(workspace, committee, alias, duty, private, output),
         Cmd::Inbox {
             action,
             committee,

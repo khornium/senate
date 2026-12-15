@@ -8,6 +8,10 @@ use super::*;
 /// `senate committee archive|unarchive`.
 #[derive(Subcommand)]
 pub(super) enum CommitteeCmd {
+    /// 定向协作次数、首响平均值、P50 和 P95，含 Agent 与 Bot。
+    ResponseStats(commons::Stats),
+    /// 查看委员会 Bot 的名称、ID 和职责。
+    Bots(commons::Bots),
     #[command(about = cli_help::locale().pick("管理联席委员会授权。","Manage joint committee mandates."))]
     Joint {
         #[command(subcommand)]
@@ -483,6 +487,8 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
     let locale = BridgeConfig::locale_at(&paths.config());
     match command {
         CommitteeCmd::Joint { action } => cli_joint::run(action, &paths, locale),
+        CommitteeCmd::ResponseStats(args) => runtime(false)?.block_on(commons::stats(args)),
+        CommitteeCmd::Bots(args) => runtime(false)?.block_on(commons::bots(args)),
         CommitteeCmd::Leave { alias } => {
             let (paths, settings) = settings_here();
             let cwd = std::env::current_dir()?;
@@ -992,6 +998,7 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
 
 pub(super) fn run_join(
     committee: Option<CommitteeId>,
+    explicit_session: Option<String>,
     alias: Option<String>,
     duty: Option<String>,
     private: bool,
@@ -1003,9 +1010,18 @@ pub(super) fn run_join(
     // The session is found before anything is written, so a duty
     // that cannot be set leaves the worktree as it was. An alias
     // goes to the calling session only when there is one.
+    let here = explicit_session
+        .map(|id| SessionSelector {
+            session_id: Some(id),
+            claude_pid: None,
+        })
+        .or_else(session_from_env);
     let session = match (&duty, &alias) {
-        (Some(_), _) => Some(calling_session(None, settings.locale)?),
-        (None, Some(_)) => session_from_env(),
+        (Some(_), _) => Some(calling_session(
+            here.as_ref().and_then(|s| s.session_id.clone()),
+            settings.locale,
+        )?),
+        (None, Some(_)) => here.clone(),
         (None, None) => None,
     };
     let rt = runtime(false)?;
@@ -1021,7 +1037,7 @@ pub(super) fn run_join(
     // The Senate's seat duty policy, for the coding session this runs in
     // (a person binding a directory seats no one yet): before anything is
     // written, so a seat it would refuse is not bound here.
-    let duty_reminder = match session_from_env() {
+    let duty_reminder = match here.clone() {
         None => None,
         Some(session) => match rt.block_on(daemon_call::<ipc::WhoamiReply>(
             &paths,
@@ -1108,7 +1124,6 @@ pub(super) fn run_join(
     }
     // Last, so it is the line the person's eye lands on.
     if let Some(committee) = &committee {
-        let here = session_from_env();
         let seat = here.map(|session| {
             rt.block_on(daemon_call::<ipc::WhoamiReply>(
                 &paths,

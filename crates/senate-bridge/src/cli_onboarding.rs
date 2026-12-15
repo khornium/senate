@@ -12,19 +12,46 @@ use super::{
 
 #[derive(Args)]
 pub(super) struct Options {
+    #[command(flatten)]
+    commons: super::enroll::Options,
     #[arg(long, help = cli_help::locale().pick("新建个人本机配置（默认）。", "Create a local profile if missing (the default)."))]
     local: bool,
     #[arg(long, help = cli_help::locale().pick("新配置使用的用户名，默认为登录名。", "Handle for a new profile (default: login name)."))]
     person: Option<Name>,
     #[arg(long, conflicts_with = "dry_run", help = cli_help::locale().pick("确认并执行配置。", "Apply setup without prompting."))]
     yes: bool,
-    #[arg(long, help = cli_help::locale().pick("仅预览，不提示确认。", "Preview without prompting."))]
+    #[arg(long, visible_alias="preview", help = cli_help::locale().pick("仅预览，不提示确认。", "Preview without prompting."))]
     dry_run: bool,
+}
+
+pub(super) fn finish_remote(output: Output) -> anyhow::Result<()> {
+    run(
+        Options {
+            local: true,
+            person: None,
+            yes: true,
+            dry_run: false,
+            commons: Default::default(),
+        },
+        output,
+    )
 }
 
 pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let config = paths.config();
+    if options
+        .commons
+        .requested(&config, options.local, options.person.is_some())
+    {
+        return super::enroll::run(
+            options.commons,
+            &config,
+            options.dry_run,
+            options.yes,
+            output,
+        );
+    }
     let locale = BridgeConfig::locale_at(&config);
     let missing = !config.try_exists()?;
     let interactive = !options.dry_run && !options.yes && on_a_terminal();

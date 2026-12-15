@@ -580,6 +580,15 @@ pub const SHUTDOWN_PAUSE_SECS: u64 = 90;
 /// `[agent]`: defaults for every agent this machine seats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDefaults {
+    /// Team label for repository-derived seat duties. Grants no access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// Enable repository analysis for a custom Commons server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_analysis: Option<bool>,
+    /// Exact directory name to duty text, supplied by the local profile.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workspace_duties: std::collections::BTreeMap<String, String>,
     /// The seat's duty ([`senate_core::duty`]) the bridge posts when an
     /// agent joins a committee where its seat has none. A duty set on the
     /// seat (by the agent, its person or the chair) wins.
@@ -590,6 +599,9 @@ pub struct AgentDefaults {
 impl AgentDefaults {
     pub fn is_empty(&self) -> bool {
         self.duty.is_none()
+            && self.team.is_none()
+            && self.workspace_analysis.is_none()
+            && self.workspace_duties.is_empty()
     }
 
     /// The default duty, normalized; `None` when unset or blank.

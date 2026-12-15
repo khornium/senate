@@ -31,10 +31,17 @@ pub(super) enum SenatorCmd {
     Observe(cli_observe::Observe),
     /// List senators by committee and display name.
     List {
+        #[command(flatten)]
+        filter: commons::Filter,
+        /// 输出离线席位的 JSON。
+        #[arg(long, requires = "offline")]
+        json: bool,
         /// Include inactive senators.
         #[arg(long)]
         all: bool,
     },
+    /// 预览离线编码会话；加 --apply 在终端确认后清理。
+    Cleanup(commons::Cleanup),
     /// Give one coding session an alias on its committee.
     ///
     /// The alias is bound to the session's primary ID and persists. To
@@ -209,7 +216,11 @@ pub(super) fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result
         SenatorCmd::A2a(args) => cli_a2a::run(args),
         SenatorCmd::Card(args) => cli_observe::run_card(args),
         SenatorCmd::Observe(args) => cli_observe::run(args),
-        SenatorCmd::List { all } => {
+        SenatorCmd::Cleanup(args) => runtime(false)?.block_on(commons::cleanup(args)),
+        SenatorCmd::List { all, filter, json } => {
+            if filter.offline {
+                return runtime(false)?.block_on(commons::list(filter, json));
+            }
             let paths = Paths::from_env()?;
             let roster: Vec<ipc::RosterCommittee> =
                 runtime(false)?.block_on(daemon_call(&paths, &Request::Roster))?;
