@@ -36,6 +36,31 @@ Both installers verify the archive's SHA-256 checksum against the GitHub Release
 
 To upgrade an existing installation later, run `senate update` (a Cargo install is upgraded with `cargo install`).
 
+### Updating
+
+| Command | What it does |
+|---|---|
+| `senate update --check` | Says whether a newer release exists. Changes nothing; works on a Senate.app-managed install too. |
+| `senate update` | Installs the release beside this `senate` and the service's copies in `~/.senate/bin`. The running daemon keeps its version until it restarts. |
+| `senate update --restart` | Has `senated` install the release itself and restart once it is idle. It updates its copies, this `senate`, and `/Applications/Senate.app` on an official macOS install, and re-pins their code hashes. Hosted sessions keep running. If no daemon is running, or it cannot update itself, the release is installed here and the service is restarted (not idle-gated). |
+| `senate update --machines` | From the control plane: updates the control plane first, waits for its daemon to come back on the new version, then asks every online compute node. `--machine NAME` (repeatable) picks the nodes. Ends with one line per node: updated, restarting once idle, up to date, offline, refused, or too old. |
+| `senate update --status` | Shows the `[update]` policy (in `senate.toml`, confirmed, in force), the running and latest versions, the 24-hour soak, and where an update stands. Without a daemon it reads the local files and writes nothing. |
+| `senate update --confirm-policy` | Shows a raised `[update]` policy in full and asks you to confirm it (Touch ID on macOS). |
+
+Automatic updates are off unless you turn them on in `~/.senate/senate.toml`:
+
+```toml
+[update]            # no table: mode = "off", remote = false
+mode   = "off"      # off | notify | auto
+remote = false      # this machine's control plane may update it
+```
+
+- `off`: no network request and no timer.
+- `notify`: looks for a release once a day and says so. Downloads nothing.
+- `auto`: once a release has been the latest for 24 hours, verifies it, installs it, and restarts `senated` when idle.
+
+Hosted agents can edit `senate.toml`, so raising either setting has no effect until a person runs `senate update --confirm-policy` on that machine. Lowering takes effect at once. `auto` and `remote = true` work only on an official Developer ID signed macOS install. Anywhere else they are held to `notify` and `remote = false`, and `--status` says why. A node is refused by `--machines` until `remote = true` is confirmed on that node. A node running Senate older than 0.38 needs one last update by hand.
+
 ### Install from Crates.io (Requires Rust 1.95+, Edition 2024)
 
 ```sh
