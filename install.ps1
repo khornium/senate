@@ -29,6 +29,16 @@ function Write-Info([string]$Message) {
     Write-Host "senate-install: $Message"
 }
 
+function Get-SenatePath([string]$CurrentPath, [string]$Directory) {
+    # Keep older installations available for rollback, behind this release.
+    $target = $Directory.TrimEnd('\', '/')
+    $others = foreach ($part in $CurrentPath.Split(';')) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($part.Trim().Trim('"'))
+        if ($part -and $expanded.TrimEnd('\', '/') -ne $target) { $part }
+    }
+    return (@($Directory) + @($others)) -join ';'
+}
+
 function Resolve-Target {
     $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     switch ($arch) {
@@ -147,13 +157,23 @@ try {
     }
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $parts = @()
-    if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
-    if ($parts -notcontains $InstallDir) {
-        $newPath = ($parts + $InstallDir) -join ';'
+    $newPath = Get-SenatePath $userPath $InstallDir
+    if ($newPath -ne $userPath) {
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-        $env:Path = "$InstallDir;$env:Path"
-        Write-Info "added $InstallDir to your User PATH (restart open terminals to pick it up)"
+        Write-Info "placed $InstallDir first on your User PATH (restart open terminals to pick it up)"
+    }
+    $env:Path = Get-SenatePath $env:Path $InstallDir
+    # Windows puts the machine PATH ahead of the user PATH at login.
+    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    foreach ($part in ($machinePath -split ';')) {
+        if (-not $part) { continue }
+        $candidate = [IO.Path]::Combine($part.Trim().Trim('"'), 'senate.exe')
+        if ([IO.File]::Exists($candidate)) {
+            if ($candidate -ne (Join-Path $InstallDir 'senate.exe')) {
+                Write-Warning "Machine PATH takes precedence in new terminals: $candidate. Use $InstallDir\senate.exe or update the machine PATH."
+            }
+            break
+        }
     }
 
     Write-Info "installed into ${InstallDir}:"

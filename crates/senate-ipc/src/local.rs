@@ -44,11 +44,11 @@ mod windows {
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     use crate::win;
 
-    /// How long a client waits for a busy or momentarily absent instance.
+    /// How long a client waits for a busy instance.
     const CONNECT_PATIENCE: Duration = Duration::from_secs(2);
 
     /// The pipe a socket path names. Windows paths are case-insensitive
@@ -94,12 +94,11 @@ mod windows {
             let client = loop {
                 match ClientOptions::new().open(&name) {
                     Ok(client) => break client,
-                    // Every instance is busy, or the listener is between
-                    // instances: try again shortly while its marker is there.
+                    // accept creates the replacement before releasing the old
+                    // instance. A missing pipe means no listener, even if a
+                    // crash left the marker behind. Only contention can wait.
                     Err(error)
-                        if (error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                            || (error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
-                                && path.as_ref().exists()))
+                        if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
                             && tokio::time::Instant::now() < deadline =>
                     {
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -259,6 +258,23 @@ mod windows {
     mod tests {
         use super::*;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        #[tokio::test]
+        async fn stale_marker_does_not_hide_a_missing_pipe() -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("bridge.sock");
+            std::fs::write(&path, pipe_name(&path))?;
+            // The host operator check allows one second to connect.
+            let result =
+                tokio::time::timeout(Duration::from_secs(1), Stream::connect(&path)).await?;
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::NotFound));
+            assert!(path.exists(), "clients must not unlink a listener's marker");
+            let listener = Listener::bind(&path)?;
+            let (client, accepted) = tokio::join!(Stream::connect(&path), listener.accept());
+            client?;
+            accepted?;
+            Ok(())
+        }
 
         #[tokio::test]
         async fn a_client_and_the_listener_name_each_other() -> io::Result<()> {
