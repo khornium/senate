@@ -70,7 +70,7 @@ Upgrade anytime with `senate update`: prebuilt installs from the release archive
 No central server or database required:
 
 ```sh
-# Preview the local profile, harness registrations and daemon service
+# Preview the local profile and daemon service
 senate setup --dry-run
 senate setup --local --person alice --yes
 
@@ -80,6 +80,8 @@ senate join
 senate spawn codex --alias review --attach
 senate ask review "Summarize the entry points in this repo" --wait
 ```
+
+Hosted Claude Code and dedicated Codex receive hooks and MCP at launch. For bare terminals or the native agy TUI, see [Optional global integration](docs/setup.md#optional-global-integration).
 
 Run `senate` to open the live TUI (falls back to `senate status` when piped), `senate inbox` to see what waits for you, and `senate setup doctor` to diagnose setup issues.
 

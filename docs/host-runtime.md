@@ -56,7 +56,7 @@ and bridge re-exports remain. There is no new wire format or SQLite migration.
 | `host.rs` output pump and mode state, `host/{emulation,input,keyboard,keys,scroll,vt}.rs` | `terminal.rs` and corresponding files in `terminal/` | `host/terminal.rs`, `view/`, picker, title, viewer activity and local terminal attachment |
 | `host/watch.rs`, `prompt.rs`, `evidence.rs`, clock in `host_approval.rs` | `terminal/{screen,prompt}.rs`, `terminal.rs` | Watcher wire protocol, marker lookup by host ID, attention tiers, authorization and activity folding |
 | `configure_runtime_command` | `harness.rs`, `harness/{codex,claude,agy}.rs` | Choose runtime, executable, model, effort, review policy, seat name, environment markers and quoted observer command |
-| `host/codex_backend.rs`, `delivery/codex.rs`, `delivery/codex/ws.rs`, native sandbox names | `harness/codex.rs`, `harness/codex/{client,ws}.rs` | Dedicated broker, authenticated relay, proxy selection, approvals, mode enforcement, injection content, retries and delivery outcomes |
+| `host/codex_backend.rs`, `delivery/codex.rs`, `delivery/codex/ws.rs`, native sandbox names | `harness/codex.rs`, `harness/codex/{client,config,ws}.rs` | Dedicated broker, authenticated relay, proxy selection, approvals, mode enforcement, injection content, retries and delivery outcomes |
 | `delivery/inbox.rs`, `hook.rs`, `host_approval.rs` | `harness/claude/inbox.rs`, `harness/claude.rs` | Confinement, registration, hook trust and responses, redelivery, who can grant permission |
 | `session.rs` conversation ID and presence checks | `harness/agy.rs` | Session binding, subagent rejection, naming deadline, conversation replacement and wake policy |
 
@@ -136,13 +136,15 @@ snapshots. Input and prompt classifiers produce observations only.
   The command channel skips unrelated notifications. The separate event
   connection and approval responders remain in Machine. The lightweight
   WebSocket framing assumes a trusted local stream.
-* `claude::session` takes a quoted observer command and emits the four
-  existing approval events through a private settings file. Machine still
-  obtains that command from the running helper. Inbox framing is local,
-  undocumented and bounded. Registration and transcript association stay in
-  Machine. `agy::session` selects interactive prompt or conversation resume.
-  Its settings trust only the selected workspace. Presence discovery on macOS
-  checks unique descriptors and lock ownership against a live actor.
+* `claude::session_with_config` accepts a quoted observer, lifecycle
+  commands, an inbox preference and an optional stdio MCP server.
+  Machine resolves the bridge executable and selects missing declarations.
+  Inbox framing is local, undocumented and bounded. Registration and
+  transcript association stay in Machine.
+* `agy::session_with_grants` selects an interactive prompt or conversation
+  resume, trusts just the selected workspace and includes caller-provided
+  permission rules. Presence discovery on macOS checks unique descriptors
+  and lock ownership against a live actor.
 * A trusted caller provides a fresh private session directory. Files are
   exclusive creations with mode 0600 on Unix. The caller retains them for
   the lifetime of the process and cleans up even on launch failure. The
@@ -230,7 +232,7 @@ trust overrides and Claude uses SHA-256 for permission fingerprints.
 Recheck actual feature unification before splitting them. ACP already
 remains optional through the caller. Platform code is target-gated.
 
-## Scoped integration follow-up
+## Scoped integration references
 
 The following are design references only. No source was imported from
 [T3 Code](https://github.com/pingdotgg/t3code),
@@ -266,34 +268,65 @@ licenses before considering any future reuse.
   retains settings paths across resume. Its [Codex tests](https://github.com/manaflow-ai/cmux/blob/main/tests/test_codex_wrapper_hook_append.py#L370)
   demonstrate a real executable against a fake provider.
 
-The official installer still registers a resolved CLI for global hooks and
-MCP. Claude hosted approvals still use the running helper. Managed ACP uses
-the machine's explicit binary. No installed hooks or trust records were
-migrated. Machine's `ensure_claude_workspace_trusted` can still write the
-user configuration for an official launch. Removing this behavior is a
-separate compatibility decision.
+## Hosted launch and restore
 
-1. Establish versioned fixtures with private homes and fake providers.
-   Measure both startup and resume with existing user and project hooks.
-   Refuse duplicate registration. Keep the installer available as the
-   explicit compatibility route until parity is established.
-2. Prefer native Codex thread operations and verify per-thread MCP identity
-   on shared servers. Test process flags on the correct server process.
-   The inspected Codex fork's `hooks/src/engine/discovery.rs` and
-   `hooks/src/config_rules.rs` show that SessionFlags do not confer trust.
-   Recognize only exact owned declarations and preserve all other trust
-   decisions. Never enable process-wide hook trust. Test stopping decisions
-   separately from `turn/started` and `turn/completed`.
-3. Evaluate Claude session-scoped settings, plugin and MCP options with
-   pre-prompt input, synchronous Stop, pending permissions, inbox token and
-   transcript recovery. Where resume reuses a settings path, hold a private
-   stable file until the last reference expires. Deduplicate SDK and hook
-   responses by native request identity before considering SDK support.
-4. Test agy workspace hooks separately from settings, then compare an
-   opt-in isolated home, native protocol and ACP. Verify SessionStart,
-   PreInvocation, Stop, the 15-second naming window, lock ownership, child
-   isolation, switching and idle wake. Never clone a home, credential store
-   or history by default. No scoped MCP or zero-global mode is claimed here.
+`senate-machine/src/host/scoped.rs` selects Senate commands, event policy,
+timeouts and MCP approval. The host library owns file creation, native flags
+and declaration hashing. It has no Senate dependencies. Default setup
+leaves agent configuration alone. The explicit `setup install` path remains
+available for [bare terminals](setup.md#optional-global-integration).
+
+### Claude Code
+
+Each new or resumed host owns fresh `approval-hooks.json` and
+`claude-mcp.json` files. The host's directory guard keeps them available
+through detach and daemon restart and removes them when the host exits.
+`--settings` enables `crossSessionInbound` for this process. Four observer
+events report approvals and activity. SessionStart, UserPromptSubmit,
+SessionEnd and Stop supply lifecycle events. Claude merges hook arrays,
+so Machine checks the active user settings for each installed command,
+including earlier Senate command formats. It omits `--mcp-config` when
+the user already has an entry named `senate`. Other servers stay available.
+A stale global entry needs an explicit refresh or removal.
+
+Machine no longer writes `projects.*.hasTrustDialogAccepted` or creates a
+lock in the Claude profile. Claude can ask the user to trust a new workspace
+on first use. Attach to review that prompt. The overlay leaves Claude's own
+profile, credentials and history management to Claude.
+
+### Dedicated Codex
+
+`Server::start_with_config` applies inline TOML `-c hooks=…` and
+`-c mcp_servers=…` to the process that runs the tools. The remote TUI
+cannot forward these settings to an existing shared server. Each event
+has a single command at group and handler index zero. Codex uses
+`/<session-flags>/config.toml` on Unix and
+`C:\<session-flags>\config.toml` on Windows. Quoting the entire state key
+inside the table keeps the dot in `config.toml` intact. The SHA-256 identity
+covers sorted compact JSON with the event label, type, exact command,
+timeout and normalized `async=false`. Only the generated declarations
+receive hashes. No project command or blanket trust option enters the flags.
+Enabled Senate commands in the active user configuration suppress the
+corresponding session handlers.
+
+SessionStart delivers orientation. UserPromptSubmit acknowledges liveness
+and records Working even though queued messages travel through
+`turn/start` or `turn/steer`. The RPC client skips unrelated notifications.
+Stop can synchronously request another turn for an unanswered relay.
+The dedicated host syncs branch context and sends `HostedSessionEnd` on exit,
+including a crash or lost backend lease, so the overlay omits SessionEnd.
+The opt-in global installation retains all four hooks for unmanaged sessions.
+
+The optional real Codex test validates startup and checks `hooks/list` in
+a private home. With Codex 0.178.0 the three session declarations were
+trusted and the workspace Stop declaration remained untrusted.
+
+### Antigravity
+
+The hosted native TUI receives `mcp(senate/*)` in its private settings
+alongside the canonical workspace. It still uses the global hooks and MCP
+files under `~/.gemini/config`. The ACP adapter passes servers per session
+and requires no global integration.
 
 ## Verification record
 

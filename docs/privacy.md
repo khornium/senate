@@ -79,5 +79,5 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 ## What stays local
 
 - The machine daemon's socket, session records, cursors and logs under `~/.senate`.
-- The hooks and MCP server registered in Claude Code, Codex and agy (`senate setup install`). They run the local `senate` binary and talk only to the local daemon. Remove them with [`senate setup uninstall`](setup.md#uninstall).
+- The hooks and MCP server run the local `senate` binary and talk only to the local daemon. Hosted Claude Code and dedicated Codex receive these at launch. Remove optional global registrations with [`senate setup uninstall`](setup.md#uninstall).
 - The macOS app's Scenes and Observe views read the daemon over loopback only.
