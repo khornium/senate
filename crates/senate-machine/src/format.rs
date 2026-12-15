@@ -1411,6 +1411,30 @@ fn batch_note(event: &Event, locale: Locale) -> Option<String> {
     })
 }
 
+/// An action dispatch the server wrote on a person's approval
+/// ([`senate_core::ActionDispatchPayload`]): which proposal, who approved it,
+/// the one id it is keyed on, and the receipt contract the seat must keep.
+fn action_note(event: &Event, locale: Locale) -> Option<String> {
+    let dispatch = senate_core::ActionDispatchPayload::of(event)?;
+    if event.id != dispatch.id() {
+        return None;
+    }
+    let (seq, proposal, by, id) = (
+        event.seq,
+        dispatch.proposal,
+        &dispatch.authorized_by,
+        &event.id,
+    );
+    Some(match locale {
+        Locale::Zh => format!(
+            "↳ [action_dispatch: 议案 #{proposal}，由 {by} 批准，dispatch_id={id} — 用 status(action_receipt=...) 报告 started/completed/failed]\n  只执行上面正文所列、经批准的这一个动作。任何副作用之前先 mcp__senate__status(thread={seq}, state=\"processing\", action_receipt={{phase: \"started\"}})；完成后 state=\"archived\", action_receipt={{phase: \"completed\" 或 \"failed\", evidence_ref, detail}}。只有回执算数"
+        ),
+        Locale::En => format!(
+            "↳ [action_dispatch: proposal #{proposal}, authorized by {by}, dispatch_id={id} — report started/completed/failed via status(action_receipt=...)]\n  Run only the one approved action in the body above. Before any side effect, mcp__senate__status(thread={seq}, state=\"processing\", action_receipt={{phase: \"started\"}}); when done, state=\"archived\", action_receipt={{phase: \"completed\" or \"failed\", evidence_ref, detail}}. Only receipts count"
+        ),
+    })
+}
+
 /// An agent's `request` inside an existing thread: thread membership is no
 /// grant ([`senate_core::is_agent_request_in_thread`]).
 fn thread_request_note(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
@@ -1569,6 +1593,7 @@ fn render_block(
         cover_note(event, locale),
         triage_note(event, locale),
         batch_note(event, locale),
+        action_note(event, locale),
         thread_request_note(event, me, locale),
         overrides_note(event, locale),
     ]
@@ -3811,6 +3836,58 @@ mod batch_tests {
             let text = render_event(&dispatch_root(verdict), &me, Locale::En);
             assert!(!text.contains("Batch dispatch granted"), "{text}");
         }
+    }
+
+    fn action_root(forged_id: bool) -> Event {
+        let spec = senate_core::ActionSpec {
+            seat: "codex".parse().unwrap(),
+            action: Name::new("deploy").unwrap(),
+            params: [("target".to_owned(), "prod".to_owned())].into(),
+            commit_sha: None,
+            expires_at: None,
+        };
+        let payload = senate_core::ActionDispatchPayload {
+            proposal: Seq(41),
+            proposal_id: EventId::new(),
+            revision: EventId::new(),
+            authorized_by: Name::new("alice").unwrap(),
+            spec,
+        };
+        let mut e = payload.event(committee());
+        if forged_id {
+            e.id = EventId::new();
+        }
+        e.into_event(Seq(50), Utc::now())
+    }
+
+    #[test]
+    fn an_action_dispatch_names_its_proposal_approver_id_and_receipt_contract() {
+        let me = reader();
+        let root = action_root(false);
+        let en = render_event(&root, &me, Locale::En);
+        let header = format!(
+            "[action_dispatch: proposal #41, authorized by alice, dispatch_id={} — report started/completed/failed via status(action_receipt=...)]",
+            root.id
+        );
+        assert!(en.contains(&header), "{en}");
+        assert!(
+            en.contains("mcp__senate__status(thread=50, state=\"processing\", action_receipt={phase: \"started\"})"),
+            "{en}"
+        );
+        assert!(en.contains("state=\"archived\""), "{en}");
+        // The body is the canonical spec, whole.
+        let spec = senate_core::ActionDispatchPayload::of(&root).unwrap().spec;
+        for line in spec.render_canonical().lines() {
+            assert!(en.contains(&format!("│ {line}")), "{line}: {en}");
+        }
+        let zh = render_event(&root, &me, Locale::Zh);
+        assert!(
+            zh.contains("[action_dispatch: 议案 #41，由 alice 批准"),
+            "{zh}"
+        );
+        // An id other than the derived one is no dispatch that counts.
+        let forged = render_event(&action_root(true), &me, Locale::En);
+        assert!(!forged.contains("[action_dispatch:"), "{forged}");
     }
 
     #[test]

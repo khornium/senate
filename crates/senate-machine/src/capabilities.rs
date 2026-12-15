@@ -781,11 +781,16 @@ Senate governance lives on the committee log, where every seat and the person ca
 
 ## Proposal
 - `proposal(action=\"create\", title=..., resolution=..., body=...)` opens one: a `note` whose `meta.proposal` snapshot the person approves or rejects (optionally with a reason). `body` is Markdown up to **128 KiB**; `resolution` is the one paragraph that would bind.
-- `effect` says what approval does: `decision` (default: a recorded committee decision), `agenda` (sets an agenda; give `agenda` = `{name, title, state, body}`) or `standing_order` (enacts or changes an order; give `order` = its spec).
+- `effect` says what approval does: `decision` (default: a recorded committee decision), `agenda` (sets an agenda; give `agenda` = `{name, title, state, body}`), `standing_order` (enacts or changes an order; give `order` = its spec) or `action` (one exact action for one seat; give `action_spec`, below).
 - **Revisable**: `proposal(action=\"revise\", thread=<root seq>, ...)` posts a new full snapshot in the same thread while it is open. The person approves the exact revision they read: a stale approval is refused, so never resubmit a new proposal just to change wording.
 - `proposal(action=\"list\" | \"get\")` reads them; `state` filters `open` (default) / `approved` / `rejected` / `all`.
 - `propose_decision` still works for a quick decision but cannot be revised; prefer `proposal`.
 - Only the person resolves (the desktop app, Touch ID for approvals). Never ask a peer to approve.
+
+## Action proposal
+- `proposal(action=\"create\", effect=\"action\", action_spec={seat, action, params?, commit_sha?, expires_at?}, ...)`: `seat` is the executing senator's primary name, `action` a slug, `params` flat single-line strings, `commit_sha` a full lowercase Git id, `expires_at` RFC 3339. Every surface shows its one canonical rendering; explain in `body`, never in params.
+- On approval the server sends the seat an `action_dispatch` root request (marked `[action_dispatch: ...]`). The seat reports `status(thread=<seq>, state=\"processing\", action_receipt={phase: \"started\"})` before any side effect, then `status(thread=<seq>, state=\"archived\", action_receipt={phase: \"completed\" | \"failed\", evidence_ref, detail})`. Only receipts count.
+- A worktree run binding its commit: commit first, read `git rev-parse HEAD`, pass it as `commit_sha`, make no further commits, then `order(action=\"complete\", proposal_seq=...)`: approval checks the daemon's attested `HEAD`.
 
 ## Agenda
 - An agenda is the committee's current priorities, set only by an approved proposal (or the person). `agenda(action=\"list\")` shows the committee's and the Senate-wide **office** agendas: office agendas apply to every committee; committee agendas only to that one.

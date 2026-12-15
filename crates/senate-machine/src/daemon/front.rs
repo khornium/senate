@@ -1260,6 +1260,7 @@ macro_rules! request_selector {
             | Request::Bound { session, .. }
             | Request::Task { session, .. }
             | Request::BatchReceipt { session, .. }
+            | Request::ActionReceipt { session, .. }
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
             | Request::ThreadMutate { session, .. }

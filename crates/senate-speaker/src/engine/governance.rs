@@ -44,9 +44,9 @@ use senate_core::api::{
     ProposalStateFilter, PutAgendaRequest, ResolveProposalRequest, RunOrderRequest,
 };
 use senate_core::{
-    AgendaRecord, AgendaState, CommitteeId, Event, EventId, HubError, IntakeDispatch, Locale, Name,
-    OrderRunOutcome, OrderRunPayload, OrderScope, OrderState, PostTarget, ProposalEffect,
-    ProposalPayload, ProposalState, Seq, StandingOrderSpec, meta,
+    ActionSpec, AgendaRecord, AgendaState, CommitteeId, Event, EventId, HubError, IntakeDispatch,
+    Locale, Name, OrderRunOutcome, OrderRunPayload, OrderScope, OrderState, PostTarget,
+    ProposalEffect, ProposalPayload, ProposalState, Seq, StandingOrderSpec, meta,
 };
 use serde_json::Value;
 
@@ -537,6 +537,8 @@ fn effect_badge(l: Locale, effect: &ProposalEffect) -> String {
         (Locale::En, ProposalEffect::StandingOrder { spec }) => {
             format!("[StandingOrder `{}`]", spec.name)
         }
+        (Locale::Zh, ProposalEffect::Action { spec }) => format!("【动作 `{}`】", spec.action),
+        (Locale::En, ProposalEffect::Action { spec }) => format!("[Action `{}`]", spec.action),
     }
 }
 
@@ -549,8 +551,23 @@ fn cut(text: &str, max: usize) -> (String, bool) {
 }
 
 fn fenced(text: &str) -> String {
-    let fence = if text.contains("```") { "````" } else { "```" };
+    let fence = fence_for(text);
     format!("{fence}\n{}\n{fence}", text.trim_end())
+}
+
+/// A backtick fence longer than any run of backticks in `text` (at least
+/// three), so nothing in it can close the block early.
+fn fence_for(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
+}
+
+/// An action's spec exactly as approved: its canonical rendering whole, in
+/// a fence nothing inside it can close, never cut or put into prose.
+fn action_spec_block(spec: &ActionSpec) -> String {
+    let canonical = spec.render_canonical();
+    let fence = fence_for(&canonical);
+    format!("{fence}\n{canonical}\n{fence}")
 }
 
 fn scope_line(l: Locale, scope: &OrderScope) -> String {
@@ -718,6 +735,19 @@ fn proposal_text(l: Locale, view: &ProposalView<'_>, body_chars: usize) -> Strin
             }
         }
         ProposalEffect::StandingOrder { spec } => out.push(order_spec_lines(l, spec)),
+        ProposalEffect::Action { spec } => {
+            out.push(match l {
+                Locale::Zh => format!(
+                    "动作 `{}`，由 [senator::{}] 执行；批准即派发以下内容（全文）：",
+                    spec.action, spec.seat
+                ),
+                Locale::En => format!(
+                    "Action `{}` for [senator::{}]; approving dispatches exactly this:",
+                    spec.action, spec.seat
+                ),
+            });
+            out.push(action_spec_block(spec));
+        }
     }
     let (body, more) = cut(view.body, body_chars);
     if !body.is_empty() {
@@ -774,8 +804,42 @@ fn restate_approval(l: Locale, detail: &ProposalDetail, revision: &EventId) -> S
             out.push_str(&order_spec_lines(l, spec));
             out.push('\n');
         }
+        ProposalEffect::Action { spec } => {
+            out.push_str(&match l {
+                Locale::Zh => format!("\n它会把以下动作派发给 [senator::{}] 执行：\n", spec.seat),
+                Locale::En => format!("\nIt dispatches this action to [senator::{}]:\n", spec.seat),
+            });
+            out.push_str(&action_spec_block(spec));
+            out.push('\n');
+        }
     }
     out
+}
+
+/// After an action proposal is approved: where its dispatch went, and the
+/// spec it carries restated whole. Empty for any other proposal.
+fn action_dispatched(l: Locale, detail: &ProposalDetail, dispatch_seq: Option<Seq>) -> String {
+    let ProposalEffect::Action { spec } = &detail.effect else {
+        return String::new();
+    };
+    let head = match (l, dispatch_seq) {
+        (Locale::Zh, Some(seq)) => format!(
+            "已派发给 [senator::{}]（请求 #{seq}），内容如下：",
+            spec.seat
+        ),
+        (Locale::En, Some(seq)) => {
+            format!("Dispatched to [senator::{}] as request #{seq}:", spec.seat)
+        }
+        (Locale::Zh, None) => format!(
+            "派发给 [senator::{}] 的请求尚未写入，服务器会自动补写；内容如下：",
+            spec.seat
+        ),
+        (Locale::En, None) => format!(
+            "The dispatch to [senator::{}] is not written yet; the server writes it on its next sweep. It carries:",
+            spec.seat
+        ),
+    };
+    format!("\n{head}\n{}", action_spec_block(spec))
 }
 
 fn when(at: DateTime<Utc>) -> String {
@@ -1256,16 +1320,24 @@ impl Engine {
                     Ok(resolved) => {
                         let p = &resolved.proposal;
                         Ok(match (l, approve) {
-                            (Locale::Zh, true) => format!(
-                                "已批准议案 #{root}「{title}」第 {} 版（{}）。",
-                                p.revision_count,
-                                short_revision(revision)
-                            ),
-                            (Locale::En, true) => format!(
-                                "Approved proposal #{root} \"{title}\" at revision {} ({}).",
-                                p.revision_count,
-                                short_revision(revision)
-                            ),
+                            (Locale::Zh, true) => {
+                                let mut text = format!(
+                                    "已批准议案 #{root}「{title}」第 {} 版（{}）。",
+                                    p.revision_count,
+                                    short_revision(revision)
+                                );
+                                text.push_str(&action_dispatched(l, p, resolved.dispatch_seq));
+                                text
+                            }
+                            (Locale::En, true) => {
+                                let mut text = format!(
+                                    "Approved proposal #{root} \"{title}\" at revision {} ({}).",
+                                    p.revision_count,
+                                    short_revision(revision)
+                                );
+                                text.push_str(&action_dispatched(l, p, resolved.dispatch_seq));
+                                text
+                            }
                             (Locale::Zh, false) => {
                                 let mut text = format!("已驳回议案 #{root}「{title}」。");
                                 if p.origin_order.is_some() {

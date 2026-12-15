@@ -848,6 +848,7 @@ impl Hub for MemoryHub {
         }
         let by = Address::senior(actor);
         let revision = req.expected_revision;
+        let mut dispatch = None;
         let event = match req.action {
             senate_core::api::ProposalAction::Reject { reason } => NewEvent::new(
                 committee.clone(),
@@ -899,10 +900,33 @@ impl Hub for MemoryHub {
                             .with_meta(meta::STANDING_ORDER, record.value())
                             .with_meta(meta::PROPOSAL_VOTE, vote)
                     }
+                    ProposalEffect::Action { spec } => {
+                        dispatch =
+                            senate_core::ActionDispatchPayload::for_proposal(&p, actor.clone());
+                        NewEvent::new(
+                            committee.clone(),
+                            Kind::Note,
+                            by,
+                            format!(
+                                "Approved action proposal #{root_seq}\n\n{}",
+                                spec.render_canonical()
+                            ),
+                        )
+                        .with_meta(meta::PROPOSAL_VOTE, vote)
+                    }
                 }
             }
         };
         let appended = self.append(event.in_thread(root_seq)).await?;
+        let dispatch_seq = match dispatch {
+            Some(dispatch) => Some(
+                self.append(dispatch.event(committee.clone()))
+                    .await?
+                    .event
+                    .seq,
+            ),
+            None => None,
+        };
         let proposal = self
             .governance(committee)
             .proposals()
@@ -912,6 +936,7 @@ impl Hub for MemoryHub {
         Ok(senate_core::api::ResolveProposalResponse {
             event_seq: appended.event.seq,
             proposal,
+            dispatch_seq,
         })
     }
 

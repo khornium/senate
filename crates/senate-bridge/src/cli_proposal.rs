@@ -16,7 +16,8 @@ use senate_core::api::{
 };
 use senate_core::proposal::PROPOSAL_V1;
 use senate_core::{
-    CommitteeId, EventId, Locale, ProposalEffect, ProposalPayload, ProposalState, Seq,
+    ActionSpec, CommitteeId, EventId, Locale, Name, ProposalEffect, ProposalPayload, ProposalState,
+    SenatorName, Seq,
 };
 
 use super::{
@@ -75,6 +76,240 @@ impl BodyArgs {
     }
 }
 
+/// What approving a proposal opened here does. Agendas and standing orders
+/// have their own commands; naming them here says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EffectArg {
+    Decision,
+    Action,
+}
+
+fn parse_effect(value: &str) -> Result<EffectArg, String> {
+    match value.trim() {
+        "decision" => Ok(EffectArg::Decision),
+        "action" => Ok(EffectArg::Action),
+        "agenda" => Err("an agenda proposal is opened with `senate agenda propose`".into()),
+        "standing_order" | "standing-order" | "order" => {
+            Err("a standing order proposal is opened with `senate order propose`".into())
+        }
+        other => Err(format!("`{other}` is no effect: use decision or action")),
+    }
+}
+
+/// A `--param KEY=VALUE`.
+fn parse_param(value: &str) -> Result<(String, String), String> {
+    let (key, value) = value
+        .split_once('=')
+        .ok_or_else(|| format!("`{value}` is not KEY=VALUE"))?;
+    if key.is_empty() {
+        return Err(format!("`{key}={value}` has no key"));
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+/// An RFC 3339 time, in UTC.
+fn parse_time(value: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(value.trim())
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .map_err(|e| format!("`{value}` is not an RFC 3339 time: {e}"))
+}
+
+/// The terms of an `action` proposal: the seat, the action, its params,
+/// the commit and the expiry.
+#[derive(Args, Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ActionFlags {
+    #[arg(long, value_name = "SENATOR", help = cli_help::locale().pick("动作议案：执行它的席位（senator 主名）。", "Action proposals: the seat that runs it (a senator's primary name)."))]
+    pub seat: Option<SenatorName>,
+    #[arg(long, value_name = "SLUG", help = cli_help::locale().pick("动作议案：动作名（[a-z0-9-]+）。", "Action proposals: the action, a slug ([a-z0-9-]+)."))]
+    pub action: Option<Name>,
+    #[arg(long = "param", value_name = "KEY=VALUE", value_parser = parse_param, help = cli_help::locale().pick("动作议案：一个单行参数（可重复）。", "Action proposals: one single-line param (repeatable)."))]
+    pub params: Vec<(String, String)>,
+    #[arg(long, value_name = "HEX", help = cli_help::locale().pick("动作议案：它针对的完整小写 Git 提交 id。", "Action proposals: the full lowercase Git commit id it is about."))]
+    pub commit_sha: Option<String>,
+    #[arg(long, value_name = "RFC3339", value_parser = parse_time, help = cli_help::locale().pick("动作议案：到此时刻即失效，不再批准或派发。", "Action proposals: at and after this time it is no longer approved or dispatched."))]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl ActionFlags {
+    fn any(&self) -> bool {
+        self != &Self::default()
+    }
+}
+
+/// What `revise` changes in an action's terms: the flags given, and what
+/// to take away.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ActionEdit {
+    pub set: ActionFlags,
+    pub unset_params: Vec<String>,
+    pub clear_commit_sha: bool,
+    pub clear_expires_at: bool,
+}
+
+impl ActionEdit {
+    fn any(&self) -> bool {
+        self.set.any()
+            || !self.unset_params.is_empty()
+            || self.clear_commit_sha
+            || self.clear_expires_at
+    }
+
+    /// `base` (none for a new action) with these changes, checked.
+    fn apply(self, base: Option<ActionSpec>, l: Locale) -> anyhow::Result<ActionSpec> {
+        let usage = |zh: String, en: String| Classified::error(Status::Usage, l.pick(zh, en));
+        let mut spec = match (base, self.set.seat, self.set.action) {
+            (Some(mut spec), seat, action) => {
+                if let Some(seat) = seat {
+                    spec.seat = seat;
+                }
+                if let Some(action) = action {
+                    spec.action = action;
+                }
+                spec
+            }
+            (None, Some(seat), Some(action)) => ActionSpec {
+                seat,
+                action,
+                params: Default::default(),
+                commit_sha: None,
+                expires_at: None,
+            },
+            (None, _, _) => {
+                return Err(usage(
+                    "动作议案需要 --seat 和 --action。".into(),
+                    "An action proposal needs --seat and --action.".into(),
+                ));
+            }
+        };
+        for key in self.unset_params {
+            if spec.params.remove(&key).is_none() {
+                return Err(usage(
+                    format!("没有参数 `{key}` 可以移除。"),
+                    format!("There is no param `{key}` to unset."),
+                ));
+            }
+        }
+        for (key, value) in self.set.params {
+            spec.params.insert(key, value);
+        }
+        if self.clear_commit_sha {
+            spec.commit_sha = None;
+        }
+        if let Some(sha) = self.set.commit_sha {
+            spec.commit_sha = Some(sha.trim().to_owned());
+        }
+        if self.clear_expires_at {
+            spec.expires_at = None;
+        }
+        if let Some(at) = self.set.expires_at {
+            spec.expires_at = Some(at);
+        }
+        spec.validate()
+            .map_err(|e| Classified::error(Status::Usage, e))?;
+        Ok(spec)
+    }
+}
+
+fn action_flags_need_action(l: Locale) -> anyhow::Error {
+    Classified::error(
+        Status::Usage,
+        l.pick(
+            "--seat、--action、--param、--unset-param、--commit-sha、--expires-at 只用于 --effect action 的议案。",
+            "--seat, --action, --param, --unset-param, --commit-sha and --expires-at go only with an --effect action proposal.",
+        ),
+    )
+}
+
+/// What a new proposal does: a decision unless `--effect action`, whose
+/// terms come from the flags.
+pub(super) fn create_effect(
+    effect: EffectArg,
+    flags: ActionFlags,
+    l: Locale,
+) -> anyhow::Result<ProposalEffect> {
+    match effect {
+        EffectArg::Decision if flags.any() => Err(action_flags_need_action(l)),
+        EffectArg::Decision => Ok(ProposalEffect::Decision),
+        EffectArg::Action => Ok(ProposalEffect::Action {
+            spec: ActionEdit {
+                set: flags,
+                ..ActionEdit::default()
+            }
+            .apply(None, l)?,
+        }),
+    }
+}
+
+/// What a revision does: the current effect unless `--effect` says
+/// otherwise; an action's terms start from the current revision's and
+/// change only by the flags given.
+pub(super) fn revise_effect(
+    current: &ProposalEffect,
+    effect: Option<EffectArg>,
+    edit: ActionEdit,
+    l: Locale,
+) -> anyhow::Result<ProposalEffect> {
+    let base = match current {
+        ProposalEffect::Action { spec } => Some(spec.clone()),
+        _ => None,
+    };
+    let wants_action = match effect {
+        Some(EffectArg::Action) => true,
+        Some(EffectArg::Decision) => false,
+        None => base.is_some(),
+    };
+    if !wants_action {
+        if edit.any() {
+            return Err(action_flags_need_action(l));
+        }
+        return Ok(match effect {
+            Some(EffectArg::Decision) => ProposalEffect::Decision,
+            _ => current.clone(),
+        });
+    }
+    Ok(ProposalEffect::Action {
+        spec: edit.apply(base, l)?,
+    })
+}
+
+/// The line after a resolution: its state, the vote's seq and, for an
+/// approved action, the request it dispatched.
+pub(super) fn resolved_line(reply: &ResolveProposalResponse, l: Locale) -> String {
+    let p = &reply.proposal;
+    let state = governance::state_label(p.state, l);
+    let mut line = l.pick(
+        format!(
+            "议案 #{} {}（seq {}）。",
+            p.root_seq, state, reply.event_seq
+        ),
+        format!(
+            "Proposal #{} {} (seq {}).",
+            p.root_seq, state, reply.event_seq
+        ),
+    );
+    if let ProposalEffect::Action { spec } = &p.effect
+        && p.state == ProposalState::Approved
+    {
+        line.push_str(&match reply.dispatch_seq {
+            Some(dseq) => l.pick(
+                format!(" 已向 senator::{} 派发请求 #{dseq}。", spec.seat),
+                format!(" Dispatched request #{dseq} to senator::{}.", spec.seat),
+            ),
+            None => l.pick(
+                format!(
+                    " 给 senator::{} 的派发请求尚未写入，服务器会自动补写。",
+                    spec.seat
+                ),
+                format!(
+                    " The dispatch to senator::{} is not written yet; the server writes it on its next sweep.",
+                    spec.seat
+                ),
+            ),
+        });
+    }
+    line
+}
+
 #[derive(Subcommand)]
 pub(super) enum ProposalCmd {
     #[command(about = cli_help::locale().pick("列出委员会的议案（默认只列待表决的）。", "List a committee's proposals (open ones unless --state says)."))]
@@ -97,16 +332,24 @@ pub(super) enum ProposalCmd {
         #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
         json: bool,
     },
-    #[command(about = cli_help::locale().pick("以你的名义提出一项决定议案。", "Open a decision proposal in your own name."))]
+    #[command(about = cli_help::locale().pick("以你的名义提出一项决定或动作议案。", "Open a decision or action proposal in your own name."))]
     #[command(after_help = "Examples:
   senate proposal create --title 'Freeze the schema' \\
       --resolution 'The v2 schema is frozen until M3.' --body-file why.md
+  senate proposal create --effect action --title 'Deploy the fix' \\
+      --resolution 'Deploy 0a6e8a1 to prod.' --seat codex --action deploy \\
+      --param target=prod --commit-sha <40-hex> \\
+      --expires-at 2026-12-31T00:00:00Z
   senate agenda propose q1 --title 'Ship M2' --resolution 'Set the agenda'
   senate order propose nightly --title 'Nightly audit' --prompt '...' \\
       --advisory --cron '0 3 * * *'")]
     Create {
         #[command(flatten)]
         draft: Draft,
+        #[arg(long, value_name = "EFFECT", default_value = "decision", value_parser = parse_effect, help = cli_help::locale().pick("批准后的效力：decision（默认）或 action。议程和常设令用 senate agenda propose / senate order propose。", "What approval does: decision (default) or action. Agendas and standing orders: senate agenda propose / senate order propose."))]
+        effect: EffectArg,
+        #[command(flatten)]
+        action: ActionFlags,
         #[arg(long, help = cli_help::locale().pick("委员会（默认：当前目录绑定的）。", "The committee (default: this directory's)."), add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
@@ -126,6 +369,16 @@ pub(super) enum ProposalCmd {
         matters: Vec<String>,
         #[arg(long, help = cli_help::locale().pick("它取代的决定的 seq。", "The seq of the decision it replaces."))]
         supersedes: Option<u64>,
+        #[arg(long, value_name = "EFFECT", value_parser = parse_effect, help = cli_help::locale().pick("改变效力：decision 或 action（默认保持当前的）。", "Change what approval does: decision or action (default: as it is)."))]
+        effect: Option<EffectArg>,
+        #[command(flatten)]
+        action: ActionFlags,
+        #[arg(long = "unset-param", value_name = "KEY", help = cli_help::locale().pick("动作议案：移除一个参数（可重复）。", "Action proposals: remove a param (repeatable)."))]
+        unset_params: Vec<String>,
+        #[arg(long, conflicts_with = "commit_sha", help = cli_help::locale().pick("动作议案：去掉提交 id。", "Action proposals: drop the commit id."))]
+        clear_commit_sha: bool,
+        #[arg(long, conflicts_with = "expires_at", help = cli_help::locale().pick("动作议案：去掉失效时间。", "Action proposals: drop the expiry."))]
+        clear_expires_at: bool,
         #[arg(long, help = cli_help::locale().pick("委员会（默认：当前目录绑定的）。", "The committee (default: this directory's)."), add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
@@ -468,21 +721,7 @@ fn resolve(
     if json {
         return print_json(&reply);
     }
-    let p = &reply.proposal;
-    output.print(&l.pick(
-        format!(
-            "议案 #{} {}（seq {}）。",
-            p.root_seq,
-            governance::state_label(p.state, l),
-            reply.event_seq
-        ),
-        format!(
-            "Proposal #{} {} (seq {}).",
-            p.root_seq,
-            governance::state_label(p.state, l),
-            reply.event_seq
-        ),
-    ));
+    output.print(&resolved_line(&reply, l));
     Ok(())
 }
 
@@ -528,10 +767,13 @@ pub(super) fn run(command: ProposalCmd, output: Output) -> anyhow::Result<()> {
         }
         ProposalCmd::Create {
             draft,
+            effect,
+            action,
             committee,
             json,
         } => {
-            let (payload, body) = draft.payload(ProposalEffect::Decision)?;
+            let effect = create_effect(effect, action, l)?;
+            let (payload, body) = draft.payload(effect)?;
             submit(committee, None, payload, body, json, output)
         }
         ProposalCmd::Revise {
@@ -541,12 +783,24 @@ pub(super) fn run(command: ProposalCmd, output: Output) -> anyhow::Result<()> {
             body,
             matters,
             supersedes,
+            effect,
+            action,
+            unset_params,
+            clear_commit_sha,
+            clear_expires_at,
             committee,
             json,
         } => {
+            let edit = ActionEdit {
+                set: action,
+                unset_params,
+                clear_commit_sha,
+                clear_expires_at,
+            };
             let committee = runtime(false)?.block_on(committee_here(committee))?;
             let detail = get(&committee, seq)?;
             let mut payload = current_payload(&detail);
+            payload.effect = revise_effect(&detail.effect, effect, edit, l)?;
             if let Some(title) = title {
                 payload.title = title.trim().to_owned();
             }
@@ -787,6 +1041,277 @@ mod tests {
         assert!(is_stale(&anyhow::anyhow!(
             "the Senate server answered 409 conflict: stale"
         )));
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn create_flags(args: &[&str]) -> (EffectArg, ActionFlags) {
+        let mut argv = vec![
+            "senate",
+            "proposal",
+            "create",
+            "--title",
+            "Deploy the fix",
+            "--resolution",
+            "Deploy it.",
+        ];
+        argv.extend_from_slice(args);
+        match parse(&argv) {
+            ProposalCmd::Create { effect, action, .. } => (effect, action),
+            _ => panic!("not create"),
+        }
+    }
+
+    fn action_detail() -> ProposalDetail {
+        let mut d = detail();
+        d.effect = ProposalEffect::Action {
+            spec: ActionSpec {
+                seat: "codex".parse().unwrap(),
+                action: Name::new("deploy").unwrap(),
+                params: [
+                    ("target".to_owned(), "prod".to_owned()),
+                    ("region".to_owned(), "eu".to_owned()),
+                ]
+                .into(),
+                commit_sha: Some(SHA.into()),
+                expires_at: Some("2026-12-31T00:00:00Z".parse().unwrap()),
+            },
+        };
+        d
+    }
+
+    #[test]
+    fn create_opens_a_decision_by_default_and_an_action_from_its_flags() {
+        let (effect, flags) = create_flags(&[]);
+        assert_eq!(effect, EffectArg::Decision);
+        assert!(matches!(
+            create_effect(effect, flags, Locale::En).unwrap(),
+            ProposalEffect::Decision
+        ));
+
+        let (effect, flags) = create_flags(&[
+            "--effect",
+            "action",
+            "--seat",
+            "codex",
+            "--action",
+            "deploy",
+            "--param",
+            "target=prod",
+            "--param",
+            "note=a=b",
+            "--commit-sha",
+            SHA,
+            "--expires-at",
+            "2026-12-31T08:00:00+08:00",
+        ]);
+        assert_eq!(effect, EffectArg::Action);
+        let ProposalEffect::Action { spec } = create_effect(effect, flags, Locale::En).unwrap()
+        else {
+            panic!("an action");
+        };
+        assert_eq!(spec.seat.as_str(), "codex");
+        assert_eq!(spec.action.as_str(), "deploy");
+        assert_eq!(spec.params["target"], "prod");
+        // Only the first `=` splits.
+        assert_eq!(spec.params["note"], "a=b");
+        assert_eq!(spec.commit_sha.as_deref(), Some(SHA));
+        assert_eq!(
+            spec.expires_at,
+            Some("2026-12-31T00:00:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn action_flags_fail_loudly_where_they_do_not_belong() {
+        // Terms without --effect action.
+        let (effect, flags) = create_flags(&["--seat", "codex", "--action", "deploy"]);
+        let error = create_effect(effect, flags, Locale::En).unwrap_err();
+        assert_eq!(Status::of(&error), Status::Usage);
+        assert!(format!("{error}").contains("--effect action"), "{error}");
+        let (effect, flags) = create_flags(&["--param", "a=b"]);
+        assert!(create_effect(effect, flags, Locale::En).is_err());
+        // An action without its seat or action.
+        let (effect, flags) = create_flags(&["--effect", "action", "--seat", "codex"]);
+        let error = create_effect(effect, flags, Locale::En).unwrap_err();
+        assert!(
+            format!("{error}").contains("--seat and --action"),
+            "{error}"
+        );
+        // A spec the server would refuse is refused here.
+        let (effect, flags) = create_flags(&[
+            "--effect",
+            "action",
+            "--seat",
+            "codex",
+            "--action",
+            "deploy",
+            "--commit-sha",
+            "abc123",
+        ]);
+        let error = create_effect(effect, flags, Locale::En).unwrap_err();
+        assert_eq!(Status::of(&error), Status::Usage);
+        assert!(format!("{error}").contains("commit_sha"), "{error}");
+        // Agendas and orders have their own commands; bad flags never parse.
+        let cli = |args: &[&str]| {
+            let mut argv = vec![
+                "senate",
+                "proposal",
+                "create",
+                "--title",
+                "T",
+                "--resolution",
+                "R",
+            ];
+            argv.extend_from_slice(args);
+            super::super::Cli::try_parse_from(argv)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let agenda = cli(&["--effect", "agenda"]).unwrap();
+        assert!(agenda.contains("senate agenda propose"), "{agenda}");
+        let order = cli(&["--effect", "standing_order"]).unwrap();
+        assert!(order.contains("senate order propose"), "{order}");
+        assert!(cli(&["--effect", "law"]).is_some());
+        assert!(cli(&["--param", "novalue"]).unwrap().contains("KEY=VALUE"));
+        assert!(
+            cli(&["--expires-at", "tomorrow"])
+                .unwrap()
+                .contains("RFC 3339")
+        );
+        // `revise` only: create has no --unset-param.
+        assert!(cli(&["--unset-param", "target"]).is_some());
+    }
+
+    #[test]
+    fn revising_an_action_changes_only_the_flags_given() {
+        let d = action_detail();
+        let ProposalEffect::Action { spec: before } = &d.effect else {
+            unreachable!()
+        };
+        let edit = |args: &[&str]| {
+            let mut argv = vec!["senate", "proposal", "revise", "12"];
+            argv.extend_from_slice(args);
+            match parse(&argv) {
+                ProposalCmd::Revise {
+                    effect,
+                    action,
+                    unset_params,
+                    clear_commit_sha,
+                    clear_expires_at,
+                    ..
+                } => (
+                    effect,
+                    ActionEdit {
+                        set: action,
+                        unset_params,
+                        clear_commit_sha,
+                        clear_expires_at,
+                    },
+                ),
+                _ => panic!("not revise"),
+            }
+        };
+        // No flags: the same terms.
+        let (effect, e) = edit(&["--title", "T2"]);
+        assert_eq!(
+            revise_effect(&d.effect, effect, e, Locale::En).unwrap(),
+            d.effect
+        );
+        // One param changed, one taken away, the commit dropped.
+        let (effect, e) = edit(&[
+            "--param",
+            "target=staging",
+            "--unset-param",
+            "region",
+            "--clear-commit-sha",
+        ]);
+        let ProposalEffect::Action { spec } =
+            revise_effect(&d.effect, effect, e, Locale::En).unwrap()
+        else {
+            panic!("still an action");
+        };
+        assert_eq!(spec.seat, before.seat);
+        assert_eq!(spec.action, before.action);
+        assert_eq!(spec.expires_at, before.expires_at);
+        assert_eq!(spec.commit_sha, None);
+        assert_eq!(
+            spec.params,
+            [("target".to_owned(), "staging".to_owned())].into()
+        );
+        // Unsetting what is not there, or clearing while setting, fails.
+        let (effect, e) = edit(&["--unset-param", "nope"]);
+        assert!(revise_effect(&d.effect, effect, e, Locale::En).is_err());
+        let both = super::super::Cli::try_parse_from([
+            "senate",
+            "proposal",
+            "revise",
+            "12",
+            "--commit-sha",
+            SHA,
+            "--clear-commit-sha",
+        ]);
+        assert!(both.is_err());
+        // A decision's revision takes no action terms, unless it becomes one.
+        let decision = detail();
+        let (effect, e) = edit(&["--seat", "codex"]);
+        assert!(revise_effect(&decision.effect, effect, e, Locale::En).is_err());
+        let (effect, e) = edit(&["--effect", "action", "--seat", "codex", "--action", "ship"]);
+        assert!(matches!(
+            revise_effect(&decision.effect, effect, e, Locale::En).unwrap(),
+            ProposalEffect::Action { .. }
+        ));
+        // And an action can become a decision, without terms.
+        let (effect, e) = edit(&["--effect", "decision"]);
+        assert_eq!(
+            revise_effect(&d.effect, effect, e, Locale::En).unwrap(),
+            ProposalEffect::Decision
+        );
+        let (effect, e) = edit(&["--effect", "decision", "--param", "a=b"]);
+        assert!(revise_effect(&d.effect, effect, e, Locale::En).is_err());
+    }
+
+    #[test]
+    fn an_approved_action_names_the_request_it_dispatched() {
+        let mut d = action_detail();
+        d.state = ProposalState::Approved;
+        let reply = ResolveProposalResponse {
+            event_seq: Seq(40),
+            proposal: d.clone(),
+            dispatch_seq: Some(Seq(41)),
+        };
+        assert_eq!(
+            resolved_line(&reply, Locale::En),
+            "Proposal #12 approved (seq 40). Dispatched request #41 to senator::codex."
+        );
+        assert!(
+            resolved_line(&reply, Locale::Zh).contains("已向 senator::codex 派发请求 #41"),
+            "{}",
+            resolved_line(&reply, Locale::Zh)
+        );
+        let pending = ResolveProposalResponse {
+            dispatch_seq: None,
+            ..reply.clone()
+        };
+        assert!(resolved_line(&pending, Locale::En).contains("not written yet"));
+        // A decision says nothing of a dispatch.
+        let mut decided = detail();
+        decided.state = ProposalState::Approved;
+        let plain = ResolveProposalResponse {
+            event_seq: Seq(40),
+            proposal: decided,
+            dispatch_seq: None,
+        };
+        assert_eq!(
+            resolved_line(&plain, Locale::En),
+            "Proposal #12 approved (seq 40)."
+        );
+        // What approve shows first: the canonical spec, whole and fenced.
+        let shown = governance::proposal_markdown(&d, Locale::En, true);
+        let ProposalEffect::Action { spec } = &d.effect else {
+            unreachable!()
+        };
+        assert!(shown.contains(&spec.render_canonical()), "{shown}");
     }
 
     #[test]

@@ -297,6 +297,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Send { .. }
         | Request::ChatThread { .. }
         | Request::BatchReceipt { .. }
+        | Request::ActionReceipt { .. }
         | Request::Thread { .. }
         // Governance reads, and opening or revising a proposal as itself.
         | Request::Proposals { .. }

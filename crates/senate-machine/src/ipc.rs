@@ -2234,6 +2234,18 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
     },
+    /// The execution seat reports on an action dispatch it was handed (MCP
+    /// `status` with `action_receipt`): a status in the dispatch's thread
+    /// carrying its typed [`senate_core::ActionReceipt`], whose dispatch id
+    /// and action the daemon fills in from the root, written with the
+    /// receipt's derived id so a retry is stored once. Only the dispatch's
+    /// one addressee makes one.
+    ActionReceipt {
+        session: SessionSelector,
+        thread: Seq,
+        status: StatusPayload,
+        receipt: ActionReceiptInput,
+    },
     /// The agent hands a received request to a person (MCP `escalate`);
     /// `to` (a person's handle) defaults to this bridge's own person.
     Escalate {
@@ -3784,6 +3796,24 @@ pub struct BatchReceiptInput {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<String>,
+}
+
+/// What a seat says of its work on an action dispatch; the rest of the
+/// [`senate_core::ActionReceipt`] comes from the dispatch itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReceiptInput {
+    pub phase: senate_core::BatchReceiptPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The typed receipt a status carries, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskReceipt {
+    Batch(BatchReceiptInput),
+    Action(ActionReceiptInput),
 }
 
 /// An event the daemon appended on the agent's behalf.
