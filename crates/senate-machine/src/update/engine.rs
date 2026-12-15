@@ -1394,6 +1394,14 @@ mod tests {
         support: PathBuf,
     }
 
+    impl Install {
+        /// Where `cli` resolves: `support` behind the Unix symlinks, or `cli`
+        /// itself on Windows where the test fixture writes plain files.
+        fn cli_target(&self) -> &Path {
+            if cfg!(unix) { &self.support } else { &self.cli }
+        }
+    }
+
     fn install() -> Install {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
@@ -1412,7 +1420,8 @@ mod tests {
             #[cfg(not(unix))]
             std::fs::write(cli.join(bin), format!("old app {bin}")).unwrap();
         }
-        std::fs::write(support.join(APP_MANAGED_MARKER), "0.37.2\n").unwrap();
+        let target = if cfg!(unix) { &support } else { &cli };
+        std::fs::write(target.join(APP_MANAGED_MARKER), "0.37.2\n").unwrap();
         Install {
             _root: root,
             home,
@@ -1461,7 +1470,7 @@ mod tests {
                 read(&install.home.join("bin").join(bin)),
                 format!("new {bin}")
             );
-            assert_eq!(read(&install.support.join(bin)), format!("new {bin}"));
+            assert_eq!(read(&install.cli_target().join(bin)), format!("new {bin}"));
             #[cfg(unix)]
             assert!(
                 std::fs::symlink_metadata(install.cli.join(bin))
@@ -1471,7 +1480,10 @@ mod tests {
                 "the link is kept"
             );
         }
-        assert_eq!(read(&install.support.join(APP_MANAGED_MARKER)), "0.38.0\n");
+        assert_eq!(
+            read(&install.cli_target().join(APP_MANAGED_MARKER)),
+            "0.38.0\n"
+        );
         // The old programs are kept, and the record says what is pending.
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert!(
@@ -1500,7 +1512,10 @@ mod tests {
                 read(&install.home.join("bin").join(bin)),
                 format!("old {bin}")
             );
-            assert_eq!(read(&install.support.join(bin)), format!("old app {bin}"));
+            assert_eq!(
+                read(&install.cli_target().join(bin)),
+                format!("old app {bin}")
+            );
         }
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert!(matches!(record.phase, UpdatePhase::Failed { .. }));
@@ -1586,7 +1601,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(read(&install.home.join("bin/senated")), "old senated");
-        assert_eq!(read(&install.support.join("senate")), "old app senate");
+        assert_eq!(read(&install.cli_target().join("senate")), "old app senate");
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert!(
             matches!(record.phase, UpdatePhase::Failed { ref version, .. } if version == "0.38.0")
