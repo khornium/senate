@@ -4805,7 +4805,11 @@ impl ServerHandler for SenateMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
-        Ok(rmcp::model::ListToolsResult::with_all_items(self.tools()))
+        let result = rmcp::model::ListToolsResult::with_all_items(self.tools());
+        if self.runtime == Runtime::Agy {
+            crate::host::agy_mcp_listed(&self.daemon_socket);
+        }
+        Ok(result)
     }
 
     fn get_info(&self) -> ServerConfig {

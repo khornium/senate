@@ -3819,6 +3819,10 @@ pub struct Pong {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgyBootstrap {
     Hold,
+    /// Finish a restored host's automatic wake before generation.
+    TerminateWake,
+    /// Human input proceeds. Senate work awaits an independent turn.
+    Warming,
     Terminate,
     FirstTurn,
 }

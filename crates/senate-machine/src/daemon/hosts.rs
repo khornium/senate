@@ -1886,7 +1886,7 @@ impl Shared {
                     .ok_or_else(|| IpcError::internal("invalid agy conversation"))?;
                 host::update_local_seed(&paths, &id, conversation, host::SeedState::Unseen)
                     .map_err(IpcError::internal)?;
-                super::agy_bootstrap::register(&paths, &id, &named).map_err(IpcError::internal)?;
+                super::agy_bootstrap::register(&paths, &id, &named, false).map_err(IpcError::internal)?;
                 session_id = named;
                 reply.session_id = session_id.clone();
                 reply.senator = agent::session_name(session_runtime, &session_id);
@@ -1911,6 +1911,10 @@ impl Shared {
                 let (ready, ack) = await_ready(child, errors).await?;
                 process = Some(ready);
                 publication = Some(ack);
+                if restoring && runtime == HostedRuntime::Agy
+                    && host::agy_mcp_pending(&paths, &id).map_err(IpcError::internal)? {
+                    super::agy_bootstrap::register(&paths, &id, &session_id, true).map_err(IpcError::internal)?;
+                }
             }
             if let Some(server) = &mut app_server
                 && !model.is_default()

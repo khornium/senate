@@ -16,13 +16,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast -- --test-threads=4
 ```
 
-On a provisioned release runner with agy 1.5.30 and the other supported
-harnesses installed, require the native PTY tests to run. The agy test uses a
-temporary profile and a loopback model gateway. Without this flag, a missing
-agy executable skips that test on unprovisioned runners.
+Install agy 1.x (at least 1.5.30) and the other supported harnesses on the
+release runner and require the native PTY tests to run. The agy tests use
+a temporary profile and a loopback model gateway. Without this flag, a
+missing agy executable skips those tests on unprovisioned runners.
 
 ```sh
-SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate --test real_harnesses --test agy_zero_global
+SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate --test real_harnesses --test multi_instance_and_upgrades --test agy_zero_global --test agy_review_regressions
 ```
 
 ### Retiring a PostgreSQL log

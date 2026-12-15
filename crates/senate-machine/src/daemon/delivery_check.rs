@@ -652,8 +652,8 @@ impl Shared {
     ) -> anyhow::Result<Option<Instant>> {
         let sid = session.session_id.as_str();
         if self.agy_bootstrapping(session)? {
-            // Stop notifies work. Recheck the deadline even if it was lost.
-            return Ok(Some(Instant::now() + Duration::from_secs(30)));
+            // MCP discovery runs in a separate process. Recheck even if Stop was lost.
+            return Ok(Some(Instant::now() + Duration::from_secs(1)));
         }
         let timing = self.timing.check;
         let now = Instant::now();

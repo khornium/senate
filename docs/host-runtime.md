@@ -361,24 +361,30 @@ and supplies missing events and MCP via an absolute `--add-dir` under
 `.senate/runtime/agy/<host-id>/.agents/`. Each command pins the Senate home.
 A disabled or conflicting global server blocks launch. The workspace files
 contain no credentials. The host removes those files on exit and dead-host
-pruning handles interrupted cleanup. The directory stays in place across a
-daemon restart. Bare terminals still use optional global setup. ACP keeps
-its existing session configuration.
+pruning handles interrupted cleanup. Overlapping hosts share a private
+ownership record. The last host removes only a Senate-created runtime
+directory and unchanged Senate-created ignore file. The directory stays
+in place across a daemon restart. Bare terminals still use optional global
+setup. ACP keeps its existing session configuration.
 
-On agy 1.5.30 the first prompt can snapshot tools before MCP initialization
-finishes. A new host submits one ASCII space. After verified registration,
-`SessionStart` adds only Senate’s identity so the TUI can settle. The first
-`PreInvocation` terminates that startup turn before generation. Its `Stop`
-records readiness and wakes normal delivery. The first real turn receives
-orientation and queued messages, including any spawn request. The private
-host directory holds the bootstrap phase and native conversation ID until
-that turn. A missing hook expires after 30 seconds.
+A new host submits one ASCII space. A user `SessionStart` hook can replace
+`lastUserInput` with its own context. Senate identifies the startup turn
+by the verified host, root conversation and persisted bootstrap phase.
+The first `PreInvocation` terminates the startup turn before generation.
+After `Stop` and workspace MCP tool discovery, the first real turn
+receives orientation and queued messages, including any spawn request.
 
-Restores use only `--conversation=<id>` with the same scoped configuration.
-Adding a bootstrap prompt to a saved conversation appended a blank user
-entry and left the 1.5.30 TUI generating. On a restore, MCP may first appear
-on the second real turn. The terminal sandbox may block CLI access to the
-daemon socket. Senate leaves sandbox policy unchanged.
+Restores use `--conversation=<id>` with the same scoped configuration.
+They leave the transcript untouched while idle. On agy 1.5.30 a turn
+can snapshot tools before discovery finishes. A hook continuation reuses
+that snapshot. When the first input is an automatic wake, Senate ends it
+before generation and delivers on a separate wake. When a person types
+first, their prompt runs normally and Senate holds messages for the next
+turn. For both cases the daemon waits for `Stop` and a host-specific
+`tools/list` result. If either is missing after 30 seconds, it logs a
+warning and releases delivery. On restore this timeout starts at the
+first input. The terminal sandbox may block CLI access to the daemon
+socket. Senate leaves sandbox policy unchanged.
 
 ## Verification record
 

@@ -5457,6 +5457,8 @@ case "$1" in
     --conversation=?*) conversation="${{1#--conversation=}}" ;;
     *) exit 64 ;;
 esac
+# This fixture has no MCP process. Simulate completed discovery.
+rm -f "$SENATE_HOME/hosts/$SENATE_HOSTED_AGY/agy-mcp-pending"
 input() {{ printf '{{"conversationId":"%s","cwd":"%s"}}' "$conversation" "$PWD"; }}
 stop() {{ input | {BIN:?} hook stop --runtime agy; }}
 turn() {{

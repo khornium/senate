@@ -105,7 +105,9 @@ senate attach triage
 senate session resume triage       # resumes the same agy conversation
 ```
 
-A new hosted `agy` registers through a single-space startup turn that Senate ends before model generation. It receives `--prompt` once as an ordinary Senate request on a fresh turn. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. Native hosts load missing hooks and MCP from a private directory under `.senate/runtime/agy/` via `--add-dir`. Restores keep the original conversation and omit the startup turn. On agy 1.5.30, Senate tools can be absent from the first resumed turn and become available on the next one. Hosted native `agy` passes session-only `--settings` granting `mcp(senate/*)` and trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).
+A new hosted `agy` registers through a single-space startup turn that Senate ends before model generation. It receives `--prompt` once as an ordinary Senate request on a fresh turn. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. Native hosts load missing hooks and MCP from a private directory under `.senate/runtime/agy/` via `--add-dir`. Hosted native `agy` passes session-only `--settings` granting `mcp(senate/*)` and trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).
+
+Restores keep the original conversation and omit the startup turn. On agy 1.5.30 the first prompt you type may run before workspace tools are available. Senate keeps messages queued through that turn and wakes the session again after tool discovery. If a Senate message arrives first, the initial wake finishes without a model request and a second wake delivers the message with tools available.
 
 ## ACP & A2A v1.0 Agents
 

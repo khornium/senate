@@ -1111,6 +1111,9 @@ pub async fn run(
         let bridge = crate::paths::without_verbatim(&std::env::current_exe()?);
         scoped::check_agy_flags(session.program, cwd).await?;
         let plan = scoped::agy_plan(&scoped::gemini_dir(None)?, &bridge, paths.home())?;
+        if plan.mcp.is_some() {
+            write_metadata(dir.join(AGY_MCP_PENDING), [])?;
+        }
         let scope = agy_scope::install(cwd, &dir, id, plan).context(
             "cannot create private agy workspace configuration / 无法创建 agy 工作区配置",
         )?;
@@ -1602,7 +1605,7 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
         HostedRuntime::Claude => {
             let opts = crate::install::InstallOptions::resolve_claude(
                 crate::paths::without_verbatim(&std::env::current_exe()?),
-                None,
+                cfg!(test).then(|| dir.join("fixture-claude-profile")),
                 Some(program),
             )?;
             let command =
@@ -1625,7 +1628,8 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
                 None if session.resume => bail!("missing agy restore conversation"),
                 _ => agy::Start::Prompt(" "),
             };
-            let permissions = scoped::agy_permissions(&scoped::gemini_dir(None)?)?;
+            let profile = scoped::gemini_dir(cfg!(test).then_some(dir))?;
+            let permissions = scoped::agy_permissions(&profile)?;
             agy::session_with_permissions(cmd, cwd, dir, start, permissions)?
                 .args(session.model.runtime_args(runtime))
                 .args(review_args(session, runtime))
@@ -1695,6 +1699,20 @@ async fn vanished(dir: &Path) {
         if test_owner.is_some_and(|pid| !crate::session::pid_alive(pid)) {
             return;
         }
+    }
+}
+
+// Scoped MCP is discovered on the first outer turn, potentially long
+// after launch. The daemon owns the timeout for that turn.
+pub(crate) const AGY_MCP_PENDING: &str = "agy-mcp-pending";
+
+pub(crate) fn agy_mcp_pending(paths: &Paths, id: &EventId) -> io::Result<bool> {
+    directory(paths, id).join(AGY_MCP_PENDING).try_exists()
+}
+
+pub(crate) fn agy_mcp_listed(socket: &Path) {
+    if let Some((paths, id)) = crate::hook::verified_agy_host(socket) {
+        let _ = std::fs::remove_file(directory(&paths, &id).join(AGY_MCP_PENDING));
     }
 }
 

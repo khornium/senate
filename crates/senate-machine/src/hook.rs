@@ -113,6 +113,8 @@ pub struct HookInput {
 #[serde(rename_all = "camelCase")]
 struct AgyHookInput {
     last_user_input: Option<String>,
+    invocation_num: Option<u64>,
+    initial_num_steps: Option<u64>,
     root_conversation_id: Option<String>,
     conversation_id: String,
     cwd: Option<PathBuf>,
@@ -121,6 +123,7 @@ struct AgyHookInput {
     workspace_paths: Vec<PathBuf>,
 }
 
+pub(crate) const AGY_WAKE: &str = "agy-wake";
 pub(crate) const AGY_BOOTSTRAP_INPUT: &str = "agy-bootstrap-input";
 
 impl AgyHookInput {
@@ -131,7 +134,12 @@ impl AgyHookInput {
     }
 
     fn bootstrap_input(&self) -> bool {
-        self.root() && self.last_user_input.as_deref() == Some(" ")
+        // SessionStart hooks can replace lastUserInput. The first model
+        // call of *every* turn is zero, so also require the armed host
+        // below. Later turns have history even if the seed Stop was lost.
+        self.root()
+            && self.invocation_num.is_none_or(|n| n == 0)
+            && self.initial_num_steps.is_none_or(|n| n <= 1)
     }
 
     /// The input as Claude Code's. `cwd` is `None` when agy gave none:
@@ -148,9 +156,11 @@ impl AgyHookInput {
         }
         Some(HookInput {
             session_id: Some(session::agy_session_key(&self.conversation_id)?),
-            source: self
-                .bootstrap_input()
-                .then(|| AGY_BOOTSTRAP_INPUT.to_owned()),
+            source: (self.root()
+                && self.invocation_num.is_none_or(|n| n == 0)
+                && self.last_user_input.as_deref().map(str::trim)
+                    == Some(crate::host::control::WAKE_LINE))
+            .then(|| AGY_WAKE.to_owned()),
             cwd,
             transcript_path: self.transcript_path,
             ..HookInput::default()
@@ -330,10 +340,14 @@ fn terminate_agy() -> String {
 
 // Environment pins are necessary but cannot authenticate a caller alone.
 fn local_agy(socket: &Path, input: &AgyHookInput) -> Option<(crate::Paths, EventId)> {
+    input.root().then(|| verified_agy_host(socket))?
+}
+
+pub(crate) fn verified_agy_host(socket: &Path) -> Option<(crate::Paths, EventId)> {
     let paths = crate::Paths::new(socket.parent()?);
     let id = env_nonempty(crate::host::HOSTED_AGY_ENV)?.parse().ok()?;
     let home = std::env::var_os(crate::paths::HOSTED_HOME_ENV).filter(|v| !v.is_empty())?;
-    if !input.root() || !crate::paths::same_home(Path::new(&home), paths.home()) {
+    if !crate::paths::same_home(Path::new(&home), paths.home()) {
         return None;
     }
     let actor = crate::host::actor_owner(&paths, &id)?;
@@ -398,6 +412,15 @@ pub fn timeout_fallback(
 /// `userMessage` step, already framed as peer input, the way agy's own
 /// `send-message` would put it.
 fn agy_output(kind: HookKind, reply: &HookReply) -> Option<String> {
+    if reply.agy_bootstrap == Some(ipc::AgyBootstrap::TerminateWake) {
+        // An empty system step lets the restored TUI settle back to idle.
+        return Some(json!({"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":""}}}],"terminationBehavior":"terminate"}).to_string());
+    }
+    if reply.agy_bootstrap == Some(ipc::AgyBootstrap::Warming) {
+        return reply.context.as_ref().map(|note| {
+            json!({"injectSteps":[{"systemMessage":{"systemMessage":note}}]}).to_string()
+        });
+    }
     if kind == HookKind::UserPromptSubmit
         && reply.agy_bootstrap == Some(ipc::AgyBootstrap::Terminate)
     {
@@ -611,6 +634,9 @@ pub async fn prepare(
             let fresh_seed = kind == HookKind::UserPromptSubmit
                 && active_hosted_agy_seed(daemon_socket, &agy_input);
             let mut input = agy_input.normalize()?;
+            if fresh_seed {
+                input.source = Some(AGY_BOOTSTRAP_INPUT.to_owned());
+            }
             if input.cwd.is_none() {
                 // agy runs its hooks in the directory of hooks.json; agy itself
                 // runs where the session works.

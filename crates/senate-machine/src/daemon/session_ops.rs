@@ -856,11 +856,24 @@ impl Shared {
         // Bootstrap only establishes identity. No delivery, reminders,
         // approval settlement or business-turn observations until real input.
         let (context_event, first_turn) = match bootstrap {
-            Some(ipc::AgyBootstrap::Hold | ipc::AgyBootstrap::Terminate) => {
+            Some(
+                ipc::AgyBootstrap::Hold
+                | ipc::AgyBootstrap::Terminate
+                | ipc::AgyBootstrap::TerminateWake
+                | ipc::AgyBootstrap::Warming,
+            ) => {
+                let note = if bootstrap == Some(ipc::AgyBootstrap::Warming)
+                    && let Some(committee) = session.committee()
+                    && !self.hook_items(&session, committee)?.is_empty()
+                {
+                    Some(self.locale.pick("Senate 工具正在初始化，待处理消息将在下一轮送达。", "Senate tools are initializing. Queued messages will arrive next turn.").to_owned())
+                } else {
+                    None
+                };
                 return Ok(HookReply {
                     agy_bootstrap: bootstrap,
                     session,
-                    context: None,
+                    context: note,
                     delivered: 0,
                 });
             }
