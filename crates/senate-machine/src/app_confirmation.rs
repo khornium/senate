@@ -1855,7 +1855,7 @@ pub mod macos {
     /// checks no code identity.
     ///
     /// The running daemon is not known here: see
-    /// [`refresh_daemon_pin_for`] and [`next_daemon_pins`].
+    /// [`refresh_daemon_pin_for`] and `next_daemon_pins`.
     pub fn refresh_daemon_pin(home: &Path, daemon: &Path) -> anyhow::Result<bool> {
         refresh_daemon_pin_for(home, daemon, None)
     }
@@ -1915,7 +1915,7 @@ pub mod macos {
     }
 
     /// The pinned CDHash of the daemon still running after a swap (hex):
-    /// what [`next_daemon_pins`] keeps as `prior_daemon`.
+    /// what `next_daemon_pins` keeps as `prior_daemon`.
     pub fn prior_daemon_cdhash(home: &Path) -> Option<String> {
         accepted(home)
             .and_then(|code| code.prior_daemon)

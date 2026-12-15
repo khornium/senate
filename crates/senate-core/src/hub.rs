@@ -15,7 +15,7 @@
 //! Every method that concerns an agent takes that agent's [`SenatorName`].
 //! A component that starts from a person (a chat message for "alice's
 //! agent") asks the roster which agent that is, and must be ready for one,
-//! several or none ([`Roster::agent_of`]). [`Hub::resolve_and_append`] does
+//! several or none ([`Roster::agents_of`]). [`Hub::resolve_and_append`] does
 //! this for the wildcard address and hands back the candidates when there
 //! are several, so the Speaker can pick.
 

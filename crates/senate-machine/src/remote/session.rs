@@ -58,7 +58,7 @@ pub const SILENCE_LIMIT: Duration = Duration::from_secs(25);
 /// The silence a reader allows a peer from before 0.37.2, which keeps
 /// alive every 25 seconds: what [`SILENCE_LIMIT`] was. A reader with the
 /// default timing allows it until the peer is seen keeping [`KEEPALIVE`]
-/// ([`Silence`]); a stream's reader that cannot tell should allow it too.
+/// (`Silence`); a stream's reader that cannot tell should allow it too.
 pub const LEGACY_SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// A keepalive read sooner than this after the frame before it comes from
 /// a peer keeping [`KEEPALIVE`]: one from before keeps 25 seconds.

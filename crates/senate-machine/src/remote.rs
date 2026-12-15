@@ -2,17 +2,17 @@
 //! remote transport accepts only this module's wire types.
 //!
 //! Version 4 is pairing, the session list and the terminal streams; version
-//! 5 adds the Senate app's own requests and streams ([`app`]), for a paired
+//! 5 adds the Senate app's own requests and streams (`app`), for a paired
 //! phone or tablet; version 6 adds the app's multiplexed request session
-//! and the keepalive of its long streams ([`session`]); version 7 adds the
+//! and the keepalive of its long streams (`session`); version 7 adds the
 //! compute nodes' persistent tunnel and their reverse streams ([`node`]);
 //! version 8 adds a node's pooled, gzipped Senate API connections
 //! ([`node_api`]) and its packed session listings; version 9 packs the
 //! app's long lines; version 10 adds a session's drops and file reads
 //! ([`crate::transfer`]), from a paired device and between a compute node
 //! and its control plane; version 11 a compute node's person's terminal
-//! of a session it does not run ([`Call::NodeTerminal`]); version 12 a
-//! compute node's multiplexed connection ([`Call::NodeApiMux`]): its event
+//! of a session it does not run (`Call::NodeTerminal`); version 12 a
+//! compute node's multiplexed connection (`Call::NodeApiMux`): its event
 //! streams and its own requests share one connection, each response gzipped
 //! when that saves anything.
 //! A call is sent at its own version, so an older machine still serves the

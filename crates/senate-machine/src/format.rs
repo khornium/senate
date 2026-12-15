@@ -1213,7 +1213,7 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
 /// The rule that ends a courtesy loop between agents: an acknowledgement
 /// or thanks needs no reply. In the session's orientation card
 /// ([`crate::capabilities::session_start_card`]) and under each peer
-/// agent's answer or note ([`peer_reply`]).
+/// agent's answer or note (`peer_reply`).
 pub fn no_empty_ack(locale: Locale) -> &'static str {
     locale.pick(
         "若对方只是确认、致谢或已闭环且无新问题/新动作，无需再回复（避免来回客套）。",
@@ -1688,7 +1688,7 @@ pub fn render_event(event: &Event, me: &Reader, locale: Locale) -> String {
 /// and this is how to read them.
 ///
 /// `from_user`: the batch holds a message from the reader's own person
-/// ([`Sender::User`], [`Sender::UserViaSpeaker`]); the preamble says those
+/// (`Sender::User`, `Sender::UserViaSpeaker`); the preamble says those
 /// are the user's own word and only the rest is peer input.
 pub fn preamble(committees: &[&CommitteeId], from_user: bool, locale: Locale) -> String {
     let names = if committees.is_empty() {

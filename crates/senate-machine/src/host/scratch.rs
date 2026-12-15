@@ -14,19 +14,19 @@
 //! The process that runs `senate terminal open` starts the host itself
 //! ([`start`]), so the program inherits that shell command's environment,
 //! working directory, sandbox and process scope. The daemon never starts
-//! a program for anyone: it only reserves the id ([`reserve`]), records who
-//! opened it ([`Record`]) and checks that record on every later request.
+//! a program for anyone: it only reserves the id (`reserve`), records who
+//! opened it (`Record`) and checks that record on every later request.
 //! The host detaches into its own session (`setsid`), so it outlives the
 //! command that started it and is not ended with that command's process
 //! group; a sandbox the command ran in is inherited and stays in force.
 //!
 //! # Input
 //!
-//! Only the daemon may send input, on `ctl` ([`Control`]), and only a
+//! Only the daemon may send input, on `ctl` (`Control`), and only a
 //! scratch host serves that request: a hosted session's host has no such
-//! request at all ([`super::control`]). While a person is attached on
+//! request at all (`super::control`). While a person is attached on
 //! `tty` the keyboard is theirs, and the daemon's input is refused
-//! ([`Sent::Held`]).
+//! (`Sent::Held`).
 //!
 //! # After the program exits
 //!

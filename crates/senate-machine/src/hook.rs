@@ -37,7 +37,7 @@
 //! agy runs `hook session-start|user-prompt-submit --runtime agy` as its
 //! SessionStart and PreInvocation hooks (scoped or globally installed):
 //! camelCase input naming the root `conversationId`, and `injectSteps` for
-//! output ([`agy_output`]). It takes what is waiting for it there, before
+//! output (`agy_output`). It takes what is waiting for it there, before
 //! each model call. A Senate-hosted agy's hook also names its host
 //! ([`crate::host::HOSTED_AGY_ENV`]): agy picks its own conversation ID, and
 //! the host's launch learns it from that first hook.

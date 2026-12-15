@@ -39,7 +39,7 @@
 //! Unset, nothing is passed and each runtime keeps its own default.
 //!
 //! Hosted Codex is told on its app-server thread, not on its terminal's
-//! command line ([`CodexReview`]): the daemon creates and loads the thread
+//! command line (`CodexReview`): the daemon creates and loads the thread
 //! before the terminal resumes it, the app-server ignores the overrides of
 //! a `thread/resume` for a thread already loaded (so `codex resume -s … -a
 //! …` would change nothing), and the terminal then follows the thread's

@@ -243,7 +243,7 @@ pub fn threads_path(committee: &CommitteeId) -> String {
 }
 
 /// `GET .../batch-context`: what a bridge re-checks a batch dispatch
-/// against just before it delivers it ([`BatchContext`]).
+/// against just before it delivers it ([`crate::BatchContext`]).
 pub fn batch_context_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/batch-context")
 }

@@ -6,20 +6,20 @@
 //! still needs the Senate: its hooks, MCP tools and committee streams talk
 //! to the control plane's. So each of its API requests goes over the
 //! node's mutually authenticated connection, one request to a connection:
-//! the node writes the request's head ([`ApiHead`]) and its body; the
+//! the node writes the request's head (`ApiHead`) and its body; the
 //! control plane checks the path (`/v1/…` only), leaves out any credential
 //! the node sent, sends the request to its server as its own, and writes
-//! back the response's head ([`ApiResponseHead`]) and then its body as it
+//! back the response's head (`ApiResponseHead`) and then its body as it
 //! comes, a committee's event stream included, until it ends.
 //!
 //! A control plane that speaks protocol v8 also serves many requests on
-//! one connection (`node_api_pool`, [`serve_pooled`]): after each request
-//! it writes a [`PooledResponseHead`] that says how long the body is, then
+//! one connection (`node_api_pool`, `serve_pooled`): after each request
+//! it writes a `PooledResponseHead` that says how long the body is, then
 //! the body whole, gzipped when the node asked for that and it saves
 //! anything; then it waits for the node's next request. One that also
 //! reads gzipped request bodies says so on each response
-//! ([`REQ_GZIP_SUPPORTED`]), and the node then sends a large body on that
-//! connection gzipped ([`REQ_ENCODING`]). A node sends its
+//! (`REQ_GZIP_SUPPORTED`), and the node then sends a large body on that
+//! connection gzipped (`REQ_ENCODING`). A node sends its
 //! requests other than event streams that way, so a burst of them costs one
 //! handshake, not one each. An event stream keeps a connection of its own,
 //! and a control plane from before v8 gets one connection per request, as
@@ -27,7 +27,7 @@
 //!
 //! A control plane that speaks protocol v12 serves a node's event streams
 //! and its own requests ([`Client::node_call`]) on one multiplexed
-//! connection (`node_api_mux`, [`serve_mux`]): many streams interleaved in
+//! connection (`node_api_mux`, `serve_mux`): many streams interleaved in
 //! bounded frames, each one's flow bounded by the node's credit, long
 //! frames gzipped, kept alive both ways. A node then holds one connection
 //! for every committee stream of every agent it runs, not one each, and a
@@ -659,9 +659,9 @@ fn still_open(stream: &mut RemoteStream) -> bool {
 
 /// The node's daemon's way to its control plane's Senate server, through
 /// `client`: event streams each on a `node_api` connection of its own,
-/// other requests on pooled connections ([`serve_pooled`]) or, to a
+/// other requests on pooled connections (`serve_pooled`) or, to a
 /// control plane from before them, each on its own; at most
-/// [`MAX_STREAMS`] event streams and [`MAX_SHORT`] other requests at once
+/// `MAX_STREAMS` event streams and `MAX_SHORT` other requests at once
 /// (more wait), so the control plane's budget for the node is never
 /// exceeded.
 pub fn transport(client: Client) -> crate::client::LocalTransport {

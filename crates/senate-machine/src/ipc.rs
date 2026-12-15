@@ -85,7 +85,7 @@
 //!
 //! # Governance
 //!
-//! Proposals, agendas and standing orders ([`senate_core::api::governance`]).
+//! Proposals, agendas and standing orders ([`senate_core::api`]).
 //! A session (or the app, without one) reads them and opens or revises a
 //! proposal; resolving a proposal, setting an agenda directly, running,
 //! pausing, resuming or revoking an order, dismissing a pending matter and

@@ -1,6 +1,6 @@
 //! The session's transcript: one JSON record per finished message, thought,
 //! tool call, tool result, plan or notice, appended as the agent reports
-//! them. [`crate::timeline`] reads it back for `senate session history`, the
+//! them. `crate::timeline` reads it back for `senate session history`, the
 //! app's conversation view and the timeline watch, as it reads Claude's and
 //! Codex's own transcripts.
 //!

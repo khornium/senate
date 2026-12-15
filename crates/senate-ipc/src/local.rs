@@ -18,7 +18,7 @@
 //!   front of the daemon;
 //! - is checked by each client: the server's process must run as the same
 //!   user, or the connection is dropped before a byte is sent;
-//! - names its client to the server ([`Stream::peer_pid`], from
+//! - names its client to the server (`Stream::peer_pid`, from
 //!   `GetNamedPipeClientProcessId`), and the server checks that the client
 //!   runs as the same user too.
 

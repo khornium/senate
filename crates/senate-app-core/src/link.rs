@@ -1241,7 +1241,7 @@ impl<S: Sink> Driver<S> {
     }
 
     /// Read `aliases` once every few minutes unless forced.
-    /// last read is older than [`ALIASES_EVERY`]. A failure keeps the old
+    /// last read is older than `ALIASES_EVERY`. A failure keeps the old
     /// names (an id is still a correct way to show a seat).
     pub async fn refresh_aliases(&self, force: bool) {
         {

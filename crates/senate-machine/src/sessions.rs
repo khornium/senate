@@ -3,7 +3,7 @@
 //! One listing ([`crate::ipc::SessionRow`], from the daemon's
 //! `Request::Sessions`) serves every command that names a hosted session:
 //! `senate session list` prints it, `session stop` picks from it, the picker
-//! ([`crate::host::picker`]) offers it, and `senate watch` tiles it.
+//! ([`crate::host::pick`]) offers it, and `senate watch` tiles it.
 //!
 //! # Stopping
 //!

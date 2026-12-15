@@ -901,7 +901,7 @@ impl DaemonHandle {
     }
 
     /// What says whether the Speaker run beside this daemon is idle, for
-    /// the restart onto an installed update ([`update`]).
+    /// the restart onto an installed update (`update`).
     pub fn set_idle_probe(&self, probe: IdleProbe) {
         self.front.update.set_speaker_probe(probe);
     }
@@ -1126,7 +1126,7 @@ pub async fn start_in_process_fixture(
     .await
 }
 
-/// A compute node's control plane ([`node_mode`]): the paired machine
+/// A compute node's control plane (`node_mode`): the paired machine
 /// `hub` names here, reached through `client`.
 pub struct NodeOptions {
     pub hub: Name,

@@ -866,7 +866,7 @@ impl ServerHub {
 
     /// The committee's chair, and how it was found ([`senate_core::chair`];
     /// an agent's first event of its own counts as its seat, see
-    /// [`ChairView`]).
+    /// `ChairView`).
     pub async fn chair(&self, committee: &CommitteeId) -> Result<ChairInfo, HubError> {
         let cached = self.folded(&self.chairs, committee).await?;
         let found = cached.fold.chair();

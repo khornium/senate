@@ -92,7 +92,7 @@ pub enum NodeUp {
         /// plane leaves it unread and never says so.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         packed: bool,
-        /// The node reads and writes gzipped frames ([`tunnel_frame`]) and
+        /// The node reads and writes gzipped frames (`tunnel_frame`) and
         /// gzipped timeline streams once the control plane says it does
         /// ([`NodeDown::EnableBinaryPack`]). Sent only when true: an older
         /// control plane leaves it unread and never says so.
@@ -173,7 +173,7 @@ pub enum NodeDown {
     /// The control plane reads [`NodeUp::SessionsPacked`]: sent only to a
     /// node whose hello said it sends them, as an older node refuses it.
     PackSessions {},
-    /// Either side may now send a frame gzipped ([`tunnel_frame`]), and
+    /// Either side may now send a frame gzipped (`tunnel_frame`), and
     /// the control plane asks for timeline streams gzipped: sent only to a
     /// node whose hello said `binary_pack`, as an older node refuses it,
     /// and in place of [`NodeDown::PackSessions`].
@@ -187,7 +187,7 @@ pub enum NodeDown {
 pub enum NodeStreamTarget {
     /// One session's timeline as it grows: the lines `timeline_watch`
     /// writes on the local socket. `gzip`: a large line goes packed
-    /// ([`pack_lines`]); asked only of a node that said `binary_pack`.
+    /// (`pack_lines`); asked only of a node that said `binary_pack`.
     TimelineWatch {
         session_id: String,
         after: u64,

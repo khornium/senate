@@ -1,7 +1,7 @@
 //! Looking at hosted terminals: one, read-only, or all of them in a grid.
 //!
 //! Both are the same viewer. Each terminal shown is one watch of its host
-//! ([`super::watch`]): the viewer holds that session's screen at the
+//! (`super::watch`): the viewer holds that session's screen at the
 //! session's own size and paints as much of it as the tile has room for.
 //! A watch carries no input to its host. The message composer uses a
 //! separate operator request path.
@@ -9,7 +9,7 @@
 //! # What a tile shows
 //!
 //! In the grid, each tile asks its session's host to fit the session to
-//! the tile ([`super::watch`]'s fit), whenever the tile's size changes, so
+//! the tile (`super::watch`'s fit), whenever the tile's size changes, so
 //! the TUI repaints to fill it. The host does so only while nobody is
 //! attached: an attached session keeps its viewer's size, and its tile
 //! shows a part of the screen, its left edge and the rows that end at the
@@ -28,7 +28,7 @@
 //!
 //! | key | does |
 //! | --- | --- |
-//! | `/`, Ctrl-P | find a session by name ([`finder`]) |
+//! | `/`, Ctrl-P | find a session by name (`finder`) |
 //! | arrows, `h` `j` `k` `l` | move to another tile; a count first repeats it (`3j`) |
 //! | `gg`, `G` | the first tile, the last; with a count, that tile (`5G`) |
 //! | `H` `L`, `[` `]`, PgUp / PgDn | the page before, the page after |
@@ -37,7 +37,7 @@
 //! | `o`, or Enter in Terminal | attach to the focused terminal |
 //! | 1, 2, d | allow once, allow for the session, or deny a pending Chat approval |
 //! | drag, y | copy displayed text, or copy the last raw Chat reply with y |
-//! | Enter, `a`, `x` in the Inbox | read an open proposal whole, approve or reject the revision shown ([`proposal`]) |
+//! | Enter, `a`, `x` in the Inbox | read an open proposal whole, approve or reject the revision shown (`proposal`) |
 //! | Ctrl-K | open or collapse the Secretary composer |
 //! | `?` | the keys |
 //! | `q`, Ctrl-] | leave |
