@@ -223,7 +223,13 @@ pub fn local(m: &Local<'_>) -> Vec<Check> {
     }
     match m.install {
         Ok(opts) => {
-            checks.extend(detected_install_checks(opts, l));
+            let shared = crate::delivery::codex::CodexConfig::uses_shared_server(&m.paths.config());
+            checks.extend(registration_checks(
+                opts,
+                l,
+                install::detected_plan(opts),
+                shared,
+            ));
             checks.extend(leftovers::checks(opts, l));
         }
         Err(ref error) => checks.push(Check::fail(
@@ -630,17 +636,14 @@ pub fn install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
         codex: p.codex,
         agy: p.agy,
     });
-    registration_checks(opts, l, plan)
-}
-
-fn detected_install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
-    registration_checks(opts, l, install::detected_plan(opts))
+    registration_checks(opts, l, plan, false)
 }
 
 fn registration_checks(
     opts: &InstallOptions,
     l: Locale,
     plan: anyhow::Result<install::InstallPlan<Option<install::ClaudePlan>>>,
+    shared: bool,
 ) -> Vec<Check> {
     // Use the same ownership rules as uninstall, including legacy paths.
     let (plan, existing) = match plan.and_then(|plan| {
@@ -691,8 +694,15 @@ fn registration_checks(
             "Hosted Claude Code supplies session hooks and MCP. Global integration for bare terminals is optional."
         )));
     }
+    let codex_found = existing.codex.is_some_and(|c| c.found());
     match &plan.codex {
-        Some(_) if !existing.codex.is_some_and(|c| c.found()) => checks.push(Check::info(
+        _ if shared && !codex_found => checks.push(Check::warn(
+            "install.codex", l.pick(
+                "共享 Codex app-server 需要在 config.toml 中注册 Senate 钩子和 MCP，或改用 dedicated 模式。",
+                "The shared Codex app-server needs Senate hooks and MCP in config.toml. Install them or switch to dedicated mode."
+            ), Some(INSTALL)
+        )),
+        Some(_) if !codex_found => checks.push(Check::info(
             "install.codex", l.pick(
                 "专用 Codex app-server 使用会话钩子和 MCP，裸终端全局集成可选",
                 "Dedicated Codex app-servers supply session hooks and MCP. Global integration for bare terminals is optional."
@@ -711,7 +721,16 @@ fn registration_checks(
                 .iter()
                 .cloned()
                 .partition(|c| c.contains(install::codex::APPROVAL_KEY));
-            checks.push(drift("install.codex", "Codex", &rest, l));
+            if shared && rest.is_empty()
+                && !crate::host::scoped::shared_codex_ready(&codex.path, &opts.exe).unwrap_or(false)
+            {
+                checks.push(Check::warn("install.codex", l.pick(
+                    "请在 config.toml 中检查共享 Codex 的 Senate MCP 和钩子是否已启用并受信任。",
+                    "Check that Senate MCP and trusted hooks are enabled in config.toml for shared Codex."
+                ), None::<String>));
+            } else {
+                checks.push(drift("install.codex", "Codex", &rest, l));
+            }
             checks.push(if approval.is_empty() {
                 Check::ok(
                     "install.codex.approval",

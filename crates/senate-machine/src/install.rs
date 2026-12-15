@@ -184,10 +184,13 @@ pub enum Choice {
 }
 
 impl Choice {
-    /// An explicitly configured executable also identifies Codex off PATH.
+    /// A configured executable or shared server also identifies Codex off PATH.
     pub fn including_configured_codex(self, path: &Path) -> Self {
         if self == Self::Auto
-            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| cfg.bin.is_some())
+            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| {
+                cfg.bin.is_some()
+                    || cfg.hosted_app_server == crate::delivery::codex::HostedAppServer::Shared
+            })
         {
             Self::Yes
         } else {

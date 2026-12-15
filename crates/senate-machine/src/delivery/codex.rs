@@ -132,6 +132,11 @@ struct ConfigFile {
 }
 
 impl CodexConfig {
+    /// Only explicit shared mode opts into managing a shared app-server.
+    pub fn uses_shared_server(path: &Path) -> bool {
+        Self::load(path).is_ok_and(|cfg| cfg.hosted_app_server == HostedAppServer::Shared)
+    }
+
     /// The `[codex]` table of the bridge config at `path`; the defaults when
     /// the file or the table is missing.
     pub fn load(path: &Path) -> Result<Self, String> {

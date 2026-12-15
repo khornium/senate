@@ -325,6 +325,7 @@ pub(super) fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
         .context("locating this binary")?;
     let install = detected_install_options(&exe, &paths, locale).map_err(|e| format!("{e:#}"));
     if fix
+        && crate::delivery::codex::CodexConfig::uses_shared_server(&paths.config())
         && let Ok(opts) = &install
         && let Some(path) = &opts.codex_config
     {
@@ -674,11 +675,7 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
                 service::render_install(&plan, spec.platform, yes, locale)
             );
             // Dedicated sessions bootstrap their own server when launched.
-            let shared =
-                crate::delivery::codex::CodexConfig::load(&spec.config).is_ok_and(|config| {
-                    config.hosted_app_server == crate::delivery::codex::HostedAppServer::Shared
-                });
-            if shared {
+            if crate::delivery::codex::CodexConfig::uses_shared_server(&spec.config) {
                 let rt = runtime(false)?;
                 for program in &plan.programs {
                     let harness = install::runtime::HarnessRuntime::for_service(program);

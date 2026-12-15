@@ -902,6 +902,25 @@ fn doctor_accepts_detected_runtimes_with_empty_profiles() {
         assert_eq!(check["status"], "info", "{check}");
         assert!(check.get("fix").is_none());
     }
+    std::fs::write(
+        home.join("senate.toml"),
+        "person = 'alice'\n[local]\n[codex]\nhosted_app_server = 'shared'\n",
+    )
+    .unwrap();
+    let output = bridge(root, &home)
+        .env("PATH", root)
+        .args(["setup", "doctor", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "install.codex")
+        .unwrap();
+    assert_eq!(check["status"], "warn", "{check}");
+    assert_eq!(check["fix"], "senate setup install --yes");
     assert!(!root.join(".claude.json").exists());
     assert!(!root.join(".claude/settings.json").exists());
     assert!(!root.join(".codex/config.toml").exists());
@@ -945,6 +964,11 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
     };
     std::fs::write(paths.config(), "person = 'alice'\n[local]\n").unwrap();
     assert_eq!(report(&["setup", "doctor", "--json"])["status"], "info");
+    assert_eq!(
+        report(&["setup", "doctor", "--fix", "--json"])["status"],
+        "info"
+    );
+    assert!(!root.join("actions").exists());
     std::fs::write(
         paths.config(),
         "person = 'alice'\n[local]\n[codex]\nhosted_app_server = 'shared'\n",

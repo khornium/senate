@@ -1,7 +1,8 @@
 //! Senate policy for process-local harness configuration. Only inspect the
 //! user layer for duplicates. Never promote project hooks to trusted flags.
-use crate::{install, mcp::SERVER_NAME};
+use crate::{delivery::codex::HostedAppServer, install, ipc::HostedRuntime, mcp::SERVER_NAME};
 use anyhow::{Context, Result};
+use senate_core::Locale;
 use senate_host::{
     harness::{StdioServer, claude, codex},
     pty::Launch,
@@ -106,6 +107,121 @@ fn codex_installed(hooks: &Value, event: &str, sub: &str, want: &str, path: &Pat
     false
 }
 
+// A service can use a managed copy of the CLI while the user installed
+// their integration with another working Senate executable.
+fn registered_bridge<'a>(server: &'a Value, current: &Path, args: &[&str]) -> Option<&'a str> {
+    if server["enabled"] == false
+        || server["disabled"] == true
+        || server["args"] != serde_json::json!(args)
+    {
+        return None;
+    }
+    let exe = server["command"].as_str()?;
+    let path = Path::new(exe);
+    (path == current
+        || (path.is_absolute()
+            && install::runs_senate(&install::command_word(exe))
+            && super::executable(path)))
+    .then_some(exe)
+}
+
+const CODEX_ARGS: &[&str] = &["mcp", "--runtime", "codex"];
+
+fn hosted_codex_hooks() -> impl Iterator<Item = (&'static str, &'static str)> {
+    // The host sends HostedSessionEnd even on crash. Prompt submission
+    // still drives checks.alive and Working, independently of WS delivery.
+    install::HOOKS
+        .into_iter()
+        .filter(|(event, _)| *event != "SessionEnd")
+}
+
+pub(crate) fn shared_codex_ready(path: &Path, bridge: &Path) -> Result<bool> {
+    let user = codex_user(path)?;
+    let Some(exe) = registered_bridge(&user["mcp_servers"][SERVER_NAME], bridge, CODEX_ARGS) else {
+        return Ok(false);
+    };
+    Ok(hosted_codex_hooks().all(|(event, sub)| {
+        codex_installed(
+            &user["hooks"],
+            event,
+            sub,
+            &install::codex::hook_command(exe, sub),
+            path,
+        )
+    }))
+}
+
+fn native_agy_ready(gemini: &Path, bridge: &Path) -> Result<bool> {
+    let config = gemini.join("config");
+    let servers = json(&config.join("mcp_config.json"))?;
+    let Some(exe) = registered_bridge(
+        &servers["mcpServers"][SERVER_NAME],
+        bridge,
+        &install::agy::mcp_args(),
+    ) else {
+        return Ok(false);
+    };
+    let hooks = json(&config.join("hooks.json"))?;
+    if hooks[SERVER_NAME]["enabled"] == false || hooks[SERVER_NAME]["disabled"] == true {
+        return Ok(false);
+    }
+    Ok(install::agy::HOOKS.into_iter().all(|(event, sub)| {
+        let want = install::runtime_hook_command(exe, sub, "agy");
+        hooks[SERVER_NAME][event]
+            .as_array()
+            .is_some_and(|handlers| {
+                handlers.iter().any(|h| {
+                    h["type"] == "command" && h["command"] == want && h["enabled"] != false
+                })
+            })
+    }))
+}
+
+/// Run in the daemon before spawning a backend, opening a thread or
+/// publishing a host. The session helper's stderr may be unavailable.
+pub(crate) fn preflight(
+    runtime: HostedRuntime,
+    mode: HostedAppServer,
+    bridge: &Path,
+    program: &Path,
+    fixture: Option<&Path>,
+    locale: Locale,
+) -> Result<()> {
+    match runtime {
+        HostedRuntime::Claude => {
+            let opts = install::InstallOptions::resolve_claude(
+                crate::paths::without_verbatim(&bridge.canonicalize()?),
+                fixture.map(|home| home.join("fixture-claude-profile")),
+                Some(program.to_owned()),
+            )?
+            .with_locale(locale);
+            claude_mcp_installed(&opts)?;
+        }
+        HostedRuntime::Agy => {
+            let gemini = gemini_dir(fixture)?;
+            let help = locale.pick(
+                "原生 agy TUI 需要 ~/.gemini/config/hooks.json 和 mcp_config.json 中的 Senate 集成。请运行 senate setup install --yes，或使用无需全局配置的 senate acp agy。",
+                "Native agy TUI requires Senate hooks and MCP in ~/.gemini/config/hooks.json and mcp_config.json. Run senate setup install --yes or use senate acp agy without global setup."
+            );
+            anyhow::ensure!(native_agy_ready(&gemini, bridge).context(help)?, "{help}");
+        }
+        HostedRuntime::Codex if mode == HostedAppServer::Shared => {
+            let home =
+                install::codex::home(fixture.map(|home| home.join("fixture-codex-profile")))?;
+            let help = locale.pick(
+                "共享 Codex app-server 需要在 CODEX_HOME/config.toml 中启用 Senate MCP 及受信任的钩子。请运行 senate setup install --yes 并检查启用状态，或改用 dedicated 模式。",
+                "Shared Codex requires enabled Senate MCP and trusted hooks in CODEX_HOME/config.toml. Run senate setup install --yes and check they are enabled, or use dedicated mode."
+            );
+            anyhow::ensure!(
+                shared_codex_ready(&home.join("config.toml"), bridge).context(help)?,
+                "{help}"
+            );
+        }
+        HostedRuntime::Codex | HostedRuntime::Acp => {}
+    }
+    Ok(())
+}
+
 pub(super) fn gemini_dir(fixture: Option<&Path>) -> Result<PathBuf> {
     Ok(fixture
         .map(|home| home.join("fixture-agy-profile"))
@@ -172,25 +288,26 @@ pub(super) fn claude_session(
 }
 
 pub(super) fn codex_config(exe: &Path, path: &Path) -> Result<codex::SessionConfig> {
-    let exe = exe.to_str().context("non-UTF-8 Codex bridge path")?;
     let user = codex_user(path)?;
+    let installed = registered_bridge(&user["mcp_servers"][SERVER_NAME], exe, CODEX_ARGS);
+    let exe = exe.to_str().context("non-UTF-8 Codex bridge path")?;
     let mut config = codex::SessionConfig::default();
     config.stdio(
         StdioServer {
             name: SERVER_NAME,
             command: exe,
-            args: &["mcp", "--runtime", "codex"],
+            args: CODEX_ARGS,
         },
         "approve",
     );
-    for (event, sub) in install::HOOKS {
-        // The host sends HostedSessionEnd even on crash. Prompt submission
-        // still drives checks.alive and Working, independently of WS delivery.
-        if event == "SessionEnd" {
-            continue;
-        }
+    for (event, sub) in hosted_codex_hooks() {
         let command = install::codex::hook_command(exe, sub);
-        if !codex_installed(&user["hooks"], event, sub, &command, path) {
+        let matches = |cmd: &str| codex_installed(&user["hooks"], event, sub, cmd, path);
+        if !matches(&command)
+            && !installed.is_some_and(|other| {
+                other != exe && matches(&install::codex::hook_command(other, sub))
+            })
+        {
             config.hook(
                 event,
                 &sub.replace('-', "_"),
@@ -260,6 +377,36 @@ mod tests {
             serde_json::json!({"type":"command","command":old,"timeout":17});
         user["hooks"]["state"][&key]["trusted_hash"] = codex::command_hash("stop", &old, 17).into();
         assert!(injected(&user)?);
+        Ok(())
+    }
+
+    #[test]
+    fn native_agy_requires_both_registrations_but_acp_does_not() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let exe = std::env::current_exe()?;
+        let check = |runtime| {
+            preflight(
+                runtime,
+                HostedAppServer::Dedicated,
+                &exe,
+                &exe,
+                Some(root.path()),
+                Locale::Zh,
+            )
+        };
+        check(HostedRuntime::Acp)?;
+        let err = check(HostedRuntime::Agy).unwrap_err().to_string();
+        assert!(err.contains("原生 agy") && err.contains("senate acp agy"));
+        let gemini = gemini_dir(Some(root.path()))?;
+        let plan = install::agy::plan(&gemini, exe.to_str().unwrap())?;
+        fs::create_dir_all(gemini.join("config"))?;
+        fs::write(&plan.mcp.path, plan.mcp.after.to_string())?;
+        assert!(check(HostedRuntime::Agy).is_err());
+        fs::write(&plan.hooks.path, plan.hooks.after.to_string())?;
+        check(HostedRuntime::Agy)?;
+        fs::write(&plan.mcp.path, "{}")?;
+        assert!(check(HostedRuntime::Agy).is_err());
+        assert!(!plan.settings.path.exists());
         Ok(())
     }
 
@@ -379,6 +526,7 @@ mod tests {
         let (claude, codex) = launch()?;
         assert_eq!(claude.as_object().unwrap().len(), 4);
         assert!(codex.get("hooks").is_none());
+        assert!(shared_codex_ready(path, &opts.exe)?);
         assert!(install::plan(&opts)?.is_noop());
         let mut settings = json(&opts.settings_path())?;
         settings["hooks"]["Stop"][0]["hooks"][0]["command"] =
@@ -394,6 +542,7 @@ mod tests {
         let (claude, codex) = launch()?;
         assert_eq!(claude.as_object().unwrap().len(), 5);
         assert!(claude["Stop"].is_array());
+        assert!(!shared_codex_ready(path, &opts.exe)?);
         assert!(codex["hooks"]["Stop"].is_array());
         assert_eq!(codex["hooks"]["state"].as_object().unwrap().len(), 1);
         Ok(())

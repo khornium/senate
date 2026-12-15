@@ -98,7 +98,7 @@ use tokio::sync::broadcast;
 use crate::host_approval::observed_at;
 use crate::ipc::{self, HostedModel, HostedRuntime, Request};
 pub mod codex_backend;
-mod scoped;
+pub(crate) mod scoped;
 
 #[cfg(unix)]
 use crate::paths::SOCKET_PATH_LIMIT;
@@ -747,6 +747,13 @@ pub const AGY_SEED: &str = "You are a senator in Senate, started by Senate in a 
 Read your Senate inbox now (the senate MCP server's inbox tool) and act on what it asks; \
 answer each request in its thread.";
 
+pub(crate) fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    return path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok();
+    #[cfg(windows)]
+    return std::fs::metadata(path).is_ok_and(|meta| crate::fsmode::runnable(path, &meta));
+}
+
 pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::Result<PathBuf> {
     let dir = directory(paths, id);
     let socket = socket(paths, id);
@@ -779,14 +786,6 @@ pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::
         Err(e) => return Err(e.into()),
     }
 
-    #[cfg(unix)]
-    let executable = |path: &Path| {
-        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    };
-    #[cfg(windows)]
-    let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|meta| crate::fsmode::runnable(path, &meta))
-    };
     let found =
         if program.components().count() == 1 && program.file_name() == Some(program.as_os_str()) {
             std::env::var_os("PATH")

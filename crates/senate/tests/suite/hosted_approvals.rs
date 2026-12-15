@@ -1527,6 +1527,7 @@ async fn an_agy_prompt_is_dismissed_when_the_screen_changes_without_input() {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let (mut h, project) = fixture(true, Locale::En).await;
+    common::native_agy_profile(&h);
     let program = common::agy_fixture(h.dir.path(), "3f2b8c1e-6d4a-4e7b-9c0d-1a2b3c4d5e6f");
     let script = std::fs::read_to_string(&program).unwrap();
     let (registration, _) = script.split_once("while IFS= read").unwrap();
@@ -2385,6 +2386,7 @@ async fn session_approve_is_refused_inside_a_hosted_sessions_process_tree() {
 async fn hosted_agy_whoami_uses_the_root_conversation_and_process_owner() {
     let (mut h, project) = fixture(true, Locale::En).await;
     let conversation = "3f2b8c1e-6d4a-4e7b-9c0d-1a2b3c4d5e6f";
+    common::native_agy_profile(&h);
     let program = common::agy_fixture(h.dir.path(), conversation);
     let script = std::fs::read_to_string(&program).unwrap();
     let (registration, _) = script.split_once("while IFS= read").unwrap();
