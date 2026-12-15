@@ -11,7 +11,7 @@ const REPORT_WAIT_NS: u64 = 200_000_000;
 const MAX_REPORT_BYTES: usize = 4096;
 
 #[derive(Default)]
-pub(super) struct Input {
+pub struct Input {
     pending: Option<Pending>,
     viewer_scheme: Option<super::emulation::Scheme>,
     in_paste: bool,
@@ -44,17 +44,17 @@ enum Sequence {
 }
 
 impl Input {
-    pub(super) fn take_viewer_scheme(&mut self) -> Option<super::emulation::Scheme> {
+    pub fn take_viewer_scheme(&mut self) -> Option<super::emulation::Scheme> {
         self.viewer_scheme.take()
     }
 
-    pub(super) fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self) -> Option<u64> {
         self.pending
             .as_ref()
             .map(|pending| pending.first_at.saturating_add(REPORT_WAIT_NS))
     }
 
-    pub(super) fn expire(&mut self, now: u64) -> Option<u64> {
+    pub fn expire(&mut self, now: u64) -> Option<u64> {
         if self.deadline().is_some_and(|until| now >= until) {
             return self.finish();
         }
@@ -63,16 +63,11 @@ impl Input {
 
     /// Incomplete protocol traffic cannot establish that the bytes came
     /// from the emulator. Keep the actual key time, including at EOF.
-    pub(super) fn finish(&mut self) -> Option<u64> {
+    pub fn finish(&mut self) -> Option<u64> {
         self.pending.take().map(|pending| pending.last_at)
     }
 
-    pub(super) fn observe(
-        &mut self,
-        bytes: &[u8],
-        at: u64,
-        cursor: &mut CursorQueries,
-    ) -> Option<u64> {
+    pub fn observe(&mut self, bytes: &[u8], at: u64, cursor: &mut CursorQueries) -> Option<u64> {
         let mut human = self.expire(at);
         for &byte in bytes {
             let Some(mut pending) = self.pending.take() else {
@@ -184,13 +179,13 @@ impl Input {
 /// Track queries forwarded to this viewer before using that encoding as
 /// evidence of a report. Old queries cannot hide later key presses.
 #[derive(Default)]
-pub(super) struct CursorQueries {
+pub struct CursorQueries {
     prefix: usize,
     sent: VecDeque<u64>,
 }
 
 impl CursorQueries {
-    pub(super) fn output(&mut self, bytes: &[u8], at: u64) {
+    pub fn output(&mut self, bytes: &[u8], at: u64) {
         let query = b"\x1b[6n";
         for &byte in bytes {
             if byte == query[self.prefix] {
@@ -260,7 +255,7 @@ fn report(params: &[u8], final_byte: u8, cursor: &mut CursorQueries, at: u64) ->
 /// reports (`CSI M <3 bytes>`), SGR mouse reports, focus events, and Kitty key
 /// releases — never marks a draft pending.
 #[derive(Default)]
-pub(super) struct Draft {
+pub struct Draft {
     state: DraftState,
     escape: Escape,
     in_paste: bool,
@@ -294,7 +289,7 @@ enum Escape {
 }
 
 impl Draft {
-    pub(super) fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         !matches!(self.state, DraftState::Empty)
     }
 
@@ -345,14 +340,14 @@ impl Draft {
 
     /// The host submitted the line with its own Enter: nothing is left
     /// in the input.
-    pub(super) fn submitted(&mut self) {
+    pub fn submitted(&mut self) {
         self.clear();
     }
 
     /// A draft whose text the host cannot count back to empty: a paste,
     /// cursor movement, a completion. Only it may give way to a wake once
     /// nobody sits at the terminal; a counted one never does.
-    pub(super) fn uncertain(&self) -> bool {
+    pub fn uncertain(&self) -> bool {
         matches!(self.state, DraftState::Unknown)
     }
 
@@ -484,7 +479,7 @@ impl Draft {
         }
     }
 
-    pub(super) fn observe(&mut self, bytes: &[u8]) {
+    pub fn observe(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             let escape = std::mem::take(&mut self.escape);
             self.escape = match escape {
@@ -575,7 +570,7 @@ impl Draft {
 
 /// Whether `keys` is a single menu/dialog selection key (1–9, y/n, Space) that
 /// answers an on-screen prompt rather than starting a composer draft.
-pub(super) fn is_modal_choice_key(keys: &[u8]) -> bool {
+pub fn is_modal_choice_key(keys: &[u8]) -> bool {
     matches!(keys, [b'1'..=b'9' | b'y' | b'Y' | b'n' | b'N' | b' '])
 }
 

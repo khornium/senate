@@ -1,5 +1,4 @@
 //! Fold observations on one session incarnation. All times are Unix milliseconds.
-use serde::{Deserialize, Serialize};
 
 use crate::ipc::{AttentionTier, SessionActivity};
 
@@ -14,42 +13,18 @@ pub(crate) enum Hook {
     Conflicting,
 }
 
-/// What a hosted program says of itself: `OSC 7501` structured status, or
-/// an `OSC 9;4` progress hint ([`super::emulation`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Program {
-    Idle,
-    Working,
-    Done,
-    /// Waiting on a person: a permission, a question, a login.
-    Blocked,
-    /// The turn ended in an error.
-    Error,
-}
+pub(crate) use senate_host::terminal::{Program, ProgramReport};
 
-impl Program {
-    fn evidence(self, at: i64) -> Evidence {
-        match self {
-            Self::Working => Evidence::Working(at),
-            Self::Idle => Evidence::Idle(at),
-            // An error ends the turn: it is a completion the person has
-            // not seen yet, and the TUI is back at its prompt.
-            Self::Done | Self::Error => Evidence::Completed(at),
-            Self::Blocked => Evidence::Prompt(at),
-        }
+fn evidence(program: Program, at: i64) -> Evidence {
+    match program {
+        Program::Working => Evidence::Working(at),
+        Program::Idle => Evidence::Idle(at),
+        // An error ends the turn: it is a completion the person has
+        // not seen yet, and the TUI is back at its prompt.
+        Program::Done | Program::Error => Evidence::Completed(at),
+        Program::Blocked => Evidence::Prompt(at),
     }
 }
-
-/// A program's latest report, as the host keeps it and records it beside
-/// its output marker. `at` is when the state was first reported, on
-/// [`super::observed_at`]'s clock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ProgramReport {
-    pub state: Program,
-    pub at: u64,
-}
-
 #[derive(Clone, Copy, Default)]
 pub(crate) struct History {
     pub hook: Option<(Hook, i64)>,
@@ -172,7 +147,7 @@ pub(crate) fn fold(
                 && (matches!(state, Program::Blocked | Program::Error)
                     || matches!(signal, Hook::Ready | Hook::Conflicting))
             {
-                return state.evidence(since);
+                return evidence(state, since);
             }
             return match signal {
                 Hook::Working => Evidence::Working(at),
@@ -185,7 +160,7 @@ pub(crate) fn fold(
     }
     // A program that reports its state is believed over its screen.
     if let Some((state, since)) = program {
-        return state.evidence(since);
+        return evidence(state, since);
     }
     if let Some(at) = output.filter(|at| hook.is_none_or(|(_, hook_at)| *at > hook_at)) {
         return match age(at) {

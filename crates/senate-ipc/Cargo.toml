@@ -23,6 +23,7 @@ dirs = { workspace = true }
 
 # The named pipe's name and the Windows security layer (`win`).
 [target.'cfg(windows)'.dependencies]
+senate-host.workspace = true
 sha2 = { workspace = true }
 hex = { workspace = true }
 windows-sys = { version = "0.61", features = [

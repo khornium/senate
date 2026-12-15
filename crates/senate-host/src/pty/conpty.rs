@@ -9,63 +9,10 @@
 use std::ffi::{OsStr, OsString};
 #[cfg(any(windows, test))]
 use std::io;
+#[cfg(test)]
 use std::path::PathBuf;
 
-/// Builder for a command launched inside a Windows ConPTY.
-#[derive(Debug, Clone)]
-#[cfg_attr(unix, allow(dead_code))]
-pub(crate) struct Command {
-    program: PathBuf,
-    args: Vec<OsString>,
-    current_dir: Option<PathBuf>,
-    env_set: Vec<(OsString, OsString)>,
-    env_remove: Vec<OsString>,
-}
-
-#[cfg_attr(unix, allow(dead_code))]
-impl Command {
-    pub(crate) fn new(program: impl AsRef<OsStr>) -> Self {
-        Self {
-            program: PathBuf::from(program.as_ref()),
-            args: Vec::new(),
-            current_dir: None,
-            env_set: Vec::new(),
-            env_remove: Vec::new(),
-        }
-    }
-
-    pub(crate) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
-        self.args.push(arg.as_ref().to_os_string());
-        self
-    }
-
-    pub(crate) fn args<I, S>(mut self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.args
-            .extend(args.into_iter().map(|s| s.as_ref().to_os_string()));
-        self
-    }
-
-    pub(crate) fn current_dir(mut self, dir: impl AsRef<std::path::Path>) -> Self {
-        self.current_dir = Some(dir.as_ref().to_path_buf());
-        self
-    }
-
-    pub(crate) fn env(mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> Self {
-        self.env_set
-            .push((key.as_ref().to_os_string(), val.as_ref().to_os_string()));
-        self
-    }
-
-    pub(crate) fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
-        self.env_remove.push(key.as_ref().to_os_string());
-        self
-    }
-}
-
+use super::Launch as Command;
 /// Appends one argument formatted for Windows `CommandLineToArgvW` parsing.
 #[cfg(any(windows, test))]
 fn push_windows_arg(cmd: &mut Vec<u16>, arg: &str) {
@@ -484,7 +431,7 @@ mod imp {
         }
 
         pub(crate) fn id(&self) -> Option<u32> {
-            Some(self.pid)
+            self.exit_status.is_none().then_some(self.pid)
         }
 
         pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -729,7 +676,7 @@ mod win_tests {
     #[tokio::test]
     async fn conpty_spawns_reads_output_resizes_and_reports_exit_inside_job() {
         let cmd = Command::new("cmd.exe").args(["/c", "echo hello-conpty"]);
-        let job_name = format!("Local\\senate-conpty-test-{}", uuid::Uuid::new_v4());
+        let job_name = format!("Local\\senate-conpty-test-{}", std::process::id());
         let (mut reader, mut writer, mut child) = spawn(&cmd, 24, 80, Some(&job_name)).unwrap();
 
         let pid = child.id().expect("child pid");
@@ -775,6 +722,6 @@ mod win_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!crate::session::pid_alive(pid));
+        assert!(!crate::process::pid_alive(pid));
     }
 }

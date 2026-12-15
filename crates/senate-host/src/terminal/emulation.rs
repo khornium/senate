@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::evidence::Program;
+use super::Program;
 
 /// Reporting modes whose state the viewer's terminal has to share with the
 /// TUI. The attach client turns the same modes off when it detaches.
@@ -47,8 +47,8 @@ const OTHER_MODES: [u16; 3] = [1004, 2004, 2031];
 /// The terminal reports light/dark changes as `CSI ? 997 ; 1|2 n`.
 const THEME_NOTIFY: u16 = 2031;
 const SYNCHRONIZED_OUTPUT: u16 = 2026;
-pub(super) const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
-pub(super) const END_SYNC: &[u8] = b"\x1b[?2026l";
+pub const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
+pub const END_SYNC: &[u8] = b"\x1b[?2026l";
 /// Longest unfinished sequence kept between two chunks of output.
 const CARRY: usize = 32;
 /// The longest of the OSCs below read, terminator included; a longer one
@@ -107,7 +107,7 @@ impl Answers {
 /// Whether the person's terminal is showing a light or a dark theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Scheme {
+pub enum Scheme {
     Dark,
     Light,
 }
@@ -127,7 +127,7 @@ impl Scheme {
         }
     }
 
-    pub(super) fn colorfgbg(self) -> &'static str {
+    pub fn colorfgbg(self) -> &'static str {
         match self {
             Self::Dark => "15;0",
             Self::Light => "0;15",
@@ -138,7 +138,7 @@ impl Scheme {
 /// What the person's terminal last said about its colours: the answers to
 /// `OSC 10 ; ?`, `OSC 11 ; ?` and `CSI ? 996 n`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Colors {
+pub struct Colors {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,7 +175,7 @@ impl Colors {
 
     /// Drop anything that is not a plain colour specification. These strings
     /// are written into a TUI's input, so only `rgb:` hex forms pass.
-    pub(crate) fn checked(mut self) -> Self {
+    pub fn checked(mut self) -> Self {
         self.foreground = self.foreground.filter(|spec| rgb(spec).is_some());
         self.background = self.background.filter(|spec| rgb(spec).is_some());
         if self.scheme.is_none()
@@ -216,7 +216,7 @@ fn rgb(spec: &str) -> Option<[f64; 3]> {
     channels.next().is_none().then_some(rgb)
 }
 
-pub(crate) async fn system_scheme() -> Scheme {
+pub async fn system_scheme() -> Scheme {
     // Off the host's one thread and bounded, as the `defaults` process this
     // replaces was: the preferences daemon answers over XPC.
     #[cfg(target_os = "macos")]
@@ -270,7 +270,7 @@ mod appearance {
 
     /// Whether the global domain's `AppleInterfaceStyle` is `Dark`: the
     /// key is absent in light mode.
-    pub(super) fn dark() -> bool {
+    pub fn dark() -> bool {
         // SAFETY: Both C strings are NUL-terminated literals. Every object
         // created or copied here is checked for null before use and
         // released once; the three domain constants are CoreFoundation's
@@ -324,7 +324,7 @@ mod appearance {
     }
 }
 
-pub(crate) struct Emulation {
+pub struct Emulation {
     modes: BTreeSet<u16>,
     keyboard: super::keyboard::Keyboard,
     system: Colors,
@@ -343,9 +343,9 @@ pub(crate) struct Emulation {
 
 /// What a program said of its state ([module docs](self)).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProgramStatus {
-    pub(super) state: Program,
-    pub(super) kind: Option<String>,
+pub struct ProgramStatus {
+    pub state: Program,
+    pub kind: Option<String>,
 }
 
 impl ProgramStatus {
@@ -417,7 +417,7 @@ fn carry_limit(sequence: &[u8]) -> usize {
 }
 
 impl Emulation {
-    pub(crate) fn new(scheme: Scheme) -> Self {
+    pub fn new(scheme: Scheme) -> Self {
         Self {
             modes: BTreeSet::new(),
             keyboard: super::keyboard::Keyboard::default(),
@@ -435,7 +435,7 @@ impl Emulation {
 
     /// The program's status as it last changed since the last call:
     /// `Some(None)` when it withdrew its report.
-    pub(super) fn take_program(&mut self) -> Option<Option<ProgramStatus>> {
+    pub fn take_program(&mut self) -> Option<Option<ProgramStatus>> {
         self.program.take()
     }
 
@@ -483,7 +483,7 @@ impl Emulation {
     /// Return the response for the TUI and the bytes for the attached
     /// terminal. Suppress the queries the host has answered so the viewer
     /// cannot send a duplicate reply.
-    pub(crate) fn route(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn route(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut data = std::mem::take(&mut self.carry);
         data.extend_from_slice(bytes);
         let mut answers = Answers::default();
@@ -697,7 +697,7 @@ impl Emulation {
 
     /// What a newly attached viewer's terminal has to be told so that it is
     /// in the state the TUI believes its terminal is in.
-    pub(crate) fn attach_preamble(&self) -> Vec<u8> {
+    pub fn attach_preamble(&self) -> Vec<u8> {
         let mut modes = self.modes.clone();
         // Ask the viewer's terminal for live light/dark notifications when the
         // TUI tracks theme via OSC 10/11 rather than CSI ? 2031 h, so theme
@@ -710,7 +710,7 @@ impl Emulation {
 
     /// Called with the same lock used to subscribe to TUI output, so a
     /// forwarded terminal query always has a receiver.
-    pub(super) fn attach(&mut self) -> Vec<u8> {
+    pub fn attach(&mut self) -> Vec<u8> {
         self.viewer_ready = true;
         let mut preamble = self.attach_preamble();
         if self.synchronized {
@@ -721,7 +721,7 @@ impl Emulation {
 
     /// Reset terminal modes after a skipped output gap, then replay the
     /// currently active reporting and synchronized-output modes.
-    pub(super) fn resync(&mut self) -> Vec<u8> {
+    pub fn resync(&mut self) -> Vec<u8> {
         // CAN (0x18) aborts any half-transmitted escape sequence, END_SYNC
         // closes any cut-off synchronized update, CSI =0u clears keyboard
         // flags before resync_snapshot switches screens, and the mode reset
@@ -734,7 +734,7 @@ impl Emulation {
     }
 
     /// Keyboard flags apply after the snapshot selects its screen.
-    pub(super) fn keyboard_preamble(&self) -> Vec<u8> {
+    pub fn keyboard_preamble(&self) -> Vec<u8> {
         self.keyboard.preamble()
     }
 
@@ -762,7 +762,7 @@ impl Emulation {
 
     /// Whether live `CSI ? 997 ; 1|2 n` reports from the viewer should be
     /// translated into OSC 10/11 replies rather than forwarded verbatim.
-    pub(super) fn translates_viewer_scheme(&self) -> bool {
+    pub fn translates_viewer_scheme(&self) -> bool {
         self.wants_osc_theme()
     }
 
@@ -805,7 +805,7 @@ impl Emulation {
         Vec::new()
     }
 
-    pub(crate) fn viewer(&mut self, colors: Colors) -> Vec<u8> {
+    pub fn viewer(&mut self, colors: Colors) -> Vec<u8> {
         self.viewer = colors.checked();
         self.theme_report()
     }
@@ -814,7 +814,7 @@ impl Emulation {
     /// the report itself is forwarded directly and this returns nothing. When the
     /// TUI tracks theme via OSC 10/11 instead, this returns the translated OSC
     /// colour report for the new scheme.
-    pub(super) fn viewer_scheme(&mut self, scheme: Scheme) -> Vec<u8> {
+    pub fn viewer_scheme(&mut self, scheme: Scheme) -> Vec<u8> {
         if self.viewer.scheme != Some(scheme) && !self.forward_viewer_queries() {
             self.viewer.foreground = None;
             self.viewer.background = None;
@@ -829,7 +829,7 @@ impl Emulation {
         }
     }
 
-    pub(crate) fn detach(&mut self) -> Vec<u8> {
+    pub fn detach(&mut self) -> Vec<u8> {
         self.viewer_ready = false;
         let had_viewer_colors = self.viewer.scheme.is_some()
             || self.viewer.foreground.is_some()
@@ -845,7 +845,7 @@ impl Emulation {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn system(&mut self, scheme: Scheme) -> Vec<u8> {
+    pub fn system(&mut self, scheme: Scheme) -> Vec<u8> {
         let previous = self.scheme();
         if self.system.scheme != Some(scheme) {
             self.system = Colors::system_palette(scheme);

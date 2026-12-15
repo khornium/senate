@@ -26,6 +26,7 @@ senate-server = { path = "crates/senate-server", version = "0.37.2" }
 senate-work = { path = "crates/senate-work", version = "0.37.2" }
 senate-speaker = { path = "crates/senate-speaker", version = "0.37.2" }
 senate-remote-admin = { path = "crates/senate-remote-admin", version = "0.37.2" }
+senate-host = { path = "crates/senate-host", version = "0.37.2", default-features = false }
 senate-ipc = { path = "crates/senate-ipc", version = "0.37.2" }
 senate-machine = { path = "crates/senate-machine", version = "0.37.2" }
 senate-bridge = { path = "crates/senate-bridge", version = "0.37.2", default-features = false }

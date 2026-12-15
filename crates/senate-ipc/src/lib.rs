@@ -17,6 +17,6 @@ pub mod local;
 pub mod paths;
 #[cfg(windows)]
 #[doc(hidden)]
-pub mod win;
+pub use senate_host::win;
 
 pub use paths::Paths;

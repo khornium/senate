@@ -32,6 +32,7 @@ updater = ["dep:zip", "dep:semver"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
+senate-host = { workspace = true, features = ["runtime"] }
 senate-ipc.workspace = true
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
@@ -86,7 +87,6 @@ semver = { workspace = true, optional = true }
 # peer credentials and pid probing. See docs/windows-plan.md.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-pty-process = { workspace = true }
 rustix = { workspace = true }
 
 # Named pipes, SIDs and security descriptors, process facts: senate-ipc's
@@ -112,7 +112,11 @@ security-framework = { version = "3.7", default-features = false }
 [build-dependencies]
 cc = "1"
 
+[target.'cfg(unix)'.dev-dependencies]
+pty-process.workspace = true
+
 [dev-dependencies]
+senate-host = { workspace = true, features = ["test-support"] }
 senate-server.workspace = true
 senate-log.workspace = true
 axum = { workspace = true }

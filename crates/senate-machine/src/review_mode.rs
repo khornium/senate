@@ -168,31 +168,7 @@ impl std::str::FromStr for ReviewMode {
     }
 }
 
-/// Codex's sandbox, by the two names its app-server uses for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CodexSandbox {
-    ReadOnly,
-    WorkspaceWrite,
-}
-
-impl CodexSandbox {
-    /// `sandbox` of `thread/start` and `thread/resume`.
-    pub(crate) fn mode(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-        }
-    }
-
-    /// `sandbox.type` of a thread's reported settings, and
-    /// `sandboxPolicy.type` of `thread/settings/update`.
-    pub(crate) fn policy(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "readOnly",
-            Self::WorkspaceWrite => "workspaceWrite",
-        }
-    }
-}
+use senate_host::harness::codex::client::CodexSandbox;
 
 /// A review mode as Codex's app-server takes it. The approval policy is
 /// `untrusted` (ask before every edit and every command that is not a
@@ -204,6 +180,16 @@ pub(crate) struct CodexReview {
     pub(crate) approval_policy: &'static str,
     pub(crate) sandbox: CodexSandbox,
     pub(crate) approvals_reviewer: &'static str,
+}
+
+impl From<CodexReview> for senate_host::harness::codex::client::Review {
+    fn from(review: CodexReview) -> Self {
+        Self {
+            approval_policy: review.approval_policy,
+            sandbox: review.sandbox,
+            approvals_reviewer: review.approvals_reviewer,
+        }
+    }
 }
 
 /// `[review_mode]` in `senate.toml`: the person's defaults for hosted

@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CString, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -470,29 +470,7 @@ fn recorded_hosted(home: &Path, coalition: u64) -> bool {
         })
 }
 
-pub(crate) fn boot_id() -> std::io::Result<String> {
-    let mut bytes = [0_u8; 64];
-    let mut len = bytes.len();
-    // sysctl updates len and writes at most the supplied buffer size.
-    let result = unsafe {
-        libc::sysctlbyname(
-            c"kern.bootsessionuuid".as_ptr(),
-            bytes.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let text = CStr::from_bytes_until_nul(bytes.get(..len).unwrap_or_default())
-        .ok()
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| std::io::Error::other("invalid kernel boot identity"))?;
-    Ok(text.to_owned())
-}
+use crate::kernel_process::boot_id;
 
 impl Scope {
     pub(crate) fn contains_process(&self, pid: u32) -> bool {

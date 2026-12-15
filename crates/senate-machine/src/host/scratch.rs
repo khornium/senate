@@ -51,11 +51,7 @@ use std::time::Duration;
 use crate::local::{Listener as UnixListener, Stream as UnixStream};
 use anyhow::{Context, ensure};
 #[cfg(unix)]
-use pty_process::Size;
-#[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
-#[cfg(unix)]
-use rustix::process::Pid;
 use senate_core::EventId;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -68,7 +64,7 @@ use super::{
     hosts, input, keys, open_lock, running, socket, vanished, watch, write_protocol,
 };
 #[cfg(unix)]
-use super::{Tty, serve, stop_group};
+use super::{Tty, serve};
 use crate::ipc::{self, IpcError};
 use crate::paths::{HOME_ENV, Paths, SOCKET_PATH_LIMIT};
 
@@ -367,37 +363,27 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
         draft: input::Draft::default(),
     });
     Viewer::lock(&viewer).record();
-    let (pty, pts) = pty_process::open()?;
-    pty.resize(Size::new(program.rows, program.cols))?;
     let scheme = emulation::system_scheme().await;
-    // The opener's environment as it is, less the two names that would say
-    // this program is a hosted session's own TUI.
-    let mut cmd = pty_process::Command::new(first)
+    // Preserve the opener's sandbox and environment, excluding hosted markers.
+    let senate_host::pty::Session {
+        mut child,
+        reader: mut pty_read,
+        writer: pty_write,
+    } = senate_host::pty::Launch::new(first)
         .args(rest)
         .current_dir(program.cwd)
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env_remove(HOSTED_CLAUDE_ENV)
         .env_remove(HOSTED_AGY_ENV)
-        .kill_on_drop(true);
-    let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-    if !has_locale {
-        cmd = cmd.env("LANG", "en_US.UTF-8").env("LC_CTYPE", "UTF-8");
-    }
-    let mut child = cmd
-        .spawn(pts)
+        .utf8_locale()
+        .spawn(program.rows, program.cols)
         .with_context(|| format!("start {}", Path::new(first).display()))?;
-    let pid = child
-        .id()
-        .and_then(|pid| i32::try_from(pid).ok())
-        .and_then(Pid::from_raw)
-        .context("the program has no process ID")?;
+    let pid = child.id();
     let mut startup_pid = file.try_clone()?;
     writeln!(startup_pid, "{pid}")?;
     drop(startup_pid);
-    let (mut pty_read, pty_write) = pty.into_split();
+
     let tty = Arc::new(Tty::new(pty_write, scheme, program.rows, program.cols));
     let watch_socket = dir.join(watch::SOCKET);
     let watchers = UnixListener::bind(&watch_socket).context("listen for terminal watchers")?;
@@ -445,8 +431,8 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
                 let (rows, cols) = tty.screen.size();
                 tty.screen.resize(rows, cols);
             }
-            _ = terminate.recv() => break stop(&mut child, pid, &exited).await,
-            () = vanished(&dir) => break stop(&mut child, pid, &exited).await,
+            _ = terminate.recv() => break stop(&mut child, &exited).await,
+            () = vanished(&dir) => break stop(&mut child, &exited).await,
             served = &mut attached => break served,
             served = &mut watched => break served,
             () = &mut controlled => break Ok(()),
@@ -460,14 +446,13 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
 /// what it left behind is hung up on when the host drops the PTY.
 #[cfg(unix)]
 async fn stop(
-    child: &mut tokio::process::Child,
-    pid: Pid,
+    child: &mut senate_host::pty::HostedChild,
     exited: &AtomicBool,
 ) -> anyhow::Result<()> {
     if exited.load(Ordering::Acquire) {
         return Ok(());
     }
-    stop_group(child, pid).await
+    child.stop_group().await
 }
 
 /// What the daemon asks of a scratch host on `ctl`.

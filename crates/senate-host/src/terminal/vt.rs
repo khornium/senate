@@ -1,5 +1,5 @@
 //! The terminal emulator a host keeps a session's screen in, and each
-//! watcher's copy of it ([`super::watch`]).
+//! watcher's copy of it ([`super::screen`]).
 //!
 //! It is [`vt100`], plus two control functions vt100 does not implement
 //! that the hosted TUIs draw with. Without them the emulator's screen

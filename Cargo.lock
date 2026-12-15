@@ -2782,6 +2782,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "senate-host"
+version = "0.37.2"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "libc",
+ "pty-process",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "unicode-width",
+ "vt100",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "senate-ipc"
 version = "0.37.2"
 dependencies = [
@@ -2794,6 +2816,7 @@ dependencies = [
  "reqwest",
  "senate-a2a",
  "senate-core",
+ "senate-host",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2852,6 +2875,7 @@ dependencies = [
  "senate-a2a",
  "senate-acp",
  "senate-core",
+ "senate-host",
  "senate-ipc",
  "senate-log",
  "senate-markdown",
