@@ -593,6 +593,7 @@ async fn remote_test_child() {
     let launched: SpawnReply = request(
         &target,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -1064,6 +1065,7 @@ async fn ios_fixture_child() {
     let _: SpawnReply = request(
         &target,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),

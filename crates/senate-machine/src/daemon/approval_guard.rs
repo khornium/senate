@@ -2098,6 +2098,7 @@ mod tests {
         };
         let host_actions = |session: &SessionSelector| {
             let spawn = |chair: bool| Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: session.clone(),
                 runtime: Some(ipc::HostedRuntime::Claude),
@@ -2602,6 +2603,7 @@ mod tests {
                 senator: senator.clone(),
             },
             Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: person.clone(),
                 runtime: Some(ipc::HostedRuntime::Claude),
@@ -2617,6 +2619,7 @@ mod tests {
                 machine: None,
             },
             Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: hosted_session.clone(),
                 runtime: Some(ipc::HostedRuntime::Claude),

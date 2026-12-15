@@ -606,6 +606,7 @@ async fn uninstall_spawn_survival_and_restore_preserve_home() -> Result<()> {
     let launched: SpawnReply = call(
         &h,
         Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),

@@ -344,6 +344,7 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
     let seat: SpawnReply = call(
         &h,
         Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),

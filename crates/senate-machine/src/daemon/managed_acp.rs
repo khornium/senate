@@ -1036,6 +1036,7 @@ mod tests {
             (
                 "Spawn",
                 Request::Spawn {
+                    remote_caller: None,
                     attempt_id: None,
                     session: selector.clone(),
                     runtime: None,

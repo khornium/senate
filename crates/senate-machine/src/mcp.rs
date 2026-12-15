@@ -595,6 +595,7 @@ fn launch_request(
         .map(|name| Name::new(name).map_err(|_| format!("invalid machine name {name:?}")))
         .transpose()?;
     let request = Request::Spawn {
+        remote_caller: None,
         attempt_id: Some(attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id)),
         session,
         runtime,
@@ -5794,6 +5795,7 @@ mod tests {
         // The same acts without a session are the person's, and appointing
         // a desk secretary changes roles: both still need the person.
         let person_spawn = Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: SessionSelector::default(),
             runtime: Some(crate::ipc::HostedRuntime::Claude),

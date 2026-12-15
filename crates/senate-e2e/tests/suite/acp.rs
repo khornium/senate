@@ -89,6 +89,7 @@ impl Bench {
         let laptop = self.laptop();
         let spawned: SpawnReply = laptop
             .ipc(Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(HostedRuntime::Acp),

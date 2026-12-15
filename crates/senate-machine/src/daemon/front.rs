@@ -614,6 +614,17 @@ impl Front {
     /// ([`machines`]): a `spawn` naming another machine, a session this
     /// machine does not have; and every node's sessions in `sessions`.
     pub(super) async fn dispatch_authorized(self: &Arc<Self>, mut request: Request) -> Reply {
+        if matches!(
+            request,
+            Request::Spawn {
+                remote_caller: Some(_),
+                ..
+            }
+        ) {
+            return Reply::err(IpcError::bad_request(
+                "remote_caller is reserved for node links",
+            ));
+        }
         if let Some(reply) = Box::pin(self.route_to_hub(&mut request)).await {
             return reply;
         }

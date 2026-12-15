@@ -347,11 +347,15 @@ impl NodeHandler for FrontNode {
             // A selector names a session on the control plane, not here.
             *selector = SessionSelector::default();
         }
-        if caller_is_agent {
-            return match request {
-                Request::Spawn { .. } => Ok(agent_spawn_refusal()),
-                _ => Err("an agent may not dispatch requests on this machine".into()),
-            };
+        match &request {
+            Request::Spawn { remote_caller, .. } if caller_is_agent != remote_caller.is_some() => {
+                return Ok(agent_spawn_refusal());
+            }
+            Request::Spawn { .. } => (),
+            _ if caller_is_agent => {
+                return Err("an agent may not dispatch requests on this machine".into());
+            }
+            _ => (),
         }
         tracing::info!(
             hub = %self.hub,
@@ -372,7 +376,13 @@ impl NodeHandler for FrontNode {
             } else {
                 NODE_PERSON_ORIGIN
             },
-            async move { Box::pin(front.dispatch_authorized(request)).await },
+            async move {
+                if caller_is_agent {
+                    Box::pin(front.primary().dispatch(request)).await
+                } else {
+                    Box::pin(front.dispatch_authorized(request)).await
+                }
+            },
         ))
         .await)
     }
@@ -505,7 +515,7 @@ pub(super) fn not_served_for_a_node(reply: &Reply) -> bool {
 pub(super) fn agent_spawn_refusal() -> Reply {
     Reply::err(IpcError::new(
         codes::NOT_A_PERSON,
-        "Cross-machine agent spawn authority is not preserved on the receiving machine. Ask the person to start the session.",
+        "Agent authority missing or inconsistent on the receiving machine. Upgrade both machines to carry remote agent authority.",
     ))
 }
 
@@ -553,6 +563,9 @@ impl Front {
                 machine: Some(target),
                 ..
             } if target.as_str() != self.machines.local() => {
+                if caller_is_agent && let Err(error) = self.bind_spawn_caller(request) {
+                    return Some(Reply::err(error));
+                }
                 Some(hub.call(request, caller_is_agent).await)
             }
             Request::Timeline { session_id, .. }

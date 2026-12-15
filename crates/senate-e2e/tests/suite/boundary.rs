@@ -1087,6 +1087,7 @@ async fn spawning_checks_scope_and_capacity_on_the_daemon() {
         assert!(mcp.tools().iter().any(|tool| tool.name == "spawn"));
     }
     let spawn = |session, committee, chair, secretary| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session,
         committee,

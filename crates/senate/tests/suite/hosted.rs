@@ -448,6 +448,7 @@ done
     start(&mut h).await;
 
     let spawn = |alias| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -1438,6 +1439,7 @@ done
         let seat = call(
             &h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(HostedRuntime::Claude),
@@ -1579,6 +1581,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
     let refused = ipc::request::<SpawnReply>(
         &fixture.h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -1717,6 +1720,7 @@ async fn stop_cli_protects_an_attending_viewer_and_releases_the_slot() {
     let mut fixture = HostedClaude::launch_with_limit(false, 1).await;
     let h = &fixture.h;
     let spare = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -2848,6 +2852,7 @@ async fn one_hosted_session() -> (Harness, PathBuf) {
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -3065,6 +3070,7 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
         let _: SpawnReply = call(
             &h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(HostedRuntime::Claude),
@@ -4198,6 +4204,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
     let reply: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -4264,6 +4271,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
 
 fn tracked_spawn(project: PathBuf, prompt: Option<&str>) -> Request {
     Request::Spawn {
+        remote_caller: None,
         attempt_id: Some(uuid::Uuid::now_v7().to_string()),
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -4774,6 +4782,7 @@ async fn joining_a_new_committee_opens_it_so_a_spawn_works() {
     let (h, project, _typed) = fixture_daemon(1).await;
     let fresh = senate_core::CommitteeId::new("fresh-work").unwrap();
     let spawn = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -5228,6 +5237,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     let refused = ipc::request::<SpawnReply>(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5255,6 +5265,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     );
 
     let request = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Agy),
@@ -5387,6 +5398,7 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     let error = ipc::request::<SpawnReply>(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5526,6 +5538,7 @@ async fn hosted_agy_for_switch() -> (Harness, SpawnReply, PathBuf) {
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5851,6 +5864,7 @@ async fn start_agy_turns(alias: &str, hold: bool) -> (Harness, SpawnReply, PathB
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -6433,6 +6447,7 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
     let cwd = h.workdir("shared", None);
     start(&mut h).await;
     let request = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Codex),
@@ -6510,6 +6525,7 @@ async fn a_hosted_codex_threads_hooks_are_served_without_the_unmanaged_opt_in() 
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Codex),
@@ -6579,6 +6595,7 @@ async fn a_codex_spawn_without_an_app_server_says_the_daemon_is_not_running() {
     let project = h.workdir("codex-down", None);
     start(&mut h).await;
     let request = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Codex),
@@ -6620,6 +6637,7 @@ async fn replace_hands_the_seat_to_a_fresh_session_and_resumes_after_a_failure()
     let old: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -6779,6 +6797,7 @@ async fn replace_stops_the_unconnected_session_and_preserves_the_old_seat() {
     let old: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -6904,6 +6923,7 @@ async fn replace_refuses_an_unknown_seat_and_hands_nothing_over_when_the_spawn_f
     let old: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -7266,6 +7286,7 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
         let _: SpawnReply = call(
             &h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(runtime),
@@ -7501,6 +7522,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
         let _: SpawnReply = call(
             &h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(HostedRuntime::Claude),
@@ -7630,6 +7652,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
 async fn a_taken_alias_is_refused_before_anything_starts() {
     let (mut h, project) = watched_sessions(&["rev"]).await;
     let spawn = |attempt_id: Option<String>| Request::Spawn {
+        remote_caller: None,
         attempt_id,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -7827,6 +7850,7 @@ async fn the_attached_terminal_keeps_the_sessions_title_and_rings_when_sought() 
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -7917,6 +7941,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
     let hosted: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),

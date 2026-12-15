@@ -310,6 +310,7 @@ impl Shared {
                     }),
             ),
             Request::Spawn {
+                remote_caller,
                 attempt_id,
                 session,
                 runtime,
@@ -331,11 +332,14 @@ impl Shared {
                         "no compute node {machine} is connected to this machine"
                     )));
                 }
+                if remote_caller.is_some() && (secretary || chair) {
+                    return Reply::err(IpcError::new(codes::NOT_A_PERSON, "Remote agents cannot appoint a chair or secretary."));
+                }
                 if secretary && session != SessionSelector::default() {
                     return Reply::err(IpcError::new(codes::NOT_A_PERSON, self.locale.pick(
                         "只有人员可以任命办公桌秘书。", "Only a person may appoint a desk secretary.")));
                 }
-                if let Some(reply) = self.refuse_agent_acp_override(&session, &model) {
+                if let Some(reply) = self.refuse_agent_acp_override_for(remote_caller.is_some() || session != SessionSelector::default(), &model) {
                     return reply;
                 }
                 let input = host_policy::SpawnInput {
@@ -351,9 +355,12 @@ impl Shared {
                     model,
                 };
                 let result = match attempt_id {
-                    Some(id) => on_heap(|| self.on_spawn_attempt(&session, input, &id)).await,
+                    Some(id) => on_heap(|| self.on_spawn_attempt(&session, remote_caller.as_ref(), input, &id)).await,
                     None => match self.resolve_spawn_order(input) {
-                        Ok(order) => on_heap(|| self.on_hosted_spawn(&session, order)).await,
+                        Ok(order) => on_heap(|| async {
+                            let auth = self.authorize_spawn(&session, remote_caller.as_ref()).await?;
+                            self.spawn_authorized(&auth, order, None).await
+                        }).await,
                         Err(error) => return Reply::err(error),
                     },
                 };
@@ -1199,7 +1206,17 @@ async fn serve_connection(
                     }
                     _ => None,
                 };
-                let identity_refusal = if join_refusal.is_some() {
+                let identity_refusal = if matches!(
+                    decoded,
+                    Ok(Request::Spawn {
+                        remote_caller: Some(_),
+                        ..
+                    })
+                ) {
+                    Some(IpcError::bad_request(
+                        "remote_caller is reserved for node links",
+                    ))
+                } else if join_refusal.is_some() {
                     join_refusal
                 } else if let Ok(Request::HostedSessionEnd { host_id, .. }) = &decoded {
                     shared

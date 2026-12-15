@@ -1085,6 +1085,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             senator: senator.clone(),
         },
         Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: SessionSelector::default(),
             runtime: Some(ipc::HostedRuntime::Claude),

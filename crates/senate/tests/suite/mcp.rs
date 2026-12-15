@@ -451,6 +451,7 @@ async fn stop_tool_enforces_authority_and_records_the_actor() {
     );
     let project = h.workdir("tui", None);
     let spawn = |alias, committee| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -2454,6 +2455,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
     let chair: SpawnReply = ipc::request(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -2988,6 +2990,7 @@ async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
     let spawn: SpawnReply = ipc::request(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),

@@ -97,6 +97,7 @@ impl Shared {
     pub(super) async fn on_spawn_attempt(
         &self,
         selector: &SessionSelector,
+        remote: Option<&ipc::RemoteSpawnCaller>,
         input: SpawnInput,
         id: &str,
     ) -> Result<SpawnReply, IpcError> {
@@ -109,7 +110,7 @@ impl Shared {
         let expires = created + LIFETIME_MS;
         let id = id.to_string();
 
-        let auth = self.authorize_host_action(selector).await?;
+        let auth = self.authorize_spawn(selector, remote).await?;
         auth.check_target(&input.committee, input.chair || input.secretary)?;
         let actor = auth.actor();
 

@@ -320,6 +320,19 @@ pub mod codes {
     pub const CONFIRMATION_STALE: &str = "confirmation_stale";
 }
 
+/// Identity resolved on the originating machine. The destination checks
+/// current roles against its own server and never inherits project trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSpawnCaller {
+    Session {
+        senator: SenatorName,
+        committee: Option<CommitteeId>,
+        managed_acp: bool,
+    },
+    A2aSecretary(SenatorName),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1681,6 +1694,9 @@ pub enum Request {
     /// Native coding session. Its immutable senator ID is derived on the daemon.
     SessionHook(HookReport),
     Spawn {
+        /// Authenticated node links only. Never supplied by an app or CLI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_caller: Option<RemoteSpawnCaller>,
         /// UUIDv7 for one launch. Reuse it for up to seven days when retrying.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt_id: Option<String>,

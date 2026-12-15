@@ -861,6 +861,55 @@ impl Front {
         Reply::ok(&sessions)
     }
 
+    // Resolve only at the originating hop. A forwarded selector is
+    // meaningless on the next machine, even if its ID happens to exist.
+    pub(super) fn bind_spawn_caller(&self, request: &mut Request) -> Result<(), IpcError> {
+        use ipc::RemoteSpawnCaller;
+        let Request::Spawn {
+            session,
+            committee,
+            remote_caller,
+            ..
+        } = request
+        else {
+            return Err(IpcError::bad_request("not a spawn"));
+        };
+        let shared = self.primary();
+        let caller = if crate::a2a_secretary::is_claimed(session) {
+            let name = crate::a2a_secretary::senator_of(session)
+                .ok_or_else(|| IpcError::new(codes::NO_SESSION, "unknown A2A secretary"))?;
+            let declared = shared
+                .config
+                .a2a_secretaries
+                .iter()
+                .find(|d| d.name == name)
+                .ok_or_else(|| IpcError::new(codes::NO_SESSION, "undeclared A2A secretary"))?;
+            if !declared.allows(committee) {
+                return Err(IpcError::new(
+                    codes::NOT_PRESIDING,
+                    "committee outside A2A secretary scope",
+                ));
+            }
+            RemoteSpawnCaller::A2aSecretary(name)
+        } else {
+            let local = shared.resolve(session)?;
+            if !local.is_live() {
+                return Err(IpcError::new(
+                    codes::NO_SESSION,
+                    "the calling session is not live",
+                ));
+            }
+            RemoteSpawnCaller::Session {
+                committee: local.committee().cloned(),
+                managed_acp: Shared::is_managed_acp(&local),
+                senator: local.agent,
+            }
+        };
+        *remote_caller = Some(caller);
+        *session = SessionSelector::default();
+        Ok(())
+    }
+
     async fn spawn_on_node(self: &Arc<Self>, request: Request) -> Reply {
         let caller_is_agent =
             selector_of(&request).is_some_and(|selector| *selector != SessionSelector::default());
@@ -876,6 +925,7 @@ impl Front {
     ) -> Reply {
         let Request::Spawn {
             session,
+            remote_caller,
             machine,
             secretary,
             chair,
@@ -911,8 +961,16 @@ impl Front {
         if !self.machines.online(target.as_str()) {
             return Reply::err(offline(target.as_str()));
         }
-        // The node runs it as its own: the selector names a session here.
-        *session = SessionSelector::default();
+        if caller_is_agent && remote_caller.is_none() {
+            if *session == SessionSelector::default() {
+                return super::node_mode::agent_spawn_refusal();
+            }
+            if let Err(error) = self.bind_spawn_caller(&mut request) {
+                return Reply::err(error);
+            }
+        } else {
+            *session = SessionSelector::default();
+        }
         let reply = self
             .forward(target.as_str(), request, caller_is_agent, SPAWN_TIMEOUT)
             .await;
@@ -961,6 +1019,31 @@ impl Front {
         if !admitted {
             return Err("this request is not served for a compute node".into());
         }
+        if let Request::Spawn {
+            remote_caller,
+            machine,
+            ..
+        } = &request
+        {
+            if caller_is_agent != remote_caller.is_some() {
+                return Ok(super::node_mode::agent_spawn_refusal());
+            }
+            // Other targets are checked in spawn_on_node_as.
+            if caller_is_agent
+                && machine
+                    .as_ref()
+                    .is_none_or(|target| target.as_str() == self.machines.local())
+                && !crate::remote::agent_spawn_allowed(
+                    &Paths::new(&self.primary().home),
+                    self.machines.local(),
+                )
+            {
+                return Ok(Reply::err(IpcError::new(
+                    codes::NOT_A_PERSON,
+                    "agent spawn destination absent from [remote] allow_agent_spawn_from",
+                )));
+            }
+        }
         let user_verified = user_verified && !caller_is_agent;
         if crate::remote::app_requires_verification(&request) && !user_verified && !caller_is_agent
         {
@@ -996,12 +1079,16 @@ impl Front {
                 } if target.as_str() != self.machines.local() => {
                     self.spawn_on_node_as(request, caller_is_agent).await
                 }
-                Request::Spawn { .. } if caller_is_agent => super::node_mode::agent_spawn_refusal(),
+
                 Request::Spawn {
                     ref mut machine, ..
                 } => {
                     *machine = None;
-                    Box::pin(self.dispatch_authorized(request)).await
+                    if caller_is_agent {
+                        Box::pin(self.primary().dispatch(request)).await
+                    } else {
+                        Box::pin(self.dispatch_authorized(request)).await
+                    }
                 }
                 request => Box::pin(self.dispatch_authorized(request)).await,
             }

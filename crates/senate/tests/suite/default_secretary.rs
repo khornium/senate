@@ -459,6 +459,7 @@ async fn another_seat_aliased_secretary_is_never_taken_over() {
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -525,6 +526,7 @@ async fn only_the_desk_opens_a_committee_and_a_retry_finishes_it() {
     let secretary = secretary.senator.unwrap();
     // A chair and a member of refund-v2, for the refusals.
     let spawn = |chair: bool, alias: &str| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -680,6 +682,7 @@ async fn an_agent_cannot_start_the_default_secretary() {
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -860,6 +863,7 @@ async fn the_person_names_a_chair_and_an_agent_cannot_in_their_name() {
     let worker: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -904,6 +908,7 @@ async fn the_person_names_a_chair_and_an_agent_cannot_in_their_name() {
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -943,6 +948,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
     let secretary: DefaultSecretary = call(&h, &Request::EnsureSecretary).await;
     let secretary = secretary.senator.unwrap();
     let spawn = |alias: &str, dir: std::path::PathBuf| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -1058,6 +1064,7 @@ async fn a_committee_is_archived_by_the_speaker_once_its_sessions_stop() {
     let project = h.dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     let spawn = |alias: &str, dir: std::path::PathBuf| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
