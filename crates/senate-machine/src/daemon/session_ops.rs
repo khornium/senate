@@ -825,6 +825,20 @@ impl Shared {
             }
         }
         let bootstrap = self.agy_hook(&report, host.as_ref())?;
+        // The seed skips repository discovery. Preserve the project facts
+        // established at launch, including on a delayed or duplicate seed.
+        if bootstrap.is_some()
+            && report.source.as_deref() == Some(crate::hook::AGY_BOOTSTRAP_INPUT)
+            && let Some(existing) = &before
+        {
+            upsert.cwd = existing.cwd.clone();
+            upsert.git_root = existing.git_root.clone();
+            upsert.branch = existing.branch.clone();
+            upsert.inferred_committee = existing
+                .inferred_committee
+                .clone()
+                .zip(existing.committee_source);
+        }
         let changed_host_context = switched.is_some();
         let (session, context_event) = match switched {
             Some(session) => (session, HookEvent::SessionStart),

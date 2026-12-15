@@ -3,6 +3,7 @@
 //! must preserve the decision until the seed invocation stops. No marker means
 //! normal operation (including restores, older hosts and bare terminals).
 use super::*;
+use crate::host::SeedState;
 use crate::ipc::AgyBootstrap;
 use serde::{Deserialize, Serialize};
 
@@ -10,26 +11,25 @@ const FILE: &str = "agy-bootstrap.json";
 const TIMEOUT: i64 = 30;
 static TRANSITION: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-enum Phase {
-    Pending,
-    Terminating,
-    EarlyTurn,
-    Expired,
-    Idle,
-}
-
-#[derive(Serialize, Deserialize)]
+// Keep the seed identity for the host's entire lifetime, even after
+// delivery has resumed. A delayed seed is never a business turn.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Gate {
     session: String,
-    phase: Phase,
+    seed: SeedState,
+    delivery_released: bool,
+    expired: bool,
+    first_turn_reported: bool,
     deadline: i64,
 }
 
 pub(super) fn register(paths: &Paths, id: &EventId, session: &str) -> std::io::Result<()> {
     let gate = Gate {
         session: session.to_owned(),
-        phase: Phase::Pending,
+        seed: SeedState::Unseen,
+        delivery_released: false,
+        expired: false,
+        first_turn_reported: false,
         deadline: chrono::Utc::now().timestamp() + TIMEOUT,
     };
     crate::host::write_metadata(
@@ -66,46 +66,45 @@ fn advance(
     if gate.session != session {
         return Ok(None);
     }
-    let previous = gate.phase;
-    // Stop may have run locally during a daemon outage. An unsolicited
-    // Stop cannot complete a gate which has never observed a prompt.
-    let stopped = crate::host::agy_stopped(paths, id);
-    if previous == Phase::Pending && crate::host::agy_terminated_offline(paths, id) {
-        gate.phase = Phase::Terminating;
+    let previous = gate.clone();
+    // The local marker advances monotonically, including during IPC loss.
+    if gate.seed != SeedState::Stopped
+        && let Some(conversation) = Runtime::Agy.native_id(session)
+        && let Some(local) = crate::host::local_seed_state(paths, id, conversation)
+    {
+        gate.seed = gate.seed.max(local);
     }
-    if (gate.phase == Phase::Terminating && (stopped || matches!(signal, Stop)))
-        || (gate.phase == Phase::EarlyTurn && matches!(signal, Stop))
-    {
-        gate.phase = Phase::Idle;
-    } else if !matches!(previous, Phase::Idle | Phase::Expired)
-        && chrono::Utc::now().timestamp() >= gate.deadline
-    {
+    if matches!(signal, Stop) && gate.seed == SeedState::Terminating {
+        gate.seed = SeedState::Stopped;
+    }
+    if gate.seed == SeedState::Stopped {
+        gate.delivery_released = true;
+    } else if !gate.expired && chrono::Utc::now().timestamp() >= gate.deadline {
         tracing::warn!(%id, "agy bootstrap timed out, check scoped hooks and agy version / agy 启动超时，请检查工作区钩子和版本");
-        gate.phase = Phase::Expired;
+        gate.expired = true;
     }
-    let action = match (gate.phase, signal) {
-        (Phase::Idle, Delivery) => None,
-        (Phase::Idle, BootstrapPrompt) => Some(Hold),
-        (_, BootstrapPrompt) if stopped => Some(Hold),
-        (Phase::Pending, BootstrapPrompt) => {
-            gate.phase = Phase::Terminating;
+    let action = match signal {
+        BootstrapPrompt if gate.seed == SeedState::Stopped => Some(Hold),
+        BootstrapPrompt => {
+            gate.seed = SeedState::Terminating;
             Some(Terminate)
         }
-        // Retry the same decision even if the first IPC reply was lost.
-        (_, BootstrapPrompt) => Some(Terminate),
-        (Phase::Pending, Prompt) => {
-            gate.phase = Phase::EarlyTurn;
+        Delivery if gate.delivery_released => None,
+        // Expiry alone cannot trigger a PTY wake. Genuine input recovers
+        // delivery and receives the first-turn context exactly once.
+        Prompt if gate.first_turn_reported => None,
+        Prompt if gate.delivery_released || gate.expired => {
+            gate.first_turn_reported = true;
+            gate.delivery_released = true;
+            Some(FirstTurn)
+        }
+        Stop if previous.seed != SeedState::Stopped && gate.seed == SeedState::Stopped => {
             Some(Hold)
         }
-        // Expiry permits recovery on genuine input only. A delivery
-        // check, repeated SessionStart or late seed cannot claim work.
-        (Phase::Idle | Phase::Expired, Prompt) => {
-            std::fs::remove_file(path)?;
-            return Ok(Some(FirstTurn));
-        }
+        Start | Stop if gate.first_turn_reported => None,
         _ => Some(Hold),
     };
-    if gate.phase != previous {
+    if gate != previous {
         crate::host::write_metadata(&path, serde_json::to_vec(&gate)?)?;
     }
     Ok(action)
@@ -222,7 +221,8 @@ mod tests {
         assert_eq!(next(Stop)?, Some(Hold));
         assert_eq!(next(BootstrapPrompt)?, Some(Hold));
         assert_eq!(next(Prompt)?, Some(FirstTurn));
-        assert_eq!(next(BootstrapPrompt)?, None);
+        assert_eq!(next(Prompt)?, None);
+        assert_eq!(next(BootstrapPrompt)?, Some(Hold));
         assert_eq!(next(Stop)?, None);
         Ok(())
     }
@@ -239,7 +239,11 @@ mod tests {
             assert_eq!(next(signal)?, Some(Hold));
         }
         assert_eq!(next(Stop)?, Some(Hold));
-        assert_eq!(next(BootstrapPrompt)?, Some(Hold));
+        assert_eq!(next(Delivery)?, Some(Hold));
+        assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
+        assert_eq!(next(Delivery)?, Some(Hold));
+        assert_eq!(next(Stop)?, Some(Hold));
+        assert_eq!(next(Delivery)?, None);
         assert_eq!(next(Prompt)?, Some(FirstTurn));
         Ok(())
     }
@@ -253,10 +257,10 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         register(&paths, &id, "agy:offline")?;
         let next = |signal| advance(&paths, &id, "agy:offline", signal);
-        crate::host::write_metadata(dir.join("agy-bootstrap-local"), id.to_string())?;
-        crate::host::record_agy_termination(&paths, &id)?;
+        crate::host::arm_agy_bootstrap(&paths, &id)?;
+        crate::host::update_local_seed(&paths, &id, "offline", SeedState::Terminating)?;
         assert_eq!(next(Delivery)?, Some(Hold));
-        crate::host::stop_agy_bootstrap(&paths, &id)?;
+        crate::host::update_local_seed(&paths, &id, "offline", SeedState::Stopped)?;
         assert_eq!(next(BootstrapPrompt)?, Some(Hold));
         assert_eq!(next(Prompt)?, Some(FirstTurn));
         Ok(())
@@ -269,19 +273,27 @@ mod tests {
         let id = EventId::new();
         let dir = crate::host::directory(&paths, &id);
         std::fs::create_dir_all(&dir)?;
-        for phase in [Phase::Pending, Phase::Terminating, Phase::EarlyTurn] {
+        for seed in [SeedState::Unseen, SeedState::Terminating] {
             let gate = Gate {
                 session: "agy:lost".to_owned(),
-                phase,
+                seed,
+                delivery_released: false,
+                expired: false,
+                first_turn_reported: false,
                 deadline: 0,
             };
             crate::host::write_metadata(dir.join(FILE), serde_json::to_vec(&gate)?)?;
             let next = |signal| advance(&paths, &id, &gate.session, signal);
             assert_eq!(next(Delivery)?, Some(Hold));
-            assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
-            assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
-            assert_eq!(next(Delivery)?, Some(Hold));
+            assert_eq!(next(Start)?, Some(Hold));
             assert_eq!(next(Prompt)?, Some(FirstTurn));
+            assert_eq!(next(Delivery)?, None);
+            assert_eq!(next(Prompt)?, None);
+            assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
+            assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
+            assert_eq!(next(Stop)?, Some(Hold));
+            assert_eq!(next(BootstrapPrompt)?, Some(Hold));
+            assert_eq!(next(Prompt)?, None);
         }
         Ok(())
     }

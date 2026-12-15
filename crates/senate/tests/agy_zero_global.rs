@@ -134,10 +134,14 @@ if [ -e "$dir/late" ]; then
     cat "$dir/late.reply"
     exit
 fi
-for step in offline interrupted online retry; do
+for step in offline stalled interrupted online retry; do
     while [ ! -e "$dir/$step.go" ]; do sleep 0.02; done
     if [ "$step" = offline ]; then
         env -u SENATE_HOSTED_AGY "$@" < "$dir/input" > "$dir/bare"
+        env -u SENATE_HOSTED_HOME "$@" < "$dir/input" > "$dir/no-home"
+        SENATE_HOSTED_HOME="" "$@" < "$dir/input" > "$dir/empty-home"
+        "$@" < "$dir/other.input" > "$dir/other-id"
+        "$1" --home "$SENATE_HOME" hook stop --runtime agy < "$dir/input" > "$dir/stray-stop"
         SENATE_HOSTED_HOME="$dir" "$@" < "$dir/input" > "$dir/other-home"
         "$@" < "$dir/early.input" > "$dir/non-space"
     fi
@@ -196,7 +200,8 @@ async fn check_bootstrap(
         h.stop().await;
         let gate = private.join("agy-bootstrap.json");
         let mut data: Value = serde_json::from_slice(&fs::read(&gate)?)?;
-        assert_eq!(data["phase"], "EarlyTurn");
+        assert_eq!(data["seed"], "unseen");
+        assert_eq!(data["delivery_released"], false);
         data["deadline"] = json!(0);
         fs::write(&gate, serde_json::to_vec(&data)?)?;
         start(h).await?;
@@ -207,12 +212,33 @@ async fn check_bootstrap(
     }
     h.stop().await;
     assert!(!h.socket().exists());
+    input["lastUserInput"] = json!(" ");
+    input["conversationId"] = json!("11111111-2222-4333-8444-555555555555");
+    input["rootConversationId"] = input["conversationId"].clone();
+    fs::write(root.join("other.input"), serde_json::to_vec(&input)?)?;
     fs::write(root.join("offline.go"), [])?;
     reply("offline").await;
-    for control in ["bare", "other-home", "non-space"] {
+    for control in [
+        "bare",
+        "no-home",
+        "empty-home",
+        "other-home",
+        "other-id",
+        "stray-stop",
+        "non-space",
+    ] {
         assert!(fs::read(root.join(control))?.is_empty(), "{control}");
     }
     let socket = tokio::net::UnixListener::bind(h.socket())?;
+    // Leave the actual CLI's socket open and silent beyond its entire
+    // five-second hook budget. A lost outer timeout used to print nothing.
+    let started = std::time::Instant::now();
+    fs::write(root.join("stalled.go"), [])?;
+    let (mut stalled, _) = tokio::time::timeout(WAIT, socket.accept()).await??;
+    tokio::time::timeout(WAIT, stalled.read_u8()).await??;
+    reply("stalled").await;
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    drop(stalled);
     fs::write(root.join("interrupted.go"), [])?;
     let (mut connection, _) = tokio::time::timeout(WAIT, socket.accept()).await??;
     tokio::time::timeout(WAIT, connection.read_u8()).await??;
@@ -358,13 +384,15 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
         ensure!(!config.contains("tok-alice"));
     }
     eventually("bootstrap Stop", WAIT, || {
-        let phase = fs::read_to_string(private.join("agy-bootstrap.json")).ok()?;
-        let expected = if scenario == Scenario::Late {
-            "Expired"
-        } else {
-            "Idle"
-        };
-        (phase.contains(expected) && private.join("agy-bootstrap-stopped").exists()).then_some(())
+        let state =
+            |name| serde_json::from_slice::<Value>(&fs::read(private.join(name)).ok()?).ok();
+        let gate = state("agy-bootstrap.json")?;
+        let local = state("agy-bootstrap-local")?;
+        (gate["seed"] == "stopped"
+            && local["state"] == "stopped"
+            && local["conversation_id"] == seat.session_id.strip_prefix("agy:")?
+            && gate["delivery_released"] == true)
+            .then_some(())
     })
     .await;
     assert!(

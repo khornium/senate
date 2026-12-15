@@ -147,6 +147,11 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
     } else {
         Duration::from_secs(5)
     };
+    if hook::hosted_agy_seed(kind, &stdin, runtime_override) {
+        // The first prompt can name the session and wait for publication.
+        // Give it the remaining hook budget, with one deadline for fallback.
+        timeouts.request = budget;
+    }
     let out = rt.block_on(async {
         tokio::time::timeout(
             budget.saturating_sub(began.elapsed()),
@@ -160,8 +165,7 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
             ),
         )
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|_| hook::timeout_fallback(kind, &paths.socket(), &stdin, runtime_override))
     });
     // A timed-out IPC proof can still be unwinding a blocking OS call.
     // This one-shot command must exit without waiting for it.

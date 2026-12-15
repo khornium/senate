@@ -328,12 +328,12 @@ fn terminate_agy() -> String {
     json!({"terminationBehavior":"terminate"}).to_string()
 }
 
-// Called only after skip_hook has checked the hosted home. Environment
-// variables alone cannot authenticate a caller, even during an IPC outage.
+// Environment pins are necessary but cannot authenticate a caller alone.
 fn local_agy(socket: &Path, input: &AgyHookInput) -> Option<(crate::Paths, EventId)> {
     let paths = crate::Paths::new(socket.parent()?);
     let id = env_nonempty(crate::host::HOSTED_AGY_ENV)?.parse().ok()?;
-    if !input.root() || !crate::host::agy_active(&paths, &id) {
+    let home = std::env::var_os(crate::paths::HOSTED_HOME_ENV).filter(|v| !v.is_empty())?;
+    if !input.root() || !crate::paths::same_home(Path::new(&home), paths.home()) {
         return None;
     }
     let actor = crate::host::actor_owner(&paths, &id)?;
@@ -341,24 +341,39 @@ fn local_agy(socket: &Path, input: &AgyHookInput) -> Option<(crate::Paths, Event
     (ancestors.iter().any(|p| p.pid == actor.pid) && actor.live()).then_some((paths, id))
 }
 
-fn offline_agy(
-    kind: HookKind,
-    runtime: Option<Runtime>,
-    socket: &Path,
-    stdin: &str,
-) -> Option<String> {
-    if kind != HookKind::UserPromptSubmit || runtime != Some(Runtime::Agy) {
-        return None;
-    }
+/// The hosted seed may have to wait for the launch to publish.
+pub fn hosted_agy_seed(kind: HookKind, stdin: &str, runtime: Option<Runtime>) -> bool {
+    runtime == Some(Runtime::Agy)
+        && kind == HookKind::UserPromptSubmit
+        && env_nonempty(crate::host::HOSTED_AGY_ENV).is_some()
+        && serde_json::from_str::<AgyHookInput>(stdin).is_ok_and(|input| input.bootstrap_input())
+}
+
+fn record_seed(socket: &Path, stdin: &str) -> Option<String> {
+    use crate::host::SeedState;
     let input: AgyHookInput = serde_json::from_str(stdin).ok()?;
     if !input.bootstrap_input() {
         return None;
     }
     let (paths, id) = local_agy(socket, &input)?;
-    if let Err(error) = crate::host::record_agy_termination(&paths, &id) {
-        tracing::warn!(%id, %error, "recording offline agy termination");
+    let key = session::agy_session_key(&input.conversation_id)?;
+    let conversation = Runtime::Agy.native_id(&key)?;
+    let state =
+        crate::host::update_local_seed(&paths, &id, conversation, SeedState::Terminating).ok()?;
+    (state == SeedState::Terminating).then(terminate_agy)
+}
+
+/// Recover a verified fresh seed when IPC or the entire hook times out.
+pub fn timeout_fallback(
+    kind: HookKind,
+    socket: &Path,
+    stdin: &str,
+    runtime: Option<Runtime>,
+) -> Option<String> {
+    if kind != HookKind::UserPromptSubmit || runtime != Some(Runtime::Agy) || skip_hook(socket) {
+        return None;
     }
-    crate::host::agy_active(&paths, &id).then(terminate_agy)
+    record_seed(socket, stdin)
 }
 
 /// What an agy hook prints: `injectSteps` for agy to add to the
@@ -402,11 +417,20 @@ async fn turn_end(
     }
     let session_id = if runtime == Some(Runtime::Agy) {
         let input = serde_json::from_str::<AgyHookInput>(stdin).ok()?;
+        if !input.root() {
+            return None;
+        }
         let key = session::agy_session_key(&input.conversation_id)?;
         if let Some((paths, id)) = local_agy(daemon_socket, &input)
-            && let Err(error) = crate::host::stop_agy_bootstrap(&paths, &id)
+            && let Err(error) = crate::host::update_local_seed(
+                &paths,
+                &id,
+                Runtime::Agy.native_id(&key)?,
+                crate::host::SeedState::Stopped,
+            )
+            && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(%id, %error, "recording local agy Stop");
+            tracing::debug!(%id, %error, "ignoring unrelated local agy Stop");
         }
         key
     } else {
@@ -496,7 +520,7 @@ pub async fn run_as(
         return None;
     }
     // Connect before asking git anything: a down daemon costs milliseconds.
-    let offline = || offline_agy(kind, runtime, daemon_socket, stdin);
+    let offline = || timeout_fallback(kind, daemon_socket, stdin, runtime);
     let Ok(mut client) = ipc::IpcClient::connect(daemon_socket, timeouts.connect).await else {
         return offline();
     };
@@ -515,6 +539,10 @@ pub async fn run_as(
                 return offline();
             };
             if reply.session.runtime == Runtime::Agy {
+                // The matching Stop might run while the daemon is down.
+                if reply.agy_bootstrap == Some(ipc::AgyBootstrap::Terminate) {
+                    let _ = record_seed(daemon_socket, stdin);
+                }
                 return agy_output(kind, &reply);
             }
             reply.context.map(|context| output_for(kind, &context))
@@ -638,8 +666,19 @@ pub async fn prepare(
                 }
                 session::ancestor_pids(parent, ANCESTOR_DEPTH, git_timeout).await
             };
-            let ((facts, _), ancestor_pids) =
-                tokio::join!(session::gather_synced(&home, &cwd, git_timeout), ancestors);
+            let facts = async {
+                // A seed cannot consume branch context. In particular it
+                // must not wait behind another hook's repository lock.
+                if runtime == Runtime::Agy
+                    && kind == HookKind::UserPromptSubmit
+                    && input.source.as_deref() == Some(AGY_BOOTSTRAP_INPUT)
+                {
+                    session::GitFacts::default()
+                } else {
+                    session::gather_synced(&home, &cwd, git_timeout).await.0
+                }
+            };
+            let (facts, ancestor_pids) = tokio::join!(facts, ancestors);
             Request::SessionHook(HookReport {
                 event,
                 session_id,

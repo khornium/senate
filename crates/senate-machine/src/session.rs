@@ -331,7 +331,14 @@ pub fn ensure_senate_dir(base: &Path) -> std::io::Result<PathBuf> {
 /// one found without a `.gitignore` its own. Creates nothing otherwise.
 pub fn heal_senate_dir(base: &Path) -> std::io::Result<()> {
     let dir = base.join(SENATE_DIR);
-    if dir.is_dir() {
+    // Runtime-only workspaces carry a narrower runtime/.gitignore.
+    if dir.is_dir()
+        && (!dir.join("runtime").is_dir()
+            || dir.join(crate::follow::MARKER).is_file()
+            || crate::follow::MANAGED
+                .iter()
+                .any(|name| dir.join(name).is_file()))
+    {
         write_ignore(&dir)?;
     }
     Ok(())

@@ -1115,11 +1115,7 @@ pub async fn run(
             "cannot create private agy workspace configuration / 无法创建 agy 工作区配置",
         )?;
         if !session.resume {
-            write_metadata(dir.join(AGY_LOCAL), id.to_string())?;
-            anyhow::ensure!(
-                agy_active(paths, id),
-                "invalid private agy bootstrap marker"
-            );
+            arm_agy_bootstrap(paths, id)?;
         }
         senate_host::harness::agy::add_directory(command, &scope)?
             .env(HOME_ENV, paths.home())
@@ -1703,50 +1699,94 @@ async fn vanished(dir: &Path) {
 }
 
 const AGY_LOCAL: &str = "agy-bootstrap-local";
-const AGY_OFFLINE: &str = "agy-bootstrap-offline";
-const AGY_STOPPED: &str = "agy-bootstrap-stopped";
+const AGY_LOCK: &str = "agy-bootstrap.lock";
 
-fn agy_marker(paths: &Paths, id: &EventId, name: &str) -> bool {
-    let path = directory(paths, id).join(name);
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    let Ok(file) = open_regular(path) else {
-        return false;
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SeedState {
+    Unseen,
+    Terminating,
+    Stopped,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LocalSeed {
+    state: SeedState,
+    conversation_id: Option<String>,
+}
+
+pub(crate) fn arm_agy_bootstrap(paths: &Paths, id: &EventId) -> io::Result<()> {
+    let dir = directory(paths, id);
+    let marker = LocalSeed {
+        state: SeedState::Unseen,
+        conversation_id: None,
     };
+    write_metadata(dir.join(AGY_LOCK), [])?;
+    write_metadata(dir.join(AGY_LOCAL), serde_json::to_vec(&marker)?)?;
+    read_local_seed(&dir).map(|_| ())
+}
+
+fn read_local_seed(dir: &Path) -> io::Result<LocalSeed> {
+    let path = dir.join(AGY_LOCAL);
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = open_regular(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !file.metadata().is_ok_and(|m| {
-            m.mode() & 0o7777 == 0o600 && m.uid() == rustix::process::geteuid().as_raw()
-        }) {
-            return false;
+        let meta = file.metadata()?;
+        if meta.mode() & 0o7777 != 0o600 || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    std::io::read_to_string(file).is_ok_and(|value| value == id.to_string())
+    Ok(serde_json::from_reader(file)?)
 }
 
-pub(crate) fn agy_active(paths: &Paths, id: &EventId) -> bool {
-    agy_marker(paths, id, AGY_LOCAL)
+pub(crate) fn local_seed_state(
+    paths: &Paths,
+    id: &EventId,
+    conversation: &str,
+) -> Option<SeedState> {
+    let marker = read_local_seed(&directory(paths, id)).ok()?;
+    (marker.conversation_id.as_deref() == Some(conversation)).then_some(marker.state)
 }
 
-// Keep the offline decision separate so a concurrent Stop can never
-// be undone by a late IPC timeout replacing the active marker.
-pub(crate) fn record_agy_termination(paths: &Paths, id: &EventId) -> io::Result<()> {
-    write_metadata(directory(paths, id).join(AGY_OFFLINE), id.to_string())
-}
-
-pub(crate) fn agy_terminated_offline(paths: &Paths, id: &EventId) -> bool {
-    agy_marker(paths, id, AGY_OFFLINE)
-}
-
-pub(crate) fn agy_stopped(paths: &Paths, id: &EventId) -> bool {
-    agy_marker(paths, id, AGY_STOPPED)
-}
-
-pub(crate) fn stop_agy_bootstrap(paths: &Paths, id: &EventId) -> io::Result<()> {
+/// Serialize binding, IPC retries and Stop across hook processes. The lock
+/// has its own inode because write_metadata atomically replaces the JSON.
+pub(crate) fn update_local_seed(
+    paths: &Paths,
+    id: &EventId,
+    conversation: &str,
+    target: SeedState,
+) -> io::Result<SeedState> {
+    use SeedState::*;
     let dir = directory(paths, id);
-    std::fs::rename(dir.join(AGY_LOCAL), dir.join(AGY_STOPPED))
+    let lock = open_regular(dir.join(AGY_LOCK))?;
+    lock.lock()?;
+    let mut marker = read_local_seed(&dir)?;
+    let unbound = marker.conversation_id.is_none();
+    if unbound {
+        // Only verified naming or the seed itself may bind the marker.
+        if target == Stopped || marker.state != Unseen {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        marker.conversation_id = Some(conversation.to_owned());
+    } else if marker.conversation_id.as_deref() != Some(conversation) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if unbound
+        || matches!(
+            (marker.state, target),
+            (Unseen, Terminating) | (Terminating, Stopped)
+        )
+    {
+        marker.state = target;
+        write_metadata(dir.join(AGY_LOCAL), serde_json::to_vec(&marker)?)?;
+    }
+    Ok(marker.state)
 }
 
 pub(crate) fn actor_owner(
@@ -3356,19 +3396,29 @@ mod tests {
         let dir = directory(&paths, &id);
         std::fs::create_dir_all(&dir)?;
         let marker = dir.join(AGY_LOCAL);
-        assert!(!agy_active(&paths, &id));
-        write_metadata(&marker, EventId::new().to_string())?;
-        assert!(!agy_active(&paths, &id));
-        write_metadata(&marker, id.to_string())?;
+        use SeedState::*;
+        let state = || local_seed_state(&paths, &id, "one");
+        let update = |conversation, target| update_local_seed(&paths, &id, conversation, target);
+        assert!(update("one", Terminating).is_err());
+        arm_agy_bootstrap(&paths, &id)?;
+        assert!(update("one", Stopped).is_err());
+        assert_eq!(update("one", Unseen)?, Unseen);
+        assert_eq!(update("one", Stopped)?, Unseen);
+        assert!(update("other", Terminating).is_err());
+        assert_eq!(update("one", Terminating)?, Terminating);
+        assert!(update("other", Stopped).is_err());
+        assert_eq!(state(), Some(Terminating));
+        assert_eq!(update("one", Stopped)?, Stopped);
+        assert_eq!(update("one", Terminating)?, Stopped);
         std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644))?;
-        assert!(!agy_active(&paths, &id));
-        write_metadata(&marker, id.to_string())?;
-        assert!(agy_active(&paths, &id));
-        stop_agy_bootstrap(&paths, &id)?;
-        assert!(agy_stopped(&paths, &id));
-        assert!(!agy_active(&paths, &id));
-        std::os::unix::fs::symlink(dir.join(AGY_STOPPED), marker)?;
-        assert!(!agy_active(&paths, &id));
+        assert_eq!(state(), None);
+        assert!(update("one", Terminating).is_err());
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))?;
+        let target = dir.join("target");
+        std::fs::rename(&marker, &target)?;
+        std::os::unix::fs::symlink(target, marker)?;
+        assert_eq!(state(), None);
+        assert!(update("one", Terminating).is_err());
         Ok(())
     }
 

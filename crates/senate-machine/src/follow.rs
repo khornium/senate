@@ -174,7 +174,7 @@ pub struct SlotMeta {
 /// What [`sync`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Nothing to keep in step: no `.senate/` and no saved copy.
+    /// No managed files or saved copy to keep in step.
     Nothing,
     /// `.senate/` already belongs to the checked-out branch.
     InStep,
@@ -534,7 +534,17 @@ fn ensure_ignore(senate: &Path) -> io::Result<()> {
         .open(&ignore)
     {
         Ok(mut f) => f.write_all(b"*\n"),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&ignore)?;
+            if meta.is_file() && meta.len() == 0 {
+                let mut file = crate::fsmode::no_follow(std::fs::OpenOptions::new().write(true))
+                    .open(&ignore)?;
+                if file.metadata()?.len() == 0 {
+                    file.write_all(b"*\n")?;
+                }
+            }
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
@@ -558,7 +568,10 @@ pub fn sync_locked(
     let senate = tree.senate_dir();
     let current = tree.key();
     recover(&repo_dir(paths, &tree.common_dir))?;
-    if !senate.is_dir() {
+    // A scoped runtime may be the only reason .senate exists. It has
+    // its own ignore file and does not belong to any branch.
+    let marker = read_marker(&senate);
+    if marker.is_none() && present(&senate).is_empty() {
         let slot = slot_dir(paths, &tree.common_dir, &current, &tree.root);
         if present(&slot).is_empty() {
             return Ok(Outcome::Nothing);
@@ -577,7 +590,7 @@ pub fn sync_locked(
         return Ok(Outcome::Restored);
     }
     ensure_ignore(&senate)?;
-    let Some(mut marker) = read_marker(&senate) else {
+    let Some(mut marker) = marker else {
         write_marker(
             &senate,
             &Marker {

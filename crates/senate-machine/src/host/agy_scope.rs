@@ -185,7 +185,18 @@ pub(super) fn install(
     let senate = Dir::root(&root)?.create(".senate", false)?;
     // Serialize parent creation against last-host removal across instances.
     #[cfg(unix)]
-    senate.0.lock()?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(root.join(".senate"))?;
+        let opened = senate.0.metadata()?;
+        if !meta.is_dir()
+            || opened.uid() != rustix::process::geteuid().as_raw()
+            || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino())
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        senate.0.lock()?;
+    }
     let runtime = senate.private_child("runtime")?;
     match runtime.file(".gitignore") {
         Ok(mut f) => f.write_all(b"*\n")?,
@@ -341,6 +352,69 @@ mod tests {
         let out = Command::new("git").current_dir(cwd).args(args).output()?;
         anyhow::ensure!(out.status.success(), "{out:?}");
         Ok(String::from_utf8(out.stdout)?)
+    }
+
+    #[tokio::test]
+    async fn agy_hook_keeps_runtime_only_git_root_clean() -> anyhow::Result<()> {
+        use crate::hook::{HookEnv, HookKind, HookTimeouts, run_as};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let tmp = crate::testenv::short_tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-q"])?;
+        let id = EventId::new();
+        let private = tmp.path().join(id.to_string());
+        fs::create_dir(&private)?;
+        install(&repo, &private, &id, plan())?;
+        let senate = repo.join(".senate");
+        let ignore = senate.join(".gitignore");
+        let socket = tmp.path().join("hook.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let input = serde_json::json!({
+            "conversationId":"0b1f6e9a-2c3d-4e5f-8a9b-0c1d2e3f4a5b", "cwd":repo,
+            "lastUserInput":"genuine input"
+        })
+        .to_string();
+        for deleted in [false, true] {
+            if deleted {
+                fs::write(&ignore, "*\n")?;
+                fs::remove_file(&ignore)?;
+            }
+            let receive = async {
+                let (stream, _) = listener.accept().await?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await?;
+                assert!(line.contains("git_root") && line.contains("agy:"));
+                reader.get_mut().write_all(b"{\"ok\":true}\n").await
+            };
+            let env = HookEnv::default();
+            let hook = run_as(
+                HookKind::UserPromptSubmit,
+                &socket,
+                &input,
+                &env,
+                Some(crate::session::Runtime::Agy),
+                HookTimeouts::default(),
+            );
+            let (_, received) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(hook, receive)
+            })
+            .await?;
+            received?;
+            assert!(!ignore.exists());
+            assert!(!senate.join(".branch").exists());
+            assert_eq!(git(&repo, &["status", "--porcelain", "-uall"])?, "");
+        }
+        // Once branch files exist, follow owns the marker and heals an empty ignore.
+        fs::write(&ignore, [])?;
+        fs::write(senate.join("committee"), "west")?;
+        let facts =
+            crate::session::gather_git_facts(&repo, std::time::Duration::from_secs(1)).await;
+        crate::follow::sync(&crate::Paths::new(tmp.path()), &facts.tree().unwrap())?;
+        assert_eq!(fs::read(ignore)?, b"*\n");
+        assert!(senate.join(".branch").exists());
+        Ok(())
     }
 
     #[test]

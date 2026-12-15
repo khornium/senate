@@ -1882,9 +1882,10 @@ impl Shared {
                     .ok_or_else(|| IpcError::internal("agy named no conversation"))?;
                 // The host must have armed its local fallback before publication.
                 // A hook may already have completed while IPC was unavailable.
-                if !host::agy_active(&paths, &id) && !host::agy_stopped(&paths, &id) {
-                    return Err(IpcError::internal("missing private agy bootstrap marker"));
-                }
+                let conversation = Runtime::Agy.native_id(&named)
+                    .ok_or_else(|| IpcError::internal("invalid agy conversation"))?;
+                host::update_local_seed(&paths, &id, conversation, host::SeedState::Unseen)
+                    .map_err(IpcError::internal)?;
                 super::agy_bootstrap::register(&paths, &id, &named).map_err(IpcError::internal)?;
                 session_id = named;
                 reply.session_id = session_id.clone();
