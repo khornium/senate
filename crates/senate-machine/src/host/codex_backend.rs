@@ -1,4 +1,4 @@
-use crate::fsmode::DirBuilderExt;
+use crate::fsmode::{DirBuilderExt, OpenOptionsExt, no_follow};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use senate_core::EventId;
+use senate_host::harness::codex::ExpectedHook;
 pub(crate) use senate_host::harness::codex::strip_verbatim_path;
 use sha2::{Digest, Sha256};
 #[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
@@ -148,8 +149,54 @@ impl Unpublished {
     }
 }
 
+fn ensure_backend_parent(parent: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let meta = parent.symlink_metadata()?;
+    #[cfg(windows)]
+    ensure!(
+        !crate::safe_path::is_link(&meta),
+        "Codex backend parent cannot be a reparse point"
+    );
+    ensure!(
+        meta.is_dir() && crate::fsmode::private(parent, &meta),
+        "Codex backend parent must be a private directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.mode() & 0o7777 == 0o700 && meta.uid() == rustix::process::geteuid().as_raw(),
+            "Codex backend parent must be owned by the current user with mode 0700"
+        );
+    }
+    Ok(())
+}
+
+fn write_metadata(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    serde_json::to_writer(file, value)?;
+    Ok(())
+}
+
+fn read_metadata<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid Codex backend metadata");
+    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+}
+
+pub(crate) fn expected_hooks(paths: &Paths, id: &EventId) -> Result<Vec<ExpectedHook>> {
+    read_metadata(&directory(paths, id).join("expected-hooks.json"))
+}
+
 pub(crate) fn owner(paths: &Paths, id: &EventId) -> Option<crate::kernel_process::BoundProcess> {
-    serde_json::from_slice(&std::fs::read(directory(paths, id).join("owner")).ok()?).ok()
+    read_metadata(&directory(paths, id).join("owner")).ok()
 }
 
 struct BackendDirectory(PathBuf);
@@ -203,13 +250,10 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
         crate::testenv::confined(&dir),
         "Codex backend directory is outside the test home"
     );
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(
-            dir.parent()
-                .context("missing Codex backend directory parent")?,
-        )?;
+    ensure_backend_parent(
+        dir.parent()
+            .context("missing Codex backend directory parent")?,
+    )?;
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let _cleanup = BackendDirectory(dir.clone());
     let lease = private_listener(&dir.join("host"))?;
@@ -217,9 +261,10 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
     let token = hex::encode(secret);
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let config = super::scoped::codex_config(
+    let (config, expected_hooks) = super::scoped::codex_config_for_home(
         &crate::paths::without_verbatim(&executable),
         &crate::install::codex::home(None)?.join("config.toml"),
+        Some(paths.home()),
     )?;
     let mut backend = senate_host::harness::codex::Server::start_with_config(
         program, cwd, &digest, READY, &config,
@@ -227,7 +272,8 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     .await?;
     let owner = backend.owner.clone();
     let upstream = backend.address;
-    std::fs::write(dir.join("owner"), serde_json::to_vec(&owner)?)?;
+    write_metadata(&dir.join("owner"), &owner)?;
+    write_metadata(&dir.join("expected-hooks.json"), &expected_hooks)?;
     let rpc = private_listener(&socket(paths, id))?;
     #[cfg(unix)]
     let mut publication = open_publication()?;
@@ -321,9 +367,12 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
             token: token.clone(),
         })?;
         line.push(b'\n');
-        if let Err(error) = tokio::time::timeout(READY, attached.write_all(&line)).await {
+        let result = tokio::time::timeout(READY, attached.write_all(&line)).await;
+        if !matches!(result, Ok(Ok(()))) {
             let _ = backend.kill().await;
-            return Err(error).context("timed out sending Codex endpoint to terminal host");
+            result
+                .context("timed out sending Codex endpoint to terminal host")?
+                .context("failed to send Codex endpoint to terminal host")?;
         }
     }
     let tui = tokio::select! {
@@ -498,6 +547,42 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_metadata_is_private_exclusive_and_link_safe() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let home = tempfile::tempdir()?;
+        let paths = Paths::new(home.path().to_owned());
+        let id = EventId::new();
+        let dir = directory(&paths, &id);
+        let parent = paths.home().join("cx");
+        ensure_backend_parent(&parent)?;
+        assert_eq!(parent.metadata()?.mode() & 0o777, 0o700);
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("expected-hooks.json");
+        let (_, expected) = super::super::scoped::codex_config_for_home(
+            &home.path().join("secret-program"),
+            &home.path().join("config.toml"),
+            Some(home.path()),
+        )?;
+        write_metadata(&path, &expected)?;
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+        assert!(!std::fs::read_to_string(&path)?.contains("secret-program"));
+        assert!(write_metadata(&path, &0).is_err());
+        assert_eq!(expected_hooks(&paths, &id)?, expected);
+        let other = dir.join("other");
+        std::fs::rename(&path, &other)?;
+        symlink(other, &path)?;
+        assert!(expected_hooks(&paths, &id).is_err());
+        crate::fsmode::set_mode(&parent, 0o755)?;
+        assert!(ensure_backend_parent(&parent).is_err());
+        let link = home.path().join("link");
+        crate::fsmode::set_mode(&parent, 0o700)?;
+        symlink(parent, &link)?;
+        assert!(ensure_backend_parent(&link).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn relay_injects_bearer_token_and_rejects_client_authorization() {

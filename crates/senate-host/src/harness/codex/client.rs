@@ -1,6 +1,9 @@
 //! JSON-RPC operations on a caller-authenticated Codex WebSocket.
 //! Delivery, retries and authorization are the embedding application's.
+use std::{path::Path, time::Duration};
+
 use super::ws::{WebSocket, WsReader, WsWriter};
+use super::{ExpectedHook, ExpectedHookSource, canonical_plain_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -23,18 +26,33 @@ pub enum RpcError {
 impl RpcError {
     fn from_rpc(method: &str, thread: &str, error: &Value) -> Self {
         let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let message = error.get("message").and_then(Value::as_str).unwrap_or("");
         if message.starts_with("thread not loaded") || message.starts_with("thread not found") {
-            return Self::NotLoaded(thread.to_string());
+            // A caller may have obtained the thread ID from another RPC.
+            let valid = thread.len() <= 128
+                && thread
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            return Self::NotLoaded(if valid { thread } else { "<invalid id>" }.into());
         }
+        // Even a short server message can contain a token. Retain only
+        // recognized categories, never the free-form suffix or error data.
+        let safe = if message.starts_with("expected active turn id") {
+            "expected active turn id mismatch"
+        } else if message.starts_with("no active turn") {
+            "no active turn"
+        } else {
+            match code {
+                -32601 => "method not found",
+                -32602 => "invalid parameters",
+                -32603 => "internal error",
+                _ => "request failed",
+            }
+        };
         Self::Rpc {
             method: method.to_string(),
             code,
-            message,
+            message: safe.into(),
         }
     }
 }
@@ -173,16 +191,226 @@ impl Review {
     }
 }
 
-pub(super) fn session_hooks_trusted(result: &Value) -> Result<bool, RpcError> {
-    let hooks = result["data"][0]["hooks"]
-        .as_array()
-        .ok_or_else(|| RpcError::Protocol("missing hooks in hooks/list response".into()))?;
-    // All events may be supplied by the user layer. In that case there
-    // are no session declarations to validate.
-    Ok(hooks
+/// In ascending order of diagnostic priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HookCoverageState {
+    Verified,
+    Unknown,
+    Missing,
+    Disabled,
+    Untrusted,
+}
+
+/// Only fixed labels are retained. Neither the RPC response nor the launch
+/// metadata (which can include paths in hook keys) belongs in diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventHookCoverage {
+    pub event: &'static str,
+    pub state: HookCoverageState,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookCoverageReport {
+    pub overall: HookCoverageState,
+    pub events: Vec<EventHookCoverage>,
+    pub warnings_count: usize,
+}
+
+impl HookCoverageReport {
+    fn unknown(expected: &[ExpectedHook]) -> Self {
+        Self {
+            overall: HookCoverageState::Unknown,
+            events: expected
+                .iter()
+                .map(|hook| EventHookCoverage {
+                    event: event_names(&hook.event).0,
+                    state: HookCoverageState::Unknown,
+                    reason: "unavailable",
+                })
+                .collect(),
+            warnings_count: 0,
+        }
+    }
+
+    pub fn summary_en(&self) -> Option<&'static str> {
+        use HookCoverageState::*;
+        Some(match self.overall {
+            Verified => return None,
+            Missing => "A required Senate hook is missing. Check the Codex hook configuration.",
+            Disabled => "A required Senate hook is disabled. Check the Codex hook settings.",
+            Untrusted => {
+                "A Senate hook changed or lacks trust. Review it in Codex before trusting it."
+            }
+            Unknown => "Could not verify Senate hooks in Codex.",
+        })
+    }
+
+    pub fn summary_zh(&self) -> Option<&'static str> {
+        use HookCoverageState::*;
+        Some(match self.overall {
+            Verified => return None,
+            Missing => "缺少必要的 Senate 钩子，请检查 Codex 钩子配置。",
+            Disabled => "必要的 Senate 钩子已禁用，请检查 Codex 钩子设置。",
+            Untrusted => "Senate 钩子已变更或未受信任，请先在 Codex 中审核再决定是否信任。",
+            Unknown => "无法验证 Codex 中的 Senate 钩子。",
+        })
+    }
+}
+
+fn event_names(event: &str) -> (&'static str, &'static str) {
+    match event {
+        "SessionStart" => ("SessionStart", "sessionStart"),
+        "UserPromptSubmit" => ("UserPromptSubmit", "userPromptSubmit"),
+        "Stop" => ("Stop", "stop"),
+        _ => ("Unknown", ""),
+    }
+}
+
+// A changed command is evidence of drift only when we can identify the
+// handler. Never use a command prefix as positive evidence of trust.
+fn senate_hook(command: &str) -> bool {
+    let command = command.trim_start();
+    let parts = match command.chars().next() {
+        Some(quote @ ('"' | '\'')) => command[1..].split_once(quote),
+        _ => command.split_once(char::is_whitespace),
+    };
+    let Some((program, args)) = parts else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "senate" | "senate.exe" | "senate-bridge" | "senate-bridge.exe"
+    ) && args.split_whitespace().next() == Some("hook")
+}
+
+fn check_event(expected: &ExpectedHook, hooks: &[Value]) -> EventHookCoverage {
+    use HookCoverageState::*;
+    let (event, wire) = event_names(&expected.event);
+    let outcome = |state, reason| EventHookCoverage {
+        event,
+        state,
+        reason,
+    };
+    if wire.is_empty() || expected.expected_hash.is_empty() {
+        return outcome(Unknown, "invalid expectation");
+    }
+    let source = match expected.source {
+        ExpectedHookSource::SessionFlags => "sessionFlags",
+        ExpectedHookSource::User => "user",
+    };
+    let mut runnable = 0;
+    let mut best = None;
+    for h in hooks {
+        if !(h["eventName"] == wire || h["eventName"] == event)
+            || !matches!(h["source"].as_str(), Some("user" | "sessionFlags"))
+        {
+            continue;
+        }
+        let exact = h["currentHash"] == expected.expected_hash;
+        let ours = exact || h["command"].as_str().is_some_and(senate_hook);
+        let trusted = h["trustStatus"] == "trusted";
+        let command = h["handlerType"] == "command";
+        if ours && command && trusted && h["enabled"] == true {
+            runnable += 1;
+            if runnable > 1 {
+                return outcome(Unknown, "duplicate handlers");
+            }
+        }
+        if h["source"] != source {
+            continue;
+        }
+        let pinned = match (&expected.key, h.get("key")) {
+            (Some(key), Some(actual)) if actual != key => continue,
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        if !ours && !pinned {
+            continue;
+        }
+        let result = if h["enabled"] == false {
+            outcome(Disabled, "disabled")
+        } else if matches!(h["trustStatus"].as_str(), Some("modified" | "untrusted"))
+            || (h["currentHash"].is_string() && !exact)
+        {
+            outcome(Untrusted, "trust or hash mismatch")
+        } else if !trusted || !exact || h["enabled"] != true {
+            outcome(Unknown, "invalid trust metadata")
+        } else if !command
+            || h.get("async").is_some_and(|v| v != false)
+            || !h["matcher"].is_null()
+            || h.get("timeoutSec")
+                .is_some_and(|v| v.as_u64().is_none_or(|t| t < expected.timeout_sec))
+        {
+            outcome(Unknown, "incompatible handler")
+        } else {
+            outcome(Verified, "verified")
+        };
+        // A stale, non-runnable declaration must not mask a verified one.
+        if best.as_ref().is_none_or(|prev: &EventHookCoverage| {
+            prev.state != Verified && (result.state == Verified || result.state > prev.state)
+        }) {
+            best = Some(result);
+        }
+    }
+    best.unwrap_or_else(|| outcome(Missing, "no matching handler"))
+}
+
+fn hook_row<'a>(result: &'a Value, by_thread: bool, cwd: Option<&Path>) -> Option<&'a Value> {
+    let rows = result["data"].as_array()?;
+    if by_thread {
+        return (rows.len() == 1).then(|| &rows[0]);
+    }
+    if let [row] = rows.as_slice()
+        && (cwd.is_none() || row.get("cwd").is_none())
+    {
+        return Some(row);
+    }
+    let target = canonical_plain_path(cwd?);
+    let mut matches = rows.iter().filter(|row| {
+        row["cwd"]
+            .as_str()
+            .is_some_and(|dir| canonical_plain_path(Path::new(dir)) == target)
+    });
+    let row = matches.next()?;
+    matches.next().is_none().then_some(row)
+}
+
+pub(super) fn verify_hook_coverage(
+    result: &Value,
+    by_thread: bool,
+    cwd: Option<&Path>,
+    expected: &[ExpectedHook],
+) -> HookCoverageReport {
+    use HookCoverageState::*;
+    let Some(row) = hook_row(result, by_thread, cwd) else {
+        return HookCoverageReport::unknown(expected);
+    };
+    let Some(hooks) = row["hooks"].as_array() else {
+        return HookCoverageReport::unknown(expected);
+    };
+    if row
+        .get("errors")
+        .is_some_and(|v| v.as_array().is_none_or(|errors| !errors.is_empty()))
+        || row.get("warnings").is_some_and(|v| !v.is_array())
+        || hooks.iter().any(|h| match h["source"].as_str() {
+            Some("sessionFlags" | "user") => !h["eventName"].is_string(),
+            Some(_) => false,
+            None => true,
+        })
+    {
+        return HookCoverageReport::unknown(expected);
+    }
+    let events: Vec<_> = expected
         .iter()
-        .filter(|hook| hook["source"] == "sessionFlags")
-        .all(|hook| hook["enabled"] == true && hook["trustStatus"] == "trusted"))
+        .map(|hook| check_event(hook, hooks))
+        .collect();
+    HookCoverageReport {
+        overall: events.iter().map(|e| e.state).max().unwrap_or(Unknown),
+        events,
+        warnings_count: row["warnings"].as_array().map_or(0, Vec::len),
+    }
 }
 
 pub struct Client {
@@ -244,9 +472,33 @@ impl Client {
         }
     }
 
-    /// Inspect only the process-scoped hooks in the server's startup directory.
-    pub async fn session_hooks_trusted(&mut self) -> Result<bool, RpcError> {
-        session_hooks_trusted(&self.request("hooks/list", "", json!({})).await?)
+    /// Best-effort diagnostics on a dedicated connection. Discard the
+    /// connection after a timeout since a write may have been interrupted.
+    pub async fn check_hook_coverage(
+        &mut self,
+        thread_id: Option<&str>,
+        cwd: Option<&Path>,
+        expected: &[ExpectedHook],
+    ) -> HookCoverageReport {
+        let query = async {
+            if let Some(id) = thread_id.filter(|id| !id.is_empty()) {
+                match self.request("hooks/list", id, json!({"threadId":id})).await {
+                    Ok(result) => return Ok((result, true)),
+                    Err(RpcError::Rpc { .. } | RpcError::NotLoaded(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let params = cwd
+                .and_then(Path::to_str)
+                .map_or_else(|| json!({}), |dir| json!({"cwds":[dir]}));
+            self.request("hooks/list", "", params)
+                .await
+                .map(|result| (result, false))
+        };
+        match tokio::time::timeout(Duration::from_secs(3), query).await {
+            Ok(Ok((result, by_thread))) => verify_hook_coverage(&result, by_thread, cwd, expected),
+            _ => HookCoverageReport::unknown(expected),
+        }
     }
 
     /// The first page suffices: a continuation also rules out a proven idle daemon.
@@ -261,7 +513,7 @@ impl Client {
             .request("thread/loaded/list", "", json!({"limit": 1}))
             .await?;
         let page: Page = serde_json::from_value(result)
-            .map_err(|e| RpcError::Protocol(format!("thread/loaded/list: {e}")))?;
+            .map_err(|_| RpcError::Protocol("thread/loaded/list: invalid page".into()))?;
         Ok(!page.data.is_empty() || page.next_cursor.is_some())
     }
 
@@ -286,10 +538,10 @@ impl Client {
                 )
                 .await?;
             let page: Page = serde_json::from_value(result)
-                .map_err(|e| RpcError::Protocol(format!("model/list: {e}")))?;
+                .map_err(|_| RpcError::Protocol("model/list: invalid page".into()))?;
             for row in &page.data {
                 models.push(CodexModel::from_row(row).ok_or_else(|| {
-                    RpcError::Protocol(format!("model/list: a model without an id: {row}"))
+                    RpcError::Protocol("model/list: a model without an id".into())
                 })?);
             }
             let Some(next) = page.next_cursor else {
@@ -494,19 +746,300 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ExpectedHookSource::{SessionFlags, User};
+    use HookCoverageState::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    fn fixture(sources: [ExpectedHookSource; 3]) -> ([ExpectedHook; 3], Value) {
+        let events = ["SessionStart", "UserPromptSubmit", "Stop"];
+        let expected: [_; 3] = std::array::from_fn(|i| ExpectedHook {
+            event: events[i].into(),
+            source: sources[i],
+            key: (sources[i] == SessionFlags).then(|| format!("/private/{i}")),
+            expected_hash: format!("hash{i}"),
+            timeout_sec: 10,
+        });
+        let hooks = expected.each_ref().map(|h| {
+            json!({
+                "eventName":event_names(&h.event).1, "source":h.source, "key": h.key,
+                "currentHash":h.expected_hash, "trustStatus":"trusted", "enabled":true,
+                "handlerType":"command", "async":false, "matcher":null, "timeoutSec":10,
+                "command":"senate hook secret"
+            })
+        });
+        (
+            expected,
+            json!({"data":[{"hooks":hooks,"cwd":"/work","errors":[],"warnings":[]}]}),
+        )
+    }
+
+    fn coverage(expected: &[ExpectedHook], list: &Value) -> HookCoverageState {
+        verify_hook_coverage(list, true, None, expected).overall
+    }
+
     #[test]
-    fn session_trust_probe_ignores_project_hooks_and_reports_disabled_or_modified_flags() {
-        let mut list = json!({"data":[{"hooks":[
-            {"source":"project","enabled":true,"trustStatus":"untrusted"},
-            {"source":"sessionFlags","enabled":true,"trustStatus":"trusted"}
-        ]}]});
-        assert!(session_hooks_trusted(&list).unwrap());
+    fn verifies_all_three_session_hooks() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        assert_eq!(coverage(&expected, &list), Verified);
+        list["data"][0]["hooks"][0]["eventName"] = json!("SessionStart");
+        let report = verify_hook_coverage(&list, true, None, &expected);
+        assert_eq!(report.overall, Verified);
+        assert_eq!(report.events.len(), 3);
+        assert_eq!((report.summary_en(), report.summary_zh()), (None, None));
+        assert_eq!(coverage(&[], &list), Unknown);
+    }
+
+    #[test]
+    fn empty_hooks_cannot_prove_coverage() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        list["data"][0]["hooks"] = json!([]);
+        list["data"][0]["warnings"] = json!(["secret"]);
+        let report = verify_hook_coverage(&list, true, None, &expected);
+        assert_eq!(report.overall, Missing);
+        assert_eq!(report.warnings_count, 1);
+        assert!(report.summary_en().is_some() && report.summary_zh().is_some());
+        assert!(!format!("{report:?}").contains("secret"));
+    }
+
+    #[test]
+    fn missing_stop_is_reported_by_event() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        list["data"][0]["hooks"].as_array_mut().unwrap().pop();
+        let report = verify_hook_coverage(&list, true, None, &expected);
+        assert_eq!(report.overall, Missing);
+        assert_eq!(report.events[2].event, "Stop");
+        assert_eq!(report.events[2].state, Missing);
+    }
+
+    #[test]
+    fn disabled_handler() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
         list["data"][0]["hooks"][1]["enabled"] = false.into();
-        assert!(!session_hooks_trusted(&list).unwrap());
-        list["data"][0]["hooks"][1]["enabled"] = true.into();
+        assert_eq!(coverage(&expected, &list), Disabled);
+    }
+
+    #[test]
+    fn modified_handler() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
         list["data"][0]["hooks"][1]["trustStatus"] = "modified".into();
-        assert!(!session_hooks_trusted(&list).unwrap());
-        assert!(session_hooks_trusted(&json!({})).is_err());
+        assert_eq!(coverage(&expected, &list), Untrusted);
+    }
+
+    #[test]
+    fn untrusted_or_changed_hash() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        list["data"][0]["hooks"][2]["trustStatus"] = "untrusted".into();
+        assert_eq!(coverage(&expected, &list), Untrusted);
+        list["data"][0]["hooks"][2]["trustStatus"] = "trusted".into();
+        list["data"][0]["hooks"][2]["currentHash"] = "changed".into();
+        assert_eq!(coverage(&expected, &list), Untrusted);
+    }
+
+    #[test]
+    fn user_layer_can_cover_all_events() {
+        let (expected, list) = fixture([User; 3]);
+        assert_eq!(coverage(&expected, &list), Verified);
+    }
+
+    #[test]
+    fn mixed_layers_require_the_expected_source() {
+        let (expected, mut list) = fixture([User, SessionFlags, User]);
+        assert_eq!(coverage(&expected, &list), Verified);
+        list["data"][0]["hooks"][0]["source"] = "sessionFlags".into();
+        assert_eq!(coverage(&expected, &list), Missing);
+        list["data"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|h| h["source"] != "user");
+        assert_eq!(coverage(&expected, &list), Missing);
+    }
+
+    #[test]
+    fn unrelated_hooks_neither_interfere_nor_substitute() {
+        let (expected, mut list) = fixture([User; 3]);
+        for source in ["project", "plugin", "mdm", "system", "user"] {
+            let mut other = list["data"][0]["hooks"][0].clone();
+            other["source"] = source.into();
+            if source == "user" {
+                other["command"] = "unrelated".into();
+                other["currentHash"] = "other".into();
+            }
+            other["trustStatus"] = "untrusted".into();
+            list["data"][0]["hooks"].as_array_mut().unwrap().push(other);
+        }
+        assert_eq!(coverage(&expected, &list), Verified);
+        let hooks = list["data"][0]["hooks"].as_array_mut().unwrap();
+        hooks.remove(0);
+        for h in hooks {
+            h["trustStatus"] = "trusted".into();
+        }
+        assert_eq!(coverage(&expected, &list), Missing);
+    }
+
+    #[test]
+    fn trusted_handlers_for_wrong_events_are_missing() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        for h in list["data"][0]["hooks"].as_array_mut().unwrap() {
+            h["eventName"] = "preToolUse".into();
+        }
+        assert_eq!(coverage(&expected, &list), Missing);
+    }
+
+    #[test]
+    fn only_duplicate_runnable_senate_handlers_conflict() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        let mut other = list["data"][0]["hooks"][0].clone();
+        other["source"] = "user".into();
+        other["command"] = "echo senate hook".into();
+        other["currentHash"] = "other".into();
+        list["data"][0]["hooks"].as_array_mut().unwrap().push(other);
+        assert_eq!(coverage(&expected, &list), Verified);
+        list["data"][0]["hooks"][3]["command"] =
+            r#""C:\Program Files\senate.exe" hook start"#.into();
+        assert_eq!(coverage(&expected, &list), Unknown);
+        list["data"][0]["hooks"][3]["enabled"] = false.into();
+        assert_eq!(coverage(&expected, &list), Verified);
+    }
+
+    async fn peer(replies: &[&str]) -> (Client, DuplexStream) {
+        let (stream, mut peer) = tokio::io::duplex(8192);
+        peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .unwrap();
+        for reply in replies {
+            peer.write_all(&super::super::ws::client_frame(1, reply.as_bytes(), [0; 4]))
+                .await
+                .unwrap();
+        }
+        let ws = WebSocket::handshake(Box::new(stream)).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        (Client { ws, next_id: 1 }, peer)
+    }
+
+    async fn params(peer: &mut DuplexStream) -> Value {
+        assert_eq!(peer.read_u8().await.unwrap(), 0x81);
+        let len = peer.read_u8().await.unwrap() & 0x7f;
+        assert!(len < 126);
+        let mut mask = [0; 4];
+        peer.read_exact(&mut mask).await.unwrap();
+        let mut data = vec![0; len.into()];
+        peer.read_exact(&mut data).await.unwrap();
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        let mut request: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(request["method"], "hooks/list");
+        request["params"].take()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_method_malformed_reply_and_timeout_are_unknown() {
+        let (expected, _) = fixture([SessionFlags; 3]);
+        for replies in [
+            vec![r#"{"id":1,"error":{"code":-32601}}"#],
+            vec!["bad JSON"],
+            vec![],
+        ] {
+            let (mut client, _peer) = peer(&replies).await;
+            assert_eq!(
+                client
+                    .check_hook_coverage(None, None, &expected)
+                    .await
+                    .overall,
+                Unknown
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_rpc_error_falls_back_to_requested_cwd() {
+        let (expected, list) = fixture([SessionFlags; 3]);
+        let reply = json!({"id":2,"result":list}).to_string();
+        let (mut client, mut stream) = peer(&[r#"{"id":1,"error":{"code":-32602}}"#, &reply]).await;
+        let report = client
+            .check_hook_coverage(Some("tid"), Some(Path::new("/work")), &expected)
+            .await;
+        assert_eq!(report.overall, Verified);
+        assert_eq!(params(&mut stream).await, json!({"threadId":"tid"}));
+        assert_eq!(params(&mut stream).await, json!({"cwds":["/work"]}));
+    }
+
+    #[test]
+    fn malformed_ambiguous_or_error_rows_are_unknown() {
+        let (expected, mut list) = fixture([SessionFlags; 3]);
+        assert_eq!(coverage(&expected, &json!({})), Unknown);
+        let by_cwd = |list: &Value| {
+            verify_hook_coverage(list, false, Some(Path::new("/work")), &expected).overall
+        };
+        let row = list["data"][0].clone();
+        list["data"].as_array_mut().unwrap().push(row);
+        assert_eq!(coverage(&expected, &list), Unknown);
+        assert_eq!(by_cwd(&list), Unknown);
+        list["data"][0]["cwd"] = "/other".into();
+        list["data"][0]["hooks"] = json!([]);
+        assert_eq!(by_cwd(&list), Verified);
+        // A handler in a different workspace cannot fill a local gap.
+        let stop = list["data"][1]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        list["data"][0]["hooks"] = json!([stop]);
+        assert_eq!(by_cwd(&list), Missing);
+        list["data"][1]["errors"] = json!(["secret"]);
+        assert_eq!(by_cwd(&list), Unknown);
+        list["data"][1]["cwd"] = "/elsewhere".into();
+        assert_eq!(by_cwd(&list), Unknown);
+    }
+
+    #[test]
+    fn user_hook_mutation_after_launch_decision() {
+        let (expected, mut list) = fixture([User; 3]);
+        list["data"][0]["hooks"][2]["currentHash"] = "different".into();
+        assert_eq!(coverage(&expected, &list), Untrusted);
+        list["data"][0]["hooks"].as_array_mut().unwrap().pop();
+        assert_eq!(coverage(&expected, &list), Missing);
+    }
+
+    #[test]
+    fn require_pinned_key_and_synchronous_unconditional_command() {
+        let (expected, list) = fixture([SessionFlags; 3]);
+        for (field, value) in [
+            ("key", json!("other")),
+            ("handlerType", json!("prompt")),
+            ("async", json!(true)),
+            ("matcher", json!("conditional")),
+            ("timeoutSec", json!(9)),
+        ] {
+            let mut invalid = list.clone();
+            invalid["data"][0]["hooks"][0][field] = value;
+            assert_ne!(coverage(&expected, &invalid), Verified, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_errors_do_not_echo_payloads() {
+        let secret = "secret".repeat(500);
+        let err = RpcError::from_rpc(
+            "thread/read",
+            &secret,
+            &json!({"message":"thread not found"}),
+        );
+        assert!(!format!("{err} {err:?}").contains("secret"));
+        for reply in [
+            json!({"id":1,"error":{"code":-32602,"message":secret}}).to_string(),
+            json!({"id":1,"result":{"data":[{"private":secret}]}}).to_string(),
+            json!({"id":1,"result":{"data":secret}}).to_string(),
+            secret,
+        ] {
+            let (mut client, _peer) = peer(&[&reply]).await;
+            let err = client.models().await.unwrap_err();
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains("secret") && text.len() < 256);
+        }
     }
 
     #[test]

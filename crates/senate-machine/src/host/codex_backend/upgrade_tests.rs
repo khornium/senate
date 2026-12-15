@@ -250,6 +250,17 @@ async fn upgrade_fixture() {
                 .spawn()
                 .unwrap();
             until(|| socket(&paths, &id).exists().then_some(())).await;
+            // The launch snapshot must be complete at first RPC readiness.
+            assert!(owner(&paths, &id).is_some());
+            assert_eq!(expected_hooks(&paths, &id).unwrap().len(), 3);
+            for name in ["owner", "expected-hooks.json"] {
+                let meta = directory(&paths, &id)
+                    .join(name)
+                    .symlink_metadata()
+                    .unwrap();
+                assert!(meta.is_file());
+                assert_eq!(meta.mode() & 0o777, 0o600);
+            }
             let _terminal = command(&exe, &paths, &id, "terminal").spawn().unwrap();
             std::future::pending::<()>().await;
         }

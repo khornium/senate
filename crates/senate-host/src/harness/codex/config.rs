@@ -115,6 +115,18 @@ impl SessionConfig {
 mod tests {
     use super::*;
 
+    use super::super::client::{HookCoverageState, verify_hook_coverage};
+
+    const HOOKS: [(&str, &str, &str); 3] = [
+        ("Stop", "stop", "example"),
+        (
+            "SessionStart",
+            "session_start",
+            r#""C:\my dir\abc.exe" start"#,
+        ),
+        ("UserPromptSubmit", "user_prompt_submit", "example prompt"),
+    ];
+
     fn fixture() -> SessionConfig {
         let mut config = SessionConfig::default();
         config.stdio(
@@ -126,19 +138,9 @@ mod tests {
             },
             "approve",
         );
-        config.hook("Stop", "stop", "example", 10);
-        config.hook(
-            "SessionStart",
-            "session_start",
-            r#""C:\my dir\abc.exe" start"#,
-            10,
-        );
-        config.hook(
-            "UserPromptSubmit",
-            "user_prompt_submit",
-            "example prompt",
-            10,
-        );
+        for (event, label, command) in HOOKS {
+            config.hook(event, label, command, 10);
+        }
         config
     }
 
@@ -185,10 +187,8 @@ mod tests {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             other => other.unwrap(),
         };
-        assert!(
-            output.status.success() && output.stderr.is_empty(),
-            "{output:?}"
-        );
+        // A fresh CODEX_HOME can produce benign alias warnings on stderr.
+        assert!(output.status.success(), "strict startup config failed");
         let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         // Startup validation alone cannot prove trust. Ask the actual
         // discovery engine, including a competing project declaration.
@@ -202,6 +202,7 @@ mod tests {
         let mut child = command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -217,7 +218,7 @@ mod tests {
                     let line = lines.next_line().await.unwrap().unwrap();
                     let message: serde_json::Value = serde_json::from_str(&line).unwrap();
                     if message["id"] == request["id"] {
-                        assert!(message["error"].is_null(), "{message}");
+                        assert!(message["error"].is_null(), "Codex RPC failed");
                         reply = message;
                         break;
                     }
@@ -226,20 +227,16 @@ mod tests {
             reply
         }).await.unwrap();
         child.kill().await.unwrap();
-        assert!(super::super::client::session_hooks_trusted(&reply["result"]).unwrap());
-        let result = &reply["result"]["data"][0];
-        assert_eq!(result["warnings"], json!([]));
-        assert_eq!(result["errors"], json!([]));
-        let hooks = result["hooks"].as_array().unwrap();
-        assert_eq!(hooks.len(), 4, "{result}");
-        assert_eq!(
-            hooks
-                .iter()
-                .filter(|h| h["source"] == "sessionFlags" && h["trustStatus"] == "trusted")
-                .count(),
-            3,
-            "{hooks:?}"
-        );
+        let expected = HOOKS.map(|(event, label, command)| ExpectedHook {
+            event: event.into(),
+            source: ExpectedHookSource::SessionFlags,
+            key: Some(format!("{FLAGS_PATH}:{label}:0:0")),
+            expected_hash: command_hash(label, command, 10),
+            timeout_sec: 10,
+        });
+        let report = verify_hook_coverage(&reply["result"], false, Some(project.path()), &expected);
+        assert_eq!(report.overall, HookCoverageState::Verified, "{report:?}");
+        let hooks = reply["result"]["data"][0]["hooks"].as_array().unwrap();
         assert!(
             hooks
                 .iter()

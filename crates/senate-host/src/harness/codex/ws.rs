@@ -117,10 +117,21 @@ impl WebSocket {
                 ));
             }
         };
-        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-        let status = head.lines().next().unwrap_or("");
-        if status.split_whitespace().nth(1) != Some("101") {
-            return Err(bad(format!("upgrade refused: {status}")));
+        if head_end > MAX_HEAD {
+            return Err(bad("upgrade response too long"));
+        }
+        // Reason phrases and headers can contain credentials or body text.
+        let line = buf[..head_end]
+            .split(|b| *b == b'\n')
+            .next()
+            .unwrap_or_default();
+        let status = std::str::from_utf8(line)
+            .ok()
+            .and_then(|line| line.split_ascii_whitespace().nth(1))
+            .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| bad("invalid upgrade status"))?;
+        if status != "101" {
+            return Err(bad(format!("upgrade refused: HTTP {status}")));
         }
         buf.drain(..head_end);
         let (read, write) = tokio::io::split(stream);
@@ -324,6 +335,23 @@ fn xorshift(mut x: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refused_upgrade_only_reports_numeric_status() {
+        for status in ["403", "secret"] {
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            peer.write_all(
+                format!("HTTP/1.1 {status} secret\r\nX: secret\r\n\r\nsecret").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let Err(error) = WebSocket::handshake(Box::new(stream)).await else {
+                panic!("accepted refusal")
+            };
+            assert!(!format!("{error} {error:?}").contains("secret"));
+            assert_eq!(error.to_string().contains("403"), status == "403");
+        }
+    }
 
     #[test]
     fn base64_matches_the_rfc_examples() {

@@ -174,7 +174,7 @@ impl CodexConfig {
 /// the program found on `PATH`: `codex.exe`, or the Codex binary inside the
 /// npm package that `codex.cmd` starts, since `CreateProcess` runs no
 /// `.cmd`.
-fn default_program() -> PathBuf {
+pub(crate) fn default_program() -> PathBuf {
     #[cfg(windows)]
     if let Some(found) = crate::install::find_on_path("codex") {
         return native_program(found);
@@ -390,28 +390,37 @@ impl AppServer {
     /// A short-lived, unsubscribed connection keeps diagnostics off the
     /// thread's approval stream and out of the launch critical path.
     pub(crate) async fn check_session_hooks(
-        _paths: crate::Paths,
-        _host_id: senate_core::EventId,
+        paths: crate::Paths,
+        host_id: senate_core::EventId,
         transport: Transport,
-        _thread_id: String,
-        _cwd: PathBuf,
-        _locale: senate_core::Locale,
+        thread_id: String,
+        cwd: PathBuf,
+        locale: senate_core::Locale,
     ) {
+        use senate_host::harness::codex::client::HookCoverageState::*;
         let probe = async {
-            let mut server = Self::connect(&transport).await?;
-            server
-                .client
-                .session_hooks_trusted()
-                .await
-                .map_err(CodexError::from)
+            let expected = crate::host::codex_backend::expected_hooks(&paths, &host_id).ok()?;
+            let mut server = Self::connect(&transport).await.ok()?;
+            Some(
+                server
+                    .client
+                    .check_hook_coverage(Some(&thread_id), Some(&cwd), &expected)
+                    .await,
+            )
         };
-        match tokio::time::timeout(Duration::from_secs(3), probe).await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                tracing::warn!(%transport, "Codex reports a disabled or untrusted session hook. Check the session-flags declaration hashes")
-            }
-            // Never log server responses, which can contain commands or secrets.
-            _ => tracing::debug!(%transport, "Codex session hook check unavailable"),
+        let Ok(Some(report)) = tokio::time::timeout(Duration::from_secs(3), probe).await else {
+            tracing::debug!("Codex session hook check unavailable");
+            return;
+        };
+        let Some(message) = locale.pick(report.summary_zh(), report.summary_en()) else {
+            return;
+        };
+        match report.overall {
+            Verified => {}
+            Unknown => tracing::debug!(events = ?report.events, "{message}"),
+            Missing | Disabled | Untrusted => tracing::warn!(
+                state = ?report.overall, events = ?report.events, warnings_count = report.warnings_count, "{message}"
+            ),
         }
     }
 
