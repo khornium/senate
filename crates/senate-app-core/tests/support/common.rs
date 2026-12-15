@@ -3875,9 +3875,14 @@ fn governance_reply(g: &mut Governance, request: Request) -> Reply {
             }
             p.resolved_seq = Some(Seq(root_seq.0 + 50));
             p.updated_at = Utc::now();
+            // Approving an action also writes its dispatch to the seat.
+            let dispatch_seq = (p.state == ProposalState::Approved
+                && matches!(p.effect, senate_core::ProposalEffect::Action { .. }))
+            .then_some(Seq(root_seq.0 + 51));
             Reply::ok(&ResolveProposalResponse {
                 event_seq: Seq(root_seq.0 + 50),
                 proposal: p.clone(),
+                dispatch_seq,
             })
         }
         Request::Agendas { .. } => Reply::ok(&AgendasPage {
@@ -4051,6 +4056,38 @@ pub fn proposal(
             updated_at: at,
         },
     )
+}
+
+/// The action a proposal hands `deployer`: params with a bidi override and
+/// a zero-width space hidden in them, which every surface shows escaped.
+pub fn action_spec() -> senate_core::ActionSpec {
+    senate_core::ActionSpec {
+        seat: path("deployer"),
+        action: Name::new("deploy").unwrap(),
+        params: [
+            ("target".to_string(), "prod\u{202E}gnp.exe".to_string()),
+            ("region".to_string(), "eu\u{200B}-west".to_string()),
+        ]
+        .into(),
+        commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        expires_at: Some(
+            chrono::DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        ),
+    }
+}
+
+/// An open action proposal on refund-v2 (#320), beside [`governance`]'s.
+pub fn action_proposal(w: &mut World) {
+    w.governance.proposals.push(proposal(
+        &committee(),
+        320,
+        "Deploy the refund fix",
+        senate_core::ProposalEffect::Action {
+            spec: action_spec(),
+        },
+    ));
 }
 
 /// Give an open proposal a newer revision, as an agent revising it does.

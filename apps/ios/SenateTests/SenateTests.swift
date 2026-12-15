@@ -376,6 +376,8 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         }
         d.state = approve ? .approved : .rejected
         d.vote = ProposalVoteView(by: "alice", approved: approve, reason: reason, revision: expectedRevision, at: .now)
+        // Approving an action also writes its dispatch to the seat.
+        d.dispatchSeq = approve && d.effectKind == .action ? rootSeq + 51 : nil
         proposalDetails[key] = d
         return d
     }

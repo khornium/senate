@@ -25,12 +25,19 @@ extension CoreStore {
     /// changed meanwhile.
     func resolveProposal(_ detail: ProposalDetailView, approve: Bool, reason: String?) async throws -> ProposalDetailView {
         guard let core else { throw CoreError.NotStarted }
-        let verified = try await app.verifyUser(L("remote.verify.proposal"))
+        let verified = try await app.verifyUser(Self.verifyReason(detail, approve: approve))
         let why = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         return try await core.resolveProposal(
             committee: detail.committee, rootSeq: detail.rootSeq, expectedRevision: detail.revision,
             approve: approve, reason: (why?.isEmpty ?? true) ? nil : why, userVerified: verified
         )
+    }
+
+    /// What Touch ID says it confirms: approving an action names the action
+    /// and the seat it is handed to.
+    nonisolated static func verifyReason(_ detail: ProposalDetailView, approve: Bool) -> String {
+        guard approve, let action = detail.actionSpec else { return L("remote.verify.proposal") }
+        return L("remote.verify.action", action.action, action.seat)
     }
 
     func committeeGovernance(_ committee: String) async throws -> CommitteeGovernanceView {
@@ -255,6 +262,7 @@ extension ProposalEffectKind {
         case .decision: L("proposal.effect.decision")
         case .agenda: L("proposal.effect.agenda")
         case .standingOrder: L("proposal.effect.standing_order")
+        case .action: L("proposal.effect.action")
         }
     }
 
@@ -263,6 +271,7 @@ extension ProposalEffectKind {
         case .decision: "checkmark.seal"
         case .agenda: "list.bullet.clipboard"
         case .standingOrder: "clock.arrow.2.circlepath"
+        case .action: "bolt.shield"
         }
     }
 }
@@ -313,6 +322,27 @@ extension OrderSpecView {
         let dispatch = intakeDispatch == .onSchedule ? L("order.intake.backlog") : L("order.intake.immediate")
         return [dispatch, L("order.intake.batch", Int64(batchLimit)), L("order.intake.max", Int64(maxPending))]
             .joined(separator: " · ")
+    }
+}
+
+extension ActionSpecView {
+    /// Whether it expired by `now`: the server then refuses to approve or
+    /// dispatch it.
+    func expired(at now: Date = .now) -> Bool {
+        expiresAt.map { now >= $0 } ?? false
+    }
+
+    /// The structured fields beside the canonical text: the seat, and the
+    /// commit and expiry when it has them.
+    func contractRows(now: Date = .now) -> [(label: String, value: String)] {
+        var rows = [(label: L("action.seat"), value: seat)]
+        if let commitSha { rows.append((L("action.commit"), commitSha)) }
+        if let expiresAt {
+            var value = expiresAt.formatted(date: .abbreviated, time: .standard)
+            if expired(at: now) { value += " · " + L("action.expired") }
+            rows.append((L("action.expires"), value))
+        }
+        return rows
     }
 }
 

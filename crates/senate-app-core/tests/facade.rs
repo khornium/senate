@@ -2002,6 +2002,132 @@ async fn proposals_reach_the_inbox_and_a_vote_names_the_revision_read() {
     assert!(matches!(bad, CoreError::Invalid { .. }));
 }
 
+/// An action proposal reaches the Inbox as one; its reader gets the exact
+/// canonical rendering every surface shows, hidden characters escaped; and
+/// approving it reports the dispatch the server wrote to the seat.
+#[tokio::test]
+async fn an_action_proposal_shows_its_exact_spec_and_reports_its_dispatch() {
+    use senate_app_core::{
+        ActionParamView, InboxFilter, InboxItemPayload, ProposalEffectKind, ProposalStateView,
+    };
+    let (dir, socket, world) = setup();
+    {
+        let mut w = world.lock().unwrap();
+        common::governance(&mut w);
+        common::action_proposal(&mut w);
+    }
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    let s = until(&listener, "three open proposals", |s| {
+        s.open_proposals.len() == 3
+    })
+    .await;
+    let action = s.open_proposals.iter().find(|p| p.root_seq == 320).unwrap();
+    assert_eq!(action.effect_kind, ProposalEffectKind::Action);
+    let needs_me = senate_app_core::filter_inbox_items(s.inbox_feed.clone(), InboxFilter::NeedsMe);
+    assert!(needs_me.iter().any(|i| {
+        i.id == "proposal:refund-v2:320" && matches!(i.payload, InboxItemPayload::Proposal { .. })
+    }));
+    let listed = core
+        .proposals(
+            "refund-v2".into(),
+            senate_app_core::ProposalFilterView::Open,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|p| p.root_seq == 320)
+            .map(|p| p.effect_kind),
+        Some(ProposalEffectKind::Action)
+    );
+
+    // The reader: the exact bytes, shared with every other surface.
+    let detail = core.proposal_detail("refund-v2".into(), 320).await.unwrap();
+    assert_eq!(detail.effect_kind, ProposalEffectKind::Action);
+    assert!(detail.agenda_spec.is_none() && detail.order_spec.is_none());
+    assert_eq!(detail.dispatch_seq, None);
+    let spec = detail.action_spec.clone().unwrap();
+    assert_eq!(spec.canonical, common::action_spec().render_canonical());
+    assert_eq!(
+        spec.canonical,
+        "action: deploy\n\
+         seat: senator::deployer\n\
+         commit_sha: 0123456789abcdef0123456789abcdef01234567\n\
+         expires_at: 2030-01-02T03:04:05Z\n\
+         params:\n  \
+         region: eu\\u{200b}-west\n  \
+         target: prod\\u{202e}gnp.exe"
+    );
+    assert!(!spec.canonical.contains(['\u{202E}', '\u{200B}']));
+    assert_eq!(spec.seat, "senator::deployer");
+    assert_eq!(spec.action, "deploy");
+    assert_eq!(
+        spec.commit_sha.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    assert_eq!(
+        spec.expires_at,
+        Some(std::time::UNIX_EPOCH + Duration::from_secs(1_893_553_445))
+    );
+    // Params in key order, each value escaped as the canonical shows it.
+    assert_eq!(
+        spec.params,
+        [
+            ActionParamView {
+                key: "region".into(),
+                value: "eu\\u{200b}-west".into(),
+            },
+            ActionParamView {
+                key: "target".into(),
+                value: "prod\\u{202e}gnp.exe".into(),
+            },
+        ]
+    );
+
+    // Approving it names the revision read and reports the dispatch.
+    let approved = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            320,
+            detail.revision.clone(),
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.state, ProposalStateView::Approved);
+    assert_eq!(approved.dispatch_seq, Some(371));
+    assert_eq!(approved.action_spec, Some(spec));
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::ProposalResolve {
+            root_seq: Seq(320),
+            action: senate_core::api::ProposalAction::Approve,
+            expected_revision,
+            ..
+        } if expected_revision.to_string() == detail.revision
+    )));
+    // A rejection writes no dispatch.
+    let decision = core.proposal_detail("refund-v2".into(), 310).await.unwrap();
+    let rejected = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            310,
+            decision.revision,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.dispatch_seq, None);
+}
+
 /// The Governance sheet's one read, and what the person does from it.
 #[tokio::test]
 async fn committee_governance_reads_agendas_and_orders_and_acts_on_them() {

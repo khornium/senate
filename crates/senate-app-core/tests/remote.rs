@@ -726,6 +726,61 @@ async fn a_mac_from_before_v10_says_it_is_too_old_to_transfer_files() {
     drop(stand);
 }
 
+/// Approving an action proposal from a paired device hands a seat a real
+/// action: like any vote, it needs the device's own verification first.
+#[tokio::test]
+async fn a_paired_device_approves_an_action_only_when_verified() {
+    let (_dir, socket, world) = setup();
+    {
+        let mut w = world.lock().unwrap();
+        common::governance(&mut w);
+        common::action_proposal(&mut w);
+    }
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let (credentials, _machine) = fake::listen(socket.clone(), grant(true, true, true))
+        .await
+        .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    until(&listener, "open proposals", |s| s.open_proposals.len() == 3).await;
+
+    let detail = core.proposal_detail("refund-v2".into(), 320).await.unwrap();
+    assert_eq!(
+        detail.action_spec.as_ref().map(|a| a.canonical.clone()),
+        Some(common::action_spec().render_canonical())
+    );
+    let unverified = core
+        .resolve_proposal(
+            "refund-v2".into(),
+            320,
+            detail.revision.clone(),
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&unverified, CoreError::Failed { message } if message.contains("Face ID")),
+        "{unverified:?}"
+    );
+    assert!(
+        !world
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, Request::ProposalResolve { .. }))
+    );
+    let approved = core
+        .resolve_proposal("refund-v2".into(), 320, detail.revision, true, None, true)
+        .await
+        .unwrap();
+    assert_eq!(approved.state, senate_app_core::ProposalStateView::Approved);
+    assert_eq!(approved.dispatch_seq, Some(371));
+}
+
 /// A paired device sees open proposals and reads them with its read
 /// grant; voting is a Speaker act that needs the grant and the device's
 /// own verification; running an order is control.
