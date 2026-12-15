@@ -54,6 +54,8 @@ client can run as a supplied executable with its own protocol and UI.
 
 The default `runtime` feature provides these APIs. With default features
 disabled, only native Windows utilities are available on Windows.
-`test-support` adds command inspection and test sinks for adapter tests.
+Enable `test-support` only for non-production adapter tests. Cargo unifies
+features across dependencies, so enabling it in a production graph exposes
+command inspection helpers and test sinks to other consumers.
 The [standalone test](tests/standalone.rs) uses its own test executable
 as a fake agent, exercises two simultaneous sessions and needs no account.

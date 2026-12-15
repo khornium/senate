@@ -11,6 +11,7 @@ trap 'rm -rf -- "$tmp_home" "$tmp_senate_home" "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 tmp_senate_home=$(mktemp -d)
 export HOME="$tmp_home" SENATE_HOME="$tmp_senate_home"
+cargo test --locked --doc -p senate-host
 target=${CARGO_TARGET_DIR:-target}
 version=$(cargo pkgid --locked --offline -p senate-host)
 package="senate-host-${version##*#}"

@@ -298,7 +298,7 @@ mod imp {
     }
 
     impl ReadHalf {
-        fn new(pipe: OwnedHandle) -> Self {
+        fn new(pipe: OwnedHandle) -> io::Result<Self> {
             let (tx, rx) = mpsc::channel(OUTPUT_QUEUE);
             let mut file = File::from(pipe);
             std::thread::Builder::new()
@@ -321,14 +321,13 @@ mod imp {
                             }
                         }
                     }
-                })
-                .ok();
-            Self {
+                })?;
+            Ok(Self {
                 rx,
                 buffered: Vec::new(),
                 offset: 0,
                 eof: false,
-            }
+            })
         }
 
         pub(crate) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -403,7 +402,7 @@ mod imp {
     }
 
     impl Child {
-        fn new(process: OwnedHandle, job: JobObject, pid: u32) -> Self {
+        fn new(process: OwnedHandle, job: JobObject, pid: u32) -> io::Result<Self> {
             let process = Arc::new(process);
             let (exit_tx, exit_rx) = watch::channel(None);
             let handle = Arc::clone(&process);
@@ -419,15 +418,14 @@ mod imp {
                         };
                     }
                     let _ = exit_tx.send(Some(code));
-                })
-                .ok();
-            Self {
+                })?;
+            Ok(Self {
                 process,
                 job,
                 pid,
                 exit_rx,
                 exit_status: None,
-            }
+            })
         }
 
         pub(crate) fn id(&self) -> Option<u32> {
@@ -497,6 +495,21 @@ mod imp {
         cols: u16,
         job_name: Option<&str>,
     ) -> io::Result<(ReadHalf, WriteHalf, Child)> {
+        let cwd_w = command
+            .current_dir
+            .as_ref()
+            .map(|dir| {
+                let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+                if wide.contains(&0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "embedded NUL in working directory",
+                    ));
+                }
+                wide.push(0);
+                Ok(wide)
+            })
+            .transpose()?;
         let (pty_in_read, pty_in_write) = create_pipe()?;
         let (pty_out_read, pty_out_write) = create_pipe()?;
 
@@ -520,13 +533,6 @@ mod imp {
             &command.env_set,
             &command.env_remove,
         )?;
-        let cwd_w: Option<Vec<u16>> = command.current_dir.as_ref().map(|dir| {
-            dir.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        });
-
         let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         // Clear inherited console std handles (zeroed by default()) so child
@@ -568,21 +574,21 @@ mod imp {
             unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) };
             return Err(error);
         }
+        // Start both monitors before allowing the child to run. The job
+        // kills the suspended process if either thread cannot be started.
+        let reader = ReadHalf::new(pty_out_read)?;
+        let child = Child::new(process, job, pi.dwProcessId)?;
         let resumed = unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) };
-        drop(thread);
         if resumed == u32::MAX {
-            let error = io::Error::last_os_error();
-            unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) };
-            return Err(error);
+            return Err(io::Error::last_os_error());
         }
+        drop(thread);
         drop(attr_list);
 
-        let reader = ReadHalf::new(pty_out_read);
         let writer = WriteHalf {
             pipe: Arc::new(Mutex::new(File::from(pty_in_write))),
             conpty: Arc::new(conpty),
         };
-        let child = Child::new(process, job, pi.dwProcessId);
         Ok((reader, writer, child))
     }
 }
@@ -672,6 +678,14 @@ mod win_tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn conpty_rejects_nul_in_working_directory() {
+        let cmd = Command::new("cmd.exe").current_dir("C:\\work\0other");
+        assert!(
+            matches!(spawn(&cmd, 24, 80, None), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
 
     #[tokio::test]
     async fn conpty_spawns_reads_output_resizes_and_reports_exit_inside_job() {
