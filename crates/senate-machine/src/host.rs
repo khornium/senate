@@ -845,6 +845,8 @@ pub(crate) fn start(
                 "CLAUDE_CONFIG_DIR",
                 paths.home().join("fixture-claude-profile"),
             );
+        } else if runtime == HostedRuntime::Agy {
+            command.env("HOME", paths.home().join("fixture-agy-profile"));
         }
     }
     if session.resume {
@@ -1581,7 +1583,8 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
                 Some(id) if session.resume => agy::Start::Resume(id),
                 _ => agy::Start::Prompt(AGY_SEED),
             };
-            agy::session_with_grants(cmd, cwd, dir, start, &[crate::install::agy::GRANT])?
+            let permissions = scoped::agy_permissions(&scoped::gemini_dir(None)?)?;
+            agy::session_with_permissions(cmd, cwd, dir, start, permissions)?
                 .args(session.model.runtime_args(runtime))
                 .args(review_args(session, runtime))
         }

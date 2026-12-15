@@ -23,6 +23,22 @@ pub fn session_with_grants(
     start: Start<'_>,
     allow: &[&str],
 ) -> std::io::Result<Launch> {
+    let mut permissions = serde_json::Map::new();
+    if !allow.is_empty() {
+        permissions.insert("allow".into(), serde_json::json!(allow));
+    }
+    session_with_permissions(cmd, cwd, dir, start, permissions)
+}
+
+/// Supply the complete permissions field. agy's session settings can
+/// replace that field wholesale, including the caller's deny rules.
+pub fn session_with_permissions(
+    cmd: Launch,
+    cwd: &Path,
+    dir: &Path,
+    start: Start<'_>,
+    permissions: serde_json::Map<String, serde_json::Value>,
+) -> std::io::Result<Launch> {
     let command = match start {
         Start::Resume(id) => cmd.arg(format!("--conversation={id}")),
         Start::Prompt(prompt) => cmd.arg(format!("--prompt-interactive={prompt}")),
@@ -34,8 +50,8 @@ pub fn session_with_grants(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 workspace")
     })?;
     let mut settings = serde_json::json!({"trustedWorkspaces":[workspace]});
-    if !allow.is_empty() {
-        settings["permissions"] = serde_json::json!({"allow":allow});
+    if !permissions.is_empty() {
+        settings["permissions"] = permissions.into();
     }
     super::settings(&path, settings)?;
     Ok(command.arg("--settings").arg(path))

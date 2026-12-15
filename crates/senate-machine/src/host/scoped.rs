@@ -7,7 +7,7 @@ use senate_host::{
     pty::Launch,
 };
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn read(path: &Path) -> Result<String> {
     if !crate::testenv::confined(path) {
@@ -104,6 +104,31 @@ fn codex_installed(hooks: &Value, event: &str, sub: &str, want: &str, path: &Pat
         }
     }
     false
+}
+
+pub(super) fn gemini_dir(fixture: Option<&Path>) -> Result<PathBuf> {
+    Ok(fixture
+        .map(|home| home.join("fixture-agy-profile"))
+        .or_else(dirs::home_dir)
+        .context("cannot find the home directory")?
+        .join(".gemini"))
+}
+
+/// Session settings replace a field in agy. Keep allow, deny and any
+/// other permission rules together, without copying workspace trust.
+pub(super) fn agy_permissions(gemini: &Path) -> Result<serde_json::Map<String, Value>> {
+    let path = gemini.join("antigravity-cli/settings.json");
+    let text = read(&path)?;
+    let mut settings = if text.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?
+    };
+    install::agy::merge_settings(&mut settings).map_err(anyhow::Error::msg)?;
+    settings["permissions"]
+        .as_object_mut()
+        .map(std::mem::take)
+        .context("missing agy permissions")
 }
 
 pub(super) fn claude_session(
@@ -235,6 +260,39 @@ mod tests {
             serde_json::json!({"type":"command","command":old,"timeout":17});
         user["hooks"]["state"][&key]["trusted_hash"] = codex::command_hash("stop", &old, 17).into();
         assert!(injected(&user)?);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_preserves_existing_permissions_without_copying_workspace_trust() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let path = dir.join("antigravity-cli/settings.json");
+        fs::create_dir_all(path.parent().unwrap())?;
+        let want = serde_json::json!({
+            "allow":["mcp(other/*)", install::agy::GRANT], "deny":["example"], "ask":["another"]
+        });
+        for allow in [serde_json::json!(["mcp(other/*)"]), want["allow"].clone()] {
+            let mut user = serde_json::json!({"trustedWorkspaces":["other"], "permissions":want});
+            user["permissions"]["allow"] = allow;
+            fs::write(&path, user.to_string())?;
+            let host = tempfile::tempdir()?;
+            use senate_host::harness::agy;
+            let _launch = agy::session_with_permissions(
+                Launch::new("agy"),
+                dir,
+                host.path(),
+                agy::Start::Resume("id"),
+                agy_permissions(dir)?,
+            )?;
+            let settings = json(&host.path().join("agy-settings.json"))?;
+            assert_eq!(settings["permissions"], want);
+            assert_eq!(
+                settings["trustedWorkspaces"],
+                serde_json::json!([dir.canonicalize()?])
+            );
+            assert_eq!(json(&path)?, user);
+        }
         Ok(())
     }
 
