@@ -335,6 +335,17 @@ The optional real Codex test validates startup and checks `hooks/list` in
 a private home. With Codex 0.178.0 the three session declarations were
 trusted and the workspace Stop declaration remained untrusted.
 
+A separate isolated app-server check used the same Stop command in a user
+profile and, when needed, the process flags. Each case had one enabled,
+trusted handler, no discovery warnings or errors and an unchanged user file.
+
+| User declaration | User status from `hooks/list` | Enabled, trusted handler |
+| --- | --- | --- |
+| No saved hash | Untrusted | Session flags |
+| Different hash | Modified | Session flags |
+| Matching hash, disabled | Trusted, disabled | Session flags |
+| Matching hash, enabled | Trusted | User configuration |
+
 ### Antigravity
 
 The hosted native TUI receives `mcp(senate/*)` in its private settings

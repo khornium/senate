@@ -1507,7 +1507,7 @@ impl Shared {
             )));
         }
         let program = host::preflight(&paths, &id, &executable).map_err(IpcError::internal)?;
-        host::scoped::preflight(
+        let warning = host::scoped::preflight(
             runtime,
             codex_config.hosted_app_server,
             &self.host_binary,
@@ -1516,6 +1516,7 @@ impl Shared {
             self.locale,
         )
         .map_err(|error| IpcError::bad_request(error.to_string()))?;
+        fallbacks.extend(warning);
 
         // The TUI shows the senator's alias as its own name. A restored
         // seat is named by its alias on this committee; not finding one

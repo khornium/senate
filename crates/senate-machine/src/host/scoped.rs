@@ -52,27 +52,14 @@ fn claude_mcp_installed(opts: &install::InstallOptions) -> Result<bool> {
     Ok(true)
 }
 
-fn claude_installed(hooks: &Value, event: &str, sub: &str, want: &str) -> bool {
-    let mut installed = false;
-    for group in hooks[event].as_array().into_iter().flatten() {
-        for handler in group["hooks"].as_array().into_iter().flatten() {
-            let Some(command) = handler["command"].as_str() else {
-                continue;
-            };
-            if handler["type"] != "command" {
-                continue;
-            }
-            if command == want {
-                installed = true;
-            } else if install::is_runtime_hook(command, sub, "claude") {
-                tracing::warn!(
-                    event,
-                    "stale Claude hook may fire twice if the old binary still exists. Run senate setup install --yes or senate setup uninstall --yes"
-                );
-            }
-        }
-    }
-    installed
+fn claude_commands<'a>(hooks: &'a Value, event: &str) -> impl Iterator<Item = &'a str> {
+    hooks[event]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+        .filter(|handler| handler["type"] == "command")
+        .filter_map(|handler| handler["command"].as_str())
 }
 
 // Only the unconditional synchronous command form has the identity built
@@ -186,7 +173,7 @@ pub(crate) fn preflight(
     program: &Path,
     fixture: Option<&Path>,
     locale: Locale,
-) -> Result<()> {
+) -> Result<Option<String>> {
     match runtime {
         HostedRuntime::Claude => {
             let opts = install::InstallOptions::resolve_claude(
@@ -196,6 +183,21 @@ pub(crate) fn preflight(
             )?
             .with_locale(locale);
             claude_mcp_installed(&opts)?;
+            let settings = json(&opts.settings_path())?;
+            let exe = opts.exe.to_str().context("non-UTF-8 Claude bridge path")?;
+            for (event, sub) in install::HOOKS {
+                let want = install::runtime_hook_command(exe, sub, "claude");
+                if claude_commands(&settings["hooks"], event)
+                    .any(|cmd| cmd != want && install::is_runtime_hook(cmd, sub, "claude"))
+                {
+                    let message = locale.pick(
+                        format!("Claude 的旧 Senate {event} 钩子仍在配置中。若旧程序仍可运行，事件可能重复触发。请运行 senate setup install --yes 或 senate setup uninstall --yes。"),
+                        format!("A stale Claude {event} hook may fire twice if the old Senate binary still exists. Run senate setup install --yes or senate setup uninstall --yes.")
+                    );
+                    tracing::warn!("{message}");
+                    return Ok(Some(message));
+                }
+            }
         }
         HostedRuntime::Agy => {
             let gemini = gemini_dir(fixture)?;
@@ -205,21 +207,27 @@ pub(crate) fn preflight(
             );
             anyhow::ensure!(native_agy_ready(&gemini, bridge).context(help)?, "{help}");
         }
-        HostedRuntime::Codex if mode == HostedAppServer::Shared => {
+        HostedRuntime::Codex => {
             let home =
                 install::codex::home(fixture.map(|home| home.join("fixture-codex-profile")))?;
+            let path = home.join("config.toml");
+            if mode == HostedAppServer::Dedicated {
+                // The detached supervisor has no stderr. Report malformed
+                // input here and let it prepare the complete session flags.
+                return Ok(codex_user(&path)?.is_null().then(|| locale.pick(
+                    "Codex config.toml 解析失败。Senate 将提供会话配置，Codex 仍可能拒绝损坏的文件。",
+                    "Could not parse Codex config.toml. Senate will supply session settings. Codex may still reject the file."
+                ).to_owned()));
+            }
             let help = locale.pick(
                 "共享 Codex app-server 需要在 CODEX_HOME/config.toml 中启用 Senate MCP 及受信任的钩子。请运行 senate setup install --yes 并检查启用状态，或改用 dedicated 模式。",
                 "Shared Codex requires enabled Senate MCP and trusted hooks in CODEX_HOME/config.toml. Run senate setup install --yes and check they are enabled, or use dedicated mode."
             );
-            anyhow::ensure!(
-                shared_codex_ready(&home.join("config.toml"), bridge).context(help)?,
-                "{help}"
-            );
+            anyhow::ensure!(shared_codex_ready(&path, bridge).context(help)?, "{help}");
         }
-        HostedRuntime::Codex | HostedRuntime::Acp => {}
+        HostedRuntime::Acp => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn gemini_dir(fixture: Option<&Path>) -> Result<PathBuf> {
@@ -260,7 +268,7 @@ pub(super) fn claude_session(
         .into_iter()
         .filter_map(|(event, sub)| {
             let command = install::runtime_hook_command(exe, sub, "claude");
-            (!claude_installed(&settings["hooks"], event, sub, &command))
+            (!claude_commands(&settings["hooks"], event).any(|cmd| cmd == command))
                 .then_some((event, command))
         })
         .collect();
@@ -381,6 +389,43 @@ mod tests {
     }
 
     #[test]
+    fn preflight_returns_nonfatal_profile_warnings_to_the_launcher() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let exe = std::env::current_exe()?;
+        let check = |runtime| {
+            preflight(
+                runtime,
+                HostedAppServer::Dedicated,
+                &exe,
+                &exe,
+                Some(root.path()),
+                Locale::En,
+            )
+        };
+        assert!(check(HostedRuntime::Claude)?.is_none());
+        assert!(check(HostedRuntime::Codex)?.is_none());
+        let claude = root.path().join("fixture-claude-profile");
+        fs::create_dir_all(&claude)?;
+        let mut settings = serde_json::json!({});
+        install::merge_settings(&mut settings, "/missing/senate").unwrap();
+        fs::write(claude.join("settings.json"), settings.to_string())?;
+        assert!(
+            check(HostedRuntime::Claude)?
+                .unwrap()
+                .contains("fire twice")
+        );
+        let codex = root.path().join("fixture-codex-profile");
+        fs::create_dir_all(&codex)?;
+        fs::write(codex.join("config.toml"), "[broken")?;
+        assert!(
+            check(HostedRuntime::Codex)?
+                .unwrap()
+                .contains("config.toml")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn native_agy_requires_both_registrations_but_acp_does_not() -> Result<()> {
         let root = tempfile::tempdir()?;
         let exe = std::env::current_exe()?;
@@ -394,7 +439,7 @@ mod tests {
                 Locale::Zh,
             )
         };
-        check(HostedRuntime::Acp)?;
+        assert!(check(HostedRuntime::Acp)?.is_none());
         let err = check(HostedRuntime::Agy).unwrap_err().to_string();
         assert!(err.contains("原生 agy") && err.contains("senate acp agy"));
         let gemini = gemini_dir(Some(root.path()))?;
@@ -403,7 +448,7 @@ mod tests {
         fs::write(&plan.mcp.path, plan.mcp.after.to_string())?;
         assert!(check(HostedRuntime::Agy).is_err());
         fs::write(&plan.hooks.path, plan.hooks.after.to_string())?;
-        check(HostedRuntime::Agy)?;
+        assert!(check(HostedRuntime::Agy)?.is_none());
         fs::write(&plan.mcp.path, "{}")?;
         assert!(check(HostedRuntime::Agy).is_err());
         assert!(!plan.settings.path.exists());

@@ -212,8 +212,8 @@ pub(super) enum SetupCmd {
   senate setup doctor --json")]
     Doctor {
         #[arg(long, help = cli_help::locale().pick(
-            "启动托管的共享 Codex 守护进程，不写入全局钩子。",
-            "Start the managed shared Codex daemon without installing global hooks."
+            "仅在 shared 模式下启动托管的 Codex 守护进程，保留现有钩子和 MCP 配置。",
+            "Start the managed Codex daemon only in shared mode. Leave hooks and MCP configuration unchanged."
         ))]
         fix: bool,
         /// Print JSON: {checks: [{id, status, found, fix?}], summary}.
