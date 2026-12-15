@@ -8,6 +8,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const OWNED: &str = ".senate-owned";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Ownership {
+    created_dir: bool,
+    created_ignore: bool,
+}
+
 const MARKER: &str = "agy-workspace";
 
 #[cfg(unix)]
@@ -48,10 +56,10 @@ mod platform {
             )?
             .into())
         }
-        pub fn ignore_file(&self) -> io::Result<File> {
+        pub fn private_file(&self, name: &str) -> io::Result<File> {
             let file: File = fs::openat(
                 &self.0,
-                ".gitignore",
+                name,
                 OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )?
@@ -117,8 +125,8 @@ mod platform {
         pub fn file(&self, name: &str) -> io::Result<File> {
             File::create_new(self.0.join(name))
         }
-        pub fn ignore_file(&self) -> io::Result<File> {
-            super::super::open_regular(self.0.join(".gitignore"))
+        pub fn private_file(&self, name: &str) -> io::Result<File> {
+            super::super::open_regular(self.0.join(name))
         }
         pub fn unlink(&self, name: &str, dir: bool) -> io::Result<()> {
             let path = self.0.join(name);
@@ -157,8 +165,19 @@ impl Dir {
         Ok(child)
     }
 
+    fn ownership(&self) -> io::Result<Option<Ownership>> {
+        match self.private_file(OWNED) {
+            Ok(file) if file.metadata()?.is_file() => {
+                Ok(Some(serde_json::from_reader(file.take(256))?))
+            }
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn verify_ignore(&self) -> io::Result<()> {
-        let mut file = self.ignore_file()?;
+        let mut file = self.private_file(".gitignore")?;
         let meta = file.metadata()?;
         let mut bytes = [0; 2];
         if !meta.is_file()
@@ -197,13 +216,34 @@ pub(super) fn install(
         }
         senate.0.lock()?;
     }
-    let runtime = senate.private_child("runtime")?;
-    match runtime.file(".gitignore") {
-        Ok(mut f) => f.write_all(b"*\n")?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+    let (runtime, created_dir) = match senate.create("runtime", true) {
+        Ok(dir) => (dir, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (senate.open("runtime")?, false),
         Err(e) => return Err(e),
-    }
+    };
+    #[cfg(unix)]
+    platform::check_private(&runtime.0, 0o700)?;
+    // Only the first host records ownership. A later host must never
+    // acquire a pre-existing file, even if it was removed in the meantime.
+    let owner = runtime.ownership()?;
+    let created_ignore = match runtime.file(".gitignore") {
+        Ok(mut f) => {
+            f.write_all(b"*\n")?;
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
     runtime.verify_ignore()?;
+    if owner.is_none() {
+        serde_json::to_writer(
+            runtime.file(OWNED)?,
+            &Ownership {
+                created_dir,
+                created_ignore,
+            },
+        )?;
+    }
     let agy = runtime.private_child("agy")?;
     let name = id.to_string();
     let host = agy.create(&name, true)?;
@@ -260,12 +300,19 @@ fn remove(root: &Path, id: &EventId) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
         result => result?,
     }
-    match runtime.verify_ignore() {
-        Ok(()) => runtime.unlink(".gitignore", false)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
+    if let Some(owner) = runtime.ownership()? {
+        if owner.created_ignore && runtime.verify_ignore().is_ok() {
+            runtime.unlink(".gitignore", false)?;
+        }
+        runtime.unlink(OWNED, false)?;
+        if owner.created_dir {
+            match senate.unlink("runtime", true) {
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => (),
+                result => result?,
+            }
+        }
     }
-    senate.unlink("runtime", true)
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -328,6 +375,45 @@ mod tests {
         fs::remove_file(&ignore)?;
         symlink(private.join("outside"), &ignore)?;
         assert!(install(tmp.path(), &private, &id, plan()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_hosts_preserve_user_files_and_directories() -> anyhow::Result<()> {
+        for (existing, modified) in [(true, false), (false, false), (false, true)] {
+            let root = tempfile::tempdir()?;
+            let runtime = root.path().join(".senate/runtime");
+            let ignore = runtime.join(".gitignore");
+            if !modified {
+                fs::create_dir_all(&runtime)?;
+                fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+                if existing {
+                    fs::write(&ignore, b"*\n")?;
+                    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            let launch = || -> io::Result<PathBuf> {
+                let id = EventId::new();
+                let private = root.path().join(id.to_string());
+                fs::create_dir(&private)?;
+                install(root.path(), &private, &id, plan())?;
+                Ok(private)
+            };
+            let first = launch()?;
+            let second = launch()?;
+            cleanup(&first)?;
+            assert_eq!(fs::read(&ignore)?, b"*\n");
+            if modified {
+                fs::write(&ignore, "edited")?;
+            }
+            cleanup(&second)?;
+            assert!(runtime.exists());
+            assert!(!runtime.join(OWNED).exists());
+            assert_eq!(ignore.exists(), existing || modified);
+            if modified {
+                assert_eq!(fs::read(&ignore)?, b"edited");
+            }
+        }
         Ok(())
     }
 
