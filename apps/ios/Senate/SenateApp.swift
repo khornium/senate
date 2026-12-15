@@ -43,7 +43,7 @@ struct SenateApp: App {
                     // Wi‑Fi ↔ cellular, a VPN: reconnect at once over the new path.
                     network.start { store.networkChanged() }
                 }
-                .onChange(of: machines.selectedId) {
+                .onChange(of: machines.selected) {
                     if let machine = machines.selected { store.connect(machine) } else { store.disconnect() }
                 }
                 .onChange(of: phase) { _, phase in
