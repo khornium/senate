@@ -153,8 +153,14 @@ async fn ensure_codex(
         ).into(),
         DaemonAction::Bootstrap => {
             if let Err(bootstrap) = daemon_command(&program, home, "bootstrap").await {
-                daemon_command(&program, home, "start").await
-                    .map_err(|start| format!("{bootstrap}\n{start}"))?;
+                // Both verbs inherit the same Windows token and job restrictions.
+                if let Some(hint) = windows_launch_hint(&bootstrap, l) {
+                    return Err(format!("{bootstrap}\n{hint}"));
+                }
+                daemon_command(&program, home, "start").await.map_err(|start| {
+                    let hint = windows_launch_hint(&start, l).unwrap_or_default();
+                    format!("{bootstrap}\n{start}\n{hint}").trim_end().to_owned()
+                })?;
             }
             l.pick("Codex 共享 app-server 已启动。", "Started the shared Codex app-server.").into()
         }
@@ -168,6 +174,21 @@ async fn ensure_codex(
         }
     };
     Ok(Some(message))
+}
+
+// Match Codex's explicit diagnostics only. A generic access error may
+// still be recoverable by the fallback for older Codex versions.
+fn windows_launch_hint(error: &str, l: Locale) -> Option<&'static str> {
+    if error.contains("start the Windows daemon from a non-elevated terminal")
+        || error.contains("this Windows launcher prevents background processes from outliving it")
+    {
+        Some(l.pick(
+            "请登录 Windows 桌面，在非管理员终端直接运行 `codex app-server daemon bootstrap`。Senate 托管会话默认使用独立的 app-server。",
+            "From a non-administrator terminal on the Windows desktop, run `codex app-server daemon bootstrap` directly. Senate hosted sessions use dedicated app-servers by default.",
+        ))
+    } else {
+        None
+    }
 }
 
 async fn daemon_command(program: &Path, home: Option<&Path>, verb: &str) -> Result<(), String> {
@@ -223,5 +244,28 @@ pub(crate) async fn connect_hosted(
             })
         }
         result => result.map_err(|e| e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_windows_launch_restrictions_skip_the_fallback() {
+        for error in [
+            "Error: start the Windows daemon from a non-elevated terminal; shared clients must not inherit administrator privileges",
+            "Error: this Windows launcher prevents background processes from outliving it (for example, cargo run)",
+        ] {
+            for locale in Locale::ALL {
+                assert!(
+                    windows_launch_hint(error, locale)
+                        .is_some_and(|hint| hint.contains("codex app-server daemon bootstrap"))
+                );
+            }
+        }
+        for error in ["Access is denied.", "unrecognized subcommand 'bootstrap'"] {
+            assert!(windows_launch_hint(error, Locale::En).is_none());
+        }
     }
 }
