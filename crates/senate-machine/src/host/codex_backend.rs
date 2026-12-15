@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use agentamer::harness::codex::ExpectedHook;
+pub(crate) use agentamer::harness::codex::strip_verbatim_path;
 use anyhow::{Context, Result, ensure};
 use senate_core::EventId;
-use senate_host::harness::codex::ExpectedHook;
-pub(crate) use senate_host::harness::codex::strip_verbatim_path;
 use sha2::{Digest, Sha256};
 #[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -79,10 +79,10 @@ fn directory(paths: &Paths, id: &EventId) -> PathBuf {
 }
 
 #[cfg(not(target_os = "linux"))]
-use senate_host::harness::codex::background_command;
+use agentamer::harness::codex::background_command;
 #[cfg(test)]
-pub(crate) use senate_host::harness::codex::canonical_plain_path;
-pub use senate_host::harness::codex::{codex_trust_keys, projects_trust_override};
+pub(crate) use agentamer::harness::codex::canonical_plain_path;
+pub use agentamer::harness::codex::{codex_trust_keys, projects_trust_override};
 
 // The supervisor and its app-server must agree on the instance even
 // when a global hook is neutral or a different instance launched us.
@@ -272,10 +272,9 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
         &crate::install::codex::home(None)?.join("config.toml"),
         Some(paths.home()),
     )?;
-    let mut backend = senate_host::harness::codex::Server::start_with_config(
-        program, cwd, &digest, READY, &config,
-    )
-    .await?;
+    let mut backend =
+        agentamer::harness::codex::Server::start_with_config(program, cwd, &digest, READY, &config)
+            .await?;
     let owner = backend.owner.clone();
     let upstream = backend.address;
     write_metadata(&dir.join("owner"), &owner)?;

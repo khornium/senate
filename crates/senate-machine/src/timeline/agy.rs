@@ -50,11 +50,7 @@ pub(super) fn path(session: &Session) -> Option<PathBuf> {
     {
         return Some(hint.to_owned());
     }
-    Some(
-        dirs::home_dir()?
-            .join(".gemini/antigravity-cli/conversations")
-            .join(filename),
-    )
+    dirs::home_dir().and_then(|home| agentamer::harness::agy::conversation_db_path(&home, id))
 }
 
 #[derive(Debug)]

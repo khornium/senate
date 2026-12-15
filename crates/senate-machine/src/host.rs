@@ -9,7 +9,7 @@ pub(crate) mod dnd;
 
 pub(crate) mod evidence;
 
-pub(crate) use senate_host::terminal::keys;
+pub(crate) use agentamer::terminal::keys;
 pub(crate) mod look;
 #[cfg(unix)]
 pub(crate) mod paste;
@@ -54,7 +54,7 @@ pub(crate) mod paste {
 }
 mod picker;
 pub mod prompt;
-use senate_host::terminal::{emulation, input, keyboard, scroll};
+use agentamer::terminal::{emulation, input, keyboard, scroll};
 pub mod scratch;
 
 mod terminal;
@@ -150,11 +150,11 @@ pub(crate) const FOCUS: u8 = 4;
 /// focus-out (`CSI O`) so unfocused attachments yield the write lock.
 const ENABLE_FOCUS_REPORTING: &[u8] = b"\x1b[?1004h";
 
-use senate_host::pty::Launch;
+use agentamer::pty::Launch;
 #[cfg(test)]
-use senate_host::pty::PtyWriter;
+use agentamer::pty::PtyWriter;
 
-use senate_host::terminal::Tty;
+use agentamer::terminal::Tty;
 
 pub(crate) fn directory(paths: &Paths, id: &EventId) -> PathBuf {
     hosts(paths).join(id.to_string())
@@ -810,7 +810,7 @@ fn resolve_program(program: &Path) -> anyhow::Result<PathBuf> {
     } else {
         Some(program.to_owned())
     }
-    .map(senate_host::harness::codex::native_program)
+    .map(agentamer::harness::codex::native_program)
     .filter(|path| {
         executable(path)
             && !path
@@ -1120,7 +1120,7 @@ pub async fn run(
         if !session.resume {
             arm_agy_bootstrap(paths, id)?;
         }
-        senate_host::harness::agy::add_directory(command, &scope)?
+        agentamer::harness::agy::add_directory(command, &scope)?
             .env(HOME_ENV, paths.home())
             .env(crate::paths::HOSTED_HOME_ENV, paths.home())
     } else {
@@ -1131,7 +1131,7 @@ pub async fn run(
         paths.home(),
         &id.to_string(),
     ));
-    let senate_host::pty::Session {
+    let agentamer::pty::Session {
         mut child,
         reader: pty_read,
         writer: pty_write,
@@ -1573,7 +1573,7 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
         codex_override,
         scheme,
     } = *ctx;
-    use senate_host::harness::{self, agy, codex};
+    use agentamer::harness::{self, agy, codex};
     let program = match runtime {
         HostedRuntime::Codex => codex::native_program(session.program.to_path_buf()),
         _ => session.program.to_path_buf(),

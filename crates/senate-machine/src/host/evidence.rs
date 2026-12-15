@@ -13,7 +13,7 @@ pub(crate) enum Hook {
     Conflicting,
 }
 
-pub(crate) use senate_host::terminal::{Program, ProgramReport};
+pub(crate) use agentamer::terminal::{Program, ProgramReport};
 
 fn evidence(program: Program, at: i64) -> Evidence {
     match program {

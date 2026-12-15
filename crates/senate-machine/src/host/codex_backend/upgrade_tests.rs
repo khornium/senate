@@ -120,7 +120,7 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
             );
             assert_eq!(hooks[event][0]["hooks"][0]["command"].as_str(), Some(command.as_str()));
             let key = format!("/<session-flags>/config.toml:{label}:0:0");
-            let hash = senate_host::harness::codex::command_hash(&label, &command, 10);
+            let hash = agentamer::harness::codex::command_hash(&label, &command, 10);
             assert_eq!(hooks["state"][&key]["trusted_hash"].as_str(), Some(hash.as_str()));
         }
         assert!(!paths.home().join(".codex/config.toml").exists());

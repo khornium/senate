@@ -51,7 +51,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use senate_host::harness::claude::approval_signal;
+use agentamer::harness::claude::approval_signal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

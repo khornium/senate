@@ -168,7 +168,7 @@ impl std::str::FromStr for ReviewMode {
     }
 }
 
-use senate_host::harness::codex::client::CodexSandbox;
+use agentamer::harness::codex::client::CodexSandbox;
 
 /// A review mode as Codex's app-server takes it. The approval policy is
 /// `untrusted` (ask before every edit and every command that is not a
@@ -182,7 +182,7 @@ pub(crate) struct CodexReview {
     pub(crate) approvals_reviewer: &'static str,
 }
 
-impl From<CodexReview> for senate_host::harness::codex::client::Review {
+impl From<CodexReview> for agentamer::harness::codex::client::Review {
     fn from(review: CodexReview) -> Self {
         Self {
             approval_policy: review.approval_policy,

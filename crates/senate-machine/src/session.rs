@@ -183,7 +183,7 @@ impl Runtime {
 
 /// Antigravity hooks and MCP metadata name the root conversation by UUID.
 pub fn agy_session_key(id: &str) -> Option<String> {
-    senate_host::harness::agy::valid_id(id)
+    agentamer::harness::agy::valid_id(id)
         .then(|| Runtime::Agy.session_key(&id.to_ascii_lowercase()))
 }
 
@@ -525,7 +525,7 @@ pub(crate) async fn agy_launch_session(
     actor: &crate::kernel_process::BoundProcess,
     home: &Path,
 ) -> Option<String> {
-    let id = senate_host::harness::agy::discover(actor, home, crate::testenv::confined).await?;
+    let id = agentamer::harness::agy::discover(actor, home, crate::testenv::confined).await?;
     Some(Runtime::Agy.session_key(&id))
 }
 
@@ -534,11 +534,11 @@ pub(crate) async fn agy_owned_presence(pid: u32, session: &str) -> bool {
     let (Some(home), Some(id)) = (dirs::home_dir(), Runtime::Agy.native_id(session)) else {
         return false;
     };
-    senate_host::harness::agy::owns_lock(&home, pid, id, crate::testenv::confined).await
+    agentamer::harness::agy::owns_lock(&home, pid, id, crate::testenv::confined).await
 }
 
 fn agy_conversation_open_in(home: &Path, session_id: &str) -> Option<bool> {
-    senate_host::harness::agy::is_open(home, Runtime::Agy.native_id(session_id)?)
+    agentamer::harness::agy::is_open(home, Runtime::Agy.native_id(session_id)?)
 }
 
 /// The working directory of the nearest process above this one that works
@@ -558,7 +558,7 @@ pub async fn ancestor_cwd(timeout: Duration) -> Option<PathBuf> {
     None
 }
 
-pub use senate_host::process::pid_alive;
+pub use agentamer::process::pid_alive;
 
 #[cfg(test)]
 mod tests {

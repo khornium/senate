@@ -26,7 +26,7 @@ use senate_core::Locale;
 pub const SOCKET_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 #[cfg(windows)]
-pub use senate_host::win::without_verbatim;
+pub use agentamer::win::without_verbatim;
 
 #[cfg(not(windows))]
 pub fn without_verbatim(path: &Path) -> PathBuf {

@@ -2,12 +2,12 @@
 //! user layer for duplicates. Never promote project hooks to trusted flags.
 use crate::install::{env_matches, equivalent, split_home};
 use crate::{delivery::codex::HostedAppServer, install, ipc::HostedRuntime, mcp::SERVER_NAME};
-use anyhow::{Context, Result};
-use senate_core::Locale;
-use senate_host::{
+use agentamer::{
     harness::{StdioServer, claude, codex},
     pty::Launch,
 };
+use anyhow::{Context, Result};
+use senate_core::Locale;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -1080,7 +1080,7 @@ mod tests {
             user["permissions"]["allow"] = allow;
             fs::write(&path, user.to_string())?;
             let host = tempfile::tempdir()?;
-            use senate_host::harness::agy;
+            use agentamer::harness::agy;
             let _launch = agy::session_with_permissions(
                 Launch::new("agy"),
                 dir,

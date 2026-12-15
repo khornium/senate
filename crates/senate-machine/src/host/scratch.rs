@@ -365,11 +365,11 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
     Viewer::lock(&viewer).record();
     let scheme = emulation::system_scheme().await;
     // Preserve the opener's sandbox and environment, excluding hosted markers.
-    let senate_host::pty::Session {
+    let agentamer::pty::Session {
         mut child,
         reader: mut pty_read,
         writer: pty_write,
-    } = senate_host::pty::Launch::new(first)
+    } = agentamer::pty::Launch::new(first)
         .args(rest)
         .current_dir(program.cwd)
         .env("TERM", "xterm-256color")
@@ -445,10 +445,7 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
 /// End the program's process group, unless the program already ended:
 /// what it left behind is hung up on when the host drops the PTY.
 #[cfg(unix)]
-async fn stop(
-    child: &mut senate_host::pty::HostedChild,
-    exited: &AtomicBool,
-) -> anyhow::Result<()> {
+async fn stop(child: &mut agentamer::pty::HostedChild, exited: &AtomicBool) -> anyhow::Result<()> {
     if exited.load(Ordering::Acquire) {
         return Ok(());
     }

@@ -744,7 +744,6 @@ Chinese and English are both first-class.
 | `senate-server` | The supervision tree over the log, the HTTP/SSE API, authentication, seating, the boundary rule, name resolution, chairs, secretaries and child Senates. |
 | `senate-speaker` | The built-in session: the engine on a model that works the Speaker's desk as its secretary (or is the Speaker of an unattended root). |
 | `senate-work` | The Speaker's hands: coding work on request, in a container, delivered as a branch or PR. |
-| `senate-host` | [Reusable local runtime](host-runtime.md) for agent launch, native protocols, process identity, supervision, PTY/ConPTY and terminal state. The embedding application owns policy, private directories and executable selection. |
 | `senate-ipc` | What every client of a developer machine shares and nothing above depends back on: where the machine's files live (`paths`), the local transport to its daemon (`local`: a Unix socket, a named pipe on Windows) and the HTTP/SSE client of a Senate server (`client`). No daemon, terminal, MCP or command-line dependency. |
 | `senate-machine` | The developer-machine side: the daemon `senated --machine` runs, its IPC protocol (`ipc`), sessions, delivery, hosted terminals, MCP tools (the presiding and chair ones too) and hooks, over the Senate a machine serves. Re-exports senate-ipc's modules under their own names. |
 | `senate-bridge` | The `senate` command (`cli`, `update`, `init`, `speak`): the only crate with `clap`, completions, the updater's archive formats and QR codes. Re-exports every senate-machine module under its own name. |
@@ -755,10 +754,14 @@ Chinese and English are both first-class.
 The Speaker and gateways reach the log only through the `Hub` seam in
 `senate-core`. Only `senated` assembles them. On a developer machine,
 `senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
-combines `senate-ipc` and `senate-host`. On Windows, IPC also uses the
-host library's Windows primitives with default features disabled.
-`senate-host` depends on no Senate crate. The machine adapter owns the
-detached helper protocol, admission, recovery, approvals and delivery.
+combines `senate-ipc` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
+0.1.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
+identity, PTY/ConPTY, terminal state and native agent protocols. On Windows,
+IPC uses the library's Windows primitives with default features disabled.
+The machine adapter owns the detached helper protocol, admission, recovery,
+approvals, delivery, hook ownership checks and localized diagnostics.
+See the [release order](release.md#native-host-dependency) for local development
+and the switch to the published crate.
 The daemon and apps never build the command line.
 
 ```text

@@ -1,9 +1,9 @@
 //! Host directory lookups for terminal prompt signals.
 use super::directory;
 use crate::paths::Paths;
+pub use agentamer::terminal::prompt::QUIET;
+pub(crate) use agentamer::terminal::prompt::*;
 use senate_core::EventId;
-pub use senate_host::terminal::prompt::QUIET;
-pub(crate) use senate_host::terminal::prompt::*;
 
 /// What the host's marker says, if it has one.
 pub(crate) fn read(paths: &Paths, id: &EventId) -> Option<ScreenPrompt> {

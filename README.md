@@ -113,6 +113,10 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 - **[Native macOS Companion App](apps/macos/README.md)** — SwiftUI menu-bar app for live inboxes, approvals, Speaker's desk, and history.
 - **Specialized guides:** [Observe a Senate](docs/observe.md) · [Build your own scene](docs/observe/build-your-own-scene.md) · [Chat Gateway IPC](docs/chat-gateway-ipc.md) · [Person Guard](docs/person-guard.md) · [Worker Credentials](docs/worker-credentials.md) · [Release Process](docs/release.md)
 
+The oops-rs stack uses [agentamer](https://github.com/oops-rs/agentamer) as its
+standalone native-agent hosting library. Senate supplies the session, approval
+and delivery policies described in [Local agent hosting](docs/host-runtime.md).
+
 <details>
 <summary>Workspace Crates</summary>
 
@@ -126,7 +130,6 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 | [`senate-work`](crates/senate-work) | `0.37.2` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
 | [`senate-markdown`](crates/senate-markdown) | `0.37.2` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
 | [`senate-remote-admin`](crates/senate-remote-admin) | `0.37.2` | Root-owned administrator helper for remote machine authorization (experimental). |
-| [`senate-host`](crates/senate-host) | `0.37.2` | Standalone agent processes, PTY/ConPTY, screen state and native harness adapters. No Senate domain dependencies. |
 | [`senate-ipc`](crates/senate-ipc) | `0.37.2` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
 | [`senate-machine`](crates/senate-machine) | `0.37.2` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
 | [`senate-bridge`](crates/senate-bridge) | `0.37.2` | The library behind the `senate` CLI. |

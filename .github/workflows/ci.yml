@@ -72,18 +72,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Check senate-host has no other Senate dependencies
-        shell: bash
-        run: |
-          cargo tree --locked -p senate-host -e normal --color never --prefix none --format '{p}' |
-            awk '$1 ~ /^senate/ && $1 != "senate-host" { print "Unexpected dependency:", $0; exit 1 }'
-
-      - name: Verify packaged senate-host as an independent consumer
-        if: runner.os == 'Linux'
-        run: |
-          cargo package --locked -p senate-host
-          ./scripts/test-host-package.sh
-
       - name: Build senate and senated
         run: cargo build --locked -p senate -p senated --bin senate --bin senated
 

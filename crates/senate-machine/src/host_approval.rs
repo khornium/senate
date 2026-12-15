@@ -3,9 +3,9 @@
 use senate_core::{Address, CommitteeId, EventId, SenatorName, Seq};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use senate_host::terminal::observed_at;
+pub(crate) use agentamer::terminal::observed_at;
 
-pub use senate_host::harness::claude::{ClaudeApprovalSignal, tool_label};
+pub use agentamer::harness::claude::{ClaudeApprovalSignal, tool_label};
 
 /// One permission request currently confirmed by the Codex connection.
 #[derive(Clone)]

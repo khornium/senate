@@ -316,7 +316,7 @@ fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::R
             .filter(|(_, group)| *group == &expected)
         {
             let hash =
-                senate_host::harness::codex::command_hash(&label, &command, timeout_for(event));
+                agentamer::harness::codex::command_hash(&label, &command, timeout_for(event));
             let key = format!("{}:{label}:{index}:0", path.display());
             let states = hooks
                 .entry("state")
@@ -598,7 +598,7 @@ enabled = false
         assert_eq!(states[&old]["trusted_hash"].as_str(), Some("keep"));
         assert_eq!(states[&key]["enabled"].as_bool(), Some(false));
         let expected_hash =
-            senate_host::harness::codex::command_hash("stop", &hook_command(EXE, "stop"), 10);
+            agentamer::harness::codex::command_hash("stop", &hook_command(EXE, "stop"), 10);
         #[cfg(not(windows))]
         assert_eq!(
             expected_hash,

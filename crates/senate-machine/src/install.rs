@@ -53,8 +53,8 @@ pub mod scoped {
     pub use crate::host::scoped::{
         agy_permissions, claude_session_for_home, codex_config_for_home, native_agy_ready,
     };
-    pub use senate_host::harness::codex::{command_hash, projects_trust_override};
-    pub use senate_host::pty::Launch;
+    pub use agentamer::harness::codex::{command_hash, projects_trust_override};
+    pub use agentamer::pty::Launch;
 }
 
 pub mod agy;

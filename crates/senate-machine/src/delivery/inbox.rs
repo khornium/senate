@@ -1,5 +1,5 @@
 //! Confine delivery before opening a runtime inbox.
-pub use senate_host::harness::claude::inbox::{
+pub use agentamer::harness::claude::inbox::{
     InboxError, MAX_REPLY, PushOptions, auth_frame, user_frame,
 };
 use std::path::Path;
@@ -16,5 +16,5 @@ pub async fn push(
     if !crate::testenv::confined(socket) {
         return Err(InboxError::Outside(socket.to_path_buf()));
     }
-    senate_host::harness::claude::inbox::push(socket, token, text, options).await
+    agentamer::harness::claude::inbox::push(socket, token, text, options).await
 }

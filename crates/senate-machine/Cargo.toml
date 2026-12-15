@@ -32,7 +32,7 @@ updater = ["dep:zip", "dep:semver"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
-senate-host = { workspace = true, features = ["runtime"] }
+agentamer = { workspace = true, features = ["runtime"] }
 senate-ipc.workspace = true
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
@@ -116,7 +116,7 @@ cc = "1"
 pty-process.workspace = true
 
 [dev-dependencies]
-senate-host = { workspace = true, features = ["test-support"] }
+agentamer = { workspace = true, features = ["test-support"] }
 senate-server.workspace = true
 senate-log.workspace = true
 axum = { workspace = true }

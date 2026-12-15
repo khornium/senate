@@ -6,6 +6,25 @@ to a seat, the persisted session and the right to reconnect or send input.
 A native thread can outlive its terminal. Closing a viewer has no effect on
 the process. These distinctions determine the library boundary.
 
+## External dependency
+
+Senate uses [oops-rs/agentamer](https://github.com/oops-rs/agentamer) 0.1.0
+with default features disabled. Machine enables `runtime` and adds
+`test-support` for tests. IPC uses `agentamer::win` only on Windows.
+Packaging and standalone consumer tests live upstream.
+
+During Stage A, with a sibling checkout of `oops-rs/agentamer`, run from the
+Senate workspace root and pass the patch on each Cargo invocation.
+
+```sh
+cargo --config 'patch.crates-io.agentamer.path="../agentamer"' test --locked -p senate-machine --lib
+```
+
+The patched lock entry has no registry source or checksum. After publishing
+agentamer 0.1.0 to crates.io, run `cargo update -p agentamer` in Senate without
+the patch, verify the registry source and checksum and commit the lockfile
+before [Senate regression and release](release.md#native-host-dependency).
+
 ## Audit and dependency direction
 
 The starting point was a clean local main at `1e2e00ac` after PostgreSQL
@@ -32,9 +51,9 @@ senated                 -> senate-machine
 senate-app-core (UniFFI) -> senate-machine
 senate-machine -> senate-ipc -> senate-a2a, senate-core, HTTP/SSE
                -> senate-acp
-               -> senate-host (runtime) -> third-party crates only
-senate-ipc     -> senate-host (Windows only, default features off)
-independent-consumer -> senate-host (runtime)
+               -> agentamer (runtime) -> third-party crates only
+senate-ipc     -> agentamer (Windows only, default features off)
+independent-consumer -> agentamer (runtime)
 ```
 
 The CLI, service, app and end-to-end fixtures keep their existing entry
@@ -48,7 +67,7 @@ and bridge re-exports remain. There is no new wire format or SQLite migration.
 
 ## What moved and who owns it
 
-| Original code | Destination under `senate-host/src` | What the adapter still owns |
+| Original code | Destination under `agentamer/src` | What the adapter still owns |
 | --- | --- | --- |
 | `kernel_process.rs`, PID probing in `host.rs`, macOS boot query | `process.rs` | Machine scopes, platform signing, path pins and admission using PID, birth and boot identity |
 | `senate-ipc/src/win.rs` and Windows path normalization | `win.rs`, re-exported by IPC | Named pipe transport and machine-specific job naming and recovery |
@@ -110,14 +129,16 @@ There is no second ACP implementation or bundled ACP backend in this library.
 
 ## Rust surface and configuration contract
 
-See the [crate README](../crates/senate-host/README.md) and
-[standalone fixture](../crates/senate-host/tests/standalone.rs). The
+See the [crate README](https://github.com/oops-rs/agentamer#readme) and
+[standalone fixture](https://github.com/oops-rs/agentamer/blob/main/tests/standalone.rs). The
 concrete `pty::Launch` accepts a program, OS-native arguments, environment
 overrides/removals and a working directory. `spawn` returns independent
 reader and writer halves plus `HostedChild` with `identity`, `try_wait`,
 `wait` and `stop_group`. Keep the child until reaped. `process::BoundProcess`
-provides liveness and ancestry checks. `terminal::Tty` handles output, resize
-and rejoin. `terminal::screen` maintains a bounded VT mirror, changes and
+provides liveness, ancestry and direct child checks. Only a verified live
+process without children returns true from `childless()`.
+`terminal::Tty` handles output, resize and rejoin.
+`terminal::screen` maintains a bounded VT mirror, changes and
 snapshots. Input and prompt classifiers produce observations only.
 
 * `harness::command` clears inherited native session identifiers and applies
@@ -135,16 +156,22 @@ snapshots. Input and prompt classifiers produce observations only.
   and restore, updates already-loaded threads and rejects unreviewed modes.
   The command channel skips unrelated notifications. The separate event
   connection and approval responders remain in Machine. The lightweight
-  WebSocket framing assumes a trusted local stream.
+  WebSocket framing assumes a trusted local stream. Senate supplies the
+  command matcher to `check_hook_coverage_with_owner` and maps coverage
+  states to English and Chinese messages. Matching an executable and hook
+  subcommand identifies possible drift. Trust still requires the exact hash.
 * `claude::session_with_config` accepts a quoted observer, lifecycle
   commands, an inbox preference and an optional stdio MCP server.
   Machine resolves the bridge executable and selects missing declarations.
   Inbox framing is local, undocumented and bounded. Registration and
-  transcript association stay in Machine.
+  transcript association stay in Machine. A finished tool clears the matching
+  approval by fingerprint, including failed and interrupted tools.
 * `agy::session_with_grants` selects an interactive prompt or conversation
   resume, trusts just the selected workspace and includes caller-provided
   permission rules. Presence discovery on macOS checks unique descriptors
-  and lock ownership against a live actor.
+  and lock ownership against a live actor. Senate validates its session key
+  and transcript hint, then falls back to `agy::conversation_db_path` for
+  the native database location. Senate owns the read-only timeline reader.
 * A trusted caller provides a fresh private session directory. Files are
   exclusive creations with mode 0600 on Unix. The caller retains them for
   the lifetime of the process and cleans up even on launch failure. The
@@ -159,7 +186,10 @@ A completed turn is already history. The current channels preserve this
 distinction, including late hooks, without synthesizing a second turn.
 Native permission requests remain separate from approval decisions.
 
-## Measurements and ablation
+## Historical measurements of the in-tree extraction
+
+These numbers cover the original move out of Machine, before the library
+became an external dependency. They describe that revision’s feature set.
 
 Measurements are from an Apple Silicon Mac, Rust 1.100.1,
 `aarch64-apple-darwin`, with unchanged defaults and the workspace lockfile.
@@ -174,7 +204,7 @@ for the external consumer.
 | senate-machine | 48 → 48 | 186 → 187 | 234 → 235 | 8 → 9 |
 | senate | 1 → 1 | 268 → 269 | 269 → 270 | 12 → 13 |
 | senated | 23 → 23 | 281 → 282 | 304 → 305 | 13 → 14 |
-| senate-host | 13 | 39 | 52 | 0 |
+| Original host crate | 13 | 39 | 52 | 0 |
 | independent-consumer | 3 | 53 | 56 | 1 |
 
 The review follow-up removed `chrono` and its transitive `num-traits` from
@@ -225,12 +255,10 @@ recreate authentication framing, session selection and thread calls.
 Sharing the Windows primitives avoids duplicating unsafe OS code or pulling
 the IPC client into Host. With default features off the Windows tree was
 just `windows-sys` and `windows-link`. On Unix this mode offers no runtime.
-Production Machine requests `runtime` explicitly. No per-agent feature is
-advertised. A future headless client could separate VT, Unicode width,
-ConPTY and Unix PTY from process supervision and RPC. Codex uses TOML for
-trust overrides and Claude uses SHA-256 for permission fingerprints.
-Recheck actual feature unification before splitting them. ACP already
-remains optional through the caller. Platform code is target-gated.
+The external library now exposes `process`, `pty`, `terminal`, `codex`, `claude`
+and `agy` features. Machine requests their union through `runtime`. Codex uses
+TOML for trust overrides and Claude uses SHA-256 for permission fingerprints.
+ACP remains optional through the caller. Platform code is target-gated.
 
 ## Scoped integration references
 
@@ -386,7 +414,7 @@ warning and releases delivery. On restore this timeout starts at the
 first input. The terminal sandbox may block CLI access to the daemon
 socket. Senate leaves sandbox policy unchanged.
 
-## Verification record
+## Historical verification of the in-tree extraction
 
 On macOS all builds used temporary HOME and SENATE_HOME directories,
 with the three inherited `SENATE_HOSTED_*` markers removed, native session
@@ -401,8 +429,8 @@ used local process access with the same temporary homes.
   adds the new package and edges. The debug macOS linker also warned about
   the senated unwind table size.
 * The isolated library run passed 76 unit tests and six integration tests.
-  `scripts/test-host-package.sh` creates a separate Cargo workspace beside
-  the unpacked package, checks the locked consumer dependency tree and runs
+  The original packaging script created a separate Cargo workspace beside
+  the unpacked package, checked the locked consumer dependency tree and ran
   all six tests against that package. The helper is the consumer's own test
   executable. It exercises two simultaneous independent homes, cwd, argument
   and environment handling, a bound PID, resize, terminal I/O, normal stop,
@@ -450,15 +478,5 @@ includes the test modules and the Unix-only listing helper is now gated.
 All 82 Host tests and the six packaged consumer tests passed again. Six
 targeted Machine tests passed for listing updates and process binding.
 The offline script removed both temporary homes and the consumer workspace on
-success and on a forced missing-package error. CI now checks the normal
-Host dependency tree on every platform and fails on another Senate package.
-
-To reproduce the independent check from a clean working tree and a Cargo
-cache populated by the workspace build, run the following under the isolated
-environment described above.
-
-```sh
-cargo test --locked -p senate-host
-cargo package --locked --offline -p senate-host
-./scripts/test-host-package.sh
-```
+success and on a forced missing-package error. The standalone repository
+now owns the package checks. Senate CI exercises the consuming adapters.

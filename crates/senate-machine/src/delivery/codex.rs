@@ -77,7 +77,7 @@
 //!   `sandbox_mode = "danger-full-access"` configured, a typed turn left a
 //!   `read-only` thread as it was.
 
-pub use senate_host::harness::codex::ws;
+pub use agentamer::harness::codex::ws;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -188,7 +188,7 @@ pub(crate) fn default_program() -> PathBuf {
 /// the one to start (a batch file cannot be spawned directly, and through
 /// `cmd /c` its arguments would be reparsed), and the one a running
 /// session's process is. Anything else is returned as it is.
-pub(crate) use senate_host::harness::codex::native_program;
+pub(crate) use agentamer::harness::codex::native_program;
 
 /// How the bridge reaches the app-server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,9 +269,78 @@ impl CodexError {
         matches!(self, Self::DaemonDown { .. })
     }
 }
-pub(crate) use senate_host::harness::codex::client::CodexModel;
-pub use senate_host::harness::codex::client::ThreadState;
-use senate_host::harness::codex::client::{Client, RpcError};
+pub(crate) use agentamer::harness::codex::client::CodexModel;
+pub use agentamer::harness::codex::client::ThreadState;
+use agentamer::harness::codex::client::{Client, HookCoverageState, RpcError};
+
+// A changed command is evidence of drift only when we can identify the
+// handler. Never use a command prefix as positive evidence of trust.
+fn is_senate_hook_command(command: &str) -> bool {
+    // Only recognize the literal forms used by the launchers, including
+    // quoted home directories and Windows executable paths.
+    fn word(input: &str) -> Option<(String, &str)> {
+        let input = input.trim_start();
+        let mut out = String::new();
+        let mut quote = None;
+        let mut chars = input.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match quote {
+                Some(q) if q == c => quote = None,
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None if c.is_whitespace() => return Some((out, &input[i..])),
+                None if c == '\\' && chars.as_str().starts_with('\'') => out.push(chars.next()?.1),
+                _ => out.push(c),
+            }
+        }
+        (quote.is_none() && !out.is_empty()).then_some((out, ""))
+    }
+    let Some((program, args)) = word(command) else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "senate" | "senate.exe" | "senate-bridge" | "senate-bridge.exe"
+    ) {
+        return false;
+    }
+    let Some((flag, rest)) = word(args) else {
+        return false;
+    };
+    let args = if flag == "--home" {
+        let Some((_, args)) = word(rest) else {
+            return false;
+        };
+        args
+    } else if flag.starts_with("--home=") {
+        rest
+    } else {
+        return flag == "hook";
+    };
+    word(args).is_some_and(|(sub, _)| sub == "hook")
+}
+
+fn hook_coverage_summary_en(overall: HookCoverageState) -> Option<&'static str> {
+    use HookCoverageState::*;
+    Some(match overall {
+        Verified => return None,
+        Missing => "A required Senate hook is missing. Check the Codex hook configuration.",
+        Disabled => "A required Senate hook is disabled. Check the Codex hook settings.",
+        Untrusted => "A Senate hook changed or lacks trust. Review it in Codex before trusting it.",
+        Unknown => "Could not verify Senate hooks in Codex.",
+    })
+}
+
+fn hook_coverage_summary_zh(overall: HookCoverageState) -> Option<&'static str> {
+    use HookCoverageState::*;
+    Some(match overall {
+        Verified => return None,
+        Missing => "缺少必要的 Senate 钩子，请检查 Codex 钩子配置。",
+        Disabled => "必要的 Senate 钩子已禁用，请检查 Codex 钩子设置。",
+        Untrusted => "Senate 钩子已变更或未受信任，请先在 Codex 中审核再决定是否信任。",
+        Unknown => "无法验证 Codex 中的 Senate 钩子。",
+    })
+}
 
 // Preserve the error variants exposed by the existing delivery API.
 impl From<RpcError> for CodexError {
@@ -397,14 +466,19 @@ impl AppServer {
         cwd: PathBuf,
         locale: senate_core::Locale,
     ) {
-        use senate_host::harness::codex::client::HookCoverageState::*;
+        use HookCoverageState::*;
         let probe = async {
             let expected = crate::host::codex_backend::expected_hooks(&paths, &host_id).ok()?;
             let mut server = Self::connect(&transport).await.ok()?;
             Some(
                 server
                     .client
-                    .check_hook_coverage(Some(&thread_id), Some(&cwd), &expected)
+                    .check_hook_coverage_with_owner(
+                        Some(&thread_id),
+                        Some(&cwd),
+                        &expected,
+                        is_senate_hook_command,
+                    )
                     .await,
             )
         };
@@ -412,7 +486,10 @@ impl AppServer {
             tracing::debug!("Codex session hook check unavailable");
             return;
         };
-        let Some(message) = locale.pick(report.summary_zh(), report.summary_en()) else {
+        let Some(message) = locale.pick(
+            hook_coverage_summary_zh(report.overall),
+            hook_coverage_summary_en(report.overall),
+        ) else {
             return;
         };
         match report.overall {
@@ -891,6 +968,67 @@ impl DeliveryAdapter for CodexAppServerAdapter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn recognizes_only_senate_hook_invocations() {
+        for command in [
+            "senate hook start",
+            "/opt/bin/senate-bridge hook stop",
+            "'/a b/senate' --home '/tmp/a b' hook start",
+            r#""C:\Program Files\senate.exe" hook stop"#,
+            r#""C:\x y\Senate-Bridge.EXE" --home="C:\my home" hook start"#,
+            r#"'/tmp/it'\''s/senate' --home=/tmp/dir hook"#,
+        ] {
+            assert!(is_senate_hook_command(command), "{command}");
+        }
+        for command in [
+            "echo senate hook",
+            "other --home=/tmp/senate hook",
+            "not-senate hook",
+            "senate-helper hook",
+            "senate hooks",
+            "senate --home hook",
+            "senate --home 'unfinished hook",
+            "senate --other hook",
+            "senate --home=/tmp/a status hook",
+            "senate",
+            "",
+        ] {
+            assert!(!is_senate_hook_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn hook_diagnostics_are_localized_and_silent_when_verified() {
+        use HookCoverageState::*;
+        assert_eq!(hook_coverage_summary_en(Verified), None);
+        assert_eq!(hook_coverage_summary_zh(Verified), None);
+        for (state, en, zh) in [
+            (
+                Missing,
+                "A required Senate hook is missing. Check the Codex hook configuration.",
+                "缺少必要的 Senate 钩子，请检查 Codex 钩子配置。",
+            ),
+            (
+                Disabled,
+                "A required Senate hook is disabled. Check the Codex hook settings.",
+                "必要的 Senate 钩子已禁用，请检查 Codex 钩子设置。",
+            ),
+            (
+                Untrusted,
+                "A Senate hook changed or lacks trust. Review it in Codex before trusting it.",
+                "Senate 钩子已变更或未受信任，请先在 Codex 中审核再决定是否信任。",
+            ),
+            (
+                Unknown,
+                "Could not verify Senate hooks in Codex.",
+                "无法验证 Codex 中的 Senate 钩子。",
+            ),
+        ] {
+            assert_eq!(hook_coverage_summary_en(state), Some(en));
+            assert_eq!(hook_coverage_summary_zh(state), Some(zh));
+        }
+    }
+
     /// The overrides a review mode sends, and the check of what a thread
     /// reports back, in the shapes Codex 0.172's app-server uses.
     #[test]
@@ -898,7 +1036,7 @@ mod tests {
         use crate::review_mode::ReviewMode;
         let overrides = |mode: ReviewMode| {
             let mut params = json!({"cwd": "/w"});
-            senate_host::harness::codex::client::Review::from(mode.codex()).apply(&mut params);
+            agentamer::harness::codex::client::Review::from(mode.codex()).apply(&mut params);
             params
         };
         assert_eq!(

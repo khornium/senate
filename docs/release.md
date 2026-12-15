@@ -5,6 +5,26 @@ built from the same commit. One script does the part that is only editing:
 `scripts/deploy/bump-version.sh`. Everything that leaves the machine (push, tag,
 publish) is done by hand, on the owner's word, and the script does none of it.
 
+## Native host dependency
+
+[Agentamer](https://github.com/oops-rs/agentamer) is released independently.
+While 0.1.0 is unpublished, Stage A development uses a command-line patch
+from the Senate workspace with a sibling `agentamer` checkout.
+
+```sh
+cargo --config 'patch.crates-io.agentamer.path="../agentamer"' check --locked --workspace --all-targets
+```
+
+Keep the patch out of the manifests and committed Cargo configuration.
+The local lock entry has no source or checksum. An offline registry rehearsal
+in a disposable copy can test the packaged crate, but its lockfile stays there.
+
+1. Publish `agentamer` 0.1.0 to crates.io from `oops-rs/agentamer`.
+2. In Senate, run `cargo update -p agentamer` without the patch.
+3. Verify the 0.1.0 entry in `Cargo.lock` has Cargo's crates.io registry source
+   and a checksum matching the published archive. Commit the updated lockfile.
+4. Run the Senate regression gates below without a patch, then release Senate.
+
 ## 1. Before
 
 On `main`, with everything for the release merged and the tree clean, one
@@ -89,9 +109,8 @@ git push origin main v0.14.0
 cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclude senate-uniffi-bindgen
 ```
 
-Cargo orders the crates by their dependencies. Publish `senate-host` before
-`senate-ipc` (Windows process primitives). Both come before `senate-machine`,
-as does `senate-remote-admin`. Then publish `senate-bridge` before `senate`,
+Cargo orders the crates by their dependencies. Both `senate-ipc` and
+`senate-remote-admin` come before `senate-machine`. Publish `senate-bridge` before `senate`,
 the package that builds the `senate` command.
 
 A published version cannot be replaced. If something is wrong after this

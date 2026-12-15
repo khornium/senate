@@ -54,7 +54,7 @@
 //! A host from before fitting drops it, as it dropped everything a watcher
 //! sent.
 
-pub(crate) use senate_host::terminal::screen::{
+pub(crate) use agentamer::terminal::screen::{
     Change, Frame, MAX_SCREEN, Mirror, Screen, SyncFrames,
 };
 use std::path::Path;
@@ -394,7 +394,7 @@ async fn read_frame(from: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Optio
 mod tests {
     use super::*;
 
-    use senate_host::terminal::screen::BACKLOG;
+    use agentamer::terminal::screen::BACKLOG;
     const HISTORY: usize = 512;
     fn dimension(n: u16) -> std::num::NonZeroU16 {
         std::num::NonZeroU16::new(n).unwrap()
