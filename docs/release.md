@@ -113,21 +113,50 @@ notes (the README's "Remote machines" says why).
 
 Pushing a `v*` tag triggers `Release Binaries` for macOS (`aarch64`),
 Linux (`x86_64`/`aarch64`), and Windows (`x86_64`). Configure these repository
-secrets so macOS releases ship signed binaries (required for `senate spawn` /
-protected hosting on macOS), a signed/notarized `Senate-<version>.dmg`, and an
-updated Homebrew tap:
+secrets so macOS releases ship Developer ID signed binaries, a signed/notarized
+`Senate-<version>.dmg`, and an updated Homebrew tap:
 
 | Secret | Required for | Notes |
 | :--- | :--- | :--- |
-| `MACOS_CERT_P12_BASE64` | Signed macOS CLI/daemon (`SENATE_PERSON_TEAM_ID`) & `Senate-<version>.dmg` | Base64-encoded `.p12` holding the `Developer ID Application` cert + key (`base64 -i cert.p12 \| tr -d '\n'`). Team ID is extracted automatically from `subject.OU`. |
-| `MACOS_CERT_PASSWORD` | Signed macOS builds | Password protecting `MACOS_CERT_P12_BASE64`. |
+| `MACOS_CERT_P12_BASE64` | Every official release (signed macOS CLI/daemon with `SENATE_PERSON_TEAM_ID`, and `Senate-<version>.dmg`) | Base64-encoded `.p12` holding the `Developer ID Application` cert + key (`base64 -i cert.p12 \| tr -d '\n'`). Team ID is extracted automatically from `subject.OU`. |
+| `MACOS_CERT_PASSWORD` | Every official release | Password protecting `MACOS_CERT_P12_BASE64`. |
 | `APPLE_ID` | Apple notarization (optional) | Apple ID for `xcrun notarytool`. |
 | `APPLE_APP_SPECIFIC_PASSWORD` | Apple notarization (optional) | App-specific password from `appleid.apple.com`. |
 | `HOMEBREW_TAP_TOKEN` | Automatic `oops-rs/homebrew-tap` update (optional) | Fine-grained PAT with `contents: write` on `oops-rs/homebrew-tap`. |
 
-Without `MACOS_CERT_P12_BASE64`, macOS tarballs fall back to ad-hoc signatures
-without `SENATE_PERSON_TEAM_ID` (native sessions still work, hosted sessions on
-macOS do not) and the `Senate-<version>.dmg` job is skipped.
+**Official releases fail closed without the certificate.** A pushed `v*`
+tag, or a dispatch without `dry_run`, publishes to the GitHub Release, and
+macOS auto-update and the CDHash pins accept only Developer ID code from team
+`C9389K29F8`. If `MACOS_CERT_P12_BASE64` or `MACOS_CERT_PASSWORD` is missing,
+both the `aarch64-apple-darwin` build and the `Senate.app` DMG job stop with
+an error, and nothing is published. The same happens when the certificate's
+team (its `subject.OU`) is another team. A fork that signs with its own
+Developer ID sets the repository variable `SENATE_RELEASE_TEAM_ID`.
+
+Before anything is packaged or uploaded, CI checks each artifact against the
+Designated Requirement the updater enforces:
+`anchor apple generic and identifier "<id>" and certificate leaf[subject.OU] = "C9389K29F8"`.
+
+| Artifact | Identifier |
+| :--- | :--- |
+| `senate` (tarball, and `Senate.app/Contents/Helpers/senate`) | `dev.senate.cli` |
+| `senated` (tarball, and `Senate.app/Contents/Helpers/senated`) | `dev.senate.daemon` |
+| `Senate.app`, as built and as mounted from the DMG, with its bundle id and version | `ai.elata.senate.macos` |
+| `Senate-<version>.dmg` | (team only) |
+
+`Run workflow` with `dry_run` checked builds without publishing. The
+certificate is then optional: without it, the macOS binaries are ad hoc
+signed and the DMG is skipped. Nothing from a dry run reaches the release or
+the Homebrew tap.
+
+Publishing checks that both macOS assets are present, that every asset is
+non-empty and matches the checksum its build job wrote, and that no asset is
+stray. It then hashes exactly the files it uploads into `SHA256SUMS.txt`. On
+an existing release, a rerun of a failed job re-uploads with `--clobber` and
+sends `SHA256SUMS.txt` last. Afterwards, the job downloads what was published
+and verifies it against `SHA256SUMS.txt`. `SHA256SUMS.txt` comes from the same
+place as the files it lists, so it catches corruption but proves nothing about
+who made them. The Developer ID signatures do that.
 
 ## 7. Installing
 
