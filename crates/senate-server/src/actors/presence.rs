@@ -196,7 +196,9 @@ impl Presence {
         let state = self.lock();
         let mut out: Vec<SenatorName> = state
             .streams
-            .keys()
+            .iter()
+            .filter(|(_, streams)| streams.iter().any(Stream::is_open))
+            .map(|(k, _)| k)
             .chain(state.heartbeats.keys())
             .filter(|(f, _)| f == committee)
             .map(|(_, agent)| agent.clone())

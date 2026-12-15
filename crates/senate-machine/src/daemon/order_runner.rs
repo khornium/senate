@@ -921,37 +921,52 @@ mod tests {
 
     #[test]
     fn only_a_trusted_repository_is_resolved() {
+        let root = std::env::temp_dir().join("senate-trusted-repos-test");
+        let senate = root.join("senate");
+        let senate_wt = root.join("senate-wt");
+        let other = root.join("other");
+        let inherited_repo = root.join("inherited");
+        let nowhere = root.join("nowhere");
         let commons = |dir: &Path| -> Option<PathBuf> {
-            match dir.to_str()? {
-                "/repos/senate" | "/repos/senate-wt" => Some(PathBuf::from("/repos/senate/.git")),
-                "/repos/other" => Some(PathBuf::from("/repos/other/.git")),
-                "/repos/inherited" => Some(PathBuf::from("/repos/inherited/.git")),
-                _ => None,
+            if dir == senate || dir == senate_wt {
+                Some(senate.join(".git"))
+            } else if dir == other {
+                Some(other.join(".git"))
+            } else if dir == inherited_repo {
+                Some(inherited_repo.join(".git"))
+            } else {
+                None
             }
         };
-        let trusted = vec![PathBuf::from("/repos/senate")];
-        let inherited = vec![PathBuf::from("/repos/inherited/.git")];
+        let trusted = vec![senate.clone()];
+        let inherited = vec![inherited_repo.join(".git")];
         // By name, and by an absolute path sharing the trusted common dir.
         assert_eq!(
-            trusted_repo("senate", &trusted, &inherited, commons),
-            Some(PathBuf::from("/repos/senate"))
+            trusted_repo("senate", &trusted, &inherited, commons).as_deref(),
+            Some(senate.as_path())
         );
         assert_eq!(
-            trusted_repo("/repos/senate-wt", &trusted, &inherited, commons),
-            Some(PathBuf::from("/repos/senate-wt"))
+            trusted_repo(senate_wt.to_str().unwrap(), &trusted, &inherited, commons).as_deref(),
+            Some(senate_wt.as_path())
         );
         assert_eq!(
-            trusted_repo("/repos/inherited", &trusted, &inherited, commons),
-            Some(PathBuf::from("/repos/inherited"))
+            trusted_repo(
+                inherited_repo.to_str().unwrap(),
+                &trusted,
+                &inherited,
+                commons,
+            )
+            .as_deref(),
+            Some(inherited_repo.as_path())
         );
         // Untrusted, unknown, or not a repository at all.
         assert_eq!(
-            trusted_repo("/repos/other", &trusted, &inherited, commons),
+            trusted_repo(other.to_str().unwrap(), &trusted, &inherited, commons),
             None
         );
         assert_eq!(trusted_repo("other", &trusted, &inherited, commons), None);
         assert_eq!(
-            trusted_repo("/nowhere", &trusted, &inherited, commons),
+            trusted_repo(nowhere.to_str().unwrap(), &trusted, &inherited, commons),
             None
         );
         assert_eq!(trusted_repo("senate", &[], &[], commons), None);

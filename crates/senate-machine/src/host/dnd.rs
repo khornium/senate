@@ -455,7 +455,10 @@ fn file_path(uri: &str) -> Option<PathBuf> {
     {
         // `/C:/Users/...` on Windows.
         let path = String::from_utf8(bytes).ok()?;
-        Some(PathBuf::from(path.strip_prefix('/').unwrap_or(&path)))
+        let trimmed = path.strip_prefix('/').unwrap_or(&path);
+        Some(PathBuf::from(
+            trimmed.replace('/', std::path::MAIN_SEPARATOR_STR),
+        ))
     }
 }
 
@@ -628,15 +631,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Screen Shot #1.png");
         std::fs::write(&file, b"x").unwrap();
-        let encoded = file
-            .display()
-            .to_string()
-            .replace('%', "%25")
-            .replace(' ', "%20")
-            .replace('#', "%23");
+        let file_uri = |host: &str, path: &std::path::Path| {
+            let mut slash = path.to_string_lossy().replace('\\', "/");
+            if !slash.starts_with('/') {
+                slash.insert(0, '/');
+            }
+            let encoded = slash
+                .replace('%', "%25")
+                .replace(' ', "%20")
+                .replace('#', "%23");
+            format!("file://{host}{encoded}")
+        };
         let list = format!(
-            "# a comment\r\nfile://{encoded}\r\n\r\nfile://localhost{}\nfile://elsewhere/etc/hosts\nhttps://example.com/x\nfile:///no/such/senate/file\n",
-            dir.path().display()
+            "# a comment\r\n{}\r\n\r\n{}\nfile://elsewhere/etc/hosts\nhttps://example.com/x\nfile:///no/such/senate/file\n",
+            file_uri("", &file),
+            file_uri("localhost", dir.path())
         );
         assert_eq!(
             file_paths(list.as_bytes()),

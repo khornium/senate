@@ -1074,11 +1074,22 @@ async fn an_archived_committee_is_cleaned_like_any_other() {
         .to(senator("codex-dead")),
     )
     .await;
-    let archived: senate_core::api::CommitteeArchiveInfo = desk
-        .ipc(Request::ArchiveCommittee {
-            committee: committee(),
-            archived: true,
-            id: None,
+    // `wait_connected(..., false)` sees the SSE stream close before the
+    // reporter's final cursor and `leave` POST finish on a loaded runner.
+    let archived: senate_core::api::CommitteeArchiveInfo =
+        eventually_async("the ended agents' departures reach the server", || async {
+            match desk
+                .try_ipc(Request::ArchiveCommittee {
+                    committee: committee(),
+                    archived: true,
+                    id: None,
+                })
+                .await
+            {
+                Ok(info) => Some(info),
+                Err(e) if e.to_string().contains("still has agents connected") => None,
+                Err(e) => panic!("ArchiveCommittee: {e}"),
+            }
         })
         .await;
     assert!(archived.archived);
@@ -1087,7 +1098,25 @@ async fn an_archived_committee_is_cleaned_like_any_other() {
         include_roles: true,
         ..at_once()
     };
-    let plan: Plan = desk.ipc(Request::CleanupPlan { scope }).await;
+    let plan = eventually_async(
+        "the cleanup plan settles on the archived committee",
+        || async {
+            let plan: Plan = desk
+                .ipc(Request::CleanupPlan {
+                    scope: scope.clone(),
+                })
+                .await;
+            let ours = plan
+                .committees
+                .first()
+                .filter(|c| c.committee == committee())?;
+            (names(&ours.seats) == ["codex-dead"]
+                && names(&ours.roles) == ["codex-first"]
+                && ours.threads.first().is_some_and(|t| t.root == asked.seq))
+            .then_some(plan)
+        },
+    )
+    .await;
     let ours = of(&plan, &committee());
     assert!(ours.archived);
     assert_eq!(names(&ours.seats), ["codex-dead"]);
