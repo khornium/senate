@@ -71,6 +71,9 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         // process reports the port to the real supervisor over its startup pipe.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::fs::create_dir(paths.home().join(".codex")).unwrap();
+        std::fs::create_dir(paths.home().join(".git")).unwrap();
+        let workspace = paths.home().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
         let program = paths.home().join("codex");
         std::fs::write(
             &program,
@@ -93,13 +96,15 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         let (mut terminal_lease, _) = terminal.accept().await.unwrap();
         let mut tui_connection = accept_upgrade(&upstream).await;
         let backend = until(|| owner(&paths, &id)).await;
-        let args = std::fs::read_to_string(paths.home().join("args")).unwrap();
+        let args = std::fs::read_to_string(workspace.join("args")).unwrap();
+        let trust = projects_trust_override(&workspace);
+        assert!(args.lines().any(|arg| arg == trust));
         let flags: toml::Table = toml::from_str(&args.lines()
             .filter(|s| s.starts_with("hooks=") || s.starts_with("mcp_servers="))
             .collect::<Vec<_>>().join("\n")).unwrap();
         let server = &flags["mcp_servers"]["senate"];
         let home_str = paths.home().to_str().unwrap();
-        let inherited = std::fs::read_to_string(paths.home().join("homes")).unwrap();
+        let inherited = std::fs::read_to_string(workspace.join("homes")).unwrap();
         assert_eq!(inherited.lines().collect::<Vec<_>>(), [home_str, home_str]);
         assert_eq!(server["command"].as_str(), daemon.to_str());
         assert_eq!(server["args"][0].as_str(), Some("--home"));
@@ -280,9 +285,14 @@ async fn upgrade_fixture() {
             let _terminal = command(&exe, &paths, &id, "terminal").spawn().unwrap();
             std::future::pending::<()>().await;
         }
-        "supervisor" => supervise(&paths, &id, &paths.home().join("codex"), paths.home())
-            .await
-            .unwrap(),
+        "supervisor" => supervise(
+            &paths,
+            &id,
+            &paths.home().join("codex"),
+            &paths.home().join("workspace"),
+        )
+        .await
+        .unwrap(),
         "terminal" => {
             rustix::process::setsid().unwrap();
             let mut lease = Stream::connect(directory(&paths, &id).join("host"))

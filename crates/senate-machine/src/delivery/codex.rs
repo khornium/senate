@@ -327,7 +327,7 @@ fn hook_coverage_summary_en(overall: HookCoverageState) -> Option<&'static str> 
         Missing => "A required Senate hook is missing. Check the Codex hook configuration.",
         Disabled => "A required Senate hook is disabled. Check the Codex hook settings.",
         Untrusted => "A Senate hook changed or lacks trust. Review it in Codex before trusting it.",
-        Unknown => "Could not verify Senate hooks in Codex.",
+        _ => "Could not verify Senate hooks in Codex.",
     })
 }
 
@@ -338,7 +338,7 @@ fn hook_coverage_summary_zh(overall: HookCoverageState) -> Option<&'static str> 
         Missing => "缺少必要的 Senate 钩子，请检查 Codex 钩子配置。",
         Disabled => "必要的 Senate 钩子已禁用，请检查 Codex 钩子设置。",
         Untrusted => "Senate 钩子已变更或未受信任，请先在 Codex 中审核再决定是否信任。",
-        Unknown => "无法验证 Codex 中的 Senate 钩子。",
+        _ => "无法验证 Codex 中的 Senate 钩子。",
     })
 }
 
@@ -494,10 +494,10 @@ impl AppServer {
         };
         match report.overall {
             Verified => {}
-            Unknown => tracing::debug!(events = ?report.events, "{message}"),
             Missing | Disabled | Untrusted => tracing::warn!(
                 state = ?report.overall, events = ?report.events, warnings_count = report.warnings_count, "{message}"
             ),
+            _ => tracing::debug!(events = ?report.events, "{message}"),
         }
     }
 

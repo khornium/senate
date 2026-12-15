@@ -28,6 +28,9 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization"] }
+
 [dev-dependencies]
 flate2 = { workspace = true }
 tempfile = { workspace = true }

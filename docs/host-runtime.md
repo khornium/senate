@@ -168,9 +168,10 @@ snapshots. Input and prompt classifiers produce observations only.
   Inbox framing is local, undocumented and bounded. Registration and
   transcript association stay in Machine. A finished tool clears the matching
   approval by fingerprint, including failed and interrupted tools.
-* `agy::session_with_grants` selects an interactive prompt or conversation
-  resume, trusts just the selected workspace and includes caller-provided
-  permission rules. Presence discovery on macOS checks unique descriptors
+* `agy::session_with_permissions` selects an interactive prompt or conversation
+  resume and trusts just the selected workspace. Senate passes the complete
+  permissions map to preserve allow, ask and deny rules. Presence discovery
+  on macOS checks unique descriptors
   and lock ownership against a live actor. Senate validates its session key
   and transcript hint, then falls back to `agy::conversation_db_path` for
   the native database location. Senate owns the read-only timeline reader.
@@ -311,6 +312,10 @@ The runtime can still reject its own malformed file. Senate leaves it intact.
 
 ### Claude Code
 
+Claude launch and restore require a hyphenated UUID and an absolute path
+to the private session directory. Invalid selections fail before the
+library writes any settings.
+
 Each new or resumed host owns a fresh `approval-hooks.json` and,
 when needed, `claude-mcp.json`. The host's directory guard keeps them available
 through detach and daemon restart and removes them when the host exits.
@@ -330,6 +335,11 @@ on first use. Attach to review that prompt. The overlay leaves Claude's own
 profile, credentials and history management to Claude.
 
 ### Dedicated Codex
+
+Agentamer defaults to trusting only the working directory. For an admitted
+Senate workspace, the dedicated server opts into enclosing Git root trust
+with `trust_git_root(true)`. The hosted TUI passes the same workspace and
+repository keys to `resume_with_trust`. Both overrides are process-local.
 
 `Server::start_with_config` applies inline TOML `-c hooks=…` and
 `-c mcp_servers=…` to the process that runs the tools. The remote TUI

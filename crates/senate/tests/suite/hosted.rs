@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const BIN: &str = env!("CARGO_BIN_EXE_senate");
 const TIMEOUT: Duration = Duration::from_secs(5);
+const CLAUDE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// Kills every host under a home, and its TUI, when dropped: for a test
 /// that starts `session-host` itself rather than through a [`Harness`].
@@ -725,7 +726,7 @@ async fn host_ready_without_publication_closes_its_tui_group() {
         .env("CLAUDE_CONFIG_DIR", profile.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(program)
         .env("SENATE_HOME", paths.home())
         // A daemon started by launchd has no terminal in its environment.
@@ -806,7 +807,7 @@ async fn a_host_started_for_a_test_ends_with_the_tests_process() {
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(program)
         .env("SENATE_HOME", paths.home())
         .env(testenv::OWNER_ENV, owner.id().to_string())
@@ -885,7 +886,7 @@ sleep 300
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(program)
         .env("SENATE_HOME", paths.home())
         .stdin(Stdio::piped())
@@ -992,7 +993,7 @@ async fn restore_refuses_a_reachable_claude_and_keeps_the_servers_backlog() {
     )
     .unwrap();
 
-    let senator = agent::session_name(Runtime::Claude, "restore-fixture");
+    let senator = agent::session_name(Runtime::Claude, CLAUDE_ID);
     let committee = committee();
     let socket = h.dir.path().join("manual.sock");
     let manual = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -1000,7 +1001,7 @@ async fn restore_refuses_a_reachable_claude_and_keeps_the_servers_backlog() {
         let store = Store::open(&h.paths.state_db()).unwrap();
         store
             .upsert_session(&SessionUpsert {
-                session_id: "restore-fixture".into(),
+                session_id: CLAUDE_ID.into(),
                 cwd: project,
                 git_root: None,
                 branch: None,
@@ -1016,7 +1017,7 @@ async fn restore_refuses_a_reachable_claude_and_keeps_the_servers_backlog() {
             })
             .unwrap();
         store
-            .set_session_state("restore-fixture", senate_bridge::SessionState::Ended)
+            .set_session_state(CLAUDE_ID, senate_bridge::SessionState::Ended)
             .unwrap();
     }
     let sender = Address::senior(&h.config.person);
@@ -1119,7 +1120,7 @@ exit 2
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(&program)
         .env("SENATE_HOME", root.path())
         .stdin(Stdio::piped())
@@ -2243,7 +2244,7 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
         .set_session_state(&spawned.session_id, SessionState::Stale)
         .unwrap();
     let resumed = fixture.hook(
-        "resumed",
+        CLAUDE_ID,
         HookEvent::SessionStart,
         Some("resume"),
         Some(pid),
@@ -2261,7 +2262,7 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     );
 
     fixture.end_terminal().await;
-    wait_for_session_end(h, "resumed").await;
+    wait_for_session_end(h, CLAUDE_ID).await;
 
     let sessions: SessionsReply = call(h, &Request::Sessions).await;
     assert_eq!(
@@ -2270,10 +2271,10 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
             .iter()
             .find(|r| r.primary == *primary)
             .map(|r| r.session_id.as_str()),
-        Some("resumed")
+        Some(CLAUDE_ID)
     );
     assert_eq!(
-        h.store().session("resumed").unwrap().unwrap().agent,
+        h.store().session(CLAUDE_ID).unwrap().unwrap().agent,
         *primary
     );
 
@@ -2295,9 +2296,9 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     .await;
     assert_eq!(
         args.lines().take(4).collect::<Vec<_>>(),
-        ["-p", "--resume", "resumed", "--fork-session"]
+        ["-p", "--resume", CLAUDE_ID, "--fork-session"]
     );
-    std::fs::write(fixture.project.join("resumed.jsonl"), "{}\n").unwrap();
+    std::fs::write(fixture.project.join(format!("{CLAUDE_ID}.jsonl")), "{}\n").unwrap();
 
     let restored: SpawnReply = call(
         h,
@@ -2309,10 +2310,10 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     )
     .await;
     assert_eq!(restored.senator, *primary);
-    assert_eq!(restored.session_id, "resumed");
+    assert_eq!(restored.session_id, CLAUDE_ID);
     fixture.terminal = call(&fixture.h, &HostedClaude::attach_request()).await;
     let args = hosted_fixture_argv(&fixture.terminal, &fixture.project, TIMEOUT).await;
-    assert_eq!(args[0], "--resume=resumed");
+    assert_eq!(args[0], format!("--resume={CLAUDE_ID}"));
     fixture.end_terminal().await;
     fixture.h.stop().await;
 }
@@ -4875,7 +4876,7 @@ async fn sessions_lists_stops_by_name_and_prunes_an_orphan() {
     testenv::isolate_async(&mut cmd, h.dir.path());
     cmd.args(["session-host", &orphan.to_string(), "claude"])
         .arg(h.dir.path())
-        .args(["orphan-native", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(h.dir.path().join("fixture-claude"))
         .env("SENATE_HOME", h.paths.home())
         .stdin(std::process::Stdio::piped())

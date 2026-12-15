@@ -262,7 +262,7 @@ fn overlay(opts: &InstallOptions, home: &Path) -> Result<(Value, Value)> {
     let dir = tempfile::tempdir()?;
     let _launch = scoped::claude_session_for_home(
         scoped::Launch::new("claude"),
-        "id",
+        "00000000-0000-4000-8000-000000000001",
         false,
         dir.path(),
         opts,

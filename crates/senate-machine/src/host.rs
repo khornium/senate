@@ -1594,13 +1594,14 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
                     None,
                 ),
             };
-            codex::resume(
+            codex::resume_with_trust(
                 cmd,
                 cwd,
                 remote,
                 session.session_id,
                 token.map(|value| (CODEX_WS_TOKEN_ENV, value)),
-            )
+                &codex_backend::codex_trust_keys(cwd),
+            )?
         }
         HostedRuntime::Claude => {
             let opts = crate::install::InstallOptions::resolve_claude(
@@ -3691,6 +3692,7 @@ mod relay_tests {
     #[test]
     fn codex_tui_command_suppresses_update_prompt_and_canonicalizes_cd() {
         let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
         let dir = temp.path().join(".senate");
         std::fs::create_dir_all(&dir).unwrap();
         let canonical = codex_backend::canonical_plain_path(&dir);
@@ -3842,8 +3844,10 @@ mod relay_tests {
                 .unwrap();
             let session = SessionCommand {
                 program: Path::new("tui"),
-                // A restored agy is named by its conversation.
-                session_id: "agy:0a1b2c3d-0000-4000-8000-000000000001",
+                session_id: match runtime {
+                    HostedRuntime::Agy => "agy:0a1b2c3d-0000-4000-8000-000000000001",
+                    _ => "0a1b2c3d-0000-4000-8000-000000000001",
+                },
                 name: None,
                 resume,
                 codex_remote: Some("unix:///tmp/codex.sock"),

@@ -267,11 +267,13 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
     let token = hex::encode(secret);
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let (config, expected_hooks) = super::scoped::codex_config_for_home(
+    let (mut config, expected_hooks) = super::scoped::codex_config_for_home(
         &crate::paths::without_verbatim(&executable),
         &crate::install::codex::home(None)?.join("config.toml"),
         Some(paths.home()),
     )?;
+    // Use the same approved workspace and enclosing repository as the hosted TUI.
+    config.trust_git_root(true);
     let mut backend =
         agentamer::harness::codex::Server::start_with_config(program, cwd, &digest, READY, &config)
             .await?;

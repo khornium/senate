@@ -840,6 +840,8 @@ mod tests {
     use super::*;
     use std::fs;
 
+    const CLAUDE_ID: &str = "00000000-0000-4000-8000-000000000001";
+
     fn binary_name() -> String {
         format!("senate{}", std::env::consts::EXE_SUFFIX)
     }
@@ -1133,7 +1135,8 @@ mod tests {
             let user = serde_json::json!({"mcpServers":{"senate":server}}).to_string();
             fs::write(&opts.user_config, &user)?;
             let dir = tempfile::tempdir()?;
-            let launch = claude_session(Launch::new("fixture"), "id", false, dir.path(), &opts)?;
+            let launch =
+                claude_session(Launch::new("fixture"), CLAUDE_ID, false, dir.path(), &opts)?;
             assert!(launch.arguments().iter().any(|arg| arg == "--mcp-config"));
             assert_eq!(read(&opts.user_config)?, user);
         }
@@ -1152,7 +1155,7 @@ mod tests {
         for file in &files {
             fs::write(file, "[broken")?;
         }
-        let launch = claude_session(Launch::new("fixture"), "id", true, root.path(), &opts)?;
+        let launch = claude_session(Launch::new("fixture"), CLAUDE_ID, true, root.path(), &opts)?;
         assert!(launch.arguments().iter().any(|a| a == "--mcp-config"));
         assert_eq!(
             json(&root.path().join("approval-hooks.json"))?["hooks"]
@@ -1190,7 +1193,7 @@ mod tests {
         install::apply(&install::plan(&opts)?, &opts)?;
         let launch = || -> Result<_> {
             let dir = tempfile::tempdir()?;
-            let cmd = claude_session(Launch::new("fixture"), "id", true, dir.path(), &opts)?;
+            let cmd = claude_session(Launch::new("fixture"), CLAUDE_ID, true, dir.path(), &opts)?;
             assert_eq!(
                 cmd.arguments().iter().any(|arg| arg == "--mcp-config"),
                 !is_default(crate::Paths::from_env()?.home())
