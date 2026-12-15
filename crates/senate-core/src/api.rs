@@ -776,7 +776,8 @@ pub struct SearchQuery {
     pub limit: Option<usize>,
 }
 
-/// Best match first; see [`Hub::search`](crate::Hub::search) for the order.
+/// Each query term matches a case-insensitive substring of the body.
+/// [`Hub::search`](crate::Hub::search) returns newest first (descending `seq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResults {
     pub events: Vec<Event>,

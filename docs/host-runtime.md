@@ -357,6 +357,17 @@ trust, stay out of that copy. The daemon checks the global hooks and MCP
 files under `~/.gemini/config` before launching the TUI. The ACP adapter
 passes servers per session and requires no global integration.
 
+#### Native agy home isolation
+
+In tests with agy 1.5.30, the native TUI ignored `GEMINI_HOME`, always
+read `$HOME/.gemini` and rejected `--gemini-dir`, `--app-data-dir` and
+`--process-per-session`. Replacing `HOME` would break access to user
+credentials and toolchains, so native launches keep the global preflight.
+
+`agy acp` honored all three flags, matching the ACP adapter in
+`stablyai/orca`. Use `senate acp agy` for an isolated session that needs
+no global configuration changes.
+
 ## Verification record
 
 On macOS all builds used temporary HOME and SENATE_HOME directories,

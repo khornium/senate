@@ -168,7 +168,8 @@ pub struct ParentContextReply {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history: bool,
     /// The effective brief in order (focus, decisions, facts, digest), or
-    /// the search's hits, best first.
+    /// ranked memory hits. Committee log search separately matches every
+    /// term as a case-insensitive substring, newest first (descending `seq`).
     pub items: Vec<ParentItem>,
     /// Something was left out: an item's text was cut, the reply's budget
     /// was spent, or the Senate above has more than it returned.

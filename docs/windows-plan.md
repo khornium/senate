@@ -203,9 +203,11 @@ for Windows, plus a check that the server side (`senated --config`) builds.
 ## Summary
 
 - The server crates are already portable. senate-core, senate-log
-  (SQLite and Postgres), senate-server, senate-speaker and senate-work build
-  with MSVC and pass their tests on Windows 11. The few failures are in the
-  tests, not the code.
+  (SQLite and in-memory storage), senate-server, senate-speaker and senate-work build
+  with MSVC on Windows 11. A few test fixtures still need work.
+  Committee log search matches every query term as a
+  case-insensitive substring of the event body and returns matches newest
+  first (descending `seq`).
 - `senated` does not build on Windows, in either mode, because it links
   senate-bridge, and its chat-gateway IPC uses Unix sockets too.
 - senate-bridge is where the work is. Every concern below is in it: local

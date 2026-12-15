@@ -4059,7 +4059,8 @@ pub struct MemoryReply {
 pub struct SearchReply {
     pub committee: CommitteeId,
     pub query: String,
-    /// Best match first, as the server ranks them.
+    /// Events containing every query term as a case-insensitive substring
+    /// of the body, newest first (descending `seq`).
     pub events: Vec<Event>,
 }
 

@@ -60,7 +60,7 @@ After global registration the hooks run in every `claude`, `codex`, and `agy` se
 - `catch_up`: Catch up on recent unread committee events or thread history.
 - Use `directory` before routing work. Pass `{"query":"storage"}` to find matching names, aliases, duties and cards. Supply `committee` to narrow the result. Registered children contribute their declared seats.
 - Use `memory_search` for sourced memory points. Its default scope is the session's committee. Pass `{"query":"storage","all_committees":true}` for all visible open committees or `{"query":"storage","committees":["senate","commons"]}` for a subset. Read each source seq in the committee named beside its point. `all` independently includes retired points.
-- `search`: Search committee logs with trigram similarity and full-text matching.
+- `search`: Find events whose bodies contain every query term as a case-insensitive substring, newest first (descending `seq`).
 - `post`: Record intermediate discoveries and status updates to the log.
 - `propose_decision`: Submit a formal proposal for human confirmation.
 - `proposal`: Write a revisable proposal the person approves. `effect` is `decision` (default), `agenda`, `standing_order`, or `action`. An action proposal takes `action_spec = {seat, action, params?, commit_sha?, expires_at?}`: one exact action for one seat. Every surface shows the spec's canonical rendering, whole and fenced, with hidden characters escaped. The person runs `senate proposal create --effect action --seat <senator> --action <slug> [--param KEY=VALUE ...]`.

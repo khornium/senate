@@ -400,11 +400,9 @@ pub trait Hub: Send + Sync + 'static {
         Ok(out)
     }
 
-    /// Up to `limit` events matching `query`, best first. Every
-    /// whitespace-separated term of `query` must occur in the body
-    /// (case-insensitively); matches are newest first. A store with a text
-    /// index may also return near matches after the exact ones, ranked by
-    /// similarity. This is the seam an embedding index replaces later.
+    /// Up to `limit` events whose bodies contain every whitespace-separated
+    /// term of `query` as a case-insensitive substring, newest first
+    /// (descending `seq`).
     async fn search(
         &self,
         committee: &CommitteeId,
