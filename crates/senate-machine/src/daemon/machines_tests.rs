@@ -3157,3 +3157,186 @@ async fn machines_a_session_terminal_on_the_local_socket_is_the_persons() {
         }]
     );
 }
+
+fn app_scopes() -> Scopes {
+    Scopes {
+        app_read: true,
+        app_control: true,
+        ..Scopes::default()
+    }
+}
+
+/// A machine the session reached at v9 that later closes a v9 call
+/// unanswered (a restart, a budget, a network change) is not taken for an
+/// older one: the call fails as the connection's, and the next one is v9
+/// again. A machine never seen at v9 is still asked at v6 when it closes.
+#[tokio::test]
+async fn machines_a_proven_v9_machine_is_never_downgraded_by_a_close() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device("phone", app_scopes());
+    let session = crate::remote::AppSession::new(client);
+    let reply = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(session.metrics().mode, "v9");
+
+    // It closes v9 calls unanswered now, as one from before would.
+    hub.service.speak_at_most(6);
+    session.reset();
+    let error = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap_err();
+    assert!(!error.is::<crate::remote::Closed>(), "{error:#}");
+    assert_ne!(session.metrics().mode, "v5");
+
+    hub.service.speak_at_most(u8::MAX);
+    session.reset();
+    let reply = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(session.metrics().mode, "v9", "kept its protocol");
+
+    // A fresh device never saw it at v9: it gets a v6 session.
+    hub.service.speak_at_most(6);
+    let (_, fresh) = hub.device("tablet", app_scopes());
+    let fresh = crate::remote::AppSession::new(fresh);
+    let reply = within(fresh.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(fresh.metrics().mode, "v6");
+}
+
+/// A device past its budget of concurrent connections is told so, not
+/// closed on: it never takes the machine for an older one.
+#[tokio::test]
+async fn machines_a_device_past_its_budget_is_refused_not_closed() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device("phone", app_scopes());
+    let mut held = Vec::new();
+    let refusal = loop {
+        assert!(held.len() <= 64, "the budget never ran out");
+        match within(client.app_stream_kept_alive(AppStream::Watch)).await {
+            Ok((stream, kept_alive)) => {
+                assert!(kept_alive, "never downgraded");
+                held.push(stream);
+            }
+            Err(error) => break error,
+        }
+    };
+    let refused = refusal
+        .downcast_ref::<crate::remote::Refused>()
+        .unwrap_or_else(|| panic!("not a refusal: {refusal:#}"));
+    assert!(
+        refused.0.contains("too many concurrent connections"),
+        "{refused}"
+    );
+    drop(held);
+    // Its slots come back, and it is still asked at v6 and above.
+    let opened = within(async {
+        loop {
+            if let Ok(opened) = client.app_stream_kept_alive(AppStream::Watch).await {
+                break opened;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(opened.1);
+}
+
+/// The first address a device tries (where it was last reached) takes TCP
+/// and never answers TLS: the next is tried a stagger later, and wins
+/// long before the first would time out.
+#[tokio::test]
+async fn machines_a_dial_races_past_a_blackholed_address() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device("phone", app_scopes());
+    let real = client.at();
+    // Its backlog takes the TCP handshake; nothing ever speaks TLS.
+    let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client.with_last_working(blackhole.local_addr().unwrap());
+    let session = crate::remote::AppSession::new(client);
+    let started = tokio::time::Instant::now();
+    let reply = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    let metrics = session.metrics();
+    assert_eq!(metrics.addr, real, "the working address is tried first now");
+    assert!(metrics.connected);
+    assert!(metrics.last_dial_ms.is_some());
+    assert!(metrics.rtt_ewma_ms.is_some());
+}
+
+/// A node whose sessions change in a burst (hooks of many sessions at
+/// once) lists them a few times, not once a hook, and its last change
+/// still reaches the control plane.
+#[tokio::test]
+async fn machines_a_burst_of_session_changes_is_one_listing_and_the_last_arrives() {
+    struct Bursty {
+        inner: Arc<TestNode>,
+        listed: std::sync::atomic::AtomicUsize,
+    }
+    impl NodeHandler for Bursty {
+        async fn hello(&self) -> NodeHello {
+            self.inner.hello().await
+        }
+        async fn sessions(&self) -> NodeSessions {
+            self.listed.fetch_add(1, Ordering::SeqCst);
+            self.inner.sessions().await
+        }
+        async fn changed(&self) {
+            self.inner.changed().await;
+        }
+        async fn call(
+            &self,
+            request: Request,
+            user_verified: bool,
+            caller_is_agent: bool,
+        ) -> Result<Reply, String> {
+            self.inner
+                .call(request, user_verified, caller_is_agent)
+                .await
+        }
+        async fn stream(&self, target: NodeStreamTarget, conn: NodeStreamConn) {
+            self.inner.stream(target, conn).await;
+        }
+    }
+
+    let hub = Hub::start().await;
+    let node = Arc::new(Bursty {
+        inner: TestNode::new(),
+        listed: Default::default(),
+    });
+    let (_device, _stop) = hub.connect("macbook", node.clone());
+    hub.until("the node is online", |hub| {
+        hub.front.machines().online("macbook")
+    })
+    .await;
+    let before = node.listed.load(Ordering::SeqCst);
+    for n in 0..40 {
+        lock(&node.inner.sessions).sessions =
+            vec![row("node-session-1", "claude-node-1", &format!("docs-{n}"))];
+        node.inner.changes.notify_one();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hub.until("the last change arrives", |hub| {
+        hub.front
+            .machines()
+            .sessions()
+            .0
+            .iter()
+            .any(|row| row.alias.as_ref().is_some_and(|a| a.as_str() == "docs-39"))
+    })
+    .await;
+    let listed = node.listed.load(Ordering::SeqCst) - before;
+    assert!(listed <= 4, "listed {listed} times for 40 changes");
+}

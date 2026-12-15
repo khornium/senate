@@ -242,10 +242,14 @@ impl MachineRegistry {
         };
         let keepalive = node::frame(&NodeDown::Keepalive {}).unwrap_or_default();
         let reading = async {
+            // A node from before 0.37.2 keeps alive less often: it is
+            // allowed that until it is seen keeping the faster cadence.
+            let mut silence = crate::remote::Silence::new(silence);
             loop {
                 let next = node::read_tunnel_frame::<NodeUp, _>(&mut reader, binary);
-                let frame = match tokio::time::timeout(silence, next).await {
+                let frame = match tokio::time::timeout(silence.limit(), next).await {
                     Ok(Ok((frame, packed))) => {
+                        silence.heard(matches!(frame, NodeUp::Keepalive {}));
                         #[cfg(test)]
                         if packed {
                             self.binary_read.fetch_add(1, Ordering::Relaxed);

@@ -1,9 +1,109 @@
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 
 use super::*;
 
 /// Bound on the zero-token snapshot a stop takes before the terminal ends.
 const STOP_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most stopped sessions whose rows' stored parts are kept, over every
+/// Senate home in the process.
+const MAX_STOPPED_ROWS: usize = 4096;
+
+/// What a stopped hosted session's row was built from: while it is the
+/// same, so is what the row read from the store. A session restarted,
+/// seen again or written to, or its host's directory changed, is read
+/// again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoppedKey {
+    host: EventId,
+    incarnation: u64,
+    last_seen: DateTime<Utc>,
+    /// The host directory's modification time.
+    meta: Option<std::time::SystemTime>,
+    /// The transcript's.
+    transcript: Option<DateTime<Utc>>,
+}
+
+impl StoppedKey {
+    fn of(
+        paths: &Paths,
+        session: &Session,
+        host: &EventId,
+        transcript: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            host: host.clone(),
+            incarnation: session.incarnation,
+            last_seen: session.last_seen,
+            meta: std::fs::metadata(crate::host::directory(paths, host))
+                .and_then(|meta| meta.modified())
+                .ok(),
+            transcript,
+        }
+    }
+}
+
+/// The stored parts of stopped hosted sessions' rows, by Senate home and
+/// session id: a busy machine lists its sessions several times a second,
+/// and its stopped ones (most of them, on a machine used for long) are
+/// not read from the store each time. A running session's row is always
+/// built afresh.
+#[derive(Default)]
+pub(super) struct StoppedRows {
+    homes: HashMap<PathBuf, HashMap<String, (StoppedKey, crate::ipc::HostedModel)>>,
+}
+
+impl StoppedRows {
+    fn shared() -> &'static Mutex<Self> {
+        static ROWS: std::sync::LazyLock<Mutex<StoppedRows>> =
+            std::sync::LazyLock::new(Mutex::default);
+        &ROWS
+    }
+
+    /// The model of stopped session `id` in `home` when its row was built
+    /// from `key`, else what `read` says (kept for next time).
+    fn model<E>(
+        home: &Path,
+        id: &str,
+        key: StoppedKey,
+        read: impl FnOnce() -> Result<crate::ipc::HostedModel, E>,
+    ) -> Result<crate::ipc::HostedModel, E> {
+        if let Some((kept, model)) = lock(Self::shared())
+            .homes
+            .get(home)
+            .and_then(|rows| rows.get(id))
+            && *kept == key
+        {
+            return Ok(model.clone());
+        }
+        let model = read()?;
+        let mut rows = lock(Self::shared());
+        if rows.homes.values().map(HashMap::len).sum::<usize>() >= MAX_STOPPED_ROWS {
+            rows.homes.clear();
+        }
+        rows.homes
+            .entry(home.to_path_buf())
+            .or_default()
+            .insert(id.to_owned(), (key, model.clone()));
+        Ok(model)
+    }
+
+    /// Keep only the stopped sessions `home` listed now.
+    fn retain(home: &Path, listed: &BTreeSet<String>) {
+        if let Some(rows) = lock(Self::shared()).homes.get_mut(home) {
+            rows.retain(|id, _| listed.contains(id));
+        }
+    }
+
+    #[cfg(test)]
+    fn kept(home: &Path, id: &str) -> Option<StoppedKey> {
+        lock(Self::shared())
+            .homes
+            .get(home)?
+            .get(id)
+            .map(|(key, _)| key.clone())
+    }
+}
 
 impl Shared {
     pub(super) fn on_hook_dropped(&self, report: HookDropReport) {
@@ -108,6 +208,7 @@ impl Shared {
             .await;
         let mut prompts = self.hosted_prompts();
         let standings = self.standings();
+        let mut stopped = BTreeSet::new();
         for (session, host_id) in hosted {
             let facts = crate::host::facts(&paths, &host_id).map_err(IpcError::internal)?;
             let mut host_health = facts
@@ -126,19 +227,42 @@ impl Shared {
             let alias = committee
                 .as_ref()
                 .and_then(|c| aliases.as_ref()?.alias_of(c, &session.agent).cloned());
-            let (last_activity, title) = session_timeline::sidebar_metadata(
-                &session,
-                facts.started_at,
-                transcripts.remove(&session.session_id),
-            );
+            let transcript = transcripts.remove(&session.session_id);
+            let transcript_at = transcript.as_ref().and_then(|t| t.modified);
+            let (last_activity, title) =
+                session_timeline::sidebar_metadata(&session, facts.started_at, transcript);
             let prompt_at = prompt
                 .as_ref()
                 .map(|p| p.since.timestamp_millis())
                 .into_iter()
                 .chain(needs_person.get(&session.session_id).copied())
                 .min();
-            let (evidence, attention_tier, attention_since) =
-                self.session_attention(&session, prompt_at, Some(&facts))?;
+            let (evidence, attention_tier, attention_since, model) = if facts.running {
+                let (evidence, tier, since) =
+                    self.session_attention(&session, prompt_at, Some(&facts))?;
+                let model = self
+                    .store
+                    .hosted_model(&session.session_id)
+                    .map_err(internal)?;
+                (evidence, tier, since, model)
+            } else {
+                // A stopped host's session is inactive whatever its record
+                // says ([`evidence::fold`]): nothing to read for that, and
+                // its model is read again only when its row's sources
+                // changed.
+                stopped.insert(session.session_id.clone());
+                let key = StoppedKey::of(&paths, &session, &host_id, transcript_at);
+                let model = StoppedRows::model(&self.home, &session.session_id, key, || {
+                    self.store.hosted_model(&session.session_id)
+                })
+                .map_err(internal)?;
+                (
+                    evidence::Evidence::Inactive,
+                    crate::ipc::AttentionTier::Inactive,
+                    None,
+                    model,
+                )
+            };
             rows.push(SessionRow {
                 attention_tier,
                 attention_since,
@@ -163,10 +287,7 @@ impl Shared {
                 chair: committee.as_ref().and_then(|c| chairs.get(c)) == Some(&session.agent),
                 committee,
                 runtime: session.runtime,
-                model: self
-                    .store
-                    .hosted_model(&session.session_id)
-                    .map_err(internal)?,
+                model,
                 dir: session.cwd.clone(),
                 branch: session.branch.clone(),
                 working: matches!(evidence, evidence::Evidence::Working(_)),
@@ -188,6 +309,7 @@ impl Shared {
                 machine: None,
             });
         }
+        StoppedRows::retain(&self.home, &stopped);
         rows.sort_by(|a, b| {
             b.is_running()
                 .cmp(&a.is_running())
@@ -1838,5 +1960,69 @@ mod tests {
         );
         // The notes are still the payload's.
         assert!(p.files.progress.is_some());
+    }
+
+    #[test]
+    fn a_stopped_rows_store_parts_are_read_again_only_when_its_sources_change() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path());
+        let host = EventId::new();
+        let t0 = Utc::now();
+        let session = Session {
+            incarnation: 1,
+            session_id: "stopped-1".into(),
+            runtime: Runtime::Claude,
+            agent: "claude-x".parse().unwrap(),
+            agent_source: crate::agent::AgentSource::Harness,
+            cwd: "/work".into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            committee_source: None,
+            joined_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            state: crate::session::SessionState::Stale,
+            started_at: t0,
+            last_seen: t0,
+            socket_ok: None,
+        };
+        let reads = std::cell::Cell::new(0);
+        let read = || -> Result<crate::ipc::HostedModel, std::convert::Infallible> {
+            reads.set(reads.get() + 1);
+            Ok(crate::ipc::HostedModel {
+                model: Some(format!("model-{}", reads.get())),
+                ..Default::default()
+            })
+        };
+        let key = |transcript| StoppedKey::of(&paths, &session, &host, transcript);
+        let first = StoppedRows::model(home.path(), "stopped-1", key(None), read).unwrap();
+        let again = StoppedRows::model(home.path(), "stopped-1", key(None), read).unwrap();
+        assert_eq!(reads.get(), 1, "an unchanged stopped row is not read again");
+        assert_eq!(first, again);
+        // Its transcript was written to: read again.
+        let written = Some(Utc::now());
+        let changed = StoppedRows::model(home.path(), "stopped-1", key(written), read).unwrap();
+        assert_eq!(reads.get(), 2);
+        assert_ne!(changed, first);
+        // Seen again (restarted and stopped): read again.
+        let seen = Session {
+            last_seen: session.last_seen + chrono::Duration::seconds(1),
+            ..session.clone()
+        };
+        StoppedRows::model(
+            home.path(),
+            "stopped-1",
+            StoppedKey::of(&paths, &seen, &host, written),
+            read,
+        )
+        .unwrap();
+        assert_eq!(reads.get(), 3);
+        // No longer listed: forgotten.
+        assert!(StoppedRows::kept(home.path(), "stopped-1").is_some());
+        StoppedRows::retain(home.path(), &BTreeSet::new());
+        assert!(StoppedRows::kept(home.path(), "stopped-1").is_none());
     }
 }

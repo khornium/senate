@@ -64,7 +64,7 @@ pub(super) const ORDER_PROFILE: &str = "order";
 const RUNS_FILE: &str = "order-runs.json";
 
 /// Environment variables a run's session never gets: what pushes, opens
-/// pull requests or publishes packages.
+/// pull requests, publishes packages or deploys to a cloud account.
 pub(super) const SCRUBBED_ENV: &[&str] = &[
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -76,6 +76,13 @@ pub(super) const SCRUBBED_ENV: &[&str] = &[
     "NPM_TOKEN",
     "NODE_AUTH_TOKEN",
     "TWINE_PASSWORD",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "FLY_API_TOKEN",
+    "VERCEL_TOKEN",
 ];
 
 /// What a run's session reported (`order(action="complete")`).
@@ -1087,5 +1094,32 @@ mod tests {
                 .contains("IdentityAgent=none")
         );
         assert_eq!(envs["GH_CONFIG_DIR"].as_deref(), Some("/tmp/empty-gh"));
+    }
+
+    #[test]
+    fn the_scrubbed_environment_withholds_cloud_deploy_credentials() {
+        const CLOUD: &[&str] = &[
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "FLY_API_TOKEN",
+            "VERCEL_TOKEN",
+        ];
+        let mut command = tokio::process::Command::new("true");
+        for name in CLOUD {
+            command.env(name, "secret");
+        }
+        scrub_outbound_credentials(&mut command, Path::new("/tmp/empty-gh"));
+        let envs: std::collections::BTreeMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned())))
+            .collect();
+        for name in CLOUD {
+            assert!(SCRUBBED_ENV.contains(name), "{name} must be listed");
+            assert_eq!(envs.get(*name), Some(&None), "{name} must be removed");
+        }
     }
 }
