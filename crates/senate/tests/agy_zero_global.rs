@@ -230,14 +230,19 @@ async fn check_bootstrap(
         assert!(fs::read(root.join(control))?.is_empty(), "{control}");
     }
     let socket = tokio::net::UnixListener::bind(h.socket())?;
-    // Leave the actual CLI's socket open and silent beyond its entire
-    // five-second hook budget. A lost outer timeout used to print nothing.
+    // Leave the actual CLI's socket open and silent beyond its seed hook
+    // budget while remaining strictly inside the minimum accepted 5s runtime
+    // PreInvocation timeout so fallback completes before agy's deadline.
     let started = std::time::Instant::now();
     fs::write(root.join("stalled.go"), [])?;
     let (mut stalled, _) = tokio::time::timeout(WAIT, socket.accept()).await??;
     tokio::time::timeout(WAIT, stalled.read_u8()).await??;
     reply("stalled").await;
-    assert!(started.elapsed() >= Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_millis(3_400)..Duration::from_millis(4_900)).contains(&elapsed),
+        "expected seed fallback between 3.4s and 4.9s (under 5s runtime deadline), got {elapsed:?}"
+    );
     drop(stalled);
     fs::write(root.join("interrupted.go"), [])?;
     let (mut connection, _) = tokio::time::timeout(WAIT, socket.accept()).await??;

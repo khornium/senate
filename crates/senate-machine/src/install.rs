@@ -499,7 +499,10 @@ pub(crate) fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a
 }
 
 // A missing legacy install can be migrated only with the original argv.
-// A live file (including a symlink) must prove its identity.
+// A live file (including a symlink) must prove its identity. On Windows,
+// `Path::is_absolute` also rejects drive-relative `\tools\senate.exe` / `/tools/senate.exe`.
+const WINDOWS_EXECUTABLE_EXTS: [&str; 4] = ["exe", "cmd", "bat", "com"];
+
 fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
     let path = Path::new(command);
     let missing = |candidate: &Path| {
@@ -508,11 +511,12 @@ fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     };
     equivalent(current, path, home)
-        || (path.has_root()
+        || (path.is_absolute()
+            && !(command.starts_with('\\') && !command.starts_with(r"\\"))
             && senate_name(command)
             && missing(path)
             && (path.extension().is_some()
-                || ["exe", "cmd", "bat"]
+                || WINDOWS_EXECUTABLE_EXTS
                     .iter()
                     .all(|ext| missing(&path.with_extension(ext)))))
 }
@@ -1287,13 +1291,16 @@ mod tests {
         let base = dir.path().join("senate");
         let legacy = || senate_program(&exe, base.to_str().unwrap(), dir.path());
         assert!(legacy());
-        for ext in ["exe", "cmd", "bat"] {
+        for ext in ["exe", "cmd", "bat", "com"] {
             let sibling = base.with_extension(ext);
             std::fs::write(&sibling, b"foreign")?;
             crate::fsmode::set_mode(&sibling, 0o700)?;
             assert!(!legacy());
             std::fs::remove_file(sibling)?;
         }
+        assert!(!senate_program(&exe, r"\tools\senate.exe", dir.path()));
+        #[cfg(windows)]
+        assert!(!senate_program(&exe, "/tools/senate.exe", dir.path()));
         Ok(())
     }
 

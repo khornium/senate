@@ -138,16 +138,20 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
         // connect, gathering git facts, and writing its brief back.
         timeouts.request = Duration::from_secs(8);
     }
-    // Reserve time to exit before the runtime's installed hook timeout,
-    // including stdin. Codex gives SessionEnd at most three seconds.
+    let seed = hook::hosted_agy_seed(kind, &paths.socket(), &stdin, runtime_override);
+    // Reserve headroom to authenticate, write stdout, and exit before the
+    // runtime's installed hook timeout (minimum 5s for agy PreInvocation,
+    // 3s for Codex SessionEnd, 10s for hosted Claude SessionStart).
     let budget = if kind == HookKind::SessionEnd {
         Duration::from_millis(2_500)
     } else if hosted_claude_start {
         Duration::from_millis(9_500)
+    } else if seed {
+        Duration::from_millis(3_500)
     } else {
-        Duration::from_secs(5)
+        Duration::from_millis(4_500)
     };
-    if hook::hosted_agy_seed(kind, &stdin, runtime_override) {
+    if seed {
         // The first prompt can name the session and wait for publication.
         // Give it the remaining hook budget, with one deadline for fallback.
         timeouts.request = budget;

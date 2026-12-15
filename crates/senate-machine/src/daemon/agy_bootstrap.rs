@@ -68,13 +68,19 @@ fn advance(
     }
     let previous = gate.clone();
     // The local marker advances monotonically, including during IPC loss.
+    let local = Runtime::Agy
+        .native_id(session)
+        .and_then(|conversation| crate::host::local_seed_state(paths, id, conversation));
     if gate.seed != SeedState::Stopped
-        && let Some(conversation) = Runtime::Agy.native_id(session)
-        && let Some(local) = crate::host::local_seed_state(paths, id, conversation)
+        && let Some(local) = local
     {
         gate.seed = gate.seed.max(local);
     }
-    if matches!(signal, Stop) && gate.seed == SeedState::Terminating {
+    let local_armed = crate::host::has_local_seed(paths, id);
+    if matches!(signal, Stop)
+        && gate.seed == SeedState::Terminating
+        && (!local_armed || local == Some(SeedState::Stopped))
+    {
         gate.seed = SeedState::Stopped;
     }
     if gate.seed == SeedState::Stopped {
@@ -260,6 +266,10 @@ mod tests {
         crate::host::arm_agy_bootstrap(&paths, &id)?;
         crate::host::update_local_seed(&paths, &id, "offline", SeedState::Terminating)?;
         assert_eq!(next(Delivery)?, Some(Hold));
+        // An earlier Stop reordered behind the seed cannot complete it before local Stop.
+        assert_eq!(next(Stop)?, Some(Hold));
+        assert_eq!(next(Delivery)?, Some(Hold));
+        assert_eq!(next(BootstrapPrompt)?, Some(Terminate));
         crate::host::update_local_seed(&paths, &id, "offline", SeedState::Stopped)?;
         assert_eq!(next(BootstrapPrompt)?, Some(Hold));
         assert_eq!(next(Prompt)?, Some(FirstTurn));

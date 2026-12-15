@@ -341,12 +341,27 @@ fn local_agy(socket: &Path, input: &AgyHookInput) -> Option<(crate::Paths, Event
     (ancestors.iter().any(|p| p.pid == actor.pid) && actor.live()).then_some((paths, id))
 }
 
+fn active_hosted_agy_seed(socket: &Path, input: &AgyHookInput) -> bool {
+    input.bootstrap_input()
+        && local_agy(socket, input).is_some_and(|(paths, id)| {
+            session::agy_session_key(&input.conversation_id)
+                .and_then(|key| Runtime::Agy.native_id(&key).map(str::to_owned))
+                .is_some_and(|conv| crate::host::local_seed_active(&paths, &id, &conv))
+        })
+}
+
 /// The hosted seed may have to wait for the launch to publish.
-pub fn hosted_agy_seed(kind: HookKind, stdin: &str, runtime: Option<Runtime>) -> bool {
+pub fn hosted_agy_seed(
+    kind: HookKind,
+    socket: &Path,
+    stdin: &str,
+    runtime: Option<Runtime>,
+) -> bool {
     runtime == Some(Runtime::Agy)
         && kind == HookKind::UserPromptSubmit
-        && env_nonempty(crate::host::HOSTED_AGY_ENV).is_some()
-        && serde_json::from_str::<AgyHookInput>(stdin).is_ok_and(|input| input.bootstrap_input())
+        && !skip_hook(socket)
+        && serde_json::from_str::<AgyHookInput>(stdin)
+            .is_ok_and(|input| active_hosted_agy_seed(socket, &input))
 }
 
 fn record_seed(socket: &Path, stdin: &str) -> Option<String> {
@@ -421,16 +436,20 @@ async fn turn_end(
             return None;
         }
         let key = session::agy_session_key(&input.conversation_id)?;
-        if let Some((paths, id)) = local_agy(daemon_socket, &input)
-            && let Err(error) = crate::host::update_local_seed(
+        if let Some((paths, id)) = local_agy(daemon_socket, &input) {
+            match crate::host::update_local_seed(
                 &paths,
                 &id,
                 Runtime::Agy.native_id(&key)?,
                 crate::host::SeedState::Stopped,
-            )
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(%id, %error, "ignoring unrelated local agy Stop");
+            ) {
+                Ok(crate::host::SeedState::Unseen) => return None,
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::debug!(%id, %error, "ignoring unrelated local agy Stop");
+                    return None;
+                }
+                _ => {}
+            }
         }
         key
     } else {
@@ -586,25 +605,27 @@ pub async fn prepare(
             signal,
         });
     }
-    let (input, raw_hook): (HookInput, Option<Value>) = if runtime == Some(Runtime::Agy) {
-        // Antigravity's Stop ends an invocation, not the conversation.
-        if kind == HookKind::SessionEnd {
-            return None;
-        }
-        let mut input = serde_json::from_str::<AgyHookInput>(stdin)
-            .ok()?
-            .normalize()?;
-        if input.cwd.is_none() {
-            // agy runs its hooks in the directory of hooks.json; agy itself
-            // runs where the session works.
-            input.cwd = session::ancestor_cwd(git_timeout).await;
-        }
-        (input, None)
-    } else {
-        let raw: Value = serde_json::from_str(stdin).ok()?;
-        let input: HookInput = HookInput::deserialize(&raw).ok()?;
-        (input, Some(raw))
-    };
+    let (input, raw_hook, fresh_agy_seed): (HookInput, Option<Value>, bool) =
+        if runtime == Some(Runtime::Agy) {
+            // Antigravity's Stop ends an invocation, not the conversation.
+            if kind == HookKind::SessionEnd {
+                return None;
+            }
+            let agy_input = serde_json::from_str::<AgyHookInput>(stdin).ok()?;
+            let fresh_seed = kind == HookKind::UserPromptSubmit
+                && active_hosted_agy_seed(daemon_socket, &agy_input);
+            let mut input = agy_input.normalize()?;
+            if input.cwd.is_none() {
+                // agy runs its hooks in the directory of hooks.json; agy itself
+                // runs where the session works.
+                input.cwd = session::ancestor_cwd(git_timeout).await;
+            }
+            (input, None, fresh_seed)
+        } else {
+            let raw: Value = serde_json::from_str(stdin).ok()?;
+            let input: HookInput = HookInput::deserialize(&raw).ok()?;
+            (input, Some(raw), false)
+        };
     let runtime = runtime.unwrap_or_else(|| detect_runtime(&input));
     if let Some(raw) = &raw_hook
         && is_subagent_hook(raw, runtime, input.transcript_path.as_deref())
@@ -667,12 +688,9 @@ pub async fn prepare(
                 session::ancestor_pids(parent, ANCESTOR_DEPTH, git_timeout).await
             };
             let facts = async {
-                // A seed cannot consume branch context. In particular it
-                // must not wait behind another hook's repository lock.
-                if runtime == Runtime::Agy
-                    && kind == HookKind::UserPromptSubmit
-                    && input.source.as_deref() == Some(AGY_BOOTSTRAP_INPUT)
-                {
+                // Only an active fresh hosted seed skips branch context so it
+                // cannot wait behind another hook's repository lock.
+                if fresh_agy_seed {
                     session::GitFacts::default()
                 } else {
                     session::gather_synced(&home, &cwd, git_timeout).await.0
@@ -871,6 +889,45 @@ mod tests {
             )
             .await
             .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_agy_single_space_prompt_still_gathers_git_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("senate");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stdin = serde_json::json!({
+            "conversationId": "11111111-2222-4333-8444-555555555555",
+            "cwd": repo,
+            "lastUserInput": " ",
+        })
+        .to_string();
+        let Some(Request::SessionHook(report)) = prepare(
+            HookKind::UserPromptSubmit,
+            &home.join("bridge.sock"),
+            &stdin,
+            &HookEnv::default(),
+            Some(Runtime::Agy),
+            Duration::from_secs(2),
+        )
+        .await
+        else {
+            panic!("expected SessionHook");
+        };
+        assert!(
+            report.git_root.is_some(),
+            "bare agy space prompt must retain git_root"
         );
     }
 }

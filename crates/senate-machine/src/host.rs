@@ -1745,6 +1745,20 @@ fn read_local_seed(dir: &Path) -> io::Result<LocalSeed> {
     Ok(serde_json::from_reader(file)?)
 }
 
+pub(crate) fn has_local_seed(paths: &Paths, id: &EventId) -> bool {
+    std::fs::symlink_metadata(directory(paths, id).join(AGY_LOCAL)).is_ok()
+}
+
+pub(crate) fn local_seed_active(paths: &Paths, id: &EventId, conversation: &str) -> bool {
+    read_local_seed(&directory(paths, id)).is_ok_and(|marker| {
+        marker.state != SeedState::Stopped
+            && marker
+                .conversation_id
+                .as_deref()
+                .is_none_or(|bound| bound == conversation)
+    })
+}
+
 pub(crate) fn local_seed_state(
     paths: &Paths,
     id: &EventId,
