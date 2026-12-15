@@ -1085,7 +1085,7 @@ mod tests {
                 Launch::new("agy"),
                 dir,
                 host.path(),
-                agy::Start::Resume("id"),
+                agy::Start::Resume("01234567-89ab-4cde-8fab-0123456789ab"),
                 agy_permissions(dir)?,
             )?;
             let settings = json(&host.path().join("agy-settings.json"))?;

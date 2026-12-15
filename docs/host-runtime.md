@@ -15,9 +15,11 @@ Packaging and standalone consumer tests live upstream.
 
 During Stage A, with a sibling checkout of `oops-rs/agentamer`, run from the
 Senate workspace root and pass the patch on each Cargo invocation.
+For Clippy, place `--config` after `clippy` so the subcommand receives it.
 
 ```sh
 cargo --config 'patch.crates-io.agentamer.path="../agentamer"' test --locked -p senate-machine --lib
+cargo clippy --config 'patch.crates-io.agentamer.path="../agentamer"' --locked --workspace --all-targets -- -D warnings
 ```
 
 The patched lock entry has no registry source or checksum. After publishing
