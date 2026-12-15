@@ -4,7 +4,7 @@ use super::{read_metadata, scoped::AgyPlan, write_metadata};
 use senate_core::EventId;
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -48,17 +48,42 @@ mod platform {
             )?
             .into())
         }
-        pub fn unlink(&self, name: &str, dir: bool) {
-            let _ = fs::unlinkat(
+        pub fn ignore_file(&self) -> io::Result<File> {
+            let file: File = fs::openat(
                 &self.0,
-                name,
-                if dir {
-                    AtFlags::REMOVEDIR
-                } else {
-                    AtFlags::empty()
-                },
-            );
+                ".gitignore",
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into();
+            check_private(&file, 0o600)?;
+            Ok(file)
         }
+        pub fn unlink(&self, name: &str, dir: bool) -> io::Result<()> {
+            missing_ok(
+                fs::unlinkat(
+                    &self.0,
+                    name,
+                    if dir {
+                        AtFlags::REMOVEDIR
+                    } else {
+                        AtFlags::empty()
+                    },
+                )
+                .map_err(Into::into),
+            )
+        }
+    }
+    pub(super) fn check_private(file: &File, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != mode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected private agy runtime permissions",
+            ));
+        }
+        Ok(())
     }
 }
 #[cfg(windows)]
@@ -92,18 +117,63 @@ mod platform {
         pub fn file(&self, name: &str) -> io::Result<File> {
             File::create_new(self.0.join(name))
         }
-        pub fn unlink(&self, name: &str, dir: bool) {
+        pub fn ignore_file(&self) -> io::Result<File> {
+            super::super::open_regular(self.0.join(".gitignore"))
+        }
+        pub fn unlink(&self, name: &str, dir: bool) -> io::Result<()> {
             let path = self.0.join(name);
-            let _ = if dir {
+            missing_ok(if dir {
                 fs::remove_dir(path)
             } else {
                 fs::remove_file(path)
-            };
+            })
         }
     }
 }
 
 use platform::Dir;
+
+fn missing_ok(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+impl Dir {
+    fn open_if_present(&self, name: &str) -> io::Result<Option<Self>> {
+        match self.open(name) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn private_child(&self, name: &str) -> io::Result<Self> {
+        let child = self.create(name, false)?;
+        // O_DIRECTORY | O_NOFOLLOW plus fstat checks the pinned inode.
+        #[cfg(unix)]
+        platform::check_private(&child.0, 0o700)?;
+        Ok(child)
+    }
+
+    fn verify_ignore(&self) -> io::Result<()> {
+        let mut file = self.ignore_file()?;
+        let meta = file.metadata()?;
+        let mut bytes = [0; 2];
+        if !meta.is_file()
+            || meta.len() != 2
+            || file.read_exact(&mut bytes).is_err()
+            || &bytes != b"*\n"
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid agy runtime .gitignore",
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn install(
     cwd: &Path,
@@ -116,17 +186,18 @@ pub(super) fn install(
     // Serialize parent creation against last-host removal across instances.
     #[cfg(unix)]
     senate.0.lock()?;
-    match senate.file(".gitignore") {
+    let runtime = senate.private_child("runtime")?;
+    match runtime.file(".gitignore") {
         Ok(mut f) => f.write_all(b"*\n")?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e),
     }
-    let runtime = senate.create("runtime", false)?;
-    let agy = runtime.create("agy", false)?;
+    runtime.verify_ignore()?;
+    let agy = runtime.private_child("agy")?;
     let name = id.to_string();
     let host = agy.create(&name, true)?;
     if let Err(e) = write_metadata(private.join(MARKER), serde_json::to_vec(&root)?) {
-        agy.unlink(&name, true);
+        agy.unlink(&name, true)?;
         return Err(e);
     }
     let agents = host.create(".agents", true)?;
@@ -138,26 +209,22 @@ pub(super) fn install(
     Ok(root.join(".senate/runtime/agy").join(name))
 }
 
-pub(super) fn cleanup(private: &Path) {
-    let Some(id) = private
+pub(super) fn cleanup(private: &Path) -> io::Result<()> {
+    let data = match read_metadata(private.join(MARKER)) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let id = private
         .file_name()
         .and_then(|s| s.to_str())
         .and_then(|s| s.parse::<EventId>().ok())
-    else {
-        return;
-    };
-    let Ok(data) = read_metadata(private.join(MARKER)) else {
-        return;
-    };
-    let Ok(root) = serde_json::from_str::<PathBuf>(&data) else {
-        return;
-    };
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let root: PathBuf = serde_json::from_str(&data)?;
     if !root.is_absolute() {
-        return;
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    if let Err(error) = remove(&root, &id) {
-        tracing::warn!(%id,%error,"cleaning up agy scope");
-    }
+    missing_ok(remove(&root, &id))
 }
 
 fn remove(root: &Path, id: &EventId) -> io::Result<()> {
@@ -165,18 +232,29 @@ fn remove(root: &Path, id: &EventId) -> io::Result<()> {
     #[cfg(unix)]
     senate.0.lock()?;
     let runtime = senate.open("runtime")?;
-    let agy = runtime.open("agy")?;
     let name = id.to_string();
-    let host = agy.open(&name)?;
-    if let Ok(agents) = host.open(".agents") {
-        agents.unlink("hooks.json", false);
-        agents.unlink("mcp_config.json", false);
+    // A retry may find any subset of the files already gone.
+    if let Some(agy) = runtime.open_if_present("agy")? {
+        if let Some(host) = agy.open_if_present(&name)? {
+            if let Some(agents) = host.open_if_present(".agents")? {
+                agents.unlink("hooks.json", false)?;
+                agents.unlink("mcp_config.json", false)?;
+            }
+            host.unlink(".agents", true)?;
+        }
+        agy.unlink(&name, true)?;
     }
-    host.unlink(".agents", true);
-    agy.unlink(&name, true);
-    runtime.unlink("agy", true);
-    senate.unlink("runtime", true);
-    Ok(())
+    // Other live hosts share the runtime root and its ignore file.
+    match runtime.unlink("agy", true) {
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
+        result => result?,
+    }
+    match runtime.verify_ignore() {
+        Ok(()) => runtime.unlink(".gitignore", false)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    senate.unlink("runtime", true)
 }
 
 #[cfg(all(test, unix))]
@@ -213,10 +291,49 @@ mod tests {
             fs::create_dir_all(link.parent().unwrap())?;
             symlink(&outside, link)?;
             assert!(install(&cwd, &private, &id, plan()).is_err());
-            cleanup(&private);
+            cleanup(&private)?;
             assert!(outside.read_dir()?.next().is_none());
             assert!(link.is_symlink());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_parents_and_invalid_ignore_are_refused() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let id = EventId::new();
+        let private = tmp.path().join(id.to_string());
+        fs::create_dir(&private)?;
+        let runtime = tmp.path().join(".senate/runtime");
+        for dir in [&runtime, &runtime.join("agy")] {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+            assert!(install(tmp.path(), &private, &id, plan()).is_err());
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let ignore = runtime.join(".gitignore");
+        fs::write(&ignore, [])?;
+        assert!(install(tmp.path(), &private, &id, plan()).is_err());
+        fs::remove_file(&ignore)?;
+        symlink(private.join("outside"), &ignore)?;
+        assert!(install(tmp.path(), &private, &id, plan()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cleanup_keeps_private_state_for_retry() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let id = EventId::new();
+        let private = tmp.path().join(id.to_string());
+        fs::create_dir(&private)?;
+        let scope = install(tmp.path(), &private, &id, plan())?;
+        let obstacle = scope.join(".agents/unknown");
+        fs::write(&obstacle, [])?;
+        assert!(super::super::remove_if_ended(&private).is_err());
+        assert!(private.join(MARKER).exists());
+        fs::remove_file(obstacle)?;
+        assert!(super::super::remove_if_ended(&private)?);
+        assert!(!scope.exists());
         Ok(())
     }
 
@@ -258,6 +375,10 @@ mod tests {
             fs::create_dir(&private)?;
             let owner = File::create(private.join("owner"))?;
             owner.lock()?;
+            let senate = cwd.join(".senate");
+            fs::create_dir(&senate)?;
+            fs::set_permissions(&senate, fs::Permissions::from_mode(0o700))?;
+            fs::write(senate.join(".gitignore"), [])?;
             let scope = install(&cwd, &private, &id, plan())?;
             for dir in scope.join(".agents").ancestors().take(5) {
                 assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
@@ -277,19 +398,17 @@ mod tests {
             assert!(!super::super::remove_if_ended(&private)?);
             assert!(scope.exists());
             assert!(!cwd.join(".gitignore").exists());
-            let senate = cwd.join(".senate");
-            assert_eq!(fs::read(senate.join(".gitignore"))?, b"*\n");
+            assert!(fs::read(senate.join(".gitignore"))?.is_empty());
+            assert_eq!(fs::read(senate.join("runtime/.gitignore"))?, b"*\n");
             for file in crate::follow::MANAGED
                 .into_iter()
                 .chain([".branch", "notes"])
             {
                 fs::write(senate.join(file), "keep")?;
             }
-            assert!(git(&cwd, &["status", "--porcelain"])?.is_empty());
-            assert_eq!(
-                git(&cwd, &["status", "--porcelain", "--ignored"])?.trim(),
-                "!! .senate/"
-            );
+            let status = git(&cwd, &["status", "--porcelain", "-uall"])?;
+            assert!(status.contains("?? .senate/notes"), "{status}");
+            assert!(!status.contains(".senate/runtime"), "{status}");
             drop(owner);
             assert!(super::super::remove_if_ended(&private)?);
             assert!(!senate.join("runtime").exists());

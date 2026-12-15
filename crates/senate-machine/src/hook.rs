@@ -42,7 +42,8 @@
 //! ([`crate::host::HOSTED_AGY_ENV`]): agy picks its own conversation ID, and
 //! the host's launch learns it from that first hook.
 //!
-//! Hook failures exit 0 with no output. A stalled stdin read has one
+//! If daemon IPC fails, an authenticated fresh agy still terminates its
+//! seed prompt. Other hook failures exit 0 with no output. A stalled stdin read has one
 //! second, followed by up to 200 ms of best-effort diagnostics.
 //! In a companion session (`SENATE_COMPANION` set, [`crate::companion`])
 //! it does nothing at all.
@@ -112,7 +113,6 @@ pub struct HookInput {
 #[serde(rename_all = "camelCase")]
 struct AgyHookInput {
     last_user_input: Option<String>,
-    invocation_num: Option<u64>,
     root_conversation_id: Option<String>,
     conversation_id: String,
     cwd: Option<PathBuf>,
@@ -124,6 +124,16 @@ struct AgyHookInput {
 pub(crate) const AGY_BOOTSTRAP_INPUT: &str = "agy-bootstrap-input";
 
 impl AgyHookInput {
+    fn root(&self) -> bool {
+        self.root_conversation_id
+            .as_ref()
+            .is_none_or(|id| id == &self.conversation_id)
+    }
+
+    fn bootstrap_input(&self) -> bool {
+        self.root() && self.last_user_input.as_deref() == Some(" ")
+    }
+
     /// The input as Claude Code's. `cwd` is `None` when agy gave none:
     /// its TUI (1.5.14) sends an empty `cwd` and no `workspacePaths`, while
     /// its print mode sends both.
@@ -138,13 +148,9 @@ impl AgyHookInput {
         }
         Some(HookInput {
             session_id: Some(session::agy_session_key(&self.conversation_id)?),
-            source: (self.last_user_input.as_deref() == Some(" ")
-                && self.invocation_num == Some(0)
-                && self
-                    .root_conversation_id
-                    .as_ref()
-                    .is_none_or(|id| id == &self.conversation_id))
-            .then(|| AGY_BOOTSTRAP_INPUT.to_owned()),
+            source: self
+                .bootstrap_input()
+                .then(|| AGY_BOOTSTRAP_INPUT.to_owned()),
             cwd,
             transcript_path: self.transcript_path,
             ..HookInput::default()
@@ -318,6 +324,43 @@ pub fn output_for(kind: HookKind, context: &str) -> String {
     .to_string()
 }
 
+fn terminate_agy() -> String {
+    json!({"terminationBehavior":"terminate"}).to_string()
+}
+
+// Called only after skip_hook has checked the hosted home. Environment
+// variables alone cannot authenticate a caller, even during an IPC outage.
+fn local_agy(socket: &Path, input: &AgyHookInput) -> Option<(crate::Paths, EventId)> {
+    let paths = crate::Paths::new(socket.parent()?);
+    let id = env_nonempty(crate::host::HOSTED_AGY_ENV)?.parse().ok()?;
+    if !input.root() || !crate::host::agy_active(&paths, &id) {
+        return None;
+    }
+    let actor = crate::host::actor_owner(&paths, &id)?;
+    let ancestors = crate::kernel_process::ancestors(std::process::id(), ANCESTOR_DEPTH).ok()?;
+    (ancestors.iter().any(|p| p.pid == actor.pid) && actor.live()).then_some((paths, id))
+}
+
+fn offline_agy(
+    kind: HookKind,
+    runtime: Option<Runtime>,
+    socket: &Path,
+    stdin: &str,
+) -> Option<String> {
+    if kind != HookKind::UserPromptSubmit || runtime != Some(Runtime::Agy) {
+        return None;
+    }
+    let input: AgyHookInput = serde_json::from_str(stdin).ok()?;
+    if !input.bootstrap_input() {
+        return None;
+    }
+    let (paths, id) = local_agy(socket, &input)?;
+    if let Err(error) = crate::host::record_agy_termination(&paths, &id) {
+        tracing::warn!(%id, %error, "recording offline agy termination");
+    }
+    crate::host::agy_active(&paths, &id).then(terminate_agy)
+}
+
 /// What an agy hook prints: `injectSteps` for agy to add to the
 /// conversation. A `systemMessage` step carries system authority there, so
 /// only the identity Senate itself constructs goes in one. Everything else
@@ -328,7 +371,7 @@ fn agy_output(kind: HookKind, reply: &HookReply) -> Option<String> {
     if kind == HookKind::UserPromptSubmit
         && reply.agy_bootstrap == Some(ipc::AgyBootstrap::Terminate)
     {
-        return Some(json!({"terminationBehavior":"terminate"}).to_string());
+        return Some(terminate_agy());
     }
     let mut steps = Vec::new();
     if kind == HookKind::SessionStart
@@ -359,7 +402,13 @@ async fn turn_end(
     }
     let session_id = if runtime == Some(Runtime::Agy) {
         let input = serde_json::from_str::<AgyHookInput>(stdin).ok()?;
-        session::agy_session_key(&input.conversation_id)?
+        let key = session::agy_session_key(&input.conversation_id)?;
+        if let Some((paths, id)) = local_agy(daemon_socket, &input)
+            && let Err(error) = crate::host::stop_agy_bootstrap(&paths, &id)
+        {
+            tracing::warn!(%id, %error, "recording local agy Stop");
+        }
+        key
     } else {
         let raw: Value = serde_json::from_str(stdin).ok()?;
         let input: HookInput = HookInput::deserialize(&raw).ok()?;
@@ -447,9 +496,10 @@ pub async fn run_as(
         return None;
     }
     // Connect before asking git anything: a down daemon costs milliseconds.
-    let mut client = ipc::IpcClient::connect(daemon_socket, timeouts.connect)
-        .await
-        .ok()?;
+    let offline = || offline_agy(kind, runtime, daemon_socket, stdin);
+    let Ok(mut client) = ipc::IpcClient::connect(daemon_socket, timeouts.connect).await else {
+        return offline();
+    };
     let request = prepare(kind, daemon_socket, stdin, env, runtime, timeouts.git).await?;
     match kind {
         HookKind::SessionEnd => {
@@ -458,10 +508,12 @@ pub async fn run_as(
         }
         _ => {
             // Nothing comes back for a session Senate does not serve.
-            let reply: HookReply = client
+            let Ok(Some(reply)) = client
                 .call::<Option<HookReply>>(&request, timeouts.request)
                 .await
-                .ok()??;
+            else {
+                return offline();
+            };
             if reply.session.runtime == Runtime::Agy {
                 return agy_output(kind, &reply);
             }

@@ -366,7 +366,7 @@ fn remove_if_ended(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    agy_scope::cleanup(path);
+    agy_scope::cleanup(path)?;
     match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -947,7 +947,10 @@ struct RemoveDirectory(PathBuf);
 
 impl Drop for RemoveDirectory {
     fn drop(&mut self) {
-        agy_scope::cleanup(&self.0);
+        if let Err(error) = agy_scope::cleanup(&self.0) {
+            tracing::warn!(%error, "retaining host directory for agy cleanup retry");
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -1111,6 +1114,13 @@ pub async fn run(
         let scope = agy_scope::install(cwd, &dir, id, plan).context(
             "cannot create private agy workspace configuration / 无法创建 agy 工作区配置",
         )?;
+        if !session.resume {
+            write_metadata(dir.join(AGY_LOCAL), id.to_string())?;
+            anyhow::ensure!(
+                agy_active(paths, id),
+                "invalid private agy bootstrap marker"
+            );
+        }
         senate_host::harness::agy::add_directory(command, &scope)?
             .env(HOME_ENV, paths.home())
             .env(crate::paths::HOSTED_HOME_ENV, paths.home())
@@ -1135,7 +1145,11 @@ pub async fn run(
             .await
             .context("register the dedicated Codex TUI")?;
     }
-    if let Ok(owner) = child.identity() {
+    let actor = child.identity();
+    if runtime == HostedRuntime::Agy && !session.resume && actor.is_err() {
+        bail!("cannot verify the fresh agy process");
+    }
+    if let Ok(owner) = actor {
         write_metadata(dir.join("actor"), serde_json::to_vec(&owner)?)
             .context("record the terminal actor's process identity")?;
     }
@@ -1612,6 +1626,7 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
         HostedRuntime::Agy => {
             let start = match crate::session::Runtime::Agy.native_id(session.session_id) {
                 Some(id) if session.resume => agy::Start::Resume(id),
+                None if session.resume => bail!("missing agy restore conversation"),
                 _ => agy::Start::Prompt(" "),
             };
             let permissions = scoped::agy_permissions(&scoped::gemini_dir(None)?)?;
@@ -1685,6 +1700,53 @@ async fn vanished(dir: &Path) {
             return;
         }
     }
+}
+
+const AGY_LOCAL: &str = "agy-bootstrap-local";
+const AGY_OFFLINE: &str = "agy-bootstrap-offline";
+const AGY_STOPPED: &str = "agy-bootstrap-stopped";
+
+fn agy_marker(paths: &Paths, id: &EventId, name: &str) -> bool {
+    let path = directory(paths, id).join(name);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = open_regular(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !file.metadata().is_ok_and(|m| {
+            m.mode() & 0o7777 == 0o600 && m.uid() == rustix::process::geteuid().as_raw()
+        }) {
+            return false;
+        }
+    }
+    std::io::read_to_string(file).is_ok_and(|value| value == id.to_string())
+}
+
+pub(crate) fn agy_active(paths: &Paths, id: &EventId) -> bool {
+    agy_marker(paths, id, AGY_LOCAL)
+}
+
+// Keep the offline decision separate so a concurrent Stop can never
+// be undone by a late IPC timeout replacing the active marker.
+pub(crate) fn record_agy_termination(paths: &Paths, id: &EventId) -> io::Result<()> {
+    write_metadata(directory(paths, id).join(AGY_OFFLINE), id.to_string())
+}
+
+pub(crate) fn agy_terminated_offline(paths: &Paths, id: &EventId) -> bool {
+    agy_marker(paths, id, AGY_OFFLINE)
+}
+
+pub(crate) fn agy_stopped(paths: &Paths, id: &EventId) -> bool {
+    agy_marker(paths, id, AGY_STOPPED)
+}
+
+pub(crate) fn stop_agy_bootstrap(paths: &Paths, id: &EventId) -> io::Result<()> {
+    let dir = directory(paths, id);
+    std::fs::rename(dir.join(AGY_LOCAL), dir.join(AGY_STOPPED))
 }
 
 pub(crate) fn actor_owner(
@@ -3284,6 +3346,30 @@ mod tests {
             viewer.unattended_since(12 + VIEWER_IDLE_NS + 1),
             Some(12 + VIEWER_IDLE_NS)
         );
+    }
+
+    #[test]
+    fn agy_local_marker_is_private_bound_and_disarmed_on_stop() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = Paths::new(root.path());
+        let id = EventId::new();
+        let dir = directory(&paths, &id);
+        std::fs::create_dir_all(&dir)?;
+        let marker = dir.join(AGY_LOCAL);
+        assert!(!agy_active(&paths, &id));
+        write_metadata(&marker, EventId::new().to_string())?;
+        assert!(!agy_active(&paths, &id));
+        write_metadata(&marker, id.to_string())?;
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644))?;
+        assert!(!agy_active(&paths, &id));
+        write_metadata(&marker, id.to_string())?;
+        assert!(agy_active(&paths, &id));
+        stop_agy_bootstrap(&paths, &id)?;
+        assert!(agy_stopped(&paths, &id));
+        assert!(!agy_active(&paths, &id));
+        std::os::unix::fs::symlink(dir.join(AGY_STOPPED), marker)?;
+        assert!(!agy_active(&paths, &id));
+        Ok(())
     }
 
     #[test]

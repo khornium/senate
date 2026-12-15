@@ -82,7 +82,167 @@ async fn call<T: serde::de::DeserializeOwned>(h: &Harness, request: Request) -> 
     Ok(ipc::request(&h.socket(), &request, WAIT, WAIT).await?)
 }
 
-async fn exercise(cwd: &Path, delivery: bool) -> Result<()> {
+fn snapshot(home: &Path) -> Result<Vec<Option<Vec<u8>>>> {
+    [
+        "config/hooks.json",
+        "config/mcp_config.json",
+        "antigravity-cli/settings.json",
+    ]
+    .map(|file| match fs::read(home.join(".gemini").join(file)) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    })
+    .into_iter()
+    .collect()
+}
+
+async fn type_prompt(terminal: &Path, prompt: &[u8]) -> Result<()> {
+    let mut viewer = senate_bridge::host::open_fixture_viewer(terminal, true).await?;
+    assert_eq!(viewer.read_u8().await?, 4);
+    viewer.write_all(b"\x01\0\x18\0\x50").await?;
+    viewer.write_u8(2).await?;
+    viewer.write_u16(prompt.len() as u16).await?;
+    viewer.write_all(prompt).await?;
+    Ok(())
+}
+
+// Wrap the generated command only for the first real PreInvocation.
+// Replay its exact stdin across two outages and a daemon restart, then
+// give agy the offline reply. All hooks run under the actual PTY actor.
+fn intercept(root: &Path) -> Result<()> {
+    let file = root.join("intercept");
+    fs::write(
+        &file,
+        r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+case "$*" in
+    *user-prompt-submit*) ;;
+    *) exec "$@" ;;
+esac
+if [ -e "$dir/input" ]; then exec "$@"; fi
+cat > "$dir/in.tmp"
+mv "$dir/in.tmp" "$dir/input"
+if [ -e "$dir/late" ]; then
+    while [ ! -e "$dir/early.go" ]; do sleep 0.02; done
+    "$@" < "$dir/early.input" > "$dir/out"
+    mv "$dir/out" "$dir/early.reply"
+    while [ ! -e "$dir/late.go" ]; do sleep 0.02; done
+    "$@" < "$dir/input" > "$dir/out"
+    mv "$dir/out" "$dir/late.reply"
+    cat "$dir/late.reply"
+    exit
+fi
+for step in offline interrupted online retry; do
+    while [ ! -e "$dir/$step.go" ]; do sleep 0.02; done
+    if [ "$step" = offline ]; then
+        env -u SENATE_HOSTED_AGY "$@" < "$dir/input" > "$dir/bare"
+        SENATE_HOSTED_HOME="$dir" "$@" < "$dir/input" > "$dir/other-home"
+        "$@" < "$dir/early.input" > "$dir/non-space"
+    fi
+    "$@" < "$dir/input" > "$dir/out"
+    mv "$dir/out" "$dir/$step.reply"
+done
+while [ ! -e "$dir/release" ]; do sleep 0.02; done
+cat "$dir/offline.reply"
+"#,
+    )?;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+async fn check_bootstrap(
+    h: &mut Harness,
+    seat: &SpawnReply,
+    seq: u64,
+    private: &Path,
+    root: &Path,
+    log: &Log,
+) -> Result<()> {
+    use senate_bridge::state::ItemStatus;
+    let queued = |h: &Harness| {
+        h.item_of(seat.senator.as_str(), seq)
+            .is_some_and(|item| item.status == ItemStatus::Queued)
+    };
+    eventually("queued before bootstrap", WAIT, || {
+        (root.join("input").exists() && queued(h)).then_some(())
+    })
+    .await;
+    let reply = async |step: &str| {
+        let data = eventually(step, WAIT, || {
+            fs::read(root.join(format!("{step}.reply"))).ok()
+        })
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"terminationBehavior":"terminate"})
+        );
+        assert!(log.lock().unwrap().is_empty());
+    };
+    let mut input: Value = serde_json::from_slice(&fs::read(root.join("input"))?)?;
+    assert_eq!(input["lastUserInput"], " ");
+    input["lastUserInput"] = json!("early typing");
+    fs::write(root.join("early.input"), serde_json::to_vec(&input)?)?;
+    if root.join("late").exists() {
+        fs::write(root.join("early.go"), [])?;
+        let early = eventually("early input", WAIT, || {
+            fs::read(root.join("early.reply")).ok()
+        })
+        .await;
+        assert!(early.is_empty());
+        assert!(queued(h));
+        // Move the deadline into the past while the daemon is down.
+        h.stop().await;
+        let gate = private.join("agy-bootstrap.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&gate)?)?;
+        assert_eq!(data["phase"], "EarlyTurn");
+        data["deadline"] = json!(0);
+        fs::write(&gate, serde_json::to_vec(&data)?)?;
+        start(h).await?;
+        fs::write(root.join("late.go"), [])?;
+        reply("late").await;
+        assert!(queued(h));
+        return Ok(());
+    }
+    h.stop().await;
+    assert!(!h.socket().exists());
+    fs::write(root.join("offline.go"), [])?;
+    reply("offline").await;
+    for control in ["bare", "other-home", "non-space"] {
+        assert!(fs::read(root.join(control))?.is_empty(), "{control}");
+    }
+    let socket = tokio::net::UnixListener::bind(h.socket())?;
+    fs::write(root.join("interrupted.go"), [])?;
+    let (mut connection, _) = tokio::time::timeout(WAIT, socket.accept()).await??;
+    tokio::time::timeout(WAIT, connection.read_u8()).await??;
+    drop(connection);
+    drop(socket);
+    fs::remove_file(h.socket())?;
+    reply("interrupted").await;
+    start(h).await?;
+    assert!(queued(h));
+    for step in ["online", "retry"] {
+        fs::write(root.join(format!("{step}.go")), [])?;
+        reply(step).await;
+        assert!(queued(h));
+    }
+    h.stop().await;
+    start(h).await?;
+    assert!(queued(h));
+    fs::write(root.join("release"), [])?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    User,
+    Outages,
+    Late,
+}
+
+async fn exercise(cwd: &Path, scenario: Scenario) -> Result<()> {
+    let delivery = scenario != Scenario::User;
     let mut h = Harness::with_committees(&["refund-v2"]).await;
     h.dir = tempfile::tempdir_in("/tmp")?;
     let root = h.dir.path().to_owned();
@@ -95,10 +255,18 @@ async fn exercise(cwd: &Path, delivery: bool) -> Result<()> {
     fs::create_dir_all(&profile)?;
     fs::write(
         profile.join("settings.json"),
-        json!({"theme":"terminal","onboardingComplete":true,
-        "consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true})
-        .to_string(),
+        // Match agy's native formatting so its own settings rewrite
+        // leaves byte-for-byte evidence of changes by Senate.
+        b"{\n  \"consumerOnboardingComplete\": true,\n  \"enterpriseOnboardingComplete\": true,\n  \"onboardingComplete\": true,\n  \"theme\": \"terminal\"\n}\n",
     )?;
+    // agy creates an empty MCP config on first run. Start with a valid
+    // empty config so every byte of the profile can be compared.
+    fs::create_dir_all(home.join(".gemini/config"))?;
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        b"{\n  \"mcpServers\": {}\n}\n",
+    )?;
+    let before = snapshot(&home)?;
     let mut bytes = [0u8; 32];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let nonce = hex::encode(bytes);
@@ -109,6 +277,12 @@ async fn exercise(cwd: &Path, delivery: bool) -> Result<()> {
         &nonce,
     ));
     let (url, log) = gateway(event.seq.0).await?;
+    if delivery {
+        intercept(&root)?;
+        if scenario == Scenario::Late {
+            fs::write(root.join("late"), [])?;
+        }
+    }
     let wrapper = root.join("agy");
     fs::write(
         &wrapper,
@@ -118,6 +292,11 @@ set -eu
 test "$HOME" -ef "{home}" || {{ echo "wrong HOME: $HOME expected {home}"; exit 1; }}
 test "$SENATE_HOME" -ef "$SENATE_HOSTED_HOME" || {{ echo "wrong home binding"; exit 1; }}
 printf '%s\n' "$@" > "{root}/args"
+if [ -x "{root}/intercept" ] && [ -n "${{SENATE_HOSTED_AGY:-}}" ]; then
+    hooks="$PWD/.senate/runtime/agy/$SENATE_HOSTED_AGY/.agents/hooks.json"
+    sed 's|"command":"|"command":"{root}/intercept |g' "$hooks" > "{root}/hooks"
+    cat "{root}/hooks" > "$hooks"
+fi
 exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=en_US.UTF-8 SHELL=/bin/bash TERM=xterm-256color \
     SENATE_HOME="$SENATE_HOME" SENATE_HOSTED_HOME="$SENATE_HOSTED_HOME" SENATE_HOSTED_AGY="${{SENATE_HOSTED_AGY:-}}" SENATE_CONFINE_TO="{root}" \
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_LLM_GATEWAY_URL="{url}" AGY_LLM_GATEWAY_API_KEY=fake AGY_LLM_GATEWAY_MODELS=gemini-2.5-pro \
@@ -150,17 +329,6 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
         },
     )
     .await?;
-    if delivery {
-        h.server.append(
-            NewEvent::new(
-                committee(),
-                Kind::Request,
-                Address::senior(&h.config.person),
-                QUEUED,
-            )
-            .to(Address::senator(&seat.senator)),
-        );
-    }
     let terminal: PathBuf = call(
         &h,
         Request::Attach {
@@ -169,6 +337,18 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
     )
     .await?;
     let private = terminal.parent().unwrap();
+    if delivery {
+        let note = h.server.append(
+            NewEvent::new(
+                committee(),
+                Kind::Request,
+                Address::senior(&h.config.person),
+                QUEUED,
+            )
+            .to(Address::senator(&seat.senator)),
+        );
+        check_bootstrap(&mut h, &seat, note.seq.0, private, &root, &log).await?;
+    }
     let scope = cwd
         .join(".senate/runtime/agy")
         .join(private.file_name().unwrap());
@@ -179,24 +359,23 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
     }
     eventually("bootstrap Stop", WAIT, || {
         let phase = fs::read_to_string(private.join("agy-bootstrap.json")).ok()?;
-        phase.contains("Idle").then_some(())
+        let expected = if scenario == Scenario::Late {
+            "Expired"
+        } else {
+            "Idle"
+        };
+        (phase.contains(expected) && private.join("agy-bootstrap-stopped").exists()).then_some(())
     })
     .await;
     assert!(
         log.lock().unwrap().is_empty(),
         "bootstrap called the gateway"
     );
-    if !delivery {
+    if scenario != Scenario::Outages {
         h.stop().await;
         start(&mut h).await?;
         assert!(scope.exists());
-        let mut viewer = senate_bridge::host::open_fixture_viewer(&terminal, true).await?;
-        assert_eq!(viewer.read_u8().await?, 4);
-        viewer.write_all(b"\x01\0\x18\0\x50").await?;
-        let prompt = b"read the test thread\r";
-        viewer.write_u8(2).await?;
-        viewer.write_u16(prompt.len() as u16).await?;
-        viewer.write_all(prompt).await?;
+        type_prompt(&terminal, b"read the test thread\r").await?;
     }
     eventually("model follow-up", WAIT, || {
         (log.lock().unwrap().len() >= 2).then_some(())
@@ -223,7 +402,11 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
     if delivery {
         assert_eq!(input.matches(TASK).count(), 1);
         assert_eq!(input.matches(QUEUED).count(), 1);
-        assert!(input.contains("[senate] new messages"));
+        if scenario == Scenario::Outages {
+            assert!(input.contains("[senate] new messages"));
+        } else {
+            assert!(input.contains("read the test thread"));
+        }
         assert_eq!(
             h.server
                 .events("refund-v2")
@@ -262,13 +445,37 @@ exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$HOME" LANG=
         assert!(args.contains("--add-dir"));
         assert!(!args.contains("--prompt"));
         assert_eq!(log.lock().unwrap().len(), requests.len());
+        let terminal: PathBuf = call(
+            &h,
+            Request::Attach {
+                senator: path("probe").into(),
+            },
+        )
+        .await?;
+        assert!(
+            !terminal
+                .parent()
+                .unwrap()
+                .join("agy-bootstrap-local")
+                .exists()
+        );
+        type_prompt(&terminal, b"check the restored conversation\r").await?;
+        eventually("restored user turn", WAIT, || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .skip(requests.len())
+                .any(|r| {
+                    r["contents"]
+                        .to_string()
+                        .contains("check the restored conversation")
+                })
+                .then_some(())
+        })
+        .await;
         let _: ipc::StopReply = call(&h, stop()).await?;
     }
-    for file in ["hooks.json", "mcp_config.json"] {
-        // agy itself can create an empty mcp_config.json on first run.
-        let data = fs::read_to_string(home.join(".gemini/config").join(file)).unwrap_or_default();
-        assert!(!data.contains("senate"), "{file}: {data}");
-    }
+    assert_eq!(snapshot(&home)?, before);
     h.stop().await;
     Ok(())
 }
@@ -283,16 +490,28 @@ async fn native_agy_first_user_and_hosted_turns() -> Result<()> {
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true");
-    let out = check.arg("--version").output()?;
+    let out = match check.arg("--version").output() {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("SENATE_REQUIRE_REAL_HARNESSES").as_deref()
+                    != Some(std::ffi::OsStr::new("1")) =>
+        {
+            eprintln!("skipping native PTY test because agy is unavailable");
+            return Ok(());
+        }
+        result => result?,
+    };
     ensure!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "1.5.30",
         "This native PTY test requires agy 1.5.30"
     );
     let cwd = root.path().join("workspace 空");
     fs::create_dir(&cwd)?;
-    let (user, hosted) = tokio::join!(exercise(&cwd, false), exercise(&cwd, true));
-    user?;
-    hosted?;
+    tokio::try_join!(
+        exercise(&cwd, Scenario::User),
+        exercise(&cwd, Scenario::Outages),
+        exercise(&cwd, Scenario::Late),
+    )?;
     assert!(!cwd.join(".senate/runtime").exists());
     Ok(())
 }

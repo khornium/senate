@@ -841,23 +841,21 @@ impl Shared {
         }
         // Bootstrap only establishes identity. No delivery, reminders,
         // approval settlement or business-turn observations until real input.
-        let first_turn = bootstrap == Some(ipc::AgyBootstrap::FirstTurn);
-        if bootstrap.is_some() && !first_turn {
-            return Ok(HookReply {
-                agy_bootstrap: bootstrap,
-                session,
-                context: None,
-                delivered: 0,
-            });
-        }
+        let (context_event, first_turn) = match bootstrap {
+            Some(ipc::AgyBootstrap::Hold | ipc::AgyBootstrap::Terminate) => {
+                return Ok(HookReply {
+                    agy_bootstrap: bootstrap,
+                    session,
+                    context: None,
+                    delivered: 0,
+                });
+            }
+            Some(ipc::AgyBootstrap::FirstTurn) => (HookEvent::SessionStart, true),
+            None => (context_event, false),
+        };
         if report.event == HookEvent::UserPromptSubmit {
             self.checks.alive(&report.session_id);
         }
-        let context_event = if first_turn {
-            HookEvent::SessionStart
-        } else {
-            context_event
-        };
         if before.as_ref().is_some_and(|b| b.agent != session.agent) {
             let released = self
                 .store
