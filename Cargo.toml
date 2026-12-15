@@ -120,7 +120,13 @@ split-debuginfo = "off"
 debug = false
 split-debuginfo = "off"
 
+# Single codegen unit + ThinLTO + size-optimised codegen collapses duplicate
+# generic monomorphizations across the workspace while keeping panic = "unwind"
+# (`senated` component supervision relies on `catch_unwind`).
 [profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
 strip = "symbols"
 
 # The benchmark fixture's build (scripts/perf): optimised as a release is,
