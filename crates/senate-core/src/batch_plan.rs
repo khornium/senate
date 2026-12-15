@@ -674,6 +674,22 @@ impl BatchReceiptPhase {
             Self::Failed => "failed",
         }
     }
+
+    /// Completed or failed: the run is over.
+    pub fn is_terminal(self) -> bool {
+        self != Self::Started
+    }
+}
+
+/// The verification rule a receipt shares (batch and action): `from`
+/// wrote it as itself (no one on its behalf) and is the one senator the
+/// root `root` is addressed to.
+pub(crate) fn is_sole_addressee(from: &Address, on_behalf_of: bool, root: &Event) -> bool {
+    root.thread.is_none()
+        && !on_behalf_of
+        && root.to.len() == 1
+        && &root.to[0] == from
+        && matches!(from, Address::Senator(_))
 }
 
 /// `meta["batch_receipt"]`: the execution seat's typed report on one
@@ -746,11 +762,7 @@ impl BatchReceipt {
             return false;
         };
         is_dispatch(root)
-            && root.thread.is_none()
-            && !on_behalf_of
-            && root.to.len() == 1
-            && &root.to[0] == from
-            && matches!(from, Address::Senator(_))
+            && is_sole_addressee(from, on_behalf_of, root)
             && self.dispatch_id == root.id
             && self.plan_id == dispatch.plan_id
             && self.batch_id == dispatch.batch_id
@@ -939,8 +951,30 @@ pub fn batch_progress<'a>(
     if !is_dispatch(root) || root.thread.is_some() {
         return None;
     }
+    receipt_progress(root, replies, delivery, meta::BATCH_RECEIPT, false, |e| {
+        BatchReceipt::verified(e, root).map(|r| r.phase)
+    })
+}
+
+/// The progress fold batch and action dispatches share. `receipt_key` is
+/// the meta key their receipts ride on, `verify` the phase of a receipt
+/// that verifies against `root` (`None` for one that does not);
+/// `granted_by_root`: the root carries its own grant (an action dispatch
+/// the server wrote on a person's approval) rather than waiting for the
+/// Speaker's scope check.
+pub(crate) fn receipt_progress<'a>(
+    root: &Event,
+    replies: impl IntoIterator<Item = &'a Event>,
+    delivery: BatchDelivery,
+    receipt_key: &str,
+    granted_by_root: bool,
+    verify: impl Fn(&Event) -> Option<BatchReceiptPhase>,
+) -> Option<BatchProgress> {
+    if root.thread.is_some() {
+        return None;
+    }
     let seat = root.to.first()?;
-    let mut granted = false;
+    let mut granted = granted_by_root;
     let mut refused = false;
     let (mut started, mut completed, mut failed) = (false, false, false);
     let mut bad_receipt = false;
@@ -956,13 +990,11 @@ pub fn batch_progress<'a>(
                 _ => {}
             }
         }
-        if e.meta.contains_key(meta::BATCH_RECEIPT) {
-            match BatchReceipt::verified(e, root) {
-                Some(r) => match r.phase {
-                    BatchReceiptPhase::Started => started = true,
-                    BatchReceiptPhase::Completed => completed = true,
-                    BatchReceiptPhase::Failed => failed = true,
-                },
+        if e.meta.contains_key(receipt_key) {
+            match verify(e) {
+                Some(BatchReceiptPhase::Started) => started = true,
+                Some(BatchReceiptPhase::Completed) => completed = true,
+                Some(BatchReceiptPhase::Failed) => failed = true,
                 None => bad_receipt = true,
             }
             continue;

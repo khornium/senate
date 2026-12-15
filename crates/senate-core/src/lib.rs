@@ -79,6 +79,7 @@
 //! and unknown kinds and address forms round-trip through [`Kind::Other`] and
 //! [`Address::Other`].
 
+pub mod action;
 pub mod address;
 pub mod agenda;
 pub mod alias;
@@ -116,6 +117,10 @@ pub mod surface;
 pub mod task;
 pub mod work;
 
+pub use action::{
+    ActionDispatchPayload, ActionFold, ActionReceipt, ActionSpec, MAX_ACTION_PARAMS,
+    action_progress, is_action_dispatch,
+};
 pub use address::{Address, AddressParseError, Guest, GuestError, MAX_GUEST_ID_LEN};
 pub use agenda::{AgendaFold, AgendaRecord, AgendaSpec, AgendaState, MAX_BRIEF_AGENDAS};
 pub use api::{ChildSeat, ChildSeats, ChildSenate};

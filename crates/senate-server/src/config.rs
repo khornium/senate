@@ -155,6 +155,9 @@ pub struct WatchdogConfig {
     pub request_silent_secs: u64,
     /// How long delivered work may await acceptance untouched.
     pub stale_acceptance_secs: u64,
+    /// How long an action may stay `started` with no verified `completed`
+    /// or `failed` receipt.
+    pub action_started_secs: u64,
 }
 
 impl Default for WatchdogConfig {
@@ -165,6 +168,7 @@ impl Default for WatchdogConfig {
             orphan_grace_secs: 120,
             request_silent_secs: 1_800,
             stale_acceptance_secs: 86_400,
+            action_started_secs: 3_600,
         }
     }
 }

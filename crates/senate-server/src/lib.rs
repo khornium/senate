@@ -60,7 +60,7 @@ pub use config::{
     ConfigError, DEFAULT_PRESENCE_GRACE_SECS, SeatPolicyConfig, ServerConfig, TokenConfig,
     WatchdogConfig, redact_url,
 };
-pub use hub::{BROADCAST_CAPACITY, LiveStream, STREAM_BUFFER, ServerHub};
+pub use hub::{ActionSweep, BROADCAST_CAPACITY, LiveStream, STREAM_BUFFER, ServerHub};
 pub use office::{DEFAULT_BUILT_IN_NAME, default_built_in_name};
 pub use server::{LocalBridge, Running, Server, ServerBuilder, ServerError};
 pub use watchdog::{Watchdog, WatchdogReport};
