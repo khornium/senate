@@ -47,19 +47,42 @@ extension CoreStore {
         Task { await readTail(t) }
     }
 
-    /// Read the session's tail again and follow it from there.
-    func readTail(_ t: SessionTimeline) async {
-        guard let core else { return }
+    /// Read the session's tail again and follow it from there. False when
+    /// the read failed; the error shows unless `quiet` (a retry to come).
+    @discardableResult
+    func readTail(_ t: SessionTimeline, quiet: Bool = false) async -> Bool {
+        guard let core else { return false }
         let sessionId = t.sessionId
         do {
             let available = try await t.readTail({ before in
                 try await core.timeline(sessionId: sessionId, before: before, limit: Self.timelinePage)
             }, current: { timeline === t })
             if available == true { follow(t) }
+            return true
         } catch {
+            guard timeline === t else { return false }
+            if !quiet {
+                t.loading = false
+                t.error = describe(error)
+            }
+            return false
+        }
+    }
+
+    /// The waits before each read again of a conversation whose stream
+    /// ended (a roam, the daemon restarting): a brief outage heals by
+    /// itself instead of leaving it dead until it is opened again.
+    static let timelineRetry: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)]
+
+    /// After `t`'s stream ended: read its tail again and follow it, with
+    /// [`timelineRetry`]'s waits, while it is still the one open; a wait
+    /// while offline is not a try. The error shows after the last try.
+    func recoverTimeline(_ t: SessionTimeline) async {
+        for (i, wait) in Self.timelineRetry.enumerated() {
+            try? await Task.sleep(for: wait)
             guard timeline === t else { return }
-            t.loading = false
-            t.error = describe(error)
+            guard state.online else { continue }
+            if await readTail(t, quiet: i < Self.timelineRetry.count - 1) { return }
         }
     }
 
@@ -118,9 +141,7 @@ extension CoreStore {
                     // The daemon let go (it restarted, or the session ended):
                     // read again in a moment and follow anew.
                     if let error { Log.app.notice("timeline \(t.sessionId, privacy: .public): \(error, privacy: .public)") }
-                    try? await Task.sleep(for: .seconds(2))
-                    guard self.timeline === t else { return }
-                    await self.readTail(t)
+                    await self.recoverTimeline(t)
                 }
             }
         }

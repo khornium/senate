@@ -18,7 +18,11 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var hostPin: String
     /// What the person calls it (its Bonjour name when found there).
     var name: String
+    /// Where it was paired (`address:port`): kept whatever Bonjour finds,
+    /// so off the LAN the app can still reach it there (a mesh address).
     var at: String
+    /// Where Bonjour last found it on a LAN, preferred while it answers.
+    var lanAt: String?
     var host: String
     var cert: String
     var key: String
@@ -31,7 +35,17 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
 
     var id: String { hostPin }
 
-    var config: RemoteConfig { RemoteConfig(at: at, host: host, cert: cert, key: key) }
+    /// Where to reach it first: the LAN address when one was found, else
+    /// where it was paired. [`Rediscovery`] moves to the other when that
+    /// does not answer.
+    var config: RemoteConfig { RemoteConfig(at: candidates[0], host: host, cert: cert, key: key) }
+
+    /// Every address known for it, the preferred first: its LAN address,
+    /// then where it was paired.
+    var candidates: [String] {
+        var seen = Set<String>()
+        return [lanAt, at].compactMap { $0 }.filter { seen.insert($0).inserted }
+    }
 
     /// What its Bonjour record names.
     var pinPrefix: String { String(hostPin.prefix(16)) }
@@ -116,10 +130,11 @@ final class MachineStore {
         select(machine.id)
     }
 
-    /// The Mac answered at another address: remember it there.
-    func moved(_ id: String, to at: String) {
-        guard let i = machines.firstIndex(where: { $0.id == id }), machines[i].at != at else { return }
-        machines[i].at = at
+    /// Bonjour found the Mac on the LAN at `at`: preferred from now on,
+    /// next to (never instead of) the address it was paired at.
+    func foundOnLAN(_ id: String, at: String) {
+        guard let i = machines.firstIndex(where: { $0.id == id }), machines[i].lanAt != at else { return }
+        machines[i].lanAt = at
         try? keychain.save(machines[i])
     }
 

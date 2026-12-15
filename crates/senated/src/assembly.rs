@@ -724,6 +724,12 @@ impl Senated {
         self.hub.clone()
     }
 
+    /// The running Speaker's mailbox, when the built-in session is part of
+    /// this daemon.
+    pub(crate) fn speaker_slot(&self) -> Option<crate::speaker::SpeakerSlot> {
+        self.speaker.clone()
+    }
+
     /// Whether the built-in session is part of this daemon.
     pub fn has_speaker(&self) -> bool {
         self.speaker.is_some()

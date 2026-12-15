@@ -1122,3 +1122,119 @@ async fn a_batched_approval_decides_each_exact_item_and_reports_each_result() {
     }
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_question_for_another_committee_is_forwarded_or_refused_but_never_authorized() {
+    use ipc::DeskAction::{Answer, Close, Forward, Refuse};
+    let cross = |body: &str| {
+        question(Address::Speaker, body).with_meta(meta::INTENDED, json!("other::senator::alice"))
+    };
+    let (mut h, items) = desk(
+        Some("senator::alice"),
+        vec![
+            // As the server dockets a question put to the Speaker.
+            (
+                cross("Which schema does billing read?"),
+                Some(senate_core::Awaiting::Addressed),
+            ),
+            (
+                cross("Can you take the refunds audit?"),
+                Some(senate_core::Awaiting::Addressed),
+            ),
+        ],
+    )
+    .await;
+    let socket = h.socket();
+    let [forwarded, refused] = items.as_slice() else {
+        unreachable!()
+    };
+    for item in [forwarded, refused] {
+        let d = detail(&socket, item).await;
+        assert_eq!(d.actions, [Forward, Refuse, Answer, Close], "{}", item.body);
+        assert_eq!(d.destination.as_deref(), Some("other::senator::alice"));
+        assert_eq!(d.blocked, None);
+    }
+
+    // Execution authorization is only for a request: refused, nothing posted.
+    let authorize = call::<DeskOutcome>(
+        &socket,
+        &decide(
+            forwarded,
+            &EventId::new(),
+            DeskDecision::ForwardAndAuthorize { note: None },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        authorize
+            .to_string()
+            .contains("execution authorization can only be attached to a request"),
+        "{authorize}"
+    );
+    assert!(h.server.events("other").is_empty());
+
+    // Forward: delivered as a question, without authorization, once.
+    let id = EventId::new();
+    let forward = decide(forwarded, &id, DeskDecision::Forward);
+    let receipt: DeskOutcome = call(&socket, &forward).await.unwrap();
+    let DeskOutcome::Delivered { committee, seq, .. } = receipt.clone() else {
+        panic!("a delivery receipt expected: {receipt:?}")
+    };
+    assert_eq!(committee.as_str(), "other");
+    assert_eq!(
+        call::<DeskOutcome>(&socket, &forward).await.unwrap(),
+        receipt
+    );
+    let delivered = h.server.events("other");
+    assert_eq!(delivered.len(), 1, "forwarded once");
+    assert_eq!(delivered[0].seq, seq);
+    assert_eq!(delivered[0].kind, Kind::Question);
+    assert_eq!(delivered[0].body, forwarded.body);
+    assert!(senate_core::ExecutionAuthPayload::of(&delivered[0]).is_none());
+    // The same id as an authorized forward names a different decision.
+    assert!(
+        call::<DeskOutcome>(
+            &socket,
+            &decide(
+                forwarded,
+                &id,
+                DeskDecision::ForwardAndAuthorize { note: None }
+            ),
+        )
+        .await
+        .is_err()
+    );
+
+    // Refuse: the asker has the reason in their thread.
+    let id = EventId::new();
+    let refuse = decide(
+        refused,
+        &id,
+        DeskDecision::Refuse {
+            reason: " Ask billing's chair directly. ".into(),
+        },
+    );
+    let receipt: DeskOutcome = call(&socket, &refuse).await.unwrap();
+    assert!(
+        matches!(&receipt, DeskOutcome::Refused { .. }),
+        "{receipt:?}"
+    );
+    assert_eq!(
+        call::<DeskOutcome>(&socket, &refuse).await.unwrap(),
+        receipt
+    );
+    let thread: Vec<_> = h
+        .server
+        .events(refused.committee.as_str())
+        .into_iter()
+        .filter(|e| e.thread == Some(refused.seq))
+        .collect();
+    assert_eq!(thread.len(), 1, "refused once");
+    assert_eq!(thread[0].kind, Kind::Answer);
+    assert_eq!(thread[0].body, "Ask billing's chair directly.");
+    assert_eq!(thread[0].to, [Address::senior(&common::name("bob"))]);
+    assert_eq!(thread[0].meta[meta::DESK_OUTCOME]["kind"], "refused");
+    assert_eq!(h.server.events("other").len(), 1, "nothing more delivered");
+    h.stop().await;
+}

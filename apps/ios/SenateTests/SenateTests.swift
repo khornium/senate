@@ -137,8 +137,15 @@ struct MachineStoreTests {
         #expect(again.machines.map(\.name) == ["laptop", "studio"])
         #expect(again.selected?.id == first.id)
         #expect(again.matching(pinPrefix: String(repeating: "ef", count: 8))?.name == "laptop")
-        again.moved(first.id, to: "10.0.0.7:9443")
-        #expect(MachineStore(keychain: keychain, defaults: defaults).selected?.at == "10.0.0.7:9443")
+        let paired = first.at
+        again.foundOnLAN(first.id, at: "10.0.0.7:9443")
+        // The LAN address is preferred, the paired one (a mesh address) kept
+        // for when the device roams off the LAN.
+        let read = MachineStore(keychain: keychain, defaults: defaults).selected
+        #expect(read?.lanAt == "10.0.0.7:9443")
+        #expect(read?.at == paired)
+        #expect(read?.candidates == ["10.0.0.7:9443", paired])
+        #expect(read?.config.at == "10.0.0.7:9443")
         again.remove(first.id)
         #expect(again.selected?.id == second.id)
         #expect(keychain.all().count == 1)
@@ -220,6 +227,9 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
     func machines() async throws -> [MachineSummary] { [] }
+    func updateStatus() async throws -> UpdateStatusView { fatalError() }
+    func confirmUpdatePolicy(userVerified _: Bool) async throws -> UpdateStatusView { fatalError() }
+    func applyUpdate(version _: String?, restart _: Bool, machines _: [String], userVerified _: Bool) async throws -> UpdateApplyView { fatalError() }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
     func newDeskActionId() -> String { "id" }
     func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener, userVerified _: Bool) throws -> TerminalStream { fatalError() }
@@ -369,6 +379,8 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         }
         d.state = approve ? .approved : .rejected
         d.vote = ProposalVoteView(by: "alice", approved: approve, reason: reason, revision: expectedRevision, at: .now)
+        // Approving an action also writes its dispatch to the seat.
+        d.dispatchSeq = approve && d.effectKind == .action ? rootSeq + 51 : nil
         proposalDetails[key] = d
         return d
     }
@@ -466,7 +478,12 @@ struct SpeakerGateTests {
         store.foreground()
         #expect(store.moved(to: "10.0.0.9:9443"))
         #expect(core.calls == ["restart", "endpoint 10.0.0.9:9443"])
-        #expect(store.machine?.at == "10.0.0.9:9443")
+        #expect(store.endpoint == "10.0.0.9:9443")
+        // A network change reconnects too, and lets the LAN be tried again.
+        store.lanTried = store.pathGeneration
+        store.networkChanged()
+        #expect(core.calls.last == "restart")
+        #expect(store.lanTried == nil && store.pathGeneration == 1)
     }
 
     @Test func startingSecretaryVerifiesUserThenSaysMessage() async {

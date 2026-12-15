@@ -6,7 +6,7 @@ use senate_core::{
     Kind, Locator, NewEvent, Origin, Roster, SenatorName, StatusPayload, StatusState, meta,
 };
 
-use super::{ApiFailure, AppState, Person, asked_it};
+use super::{ApiFailure, AppState, Person, asked_it, is_current_chair};
 
 pub(super) async fn execute(
     state: &AppState,
@@ -126,7 +126,19 @@ pub(super) async fn execute(
             decision,
             reason,
         } => {
-            require_thread_editor(state, &roster, &root, &from, human).await?;
+            // A plain close (no hold, no decision) is also the committee's
+            // current chair's to make: it inherits what a former chair left
+            // open. The envelope already rules out a proxy or a source.
+            let chair = !hold
+                && decision.is_none()
+                && is_current_chair(state, &root.committee, &from).await?;
+            if !chair {
+                require_thread_editor(state, &roster, &root, &from, human).await?;
+            } else if root.is_hosted_approval(&roster.people()) {
+                return Err(ApiFailure::forbidden(
+                    "use the hosted approval workflow for this thread",
+                ));
+            }
             if let Some(summary) = decision {
                 if !human {
                     return Err(ApiFailure::forbidden("only people record decisions"));

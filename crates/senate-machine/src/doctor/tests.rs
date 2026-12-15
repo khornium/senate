@@ -1165,3 +1165,118 @@ fn doctor_warns_instead_of_failing_a_mixed_build_under_unsafe_allow_mixed_app() 
             .all(|c| c.status != Status::Fail || c.id != "daemon.build")
     );
 }
+
+fn node_config(server: &str) -> crate::BridgeConfig {
+    let text = format!("server_url = \"{server}\"\ntoken = \"\"\nperson = \"alice\"\n");
+    toml::from_str(&text).unwrap()
+}
+
+fn studio() -> crate::config::NodeConfig {
+    crate::config::NodeConfig {
+        hub: senate_core::Name::new("studio").unwrap(),
+        addresses: Vec::new(),
+    }
+}
+
+#[test]
+fn a_compute_node_asks_its_control_plane_through_the_daemon_never_an_empty_url() {
+    use super::live::{Served, node_server, served_target};
+    let node = studio();
+    let empty = node_config("");
+    // A running node daemon asks its control plane over its tunnel, and
+    // the epoch is the one it recorded under its server's name.
+    assert_eq!(
+        served_target(&empty, None, Some(&node), true),
+        Some(Served::Daemon {
+            key: node_server("studio")
+        })
+    );
+    assert_eq!(node_server("studio"), "http://studio.node.invalid");
+    // With the daemon down, or with no Senate configured at all, there is
+    // nothing to ask: no request to an empty URL.
+    assert_eq!(served_target(&empty, None, Some(&node), false), None);
+    assert_eq!(served_target(&empty, None, None, true), None);
+    assert_eq!(served_target(&node_config("  "), None, None, true), None);
+    // A Senate above is asked directly.
+    assert_eq!(
+        served_target(&node_config("https://team"), None, None, false),
+        Some(Served::Http {
+            url: "https://team".into(),
+            token: String::new(),
+        })
+    );
+    // The machine's own Senate is asked through the daemon, and never the
+    // Senate above it in its place.
+    let local = Some(Some("http://127.0.0.1:1".to_owned()));
+    assert_eq!(
+        served_target(&node_config("https://team"), local.clone(), None, true),
+        Some(Served::Daemon {
+            key: "http://127.0.0.1:1".into()
+        })
+    );
+    assert_eq!(
+        served_target(&node_config("https://team"), local, None, false),
+        None
+    );
+    assert_eq!(
+        served_target(&node_config("https://team"), Some(None), None, true),
+        None
+    );
+}
+
+#[tokio::test]
+async fn doctor_on_a_compute_node_with_its_daemon_down_does_not_probe_an_empty_url() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = crate::Paths::new(tmp.path());
+    std::fs::write(
+        paths.config(),
+        "person = \"alice\"\n\n[node]\nhub = \"studio\"\n",
+    )
+    .unwrap();
+    let gathered = super::gather(&paths).await;
+    assert!(gathered.config.is_ok(), "{:?}", gathered.config);
+    assert!(gathered.daemon.is_err());
+    assert_eq!(gathered.served, None);
+    let checks = live(&gathered, EN);
+    assert!(
+        checks.iter().all(|c| c.id != "senate.server"),
+        "{checks:#?}"
+    );
+    assert!(
+        checks.iter().all(|c| !c.found.contains("builder error")),
+        "{checks:#?}"
+    );
+}
+
+#[test]
+fn a_compute_node_reports_its_control_plane_by_name_and_its_recorded_epoch() {
+    let mut node = healthy();
+    node.hosted = false;
+    node.parent = None;
+    node.registration = None;
+    node.served = Some(Probe {
+        url: "control plane studio".into(),
+        me: Ok(me(Some("0.4.0"), "e1", &["senate"])),
+    });
+    node.epoch = Some("e1".into());
+    let checks = live(&node, EN);
+    let server = by_id(&checks, "senate.server");
+    assert_eq!(server.status, Status::Ok);
+    assert!(
+        server.found.starts_with("control plane studio answers"),
+        "{}",
+        server.found
+    );
+    assert_eq!(by_id(&checks, "senate.epoch").status, Status::Ok);
+
+    node.served = Some(Probe {
+        url: "control plane studio".into(),
+        me: Err("the control plane is offline".into()),
+    });
+    let server = by_id(&live(&node, EN), "senate.server").clone();
+    assert_eq!(server.status, Status::Fail);
+    assert_eq!(
+        server.found,
+        "cannot reach control plane studio: the control plane is offline"
+    );
+}

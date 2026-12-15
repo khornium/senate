@@ -375,6 +375,16 @@ pub struct World {
     pub machines: senate_machine::ipc::MachinesReply,
     /// Governance ([`governance`]): empty unless a world sets it.
     pub governance: Governance,
+    /// How long each plain request waits before its reply: a slow link.
+    pub latency: std::time::Duration,
+    /// Plain requests on their way now, by `op`, and the most at once.
+    pub in_flight: std::collections::BTreeMap<String, usize>,
+    pub max_in_flight: std::collections::BTreeMap<String, usize>,
+    /// The most plain requests on their way at once, of any `op`.
+    pub max_in_flight_all: usize,
+    /// What `update_status` reads ([`update_status`]); `update_policy_confirm`
+    /// and `update_apply` change it as the daemon would.
+    pub update: senate_machine::ipc::UpdateStatusReply,
 }
 
 /// Proposals, agendas and standing orders the fake serves.
@@ -454,10 +464,49 @@ impl World {
                     trusted_repos: Vec::new(),
                     session_count: 0,
                     hardware: None,
+                    update_capable: false,
+                    update_available: None,
+                    update_phase: None,
                 }],
             },
             governance: Governance::default(),
+            latency: std::time::Duration::ZERO,
+            in_flight: Default::default(),
+            max_in_flight: Default::default(),
+            max_in_flight_all: 0,
+            update: update_status(),
         }
+    }
+}
+
+/// `update_status` of a machine running 0.37.2 that knows of 0.38.0, whose
+/// `senate.toml` asks for `auto` and `remote` a person never confirmed: in
+/// force, `off`.
+pub fn update_status() -> senate_machine::ipc::UpdateStatusReply {
+    use senate_machine::config::{UpdateConfig, UpdateMode};
+    let asked = UpdateConfig {
+        mode: UpdateMode::Auto,
+        remote: true,
+    };
+    senate_machine::ipc::UpdateStatusReply {
+        current_version: "0.37.2".into(),
+        latest_version: Some("0.38.0".into()),
+        update_available: true,
+        policy: senate_machine::ipc::UpdatePolicyStatus {
+            configured: asked,
+            accepted: UpdateConfig::OFF,
+            effective: UpdateConfig::OFF,
+            pending_confirmation: Some(asked),
+            clamp_reason: None,
+            config_error: None,
+            capable: true,
+        },
+        state: senate_machine::update::UpdateStateRecord {
+            phase: senate_machine::update::UpdatePhase::Available {
+                version: "0.38.0".into(),
+            },
+            ..Default::default()
+        },
     }
 }
 
@@ -934,7 +983,28 @@ async fn serve(
             watch_timeline(&world, session_id, *after, &mut w).await;
             return;
         }
+        let op = serde_json::to_value(&request).unwrap()["op"]
+            .as_str()
+            .unwrap_or("?")
+            .to_string();
+        let latency = {
+            let mut w = world.lock().unwrap();
+            let n = w.in_flight.entry(op.clone()).or_default();
+            *n += 1;
+            let n = *n;
+            let most = w.max_in_flight.entry(op.clone()).or_default();
+            *most = (*most).max(n);
+            let all = w.in_flight.values().sum::<usize>();
+            w.max_in_flight_all = w.max_in_flight_all.max(all);
+            w.latency
+        };
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
         let reply = handle(&world, &events, request);
+        if let Some(n) = world.lock().unwrap().in_flight.get_mut(&op) {
+            *n -= 1;
+        }
         let l = serde_json::to_string(&reply).unwrap();
         w.write_all(format!("{l}\n").as_bytes()).await.unwrap();
     }
@@ -1682,6 +1752,44 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             } else {
                 Reply::ok(&posted(thread.unwrap_or(Seq(200))))
             }
+        }
+        Request::UpdateStatus => Reply::ok(&w.update),
+        // As the daemon does: refused when the file says something other
+        // than what the person was shown; else in force.
+        Request::UpdatePolicyConfirm { expected } => {
+            let policy = &mut w.update.policy;
+            if expected.is_some() && expected != Some(policy.configured) {
+                Reply::err(IpcError::bad_request(
+                    "fake: [update] changed since it was shown",
+                ))
+            } else {
+                policy.accepted = policy.configured;
+                policy.effective = policy.configured;
+                policy.pending_confirmation = None;
+                Reply::ok(&*policy)
+            }
+        }
+        Request::UpdateApply {
+            version,
+            restart,
+            machines,
+        } => {
+            let version = version
+                .or_else(|| w.update.latest_version.clone())
+                .unwrap_or_default();
+            let phase = senate_machine::update::UpdatePhase::Swapped {
+                version: version.clone(),
+                prior_daemon_cdhash: None,
+                staged_app_path: None,
+            };
+            w.update.state.phase = phase.clone();
+            Reply::ok(&senate_machine::ipc::UpdateApplyReply {
+                version,
+                phase,
+                restart_required: !restart,
+                staged_app_path: None,
+                notes: machines.iter().map(|m| format!("{m}: requested")).collect(),
+            })
         }
         other => Reply::err(IpcError::bad_request(format!("fake: {other:?}"))),
     }
@@ -3843,9 +3951,14 @@ fn governance_reply(g: &mut Governance, request: Request) -> Reply {
             }
             p.resolved_seq = Some(Seq(root_seq.0 + 50));
             p.updated_at = Utc::now();
+            // Approving an action also writes its dispatch to the seat.
+            let dispatch_seq = (p.state == ProposalState::Approved
+                && matches!(p.effect, senate_core::ProposalEffect::Action { .. }))
+            .then_some(Seq(root_seq.0 + 51));
             Reply::ok(&ResolveProposalResponse {
                 event_seq: Seq(root_seq.0 + 50),
                 proposal: p.clone(),
+                dispatch_seq,
             })
         }
         Request::Agendas { .. } => Reply::ok(&AgendasPage {
@@ -4019,6 +4132,38 @@ pub fn proposal(
             updated_at: at,
         },
     )
+}
+
+/// The action a proposal hands `deployer`: params with a bidi override and
+/// a zero-width space hidden in them, which every surface shows escaped.
+pub fn action_spec() -> senate_core::ActionSpec {
+    senate_core::ActionSpec {
+        seat: path("deployer"),
+        action: Name::new("deploy").unwrap(),
+        params: [
+            ("target".to_string(), "prod\u{202E}gnp.exe".to_string()),
+            ("region".to_string(), "eu\u{200B}-west".to_string()),
+        ]
+        .into(),
+        commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        expires_at: Some(
+            chrono::DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        ),
+    }
+}
+
+/// An open action proposal on refund-v2 (#320), beside [`governance`]'s.
+pub fn action_proposal(w: &mut World) {
+    w.governance.proposals.push(proposal(
+        &committee(),
+        320,
+        "Deploy the refund fix",
+        senate_core::ProposalEffect::Action {
+            spec: action_spec(),
+        },
+    ));
 }
 
 /// Give an open proposal a newer revision, as an agent revising it does.

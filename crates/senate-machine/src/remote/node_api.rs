@@ -25,6 +25,15 @@
 //! and a control plane from before v8 gets one connection per request, as
 //! it always did.
 //!
+//! A control plane that speaks protocol v12 serves a node's event streams
+//! and its own requests ([`Client::node_call`]) on one multiplexed
+//! connection (`node_api_mux`, [`serve_mux`]): many streams interleaved in
+//! bounded frames, each one's flow bounded by the node's credit, long
+//! frames gzipped, kept alive both ways. A node then holds one connection
+//! for every committee stream of every agent it runs, not one each, and a
+//! listing of every machine's sessions costs one gzipped answer, not a
+//! handshake and the whole listing plain.
+//!
 //! [`transport`] is the node's side: an in-process transport for the
 //! daemon's [`crate::client::ApiClient`], as a hosted Senate's own bridge
 //! is, so nothing listens on the node for it.
@@ -677,7 +686,7 @@ pub(crate) fn pooled_transport(client: Client) -> (crate::client::LocalTransport
         Box::pin(async move {
             let permit = slots.acquire_owned().await.map_err(std::io::Error::other)?;
             let response = if stream {
-                client.node_api(request, permit, &connecting).await
+                client.node_api_stream(request, permit, &connecting).await
             } else {
                 client
                     .node_api_short(request, permit, &connecting, &pool)
@@ -776,15 +785,1006 @@ impl Client {
         caller_is_agent: bool,
         timeout: Duration,
     ) -> anyhow::Result<crate::ipc::Reply> {
+        let timeout = timeout.max(HANDSHAKE);
+        // On the multiplexed connection: no handshake, and the answer
+        // gzipped; a control plane from before it is asked the old way.
+        let asked = tokio::time::timeout(timeout, async {
+            let Some(mux) = self.node_mux().await? else {
+                return Ok(None);
+            };
+            let _slot = self.node_mux.calls.acquire().await?;
+            mux.call(request, user_verified, caller_is_agent)
+                .await
+                .map(Some)
+        })
+        .await
+        .context("remote machine connection timed out")??;
+        if let Some(reply) = asked {
+            return Ok(reply);
+        }
         let call = Call::NodeRequest {
             request: Box::new(request.clone()),
             user_verified,
             caller_is_agent,
         };
-        match self.call(call, false, timeout.max(HANDSHAKE)).await?.1 {
+        match self.call(call, false, timeout).await?.1 {
             Reply::App { reply } => Ok(reply),
             _ => bail!("unexpected remote reply"),
         }
+    }
+}
+
+// A compute node's multiplexed connection (protocol v12, `node_api_mux`).
+//
+// After the `stream` reply both sides write frames: a ten-byte header
+// (kind, flags, the stream's id and the payload's length, big-endian) and
+// the payload. The node opens a stream with `OPEN` (what it is, JSON), its
+// body in `DATA` frames and `END`; the control plane answers an API
+// request with `HEAD` (an [`ApiResponseHead`]), `DATA` frames as the body
+// comes and `END`, and one of the node's own requests with `DATA` frames
+// of its [`Reply`] and `END`. `RESET` ends a stream early, from either
+// side: the node's when its reader went away, so the control plane drops
+// the stream's upstream at once. A data frame carries at most
+// [`MUX_CHUNK`] bytes, so a long body never holds the others back, and is
+// gzipped (`GZIPPED`) when that saves anything; the control plane sends a
+// stream at most [`MUX_WINDOW`] data frames more than the node granted with
+// `CREDIT`, so a slow reader costs a bounded buffer and never stalls the
+// connection. Each side writes `PING` every [`KEEPALIVE`]; one that hears
+// nothing for [`SILENCE_LIMIT`] takes the connection for dead, and every
+// stream on it fails, so its reader connects again.
+
+/// The plain bytes a data frame carries at most.
+const MUX_CHUNK: usize = 64 * 1024;
+/// The longest payload a frame has on the wire: a head, or a chunk.
+const MUX_MAX_FRAME: usize = MAX_HEAD + 1024;
+/// A frame's header: kind, flags, stream id, payload length.
+const MUX_HEADER: usize = 10;
+/// How many data frames the control plane sends a stream ahead of the
+/// node's credit.
+const MUX_WINDOW: u32 = 32;
+/// The most streams open at once on one multiplexed connection: a node's
+/// event streams, its other requests and its own requests.
+pub(crate) const MAX_MUX_STREAMS: usize = MAX_STREAMS + 2 * MAX_SHORT;
+/// The frames the control plane reads ahead of its dispatch.
+const MUX_READ_AHEAD: usize = 64;
+/// A frame's payload is gzipped.
+const GZIPPED: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Open = 1,
+    Data = 2,
+    End = 3,
+    Reset = 4,
+    Credit = 5,
+    Ping = 6,
+    Head = 7,
+}
+
+impl Kind {
+    fn of(byte: u8) -> Option<Self> {
+        Some(match byte {
+            1 => Self::Open,
+            2 => Self::Data,
+            3 => Self::End,
+            4 => Self::Reset,
+            5 => Self::Credit,
+            6 => Self::Ping,
+            7 => Self::Head,
+            _ => return None,
+        })
+    }
+}
+
+/// One frame of a multiplexed connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    kind: Kind,
+    flags: u8,
+    id: u32,
+    payload: Vec<u8>,
+}
+
+impl Frame {
+    fn new(kind: Kind, id: u32, payload: Vec<u8>) -> Self {
+        Self {
+            kind,
+            flags: 0,
+            id,
+            payload,
+        }
+    }
+
+    /// `chunk` (at most [`MUX_CHUNK`]) as a data frame, gzipped when
+    /// `gzip`, it is long enough and that saves anything.
+    fn data(id: u32, chunk: &[u8], gzip: bool) -> Self {
+        if gzip
+            && chunk.len() >= pack::MIN_PACKED
+            && let Ok(packed) = deflated(chunk)
+            && packed.len() < chunk.len()
+        {
+            return Self {
+                kind: Kind::Data,
+                flags: GZIPPED,
+                id,
+                payload: packed,
+            };
+        }
+        Self::new(Kind::Data, id, chunk.to_vec())
+    }
+
+    fn json<T: Serialize>(kind: Kind, id: u32, value: &T) -> anyhow::Result<Self> {
+        let payload = serde_json::to_vec(value)?;
+        ensure!(payload.len() <= MAX_HEAD, "a stream's head is too large");
+        Ok(Self::new(kind, id, payload))
+    }
+
+    fn credit(id: u32, granted: u32) -> Self {
+        Self::new(Kind::Credit, id, granted.to_be_bytes().to_vec())
+    }
+
+    fn reset(id: u32, message: &str) -> Self {
+        let message: String = message.chars().take(512).collect();
+        Self::new(Kind::Reset, id, message.into_bytes())
+    }
+
+    /// Its payload as sent: unpacked, at most [`MUX_CHUNK`].
+    fn plain(self) -> anyhow::Result<Vec<u8>> {
+        if self.flags & GZIPPED == 0 {
+            return Ok(self.payload);
+        }
+        pack::gunzip(&self.payload, MUX_CHUNK)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(MUX_HEADER + self.payload.len());
+        bytes.push(self.kind as u8);
+        bytes.push(self.flags);
+        bytes.extend_from_slice(&self.id.to_be_bytes());
+        bytes.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&self.payload);
+        bytes
+    }
+}
+
+/// `bytes` gzipped as a data frame carries them: harder than
+/// [`pack::gzip`], for a frame is packed once and may cross a slow link.
+fn deflated(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(bytes.len() / 4),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(bytes)?;
+    Ok(encoder.finish()?)
+}
+
+/// The next frame on `reader`.
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> anyhow::Result<Frame> {
+    let mut header = [0u8; MUX_HEADER];
+    reader.read_exact(&mut header).await?;
+    let kind = Kind::of(header[0]).context("an unknown frame on the node's connection")?;
+    let id = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
+    let len = u32::from_be_bytes([header[6], header[7], header[8], header[9]]) as usize;
+    ensure!(
+        len <= MUX_MAX_FRAME,
+        "a frame too large on the node's connection"
+    );
+    let mut payload = vec![0; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(Frame {
+        kind,
+        flags: header[1],
+        id,
+        payload,
+    })
+}
+
+/// Write the frames `frames` gives to `writer`, and a `PING` every
+/// `keepalive`, until `frames` ends.
+async fn write_frames<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut frames: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+    keepalive: Duration,
+) -> anyhow::Result<()> {
+    let mut ping = tokio::time::interval_at(Instant::now() + keepalive, keepalive);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let Some(frame) = frame else {
+                    let _ = writer.shutdown().await;
+                    return Ok(());
+                };
+                writer.write_all(&frame.encode()).await?;
+                // What else is ready goes in the same flush.
+                for _ in 0..64 {
+                    let Ok(frame) = frames.try_recv() else { break };
+                    writer.write_all(&frame.encode()).await?;
+                }
+                writer.flush().await?;
+            }
+            _ = ping.tick() => {
+                writer.write_all(&Frame::new(Kind::Ping, 0, Vec::new()).encode()).await?;
+                writer.flush().await?;
+            }
+        }
+    }
+}
+
+/// How often a multiplexed connection says it is alive, and how long a
+/// side waits to hear from the other before it takes it for dead.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MuxTiming {
+    pub keepalive: Duration,
+    pub silence: Duration,
+}
+
+impl Default for MuxTiming {
+    fn default() -> Self {
+        Self {
+            keepalive: super::KEEPALIVE,
+            silence: super::SILENCE_LIMIT,
+        }
+    }
+}
+
+/// What a node opens a stream for: its head; the body follows in data
+/// frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum MuxOpen {
+    /// A Senate API request, as [`serve`] reads one: its body is the
+    /// request's.
+    Api { head: ApiHead },
+    /// One of the node's own requests, as [`Call::NodeRequest`]: its body
+    /// is the request, JSON; the answer a [`Reply`], JSON.
+    Call {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_verified: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        caller_is_agent: bool,
+    },
+}
+
+impl MuxOpen {
+    /// The longest body the stream may have.
+    fn limit(&self) -> usize {
+        match self {
+            Self::Api { .. } => MAX_BODY,
+            Self::Call { .. } => super::MAX_APP_REQUEST,
+        }
+    }
+}
+
+/// On the control plane: one stream of a multiplexed connection, its
+/// request whole, answered, its answer written as data frames as far as
+/// `credits` allow.
+async fn serve_stream<A, AF, C, CF>(
+    (id, open, body): (u32, MuxOpen, Vec<u8>),
+    credits: Arc<Semaphore>,
+    out: tokio::sync::mpsc::UnboundedSender<Frame>,
+    gzip: bool,
+    (api, call): (&A, &C),
+) where
+    A: Fn(ApiRequest) -> AF,
+    AF: Future<Output = Result<reqwest::Response, String>>,
+    C: Fn(crate::ipc::Request, bool, bool) -> CF,
+    CF: Future<Output = Reply>,
+{
+    let sender = MuxSender {
+        id,
+        credits,
+        out,
+        gzip,
+    };
+    let served = match open {
+        MuxOpen::Api { head } => sender.api(head, body, api).await,
+        MuxOpen::Call {
+            user_verified,
+            caller_is_agent,
+        } => {
+            let reply = match serde_json::from_slice::<crate::ipc::Request>(&body) {
+                Ok(request) => call(request, user_verified, caller_is_agent).await,
+                Err(_) => Reply::Refused {
+                    message: "the request did not read".into(),
+                },
+            };
+            sender.reply(&reply).await
+        }
+    };
+    // The node is told, so its stream does not wait on.
+    if let Err(error) = served {
+        let _ = sender.send(Frame::reset(id, &format!("{error:#}")));
+    }
+}
+
+/// One stream's way out on the control plane: its frames, as far as the
+/// node's credit allows.
+struct MuxSender {
+    id: u32,
+    credits: Arc<Semaphore>,
+    out: tokio::sync::mpsc::UnboundedSender<Frame>,
+    gzip: bool,
+}
+
+impl MuxSender {
+    fn send(&self, frame: Frame) -> anyhow::Result<()> {
+        self.out
+            .send(frame)
+            .map_err(|_| anyhow::anyhow!("the node's connection is closed"))
+    }
+
+    /// `bytes` as data frames, each when the node has granted it.
+    async fn data(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        for chunk in bytes.chunks(MUX_CHUNK) {
+            self.credits.acquire().await?.forget();
+            self.send(Frame::data(self.id, chunk, self.gzip))?;
+        }
+        Ok(())
+    }
+
+    async fn reply(&self, reply: &Reply) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(reply)?;
+        if bytes.len() >= super::MAX_REPLY {
+            return self.send(Frame::reset(self.id, "the reply is too large"));
+        }
+        self.data(&bytes).await?;
+        self.send(Frame::new(Kind::End, self.id, Vec::new()))
+    }
+
+    async fn whole(
+        &self,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> anyhow::Result<()> {
+        self.send(Frame::json(
+            Kind::Head,
+            self.id,
+            &ApiResponseHead { status, headers },
+        )?)?;
+        self.data(body).await?;
+        self.send(Frame::new(Kind::End, self.id, Vec::new()))
+    }
+
+    /// A Senate API request sent on by `api`, as [`serve`] does: its
+    /// response's head, then its body as it comes (an event stream's each
+    /// time some comes, another's in whole chunks).
+    async fn api<A, AF>(&self, head: ApiHead, body: Vec<u8>, api: &A) -> anyhow::Result<()>
+    where
+        A: Fn(ApiRequest) -> AF,
+        AF: Future<Output = Result<reqwest::Response, String>>,
+    {
+        let method = match check(&head) {
+            Ok(method) => method,
+            Err(message) => {
+                let (status, headers, body) = refusal(403, &message)?;
+                return self.whole(status, headers, &body).await;
+            }
+        };
+        let request = ApiRequest {
+            method,
+            headers: request_headers(&head),
+            path: head.path,
+            body,
+        };
+        let mut response = match api(request).await {
+            Ok(response) => response,
+            Err(message) => {
+                let (status, headers, body) = refusal(502, &message)?;
+                return self.whole(status, headers, &body).await;
+            }
+        };
+        let streamed = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|kind| kind.contains("text/event-stream"));
+        let head = ApiResponseHead {
+            status: response.status().as_u16(),
+            headers: response_headers(&response),
+        };
+        self.send(Frame::json(Kind::Head, self.id, &head)?)?;
+        let mut pending = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    pending.extend_from_slice(&chunk);
+                    if streamed || pending.len() >= MUX_CHUNK {
+                        let whole = if streamed {
+                            pending.len()
+                        } else {
+                            pending.len() - pending.len() % MUX_CHUNK
+                        };
+                        self.data(&pending[..whole]).await?;
+                        pending.drain(..whole);
+                    }
+                }
+                Ok(None) => {
+                    self.data(&pending).await?;
+                    return self.send(Frame::new(Kind::End, self.id, Vec::new()));
+                }
+                Err(error) => return self.send(Frame::reset(self.id, &error.to_string())),
+            }
+        }
+    }
+}
+
+/// A stream the control plane is still reading the request of.
+struct Opening {
+    open: MuxOpen,
+    body: Vec<u8>,
+}
+
+/// On the control plane: serve a node's multiplexed connection (after its
+/// `stream` reply) until it closes, falls silent for `timing.silence`, or
+/// breaks the protocol: each API request answered by `api`, each of its own
+/// by `call`, every stream at once, at most [`MAX_MUX_STREAMS`]. A stream
+/// the node resets is dropped at once, its upstream with it.
+pub(super) async fn serve_mux<S, A, AF, C, CF>(
+    stream: Pipe<S>,
+    gzip: bool,
+    timing: MuxTiming,
+    api: A,
+    call: C,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: Fn(ApiRequest) -> AF,
+    AF: Future<Output = Result<reqwest::Response, String>>,
+    C: Fn(crate::ipc::Request, bool, bool) -> CF,
+    CF: Future<Output = Reply>,
+{
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (out, frames_out) = tokio::sync::mpsc::unbounded_channel();
+    let (frames_in, mut incoming) = tokio::sync::mpsc::channel(MUX_READ_AHEAD);
+    let reading = async move {
+        loop {
+            let frame = match tokio::time::timeout(timing.silence, read_frame(&mut reader)).await {
+                Err(_) => {
+                    tracing::warn!(target: super::telemetry::TARGET, "node mux silent; closing it");
+                    return Ok(());
+                }
+                Ok(Err(error)) if closed_early(&error) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(frame)) => frame,
+            };
+            if frames_in.send(frame).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let writing = write_frames(writer, frames_out, timing.keepalive);
+    let dispatching = async {
+        let mut opening: std::collections::HashMap<u32, Opening> = Default::default();
+        // A stream being answered: how to drop it when the node resets it
+        // (`None`: it runs to its end, its answer dropped), and its credit.
+        let mut live: std::collections::HashMap<
+            u32,
+            (Option<futures::future::AbortHandle>, Arc<Semaphore>),
+        > = Default::default();
+        let mut tasks = futures::stream::FuturesUnordered::new();
+        loop {
+            let frame = tokio::select! {
+                frame = incoming.recv() => match frame {
+                    Some(frame) => frame,
+                    None => return Ok(()),
+                },
+                Some(id) = futures::StreamExt::next(&mut tasks), if !tasks.is_empty() => {
+                    live.remove(&id);
+                    continue;
+                }
+            };
+            let id = frame.id;
+            match frame.kind {
+                Kind::Ping => {}
+                Kind::Head => bail!("the node sent a response head"),
+                Kind::Open => {
+                    ensure!(
+                        !opening.contains_key(&id) && !live.contains_key(&id),
+                        "the node opened stream {id} twice"
+                    );
+                    if opening.len() + tasks.len() >= MAX_MUX_STREAMS {
+                        let _ = out.send(Frame::reset(id, "too many streams at once"));
+                        continue;
+                    }
+                    match serde_json::from_slice::<MuxOpen>(&frame.payload) {
+                        Ok(open) => {
+                            opening.insert(
+                                id,
+                                Opening {
+                                    open,
+                                    body: Vec::new(),
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            let _ = out.send(Frame::reset(id, "the stream's head did not read"));
+                        }
+                    }
+                }
+                Kind::Data => {
+                    let Some(stream) = opening.get_mut(&id) else {
+                        continue;
+                    };
+                    let limit = stream.open.limit();
+                    match frame.plain() {
+                        Ok(bytes) if stream.body.len() + bytes.len() <= limit => {
+                            stream.body.extend_from_slice(&bytes);
+                        }
+                        _ => {
+                            opening.remove(&id);
+                            let _ = out.send(Frame::reset(
+                                id,
+                                "the request body is too large or does not read",
+                            ));
+                        }
+                    }
+                }
+                Kind::End => {
+                    let Some(Opening { open, body }) = opening.remove(&id) else {
+                        continue;
+                    };
+                    // Only a read is dropped midway when the node resets
+                    // it: anything else (a post, a spawn) runs to its end,
+                    // as it does when a connection of its own closes.
+                    let droppable = matches!(
+                        &open,
+                        MuxOpen::Api { head } if matches!(head.method.as_str(), "GET" | "HEAD")
+                    );
+                    let credits = Arc::new(Semaphore::new(MUX_WINDOW as usize));
+                    let (abort, registration) = futures::future::AbortHandle::new_pair();
+                    let task = serve_stream(
+                        (id, open, body),
+                        credits.clone(),
+                        out.clone(),
+                        gzip,
+                        (&api, &call),
+                    );
+                    tasks.push(futures::FutureExt::map(
+                        futures::future::Abortable::new(task, registration),
+                        move |_| id,
+                    ));
+                    live.insert(id, (droppable.then_some(abort), credits));
+                }
+                Kind::Reset => {
+                    opening.remove(&id);
+                    match live.remove(&id) {
+                        Some((Some(abort), _)) => abort.abort(),
+                        // Its answer has nowhere to go: it ends unsent.
+                        Some((None, credits)) => credits.close(),
+                        None => {}
+                    }
+                }
+                Kind::Credit => {
+                    let granted = <[u8; 4]>::try_from(frame.payload.as_slice())
+                        .map(u32::from_be_bytes)
+                        .unwrap_or_default();
+                    if let Some((_, credits)) = live.get(&id) {
+                        credits.add_permits(granted.min(MUX_WINDOW) as usize);
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = reading => result,
+        result = writing => result,
+        result = dispatching => result,
+    }
+}
+
+/// What reaches one of the node's streams.
+#[derive(Debug)]
+enum Incoming {
+    Head(ApiResponseHead),
+    Data(bytes::Bytes),
+    End,
+    Reset(String),
+}
+
+/// A multiplexed connection's state the node's reader shares.
+#[derive(Default)]
+struct MuxShared {
+    streams: Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Incoming>>>,
+    dead: std::sync::atomic::AtomicBool,
+    writer: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl MuxShared {
+    /// The connection is lost: every stream on it fails.
+    fn lose(&self) {
+        self.dead.store(true, Ordering::Release);
+        super::locked(&self.streams).clear();
+        if let Some(writer) = super::locked(&self.writer).take() {
+            writer.abort();
+        }
+    }
+}
+
+struct MuxInner {
+    out: tokio::sync::mpsc::UnboundedSender<Frame>,
+    shared: Arc<MuxShared>,
+    next: std::sync::atomic::AtomicU32,
+    gzip: bool,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Drop for MuxInner {
+    fn drop(&mut self) {
+        // The writer ends when `out` is dropped, closing the connection.
+        self.reader.abort();
+    }
+}
+
+/// The node's side of a multiplexed connection to its control plane:
+/// cheap to clone, every clone the same connection.
+#[derive(Clone)]
+pub(crate) struct Mux {
+    inner: Arc<MuxInner>,
+}
+
+/// The node's multiplexed connection was lost.
+fn mux_lost() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the connection to the control plane was lost",
+    )
+}
+
+impl Mux {
+    /// Run the node's side of a multiplexed connection on `stream`, after
+    /// the control plane's `stream` reply.
+    pub(crate) fn start<S>(stream: Pipe<S>, gzip: bool, timing: MuxTiming) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let (mut reader, writer) = tokio::io::split(stream);
+        let (out, frames) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Arc::new(MuxShared::default());
+        let lost = shared.clone();
+        let writing = tokio::spawn(async move {
+            if let Err(error) = write_frames(writer, frames, timing.keepalive).await {
+                tracing::debug!(target: super::telemetry::TARGET, error = %format!("{error:#}"), "node mux write failed");
+            }
+            lost.lose();
+        });
+        *super::locked(&shared.writer) = Some(writing.abort_handle());
+        let (state, weak) = (shared.clone(), out.downgrade());
+        let reading = tokio::spawn(async move {
+            let ended = loop {
+                match tokio::time::timeout(timing.silence, read_frame(&mut reader)).await {
+                    Err(_) => break anyhow::anyhow!("the control plane fell silent"),
+                    Ok(Err(error)) => break error,
+                    Ok(Ok(frame)) => {
+                        if let Err(error) = deliver(&state, &weak, frame) {
+                            break error;
+                        }
+                    }
+                }
+            };
+            tracing::info!(target: super::telemetry::TARGET, reason = %format!("{ended:#}"), "node mux lost");
+            state.lose();
+        });
+        Self {
+            inner: Arc::new(MuxInner {
+                out,
+                shared,
+                next: std::sync::atomic::AtomicU32::new(1),
+                gzip,
+                reader: reading.abort_handle(),
+            }),
+        }
+    }
+
+    /// Whether the connection still works.
+    pub(crate) fn alive(&self) -> bool {
+        !self.inner.shared.dead.load(Ordering::Acquire) && !self.inner.out.is_closed()
+    }
+
+    /// Open a stream: `open`, then `body`.
+    fn open(&self, open: &MuxOpen, body: &[u8]) -> anyhow::Result<MuxStream> {
+        ensure!(self.alive(), mux_lost());
+        let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::channel(MUX_WINDOW as usize + 2);
+        super::locked(&self.inner.shared.streams).insert(id, tx);
+        let stream = MuxStream {
+            id,
+            rx,
+            mux: self.inner.clone(),
+            ended: false,
+            consumed: 0,
+        };
+        let mut frames = vec![Frame::json(Kind::Open, id, open)?];
+        frames.extend(
+            body.chunks(MUX_CHUNK)
+                .map(|chunk| Frame::data(id, chunk, self.inner.gzip)),
+        );
+        frames.push(Frame::new(Kind::End, id, Vec::new()));
+        for frame in frames {
+            self.inner.out.send(frame).map_err(|_| mux_lost())?;
+        }
+        Ok(stream)
+    }
+
+    /// Send `request` to the control plane's Senate server and return its
+    /// response, the body read as it comes; `permit` is held until it ends
+    /// or is dropped, and dropping the body resets the stream.
+    pub(crate) async fn api(
+        &self,
+        request: reqwest::Request,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let (head, body) = head_of(&request)?;
+        let mut stream = self.open(&MuxOpen::Api { head }, &body)?;
+        let reply = match stream.next().await? {
+            Incoming::Head(head) => head,
+            _ => bail!("the control plane did not answer the request"),
+        };
+        let mut response = http::Response::builder().status(reply.status);
+        for (name, value) in &reply.headers {
+            response = response.header(name.as_str(), value.as_str());
+        }
+        let chunks = futures::stream::unfold(
+            (stream, permit, false),
+            |(mut stream, permit, done)| async move {
+                if done {
+                    return None;
+                }
+                match stream.next().await {
+                    Ok(Incoming::Data(bytes)) => Some((Ok(bytes), (stream, permit, false))),
+                    Ok(Incoming::End) => None,
+                    Ok(_) => Some((
+                        Err(std::io::Error::other("a second head on one stream")),
+                        (stream, permit, true),
+                    )),
+                    Err(error) => Some((Err(error), (stream, permit, true))),
+                }
+            },
+        );
+        Ok(response
+            .body(reqwest::Body::wrap_stream(chunks))
+            .context("the control plane's response head")?
+            .into())
+    }
+
+    /// One of the node's own requests, as [`Client::node_call`] sends it.
+    pub(crate) async fn call(
+        &self,
+        request: &crate::ipc::Request,
+        user_verified: bool,
+        caller_is_agent: bool,
+    ) -> anyhow::Result<crate::ipc::Reply> {
+        let body = serde_json::to_vec(request)?;
+        ensure!(body.len() <= super::MAX_APP_REQUEST, "request too large");
+        let open = MuxOpen::Call {
+            user_verified,
+            caller_is_agent,
+        };
+        let mut stream = self.open(&open, &body)?;
+        let mut bytes = Vec::new();
+        loop {
+            match stream.next().await? {
+                Incoming::Data(chunk) => {
+                    ensure!(
+                        bytes.len() + chunk.len() <= super::MAX_REPLY,
+                        "the control plane's reply is too large"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
+                Incoming::End => break,
+                _ => bail!("unexpected remote reply"),
+            }
+        }
+        match serde_json::from_slice(&bytes)? {
+            Reply::App { reply } => Ok(reply),
+            Reply::Refused { message } => Err(super::refused(&message).into()),
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    /// How many streams are open on it.
+    #[cfg(test)]
+    fn open_streams(&self) -> usize {
+        super::locked(&self.inner.shared.streams).len()
+    }
+}
+
+/// One frame from the control plane to its stream, on the node.
+fn deliver(
+    shared: &MuxShared,
+    out: &tokio::sync::mpsc::WeakUnboundedSender<Frame>,
+    frame: Frame,
+) -> anyhow::Result<()> {
+    let id = frame.id;
+    let (incoming, last) = match frame.kind {
+        Kind::Ping => return Ok(()),
+        Kind::Open | Kind::Credit => bail!("the control plane opened a stream"),
+        Kind::Head => (
+            Incoming::Head(serde_json::from_slice(&frame.payload)?),
+            false,
+        ),
+        Kind::Data => (Incoming::Data(frame.plain()?.into()), false),
+        Kind::End => (Incoming::End, true),
+        Kind::Reset => (
+            Incoming::Reset(String::from_utf8_lossy(&frame.payload).into_owned()),
+            true,
+        ),
+    };
+    let mut streams = super::locked(&shared.streams);
+    let Some(stream) = streams.get(&id) else {
+        return Ok(());
+    };
+    match stream.try_send(incoming) {
+        Ok(()) if !last => {}
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            streams.remove(&id);
+        }
+        // Past what the node granted: the stream ends.
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            streams.remove(&id);
+            if let Some(out) = out.upgrade() {
+                let _ = out.send(Frame::reset(id, "past the granted window"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One of the node's streams on a multiplexed connection: dropped before
+/// its end, it resets the stream, so the control plane drops its side.
+struct MuxStream {
+    id: u32,
+    rx: tokio::sync::mpsc::Receiver<Incoming>,
+    mux: Arc<MuxInner>,
+    ended: bool,
+    consumed: u32,
+}
+
+impl MuxStream {
+    /// What comes next on the stream: a reset or a lost connection is an
+    /// error.
+    async fn next(&mut self) -> std::io::Result<Incoming> {
+        let Some(incoming) = self.rx.recv().await else {
+            self.ended = true;
+            return Err(mux_lost());
+        };
+        match &incoming {
+            Incoming::Data(_) => {
+                self.consumed += 1;
+                if self.consumed >= MUX_WINDOW / 2 {
+                    let _ = self.mux.out.send(Frame::credit(self.id, self.consumed));
+                    self.consumed = 0;
+                }
+            }
+            Incoming::End => self.ended = true,
+            Incoming::Reset(message) => {
+                self.ended = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    format!("the control plane ended the stream: {message}"),
+                ));
+            }
+            Incoming::Head(_) => {}
+        }
+        Ok(incoming)
+    }
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        if !self.ended {
+            super::locked(&self.mux.shared.streams).remove(&self.id);
+            let _ = self.mux.out.send(Frame::reset(self.id, "cancelled"));
+        }
+    }
+}
+
+/// A node's multiplexed connection to its control plane, opened when first
+/// needed and again when lost, and whether the control plane is taken for
+/// one from before it (protocol v12). One that answered it once in this
+/// process is not taken for an older one when a later call closes
+/// unanswered: that is the connection's failure.
+pub(crate) struct MuxSlot {
+    conn: tokio::sync::Mutex<Option<Mux>>,
+    before_mux: Mutex<Option<Instant>>,
+    proven: std::sync::atomic::AtomicBool,
+    opened: AtomicUsize,
+    /// The node's own requests in flight at once on it.
+    calls: Arc<Semaphore>,
+}
+
+impl Default for MuxSlot {
+    fn default() -> Self {
+        Self {
+            conn: tokio::sync::Mutex::default(),
+            before_mux: Mutex::default(),
+            proven: Default::default(),
+            opened: AtomicUsize::new(0),
+            calls: Arc::new(Semaphore::new(MAX_SHORT)),
+        }
+    }
+}
+
+impl MuxSlot {
+    fn before_mux(&self) -> bool {
+        super::locked(&self.before_mux).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The live connection, or one `open` makes; `None`: a control plane
+    /// from before it, to be asked the old way. Only one is opened at
+    /// once: a burst of streams after a reconnect waits for it.
+    pub(crate) async fn get<F, Fut>(&self, open: F) -> anyhow::Result<Option<Mux>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Mux>>,
+    {
+        if self.before_mux() {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().await;
+        if let Some(mux) = conn.as_ref().filter(|mux| mux.alive()) {
+            return Ok(Some(mux.clone()));
+        }
+        *conn = None;
+        if self.before_mux() {
+            return Ok(None);
+        }
+        match open().await {
+            Ok(mux) => {
+                self.proven.store(true, Ordering::Release);
+                self.opened.fetch_add(1, Ordering::Relaxed);
+                *conn = Some(mux.clone());
+                Ok(Some(mux))
+            }
+            Err(error) if error.is::<Closed>() && self.proven.load(Ordering::Acquire) => {
+                tracing::warn!(target: super::telemetry::TARGET, mode = "v12", "remote peer closed a call unanswered; keeping its protocol");
+                Ok(None)
+            }
+            Err(error) if error.is::<Closed>() => {
+                tracing::warn!(target: super::telemetry::TARGET, mode = "v11", "remote peer downgraded");
+                *super::locked(&self.before_mux) = Some(Instant::now() + session::LEGACY_RETRY);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// How many multiplexed connections were opened.
+    #[cfg(test)]
+    pub(crate) fn opened(&self) -> usize {
+        self.opened.load(Ordering::Relaxed)
+    }
+}
+
+impl Client {
+    /// The node's multiplexed connection to its control plane; `None`: one
+    /// from before it.
+    async fn node_mux(&self) -> anyhow::Result<Option<Mux>> {
+        self.node_mux
+            .get(|| async {
+                let (stream, reply) = self
+                    .call(Call::NodeApiMux { gzip: true }, false, HANDSHAKE)
+                    .await?;
+                ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
+                Ok(Mux::start(stream, true, MuxTiming::default()))
+            })
+            .await
+    }
+
+    /// An event stream on the node's multiplexed connection, or on a
+    /// connection of its own for a control plane from before it.
+    pub(crate) async fn node_api_stream(
+        &self,
+        request: reqwest::Request,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        connecting: &Semaphore,
+    ) -> anyhow::Result<reqwest::Response> {
+        if let Some(mux) = self.node_mux().await? {
+            return mux.api(request, Some(permit)).await;
+        }
+        self.node_api(request, permit, connecting).await
     }
 }
 
@@ -1138,6 +2138,662 @@ mod tests {
         assert_eq!(response.status(), 403);
         assert!(response.text().await?.contains("/v1/"));
         server.await??;
+        Ok(())
+    }
+
+    // ---- The multiplexed connection (protocol v12) ----
+
+    /// Counts what is read off the wrapped connection.
+    struct Counted<S> {
+        inner: S,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            self.read
+                .fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+            polled
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Counts the upstream event streams the control plane holds open.
+    struct Upstream(Arc<AtomicUsize>);
+
+    impl Upstream {
+        fn new(live: &Arc<AtomicUsize>) -> Self {
+            live.fetch_add(1, Ordering::SeqCst);
+            Self(live.clone())
+        }
+    }
+
+    impl Drop for Upstream {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn within<F: Future>(what: &str, future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    async fn until(what: &str, ok: impl Fn() -> bool) {
+        within(what, async {
+            while !ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    /// An event stream whose upstream is counted in `live`: an event that
+    /// names its path, then nothing until it is dropped.
+    fn event_stream(path: &str, live: &Arc<AtomicUsize>) -> Result<reqwest::Response, String> {
+        let guard = Upstream::new(live);
+        let first = bytes::Bytes::from(format!("data: {path}\n\n"));
+        let body = futures::StreamExt::map(
+            futures::StreamExt::chain(
+                futures::stream::once(async move { Ok::<_, std::io::Error>(first) }),
+                futures::stream::pending(),
+            ),
+            move |chunk| {
+                let _held = &guard;
+                chunk
+            },
+        );
+        let response = http::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(reqwest::Body::wrap_stream(body))
+            .map_err(|e| e.to_string())?;
+        Ok(response.into())
+    }
+
+    /// A control plane's listener whose every connection is served as a
+    /// multiplexed one: `api` and `call` answer, every accepted TCP
+    /// connection counted.
+    async fn mux_listener<A, AF, C, CF>(api: A, call: C) -> (std::net::SocketAddr, Arc<AtomicUsize>)
+    where
+        A: Fn(ApiRequest) -> AF + Clone + Send + Sync + 'static,
+        AF: Future<Output = Result<reqwest::Response, String>> + Send,
+        C: Fn(crate::ipc::Request, bool, bool) -> CF + Clone + Send + Sync + 'static,
+        CF: Future<Output = Reply> + Send,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let (api, call) = (api.clone(), call.clone());
+                tokio::spawn(async move {
+                    let _ =
+                        serve_mux(Pipe::new(socket), true, MuxTiming::default(), api, call).await;
+                });
+            }
+        });
+        (at, accepted)
+    }
+
+    fn no_call(_: crate::ipc::Request, _: bool, _: bool) -> std::future::Ready<Reply> {
+        std::future::ready(Reply::Refused {
+            message: "no calls here".into(),
+        })
+    }
+
+    fn stream_request(i: usize) -> reqwest::Request {
+        reqwest::Client::new()
+            .get(format!(
+                "http://studio.node.invalid/v1/committees/c{i}/stream?senator=a{i}"
+            ))
+            .header("accept", "text/event-stream")
+            .bearer_auth("never-sent")
+            .build()
+            .unwrap()
+    }
+
+    /// Twenty agents' committee streams go over one TCP connection, each
+    /// with its own events; one dropped on the node ends its upstream on
+    /// the control plane at once, the others still open.
+    #[tokio::test]
+    async fn twenty_event_streams_share_one_connection_and_a_dropped_one_ends_upstream()
+    -> anyhow::Result<()> {
+        let live = Arc::new(AtomicUsize::new(0));
+        let upstreams = live.clone();
+        let (at, accepted) = mux_listener(
+            move |request: ApiRequest| {
+                let live = upstreams.clone();
+                async move {
+                    assert!(request.headers.get("authorization").is_none());
+                    event_stream(&request.path, &live)
+                }
+            },
+            no_call,
+        )
+        .await;
+        let mux = Mux::start(
+            Pipe::new(tokio::net::TcpStream::connect(at).await?),
+            true,
+            MuxTiming::default(),
+        );
+        let mut streams = within(
+            "twenty streams",
+            futures::future::try_join_all((0..20).map(|i| mux.api(stream_request(i), None))),
+        )
+        .await?;
+        for (i, response) in streams.iter_mut().enumerate() {
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            let event = within("an event", response.chunk()).await?;
+            assert_eq!(
+                event.as_deref(),
+                Some(format!("data: /v1/committees/c{i}/stream?senator=a{i}\n\n").as_bytes())
+            );
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "one TCP connection");
+        assert_eq!(live.load(Ordering::SeqCst), 20);
+        assert_eq!(mux.open_streams(), 20);
+
+        let started = std::time::Instant::now();
+        drop(streams.remove(7));
+        until("the dropped stream's upstream to end", || {
+            live.load(Ordering::SeqCst) == 19
+        })
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(mux.open_streams(), 19);
+        // A new stream still goes over the same connection.
+        let mut again = within("another stream", mux.api(stream_request(42), None)).await?;
+        assert!(within("its event", again.chunk()).await?.is_some());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        drop(streams);
+        drop(again);
+        until("every upstream to end", || live.load(Ordering::SeqCst) == 0).await;
+        Ok(())
+    }
+
+    /// A listing of every machine's sessions, repetitive: `rows`
+    /// sessions, each its own short ids, the rest alike.
+    fn repetitive_listing(rows: usize) -> crate::ipc::Reply {
+        let sessions: Vec<_> = (0..rows)
+            .map(|i| {
+                serde_json::json!({
+                    "host_id": format!("01JF{i:022}"),
+                    "session_id": format!("session-{i:06}"),
+                    "primary": format!("claude-{i:06}"),
+                    "alias": format!("worker-{i}"),
+                    "committee": "senate",
+                    "runtime": "claude",
+                    "state": "running",
+                    "dir": format!("/Users/someone/.senate/worktrees/senate/branch-{i}"),
+                    "tty": format!("/dev/ttys{:03}", i % 1000),
+                    "title": "Working on the committee's current task in its worktree",
+                    "attention_tier": "idle",
+                    "machine": "changeling",
+                    "branch": format!("feat/perf-node-bandwidth-{i}"),
+                    "model": { "name": "claude-opus-5-5", "effort": "high", "context": "1m" },
+                    "delivery": { "mode": "push", "queued": 0 },
+                    "host_health": { "state": "healthy", "checked_at": "2026-12-15T12:00:00Z" },
+                    "summary": "Reading the committee's log, then the code it names, \
+                        before the change the chair asked for; tests and a checkpoint follow \
+                        once the change builds and its checks pass on this machine.",
+                })
+            })
+            .collect();
+        crate::ipc::Reply::ok(&serde_json::json!({ "sessions": sessions }))
+    }
+
+    /// A listing as a busy cluster's is: `rows` sessions, each with its own
+    /// random UUIDs and microsecond timestamps, which do not compress.
+    fn realistic_listing(rows: usize) -> crate::ipc::Reply {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut uuid = || {
+            let (a, b) = (random(), random());
+            format!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                a >> 32,
+                (a >> 16) & 0xffff,
+                a & 0xffff,
+                b >> 48,
+                b & 0xffff_ffff_ffff
+            )
+        };
+        let sessions: Vec<_> = (0..rows)
+            .map(|i| {
+                let ulid: String = format!("{:016x}{:016x}", 0x0193_0000_0000_0000_u64 + i as u64, i * 7919)
+                    .chars()
+                    .take(26)
+                    .collect();
+                let (session, senator) = (uuid(), uuid());
+                serde_json::json!({
+                    "attention_tier": "idle",
+                    "host_id": ulid.to_uppercase(),
+                    "session_id": session,
+                    "primary": format!("claude-{senator}"),
+                    "alias": format!("worker-{i}"),
+                    "committee": "senate",
+                    "runtime": "claude",
+                    "working": i % 3 == 0,
+                    "last_activity": format!("2026-12-15T{:02}:{:02}:{:02}.{:06}Z", i % 24, i % 60, (i * 7) % 60, i * 104_729 % 1_000_000),
+                    "title": format!("Committee task {i}: reading the log, then the code it names"),
+                    "dir": format!("/Users/someone/.senate/worktrees/senate/feat-branch-{i}"),
+                    "branch": format!("feat/branch-{i}"),
+                    "state": "running",
+                    "started_at": format!("2026-12-15T{:02}:{:02}:00Z", i % 24, i % 60),
+                    "spawned_at": format!("2026-12-15T{:02}:{:02}:00Z", i % 24, i % 60),
+                    "tty": format!("/dev/ttys{:03}", i % 1000),
+                    "viewer_tty": format!("/dev/ttys{:03}", (i + 1) % 1000),
+                    "machine": if i % 2 == 0 { "changeling" } else { "tzeentch" },
+                    "prompt": null,
+                    "delivery": { "mode": "push", "queued": 0, "last_delivered_seq": 4000 + i },
+                    "model": { "name": "claude-opus-5-5", "effort": "high", "context": "1m" },
+                    "host_health": { "state": "healthy", "checked_at": "2026-12-15T12:00:00Z", "rss_bytes": 180_000_000 + i * 4096 },
+                })
+            })
+            .collect();
+        crate::ipc::Reply::ok(&serde_json::json!({ "sessions": sessions }))
+    }
+
+    /// The bytes the node reads for each of two listings asked in turn on
+    /// one multiplexed connection, the listing's own size, and how many
+    /// TCP connections the control plane accepted.
+    async fn listing_over_the_wire(
+        listing: crate::ipc::Reply,
+    ) -> anyhow::Result<(Vec<usize>, usize, usize)> {
+        let plain = serde_json::to_vec(&Reply::App {
+            reply: listing.clone(),
+        })?
+        .len();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let answer = listing.clone();
+        let (at, accepted) = mux_listener(
+            |_: ApiRequest| async { Err::<reqwest::Response, _>("no API here".to_owned()) },
+            move |request: crate::ipc::Request, user_verified, caller_is_agent| {
+                super::super::locked(&seen).push((request, user_verified, caller_is_agent));
+                std::future::ready(Reply::App {
+                    reply: answer.clone(),
+                })
+            },
+        )
+        .await;
+        let read = Arc::new(AtomicUsize::new(0));
+        let tcp = Counted {
+            inner: tokio::net::TcpStream::connect(at).await?,
+            read: read.clone(),
+        };
+        let mux = Mux::start(Pipe::new(tcp), true, MuxTiming::default());
+        let mut wire = Vec::new();
+        for round in 0..2 {
+            let before = read.load(Ordering::SeqCst);
+            let reply = within(
+                "a listing",
+                mux.call(&crate::ipc::Request::Sessions, round == 1, false),
+            )
+            .await?;
+            assert_eq!(reply, listing);
+            wire.push(read.load(Ordering::SeqCst) - before);
+        }
+        let asked = super::super::locked(&asked).clone();
+        assert_eq!(asked.len(), 2);
+        assert!(matches!(
+            asked[0],
+            (crate::ipc::Request::Sessions, false, false)
+        ));
+        assert!(matches!(
+            asked[1],
+            (crate::ipc::Request::Sessions, true, false)
+        ));
+        Ok((wire, plain, accepted.load(Ordering::SeqCst)))
+    }
+
+    /// A node's own request answered over the multiplexed connection: a
+    /// repetitive listing of some 300 KB comes gzipped in under 25 KB, and
+    /// the next one reuses the connection.
+    #[tokio::test]
+    async fn a_large_listing_comes_gzipped_and_the_connection_is_reused() -> anyhow::Result<()> {
+        let (wire, plain, connections) = listing_over_the_wire(repetitive_listing(366)).await?;
+        assert!((280_000..340_000).contains(&plain), "{plain}");
+        for bytes in &wire {
+            assert!(*bytes < 25 * 1024, "{bytes} bytes on the wire for {plain}");
+        }
+        assert_eq!(connections, 1, "the connection is reused");
+        println!("repetitive listing: {plain} bytes, {wire:?} on the wire");
+        Ok(())
+    }
+
+    /// A listing whose every row carries random UUIDs and microsecond
+    /// timestamps still comes in at a small part of its size.
+    #[tokio::test]
+    async fn a_high_entropy_listing_still_shrinks_several_times() -> anyhow::Result<()> {
+        let (wire, plain, connections) = listing_over_the_wire(realistic_listing(366)).await?;
+        assert!((280_000..340_000).contains(&plain), "{plain}");
+        for bytes in &wire {
+            assert!(
+                bytes * 100 < plain * 15,
+                "{bytes} bytes on the wire for {plain}"
+            );
+        }
+        assert_eq!(connections, 1);
+        println!("realistic listing: {plain} bytes, {wire:?} on the wire");
+        Ok(())
+    }
+
+    /// A node's own request the node gives up on (its call timed out) is
+    /// still carried out on the control plane, as one on a connection of
+    /// its own was: a spawn is not cut off midway.
+    #[tokio::test]
+    async fn a_call_the_node_gives_up_on_still_runs_to_its_end() -> anyhow::Result<()> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicUsize::new(0));
+        let (wait, finished) = (release.clone(), done.clone());
+        let (at, _) = mux_listener(
+            |_: ApiRequest| async { Err::<reqwest::Response, _>("no API here".to_owned()) },
+            move |_: crate::ipc::Request, _, _| {
+                let (wait, finished) = (wait.clone(), finished.clone());
+                async move {
+                    wait.notified().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    Reply::App {
+                        reply: crate::ipc::Reply::ok(&"spawned"),
+                    }
+                }
+            },
+        )
+        .await;
+        let mux = Mux::start(
+            Pipe::new(tokio::net::TcpStream::connect(at).await?),
+            true,
+            MuxTiming::default(),
+        );
+        let gave_up = tokio::time::timeout(
+            Duration::from_millis(100),
+            mux.call(&crate::ipc::Request::Roster, false, false),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        until("the node's reset to arrive", || mux.open_streams() == 0).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+        until("the call to finish anyway", || {
+            done.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The connection is still good for the next one.
+        release.notify_one();
+        let reply = within(
+            "the next call",
+            mux.call(&crate::ipc::Request::Roster, false, false),
+        )
+        .await?;
+        assert!(reply.ok);
+        Ok(())
+    }
+
+    /// A refusal comes back as one, as [`Call::NodeRequest`]'s does.
+    #[tokio::test]
+    async fn a_refused_call_is_refused() -> anyhow::Result<()> {
+        let (at, _) = mux_listener(
+            |_: ApiRequest| async { Err::<reqwest::Response, _>("no API here".to_owned()) },
+            no_call,
+        )
+        .await;
+        let mux = Mux::start(
+            Pipe::new(tokio::net::TcpStream::connect(at).await?),
+            true,
+            MuxTiming::default(),
+        );
+        let error = within(
+            "a refusal",
+            mux.call(&crate::ipc::Request::Roster, false, true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<super::super::Refused>()
+                .map(|r| r.0.as_str()),
+            Some("no calls here")
+        );
+        Ok(())
+    }
+
+    /// A stream whose reader does not read is sent no more than its window
+    /// ahead: its upstream is not drained into memory, and the other
+    /// streams on the connection go on. Read, it gets the rest.
+    #[tokio::test]
+    async fn a_slow_reader_holds_back_only_its_own_stream() -> anyhow::Result<()> {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counted = pulled.clone();
+        let (at, accepted) = mux_listener(
+            move |request: ApiRequest| {
+                let counted = counted.clone();
+                async move {
+                    if request.path != "/v1/flood" {
+                        let response = http::Response::builder()
+                            .status(200)
+                            .body(reqwest::Body::from("small"))
+                            .map_err(|e| e.to_string())?;
+                        return Ok(response.into());
+                    }
+                    let events = futures::stream::unfold(0usize, move |n| {
+                        let counted = counted.clone();
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            let event = format!("data: {n} {}\n\n", "x".repeat(1000));
+                            Some((Ok::<_, std::io::Error>(bytes::Bytes::from(event)), n + 1))
+                        }
+                    });
+                    let response = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(reqwest::Body::wrap_stream(events))
+                        .map_err(|e| e.to_string())?;
+                    Ok(response.into())
+                }
+            },
+            no_call,
+        )
+        .await;
+        let mux = Mux::start(
+            Pipe::new(tokio::net::TcpStream::connect(at).await?),
+            true,
+            MuxTiming::default(),
+        );
+        let http = reqwest::Client::new();
+        let mut flood = within(
+            "the flood's head",
+            mux.api(http.get("http://hub/v1/flood").build()?, None),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let held = pulled.load(Ordering::SeqCst);
+        assert!(
+            held <= MUX_WINDOW as usize + 2,
+            "{held} events pulled unread"
+        );
+        // Another stream on the same connection is not held back.
+        let small = within(
+            "a small request",
+            mux.api(http.get("http://hub/v1/me").build()?, None),
+        )
+        .await?;
+        assert_eq!(within("its body", small.text()).await?, "small");
+        for n in 0..(3 * MUX_WINDOW as usize) {
+            let event = within("an event", flood.chunk()).await?.expect("more");
+            assert!(event.starts_with(format!("data: {n} ").as_bytes()));
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// A control plane that falls silent is taken for gone: the node's
+    /// streams on it fail, so their readers connect again.
+    #[tokio::test]
+    async fn a_silent_control_plane_fails_the_streams() -> anyhow::Result<()> {
+        let (node, _hub) = tokio::io::duplex(1 << 16);
+        let timing = MuxTiming {
+            keepalive: Duration::from_millis(20),
+            silence: Duration::from_millis(150),
+        };
+        let mux = Mux::start(Pipe::new(node), true, timing);
+        let request = reqwest::Client::new().get("http://hub/v1/me").build()?;
+        let error = within("the silence", mux.api(request, None))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("lost"), "{error:#}");
+        assert!(!mux.alive());
+        let request = reqwest::Client::new().get("http://hub/v1/me").build()?;
+        assert!(mux.api(request, None).await.is_err());
+        Ok(())
+    }
+
+    /// The control plane hears the node's keepalive while nothing else
+    /// goes, and closes a connection that falls silent.
+    #[tokio::test]
+    async fn the_control_plane_keeps_a_quiet_node_and_closes_a_silent_one() -> anyhow::Result<()> {
+        let timing = MuxTiming {
+            keepalive: Duration::from_millis(20),
+            silence: Duration::from_millis(150),
+        };
+        let (node, hub) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_mux(
+            Pipe::new(hub),
+            true,
+            timing,
+            |_: ApiRequest| async { Err::<reqwest::Response, _>("unused".to_owned()) },
+            no_call,
+        ));
+        let mux = Mux::start(Pipe::new(node), true, timing);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!served.is_finished(), "the node's keepalive keeps it");
+        assert!(mux.alive());
+
+        let (silent, hub) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_mux(
+            Pipe::new(hub),
+            true,
+            timing,
+            |_: ApiRequest| async { Err::<reqwest::Response, _>("unused".to_owned()) },
+            no_call,
+        ));
+        within("the silent node to be closed", served).await??;
+        drop(silent);
+        Ok(())
+    }
+
+    /// Frames from a node that break the protocol end the connection; a
+    /// gzipped frame that unpacks past a chunk is refused.
+    #[tokio::test]
+    async fn frames_are_bounded() -> anyhow::Result<()> {
+        let mut wire = Frame::new(Kind::Data, 3, vec![1; 4]).encode();
+        wire[6..10].copy_from_slice(&((MUX_MAX_FRAME + 1) as u32).to_be_bytes());
+        assert!(read_frame(&mut wire.as_slice()).await.is_err());
+        let mut unknown = Frame::new(Kind::Ping, 0, Vec::new()).encode();
+        unknown[0] = 99;
+        assert!(read_frame(&mut unknown.as_slice()).await.is_err());
+        let chunk = vec![b'a'; MUX_CHUNK];
+        let frame = Frame::data(1, &chunk, true);
+        assert_eq!(frame.flags, GZIPPED);
+        assert!(frame.payload.len() < 1024);
+        let read = read_frame(&mut frame.encode().as_slice()).await?;
+        assert_eq!(read.plain()?, chunk);
+        let bomb = Frame {
+            kind: Kind::Data,
+            flags: GZIPPED,
+            id: 1,
+            payload: pack::gzip(&vec![b'a'; MUX_CHUNK + 1])?,
+        };
+        assert!(bomb.plain().is_err());
+        assert_eq!(Frame::data(1, b"short", true).flags, 0);
+        Ok(())
+    }
+
+    /// A control plane from before v12 closes on the call: the node goes
+    /// the old way and does not ask again for a while. One that answered
+    /// it once is not taken for an older one when a call closes later: the
+    /// node goes the old way for that request only.
+    #[tokio::test]
+    async fn the_old_way_for_a_control_plane_from_before_it_never_after_it_answered()
+    -> anyhow::Result<()> {
+        let asked = AtomicUsize::new(0);
+        let closed = || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err::<Mux, _>(anyhow::Error::from(Closed))
+        };
+        let older = MuxSlot::default();
+        assert!(older.get(closed).await?.is_none());
+        assert!(older.get(closed).await?.is_none());
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "not asked again for a while"
+        );
+
+        let proven = MuxSlot::default();
+        let (node, hub) = tokio::io::duplex(1 << 16);
+        let mux = proven
+            .get(|| async { Ok(Mux::start(Pipe::new(node), true, MuxTiming::default())) })
+            .await?
+            .expect("a connection");
+        assert!(
+            proven.get(closed).await?.is_some(),
+            "the live one is reused"
+        );
+        assert_eq!(proven.opened(), 1);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        drop(hub);
+        until("the connection to be lost", || !mux.alive()).await;
+        assert!(
+            proven.get(closed).await?.is_none(),
+            "this request the old way"
+        );
+        assert!(proven.get(closed).await?.is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "asked again each time");
+        // Another failure is the dial's: an error, not the old way.
+        let failed = || async { Err::<Mux, _>(anyhow::anyhow!("connection refused")) };
+        assert!(proven.get(failed).await.is_err());
         Ok(())
     }
 }

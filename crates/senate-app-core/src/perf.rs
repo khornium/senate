@@ -3,7 +3,7 @@
 //! to stderr once a second:
 //!
 //! ```text
-//! perf: core at_ms=1795700000000 changed=412 pushed=37 unchanged=375 clone_us=910 clone_worst_us=41 build_us=5210 build_worst_us=380 compare_us=120 compare_worst_us=9 deliver_us=2950 deliver_worst_us=212
+//! perf: core at_ms=1795700000000 changed=412 pushed=37 unchanged=375 clone_us=910 clone_worst_us=41 build_us=5210 build_worst_us=380 compare_us=120 compare_worst_us=9 deliver_us=2950 deliver_worst_us=212 reads=96 coalesced=310
 //! ```
 //!
 //! `changed`: the driver was told the model changed. `pushed`: snapshots
@@ -14,7 +14,8 @@
 //! has not; `deliver`: the listener's call (UniFFI writing the snapshot
 //! out and the app reading it in). Counts and `*_us` sums are since the
 //! core started, so two lines give a window; each `*_worst_us` is the worst
-//! since the line before.
+//! since the line before. `reads`: the driver's own reads of the daemon;
+//! `coalesced`: asks for a read one already on its way covered.
 //!
 //! With it, `SENATE_APP_PERF_EVERY_CHANGE=1` makes the core hand the
 //! listener a snapshot on every change, at once and whether or not it is
@@ -45,6 +46,10 @@ pub(crate) static BUILD: Timed = Timed::new();
 pub(crate) static COMPARE: Timed = Timed::new();
 /// One per snapshot pushed.
 pub(crate) static DELIVER: Timed = Timed::new();
+/// The driver's own reads made ([`crate::link::Driver`]), and the asks for
+/// one that a read already on its way covered (single-flight).
+pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static COALESCED: AtomicU64 = AtomicU64::new(0);
 
 /// How many times something ran, for how long in all, and the longest.
 pub(crate) struct Timed {
@@ -147,11 +152,13 @@ fn line() -> String {
     let (compare, compare_worst) = COMPARE.micros();
     let (deliver, deliver_worst) = DELIVER.micros();
     format!(
-        "perf: core at_ms={} changed={} pushed={} unchanged={} clone_us={clone} clone_worst_us={clone_worst} build_us={build} build_worst_us={build_worst} compare_us={compare} compare_worst_us={compare_worst} deliver_us={deliver} deliver_worst_us={deliver_worst}",
+        "perf: core at_ms={} changed={} pushed={} unchanged={} clone_us={clone} clone_worst_us={clone_worst} build_us={build} build_worst_us={build_worst} compare_us={compare} compare_worst_us={compare_worst} deliver_us={deliver} deliver_worst_us={deliver_worst} reads={} coalesced={}",
         epoch_ms(),
         CHANGED.load(Ordering::Relaxed),
         DELIVER.count(),
         UNCHANGED.load(Ordering::Relaxed),
+        READS.load(Ordering::Relaxed),
+        COALESCED.load(Ordering::Relaxed),
     )
 }
 

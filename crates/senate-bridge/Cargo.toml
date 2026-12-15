@@ -25,7 +25,7 @@ fake-proofs = ["senate-machine/fake-proofs"]
 
 [dependencies]
 # Everything but the command: the daemon, sessions, hooks, MCP tools.
-senate-machine = { workspace = true, features = ["clap"] }
+senate-machine = { workspace = true, features = ["clap", "updater"] }
 axum = { workspace = true, optional = true }
 senate-observe-client = { workspace = true, optional = true }
 senate-observe.workspace = true

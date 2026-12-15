@@ -11,15 +11,26 @@ nonisolated enum CoreEvent: Sendable {
 }
 
 /// The core's listener: its calls arrive on the core's threads and go on
-/// as a stream.
+/// as a stream. Snapshots newest-only: while one waits for the main actor,
+/// a newer one replaces it ([`Latest`]), so a busy main actor never works
+/// through a backlog of stale full states.
 nonisolated final class CoreEvents: CoreListener {
     private let continuation: AsyncStream<CoreEvent>.Continuation
+    private let latest = Latest<AppState>()
 
     init(_ continuation: AsyncStream<CoreEvent>.Continuation) {
         self.continuation = continuation
     }
 
-    func onState(state: AppState) { continuation.yield(.state(state)) }
+    /// The event to act on for `event`: a state is the newest one given.
+    func newest(_ event: CoreEvent) -> CoreEvent {
+        guard case let .state(state) = event else { return event }
+        return .state(latest.take() ?? state)
+    }
+
+    func onState(state: AppState) {
+        if latest.put(state) { continuation.yield(.state(state)) }
+    }
     func onApprovalRequested(approval: ApprovalRequest) { continuation.yield(.approval(approval)) }
     func onForPerson(note: PersonNote) { continuation.yield(.person(note)) }
     func onPromptWaiting(session: HostedSession) { continuation.yield(.prompt(session)) }
@@ -72,6 +83,15 @@ final class CoreStore {
     @ObservationIgnored private var clusterSeat = ""
 
     @ObservationIgnored private(set) var core: (any AppCoreProtocol)?
+    /// The address the core reaches the Mac at now (`address:port`): one of
+    /// the Mac's candidates ([`Machine.candidates`]).
+    @ObservationIgnored private(set) var endpoint: String?
+    /// Counts network path changes ([`networkChanged`]).
+    private(set) var pathGeneration = 0
+    /// The path generation the LAN address was last moved to on, so a LAN
+    /// that does not reach the Mac is not tried again until the network
+    /// changes ([`Rediscovery`]).
+    @ObservationIgnored var lanTried: Int?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private let makeCore: MakeCore
     @ObservationIgnored private let verifyUser: VerifyUser
@@ -141,13 +161,16 @@ final class CoreStore {
             let core = try makeCore(machine)
             core.setHidePrivate(hide: hidePrivate)
             let (stream, continuation) = AsyncStream<CoreEvent>.makeStream()
-            try core.start(listener: CoreEvents(continuation))
+            let listener = CoreEvents(continuation)
+            try core.start(listener: listener)
             self.core = core
+            endpoint = machine.config.at
+            lanTried = nil
             // The first state follows within a moment.
             state = nil
             events = Task { [weak self] in
                 for await event in stream {
-                    self?.receive(event)
+                    self?.receive(listener.newest(event))
                 }
             }
         } catch {
@@ -160,6 +183,7 @@ final class CoreStore {
         events?.cancel()
         events = nil
         core = nil
+        endpoint = nil
         state = nil
         machine = nil
         busy = []
@@ -172,17 +196,28 @@ final class CoreStore {
         clusterSeat = ""
     }
 
-    /// Back in front: the connection may have died without a word while
-    /// the app was suspended; make it again and read everything afresh.
+    /// Back in front from the background: the connection may have died
+    /// without a word while the app was suspended; make it again and read
+    /// everything afresh. (Not after a Face ID sheet, Control Center or a
+    /// banner: those leave the app inactive, not in the background.)
     func foreground() {
         core?.restartConnection()
     }
 
-    /// The Mac was found at another address on the network.
+    /// The device's network path changed (Wi‑Fi ↔ cellular, a VPN): the
+    /// connection over the old one may be dead; make it again now, and let
+    /// the Mac's addresses be tried afresh on the new network.
+    func networkChanged() {
+        pathGeneration += 1
+        lanTried = nil
+        core?.restartConnection()
+    }
+
+    /// Reach the Mac at `at`, another of its addresses, from now on.
     @discardableResult
     func moved(to at: String) -> Bool {
         guard let core, (try? core.updateEndpoint(at: at)) == true else { return false }
-        machine?.at = at
+        endpoint = at
         return true
     }
 

@@ -154,7 +154,7 @@ struct MachinesView: View {
                                 Text(machine.name).font(.headline)
                                 if machine.id == machines.selectedId { Image(systemName: "checkmark") }
                             }
-                            Text(machine.at).font(.caption.monospaced())
+                            Text(machine.candidates.joined(separator: " · ")).font(.caption.monospaced())
                             Text(machine.scopes.summary).font(.caption)
                             Text(machine.grantText)
                                 .font(.caption2)

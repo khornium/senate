@@ -77,7 +77,7 @@ pub struct ServerConfig {
     pub parent: Option<SenatePath>,
     /// Address the HTTP API binds, e.g. `"0.0.0.0:7878"` or `"127.0.0.1:0"`.
     pub listen: String,
-    /// `"memory:"`, a `postgres://` URL, or `"sqlite:<path>"`.
+    /// `"memory:"` or `"sqlite:<path>"`.
     pub database_url: String,
     /// The language text for people is rendered in where the server renders
     /// any (see [`ServerHub::locale`](crate::ServerHub::locale)). Defaults to
@@ -155,6 +155,9 @@ pub struct WatchdogConfig {
     pub request_silent_secs: u64,
     /// How long delivered work may await acceptance untouched.
     pub stale_acceptance_secs: u64,
+    /// How long an action may stay `started` with no verified `completed`
+    /// or `failed` receipt.
+    pub action_started_secs: u64,
 }
 
 impl Default for WatchdogConfig {
@@ -165,6 +168,7 @@ impl Default for WatchdogConfig {
             orphan_grace_secs: 120,
             request_silent_secs: 1_800,
             stale_acceptance_secs: 86_400,
+            action_started_secs: 3_600,
         }
     }
 }
@@ -443,7 +447,8 @@ impl fmt::Debug for TokenConfig {
     }
 }
 
-/// `postgres://user:secret@host/db` → `postgres://user:***@host/db`.
+/// Hides the password in a URL's user info:
+/// `scheme://user:secret@host/path` → `scheme://user:***@host/path`.
 pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();

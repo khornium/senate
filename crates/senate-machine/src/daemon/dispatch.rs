@@ -431,6 +431,14 @@ impl Shared {
                 }
                 reply
             }
+            Request::UpdateStatus => wrap(self.on_update_status()),
+            Request::UpdatePolicyConfirm { expected } => {
+                wrap(self.on_update_policy_confirm(expected))
+            }
+            // The front serves it: it is the machine's, and its nodes'.
+            Request::UpdateApply { .. } => Reply::err(IpcError::bad_request(
+                "updates are served by the daemon's front",
+            )),
             // The front serves these: they span Senates.
             Request::VerifyHostOperator => Reply::ok(&()),
             Request::Machines => Reply::err(IpcError::bad_request(
@@ -785,10 +793,23 @@ impl Shared {
                     agent: None,
                     as_person: false,
                 };
-                wrap(
-                    on_heap(|| self.on_task(&session, thread, status, id, acting, Some(receipt)))
-                        .await,
-                )
+                let receipt = Some(crate::ipc::TaskReceipt::Batch(receipt));
+                wrap(on_heap(|| self.on_task(&session, thread, status, id, acting, receipt)).await)
+            }
+            Request::ActionReceipt {
+                session,
+                thread,
+                status,
+                receipt,
+            } => {
+                let acting = Acting {
+                    committee: None,
+                    agent: None,
+                    as_person: false,
+                };
+                // The daemon writes it with the receipt's derived id.
+                let receipt = Some(crate::ipc::TaskReceipt::Action(receipt));
+                wrap(on_heap(|| self.on_task(&session, thread, status, None, acting, receipt)).await)
             }
             Request::Escalate {
                 session,
@@ -1221,7 +1242,14 @@ async fn serve_connection(
                     }
                     _ => None,
                 };
+                // A write in flight holds off a restart onto an update; once
+                // the restart is decided, no new one starts.
+                let counted = decoded.as_ref().is_ok_and(super::update::counts_as_write);
+                let _write = counted.then(|| shared.update.write());
                 match decoded {
+                    Ok(_) if counted && shared.update.restarting() => {
+                        (Reply::err(super::update::restarting_refusal()), false)
+                    }
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
                     Ok(request)
                         if shared.user_presence_auth
@@ -1237,6 +1265,7 @@ async fn serve_connection(
                     // A desk worker asking for an execution authorization:
                     // its proxy, or the person's one-shot confirmation.
                     Ok(request) if approval_guard::person_confirmed_for_agent(&request) => {
+                        let _confirming = shared.update.confirmation();
                         let reply = Box::pin(shared.agent_initiated_dispatch(
                             approval_guard::PresencePeer {
                                 operator: person_peer,
@@ -1260,6 +1289,10 @@ async fn serve_connection(
                                     &request,
                                 )) =>
                     {
+                        // The update's own confirmation is no blocker of
+                        // the restart it asks for.
+                        let _confirming = (!matches!(request, Request::UpdateApply { .. }))
+                            .then(|| shared.update.confirmation());
                         let reply = Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
                             origin,
                             shared.app_confirmed_dispatch(
@@ -1721,4 +1754,41 @@ where
     F: Future<Output = T> + Send + 'a,
 {
     Box::pin(make())
+}
+
+impl Shared {
+    /// [`Request::UpdateStatus`]: the running version, the latest release
+    /// this machine last saw, the `[update]` policy in force, and the
+    /// update record. Looks nothing up on the network.
+    fn on_update_status(&self) -> Result<ipc::UpdateStatusReply, IpcError> {
+        use crate::update::{InstallFacts, UpdateStateRecord, newer_release, policy};
+        let facts = InstallFacts::current(&self.home);
+        let policy = policy::update_policy_status(&self.home, &facts)
+            .map_err(|error| IpcError::internal(format!("{error:#}")))?;
+        let state = UpdateStateRecord::load(&self.home)
+            .map_err(|error| IpcError::internal(format!("{error:#}")))?;
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        let latest_version = state.first_seen.as_ref().map(|seen| seen.version.clone());
+        let update_available = latest_version
+            .as_deref()
+            .is_some_and(|latest| newer_release(latest, &current_version));
+        Ok(ipc::UpdateStatusReply {
+            current_version,
+            latest_version,
+            update_available,
+            policy,
+            state,
+        })
+    }
+
+    /// [`Request::UpdatePolicyConfirm`]: the person confirmed `[update]`
+    /// in `senate.toml` (the guard made sure it is the person).
+    fn on_update_policy_confirm(
+        &self,
+        expected: Option<crate::update::UpdateConfig>,
+    ) -> Result<ipc::UpdatePolicyStatus, IpcError> {
+        let facts = crate::update::InstallFacts::current(&self.home);
+        crate::update::policy::confirm_update_policy(&self.home, expected, &facts)
+            .map_err(|error| IpcError::bad_request(format!("{error:#}")))
+    }
 }

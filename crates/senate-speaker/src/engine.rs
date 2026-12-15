@@ -4774,7 +4774,24 @@ impl Engine {
         text: &str,
         operation_id: &str,
     ) -> Result<Option<Posted>, Stall> {
-        self.before_reply(&target).await;
+        self.post_closing(committee, target, text, operation_id, true)
+            .await
+    }
+
+    /// [`post`](Self::post); `closes_progress` false for a post that is no
+    /// reply to the person (a sub-question to an external bot), which
+    /// leaves any reply progress on `target` open.
+    async fn post_closing(
+        &self,
+        committee: Option<&CommitteeId>,
+        target: PostTarget,
+        text: &str,
+        operation_id: &str,
+        closes_progress: bool,
+    ) -> Result<Option<Posted>, Stall> {
+        if closes_progress {
+            self.before_reply(&target).await;
+        }
         let reply_to = target.clone();
         let text = &self.seat_names().display(committee, text);
         let result =
@@ -4788,7 +4805,9 @@ impl Engine {
                 });
         match result {
             Ok(posted) => {
-                self.replied(&reply_to);
+                if closes_progress {
+                    self.replied(&reply_to);
+                }
                 Ok(Some(posted))
             }
             Err(SurfaceError::Rejected(reason) | SurfaceError::Unsupported(reason)) => {

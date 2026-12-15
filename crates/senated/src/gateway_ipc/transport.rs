@@ -117,6 +117,13 @@ impl RemoteSurface {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Whether the attached adapter advertised `op`.
+    fn advertises(&self, op: &str) -> bool {
+        self.capabilities
+            .get()
+            .is_some_and(|caps| caps.contains(op))
+    }
+
     async fn call<T: DeserializeOwned + Send + 'static>(
         &self,
         op: &'static str,
@@ -126,11 +133,7 @@ impl RemoteSurface {
             .peer()
             .clone()
             .ok_or_else(|| unavailable("gateway offline"))?;
-        if !self
-            .capabilities
-            .get()
-            .is_some_and(|caps| caps.contains(op))
-        {
+        if !self.advertises(op) {
             return Err(SurfaceError::Unsupported(op.into()));
         }
         let (tx, rx) = oneshot::channel();
@@ -219,6 +222,30 @@ impl ChatSurface for RemoteSurface {
             .call(
                 "post_mentioning",
                 json!({"target":wire_target(target),"markdown":markdown,"user":user,"operation_id":operation_id}),
+            )
+            .await?;
+        Ok(reply.into())
+    }
+
+    /// `post_bot_mention` when the adapter advertised it (a fresh message
+    /// that leaves any reply progress on `target` open); else the plain
+    /// `post_mentioning` an older adapter knows.
+    async fn post_bot_mention(
+        &self,
+        target: PostTarget,
+        markdown: &str,
+        bot_user: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        if !self.advertises("post_bot_mention") {
+            return self
+                .post_mentioning(target, markdown, bot_user, operation_id)
+                .await;
+        }
+        let reply: PostedReply = self
+            .call(
+                "post_bot_mention",
+                json!({"target":wire_target(target),"markdown":markdown,"user":bot_user,"operation_id":operation_id}),
             )
             .await?;
         Ok(reply.into())

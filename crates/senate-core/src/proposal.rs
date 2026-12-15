@@ -24,7 +24,9 @@
 //!   revision the person saw. A vote for any other revision is ignored.
 //!   An approval is also the effect itself: a `decision` (its body the
 //!   resolution), an agenda ([`meta::AGENDA`]) or a standing order
-//!   ([`meta::STANDING_ORDER`]).
+//!   ([`meta::STANDING_ORDER`]). An action ([`ProposalEffect::Action`]) is
+//!   approved by the vote and handed over by a second event, the server's
+//!   dispatch ([`crate::action`]).
 //!
 //! # Learning from rejections
 //!
@@ -39,6 +41,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::action::ActionSpec;
 use crate::address::Address;
 use crate::agenda::AgendaSpec;
 use crate::event::{Event, Kind, NewEvent, meta};
@@ -73,6 +76,9 @@ pub enum ProposalEffect {
     Agenda { spec: AgendaSpec },
     /// Enact (or amend) a standing order.
     StandingOrder { spec: StandingOrderSpec },
+    /// Hand one exact, structured action to one seat
+    /// ([`crate::action`]).
+    Action { spec: ActionSpec },
 }
 
 impl ProposalEffect {
@@ -81,6 +87,7 @@ impl ProposalEffect {
             Self::Decision => "decision",
             Self::Agenda { .. } => "agenda",
             Self::StandingOrder { .. } => "standing_order",
+            Self::Action { .. } => "action",
         }
     }
 
@@ -91,6 +98,7 @@ impl ProposalEffect {
             Self::StandingOrder { spec } => {
                 spec.validate().map_err(|e| format!("effect.spec: {e}"))
             }
+            Self::Action { spec } => spec.validate().map_err(|e| format!("effect.spec: {e}")),
         }
     }
 }
@@ -333,7 +341,7 @@ impl ProposalRecord {
 pub struct ProposalSummary {
     pub root_seq: Seq,
     pub title: String,
-    /// `decision`, `agenda` or `standing_order`.
+    /// `decision`, `agenda`, `standing_order` or `action`.
     pub effect: String,
     pub author: Address,
     pub state: ProposalState,

@@ -1,38 +1,24 @@
 //! One conformance suite, run against every [`LogStore`].
-//!
-//! The Postgres run needs `SENATE_TEST_DATABASE_URL` (for example
-//! `postgres://senate:senate@127.0.0.1:5432/senate`, from
-//! `scripts/deploy/docker-compose.yml`) and skips cleanly without it. Each Postgres
-//! test runs in a fresh schema, dropped afterwards, so tests run in parallel
-//! and assert exact results.
 
 // The suite's case functions are shared by two `#[tokio::test]` wrappers, so
 // clippy does not see them as test code.
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use senate_core::api::Heartbeat;
 use senate_core::hub::{matches_terms, search_terms};
 use senate_core::{
-    Address, CommitteeId, Event, EventId, Kind, Mirror, MirrorRef, NewEvent, Refs, SenatorName,
-    Seq, Source,
+    Address, CommitteeId, Event, Kind, Mirror, MirrorRef, NewEvent, Refs, SenatorName, Seq, Source,
 };
-use senate_log::{CursorOwner, LogError, LogStore, MemoryStore, PgStore, SqliteStore};
+use senate_log::{CursorOwner, LogError, LogStore, MemoryStore, SqliteStore};
 use serde_json::json;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, PgPool};
-
-const PG_URL_ENV: &str = "SENATE_TEST_DATABASE_URL";
 
 struct Harness {
     store: Arc<dyn LogStore>,
     /// Keeps the SQLite file alive for the test's length.
     _dir: Option<tempfile::TempDir>,
-    /// `(admin pool, store pool, schema)` for Postgres runs.
-    pg: Option<(PgPool, PgPool, String)>,
 }
 
 impl Harness {
@@ -40,7 +26,6 @@ impl Harness {
         Self {
             store: Arc::new(MemoryStore::new()),
             _dir: None,
-            pg: None,
         }
     }
 
@@ -52,74 +37,7 @@ impl Harness {
         Self {
             store: Arc::new(store),
             _dir: Some(dir),
-            pg: None,
         }
-    }
-
-    async fn postgres() -> Option<Self> {
-        let Ok(url) = std::env::var(PG_URL_ENV) else {
-            eprintln!("skipping Postgres conformance: {PG_URL_ENV} is unset");
-            return None;
-        };
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .expect("connect admin pool");
-        let schema = format!("conf_{}", EventId::new().to_string().to_lowercase());
-        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create schema");
-        install_pg_trgm(&admin).await;
-        // `public` second, for `pg_trgm`'s functions and operator classes.
-        let search_path = format!("{schema},public");
-        let options = PgConnectOptions::from_str(&url)
-            .expect("parse url")
-            .options([("search_path", search_path.as_str())]);
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(options)
-            .await
-            .expect("connect store pool");
-        let store = PgStore::from_pool(pool.clone());
-        store.migrate().await.expect("migrate");
-        // Migrating twice is a no-op.
-        store.migrate().await.expect("migrate again");
-        Some(Self {
-            store: Arc::new(store),
-            _dir: None,
-            pg: Some((admin, pool, schema)),
-        })
-    }
-
-    async fn finish(self) {
-        if let Some((admin, pool, schema)) = self.pg {
-            pool.close().await;
-            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                .execute(&admin)
-                .await
-                .expect("drop schema");
-        }
-    }
-}
-
-/// Install `pg_trgm` in `public` before any test schema migrates. Left to the
-/// migration, it would land in the first test schema on the search path and
-/// be dropped with it, taking every other schema's trigram index along.
-/// Parallel tests race to create it; the loser checks it exists.
-async fn install_pg_trgm(admin: &PgPool) {
-    if let Err(error) = sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
-        .execute(admin)
-        .await
-    {
-        let installed: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')",
-        )
-        .fetch_one(admin)
-        .await
-        .expect("check pg_trgm");
-        assert!(installed, "install pg_trgm: {error}");
     }
 }
 
@@ -1017,7 +935,6 @@ macro_rules! conformance {
                 async fn $case() {
                     let harness = super::Harness::memory();
                     super::$case(harness.store.clone()).await;
-                    harness.finish().await;
                 }
             )*
         }
@@ -1028,23 +945,10 @@ macro_rules! conformance {
                 async fn $case() {
                     let harness = super::Harness::sqlite().await;
                     super::$case(harness.store.clone()).await;
-                    harness.finish().await;
                 }
             )*
         }
 
-        mod postgres {
-            $(
-                #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-                async fn $case() {
-                    let Some(harness) = super::Harness::postgres().await else {
-                        return;
-                    };
-                    super::$case(harness.store.clone()).await;
-                    harness.finish().await;
-                }
-            )*
-        }
     };
 }
 
@@ -1077,78 +981,23 @@ async fn every_memory_store_is_a_new_epoch() {
     assert_ne!(a, b);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_postgres_log_keeps_its_epoch_and_a_new_one_gets_its_own() {
-    let Some(first) = Harness::postgres().await else {
-        return;
-    };
-    let Some(second) = Harness::postgres().await else {
-        return;
-    };
-    let epoch = first.store.epoch().await.unwrap();
-    assert_ne!(epoch, second.store.epoch().await.unwrap());
-
-    // Reopening (and re-migrating) the same database keeps its epoch.
-    let (_, pool, _) = first.pg.as_ref().unwrap();
-    let reopened = PgStore::from_pool(pool.clone());
-    reopened.migrate().await.unwrap();
-    assert_eq!(reopened.epoch().await.unwrap(), epoch);
-
-    // The documented reset: delete the row, and the next migration mints a
-    // new epoch.
-    sqlx::query("DELETE FROM log_meta")
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(matches!(
-        reopened.epoch().await,
-        Err(senate_log::LogError::Corrupt(_))
-    ));
-    reopened.migrate().await.unwrap();
-    let minted = reopened.epoch().await.unwrap();
-    assert_ne!(minted, epoch);
-    assert_eq!(first.store.epoch().await.unwrap(), minted);
-
-    first.finish().await;
-    second.finish().await;
-}
-
-/// Near matches are the Postgres store's own: after the exact ones, by
-/// similarity, never past `limit`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_search_appends_near_matches() {
-    let Some(harness) = Harness::postgres().await else {
-        return;
-    };
-    let store = harness.store.clone();
-    let f = committee("refund-v2");
-    for body in [
-        "the refund window",
-        "refnud policy draft",
-        "unrelated",
-        "refund limit",
-    ] {
-        store.append(chat(&f, body)).await.unwrap();
-    }
-    let hits = store.search(&f, "refund", 10).await.unwrap();
-    assert_eq!(seqs(&hits), [4, 1, 2], "exact newest first, then the typo");
-    let hits = store.search(&f, "refund", 2).await.unwrap();
-    assert_eq!(seqs(&hits), [4, 1], "exact matches fill the limit first");
-    let hits = store.search(&f, "refnud", 10).await.unwrap();
-    assert_eq!(hits[0].seq, Seq(2), "the exact match leads");
-    assert!(seqs(&hits).contains(&1) && seqs(&hits).contains(&4));
-    assert!(!seqs(&hits).contains(&3), "dissimilar bodies stay out");
-    harness.finish().await;
-}
-
 #[tokio::test]
 async fn connect_selects_the_store_by_url() {
     let store = senate_log::connect(senate_log::MEMORY_URL).await.unwrap();
     assert!(store.committees().await.unwrap().is_empty());
-    assert!(matches!(
-        senate_log::connect("mysql://nope").await,
-        Err(LogError::Invalid(_))
-    ));
+    for url in [
+        "mysql://nope",
+        "postgres://senate:senate@127.0.0.1:5432/senate",
+    ] {
+        assert!(matches!(
+            senate_log::connect(url).await,
+            Err(LogError::Invalid(_))
+        ));
+        assert!(matches!(
+            senate_log::inspect(url).await,
+            Err(LogError::Invalid(_))
+        ));
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", dir.path().join("log.db").display());

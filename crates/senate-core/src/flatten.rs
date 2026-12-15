@@ -30,8 +30,7 @@
 //! ([`Flattener::see_envelope`] and the others), then [`Flattener::check`],
 //! then convert with [`Flattener::envelope`], [`Flattener::address`],
 //! [`Flattener::meta`] and [`Flattener::agent`]. The log stores apply it
-//! (`senate-log`: the embedded store automatically, Postgres only when
-//! asked), and so does a developer machine's `state.db` (`senate-bridge`).
+//! (`senate-log`: the embedded store, automatically on open), and so does a developer machine's `state.db` (`senate-bridge`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

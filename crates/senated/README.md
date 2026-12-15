@@ -18,7 +18,7 @@ The daemon is the same at every level. On a server it is one Senate; on a develo
 
 Senate has no chat platform of its own. A layer that connects it to a company's systems hands `Assembly` what it brings (a chat surface, authentication, a roster, extra components) and gets a daemon that is `senated` plus its parts:
 
-- the log and the server (`memory:`, `sqlite:<path>` or `postgres://…`),
+- the log and the server (`memory:` or `sqlite:<path>`),
 - the built-in Speaker when a model is configured,
 - the machine side (bridge, uplink to a parent Senate) when run with `--machine`.
 

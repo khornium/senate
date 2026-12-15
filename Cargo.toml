@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.37.0"
+version = "0.37.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,23 +13,23 @@ repository = "https://github.com/oops-rs/senate"
 # `workspace = true`.
 [workspace.dependencies]
 # Members, bottom of the stack first.
-senate-observe = { path = "crates/senate-observe", version = "0.37.0" }
-senate-observe-client = { path = "crates/senate-observe-client", version = "0.37.0" }
-senate-observe-protocol = { path = "crates/senate-observe-protocol", version = "0.37.0" }
-senate-scene = { path = "crates/senate-scene", version = "0.37.0" }
-senate-core = { path = "crates/senate-core", version = "0.37.0" }
-senate-markdown = { path = "crates/senate-markdown", version = "0.37.0" }
-senate-acp = { path = "crates/senate-acp", version = "0.37.0" }
-senate-a2a = { path = "crates/senate-a2a", version = "0.37.0" }
-senate-log = { path = "crates/senate-log", version = "0.37.0" }
-senate-server = { path = "crates/senate-server", version = "0.37.0" }
-senate-work = { path = "crates/senate-work", version = "0.37.0" }
-senate-speaker = { path = "crates/senate-speaker", version = "0.37.0" }
-senate-remote-admin = { path = "crates/senate-remote-admin", version = "0.37.0" }
-senate-ipc = { path = "crates/senate-ipc", version = "0.37.0" }
-senate-machine = { path = "crates/senate-machine", version = "0.37.0" }
-senate-bridge = { path = "crates/senate-bridge", version = "0.37.0", default-features = false }
-senated = { path = "crates/senated", version = "0.37.0" }
+senate-observe = { path = "crates/senate-observe", version = "0.37.2" }
+senate-observe-client = { path = "crates/senate-observe-client", version = "0.37.2" }
+senate-observe-protocol = { path = "crates/senate-observe-protocol", version = "0.37.2" }
+senate-scene = { path = "crates/senate-scene", version = "0.37.2" }
+senate-core = { path = "crates/senate-core", version = "0.37.2" }
+senate-markdown = { path = "crates/senate-markdown", version = "0.37.2" }
+senate-acp = { path = "crates/senate-acp", version = "0.37.2" }
+senate-a2a = { path = "crates/senate-a2a", version = "0.37.2" }
+senate-log = { path = "crates/senate-log", version = "0.37.2" }
+senate-server = { path = "crates/senate-server", version = "0.37.2" }
+senate-work = { path = "crates/senate-work", version = "0.37.2" }
+senate-speaker = { path = "crates/senate-speaker", version = "0.37.2" }
+senate-remote-admin = { path = "crates/senate-remote-admin", version = "0.37.2" }
+senate-ipc = { path = "crates/senate-ipc", version = "0.37.2" }
+senate-machine = { path = "crates/senate-machine", version = "0.37.2" }
+senate-bridge = { path = "crates/senate-bridge", version = "0.37.2", default-features = false }
+senated = { path = "crates/senated", version = "0.37.2" }
 
 # The agent harness behind the built-in Speaker. basis re-exports every
 # mentra type a host must name, so this is the only harness dependency.
@@ -63,8 +63,7 @@ ring = "0.17"
 subtle = "2"
 hex = "0.4"
 
-# The log: Postgres on a server, SQLite on a developer machine.
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "json", "migrate", "macros"] }
+# The log: an embedded SQLite file.
 rusqlite = { version = "0.39", features = ["bundled"] }
 
 # HTTP: server API + SSE, bridge client.
@@ -121,7 +120,13 @@ split-debuginfo = "off"
 debug = false
 split-debuginfo = "off"
 
+# Single codegen unit + ThinLTO + size-optimised codegen collapses duplicate
+# generic monomorphizations across the workspace while keeping panic = "unwind"
+# (`senated` component supervision relies on `catch_unwind`).
 [profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
 strip = "symbols"
 
 # The benchmark fixture's build (scripts/perf): optimised as a release is,

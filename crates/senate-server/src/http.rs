@@ -1008,12 +1008,24 @@ async fn append(
     check_memory(&roster, sender, &event)?;
     check_duty(&state, &roster, sender, &event).await?;
     check_batch_plan(&state, &roster, sender, &event).await?;
+    let action_outcome = check_action_receipt(&state, sender, &event).await?;
     check_seat_grant(&state, &roster, sender, &event).await?;
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)?;
     check_status(&state, &roster, &event).await?;
     check_proposal(&state, &person, &event).await?;
     let appended = roles::append_routed(&state, &roster, sender, event).await?;
+    if action_outcome {
+        // A verified terminal receipt: remember the outcome now. The order
+        // engine's sweep writes it later should this fail.
+        if let Err(error) = state
+            .hub
+            .remember_action_outcomes(&appended.event.committee)
+            .await
+        {
+            tracing::warn!(committee = %appended.event.committee, %error, "action outcome not remembered yet");
+        }
+    }
     Ok(Json(AppendResponse {
         event: appended.event,
         duplicate: appended.duplicate,
@@ -1041,6 +1053,21 @@ async fn check_proposal(
         return Err(ApiFailure::bad_request(format!(
             "a proposal (meta.{}) is a note",
             meta::PROPOSAL
+        )));
+    }
+    // An action names a seat that must be seated now, and must not have
+    // expired: at open and at every revision (and again at approval).
+    if let Some(Ok(senate_core::ProposalPayload {
+        effect: senate_core::ProposalEffect::Action { spec },
+        ..
+    })) = senate_core::ProposalPayload::of_new(event)
+        && let Some(why) = state
+            .hub
+            .action_refusal(&event.committee, &spec, chrono::Utc::now())
+            .await?
+    {
+        return Err(ApiFailure::bad_request(format!(
+            "this action proposal cannot be opened: {why}"
         )));
     }
     let Some(root) = event.thread else {
@@ -1488,6 +1515,54 @@ async fn check_duty(
     seat_duty::check_note(state, roster, &event.committee, &payload).await
 }
 
+/// An action receipt ([`meta::ACTION_RECEIPT`], [`senate_core::action`]):
+/// a well-formed payload (400 otherwise), in the thread of an action
+/// dispatch (400 otherwise), written as itself (no one on its behalf, no
+/// outside source) by that dispatch's one senator addressee, naming
+/// exactly its id and action (403 otherwise). `true` when it is a
+/// terminal one (completed or failed), whose outcome the server then
+/// remembers.
+async fn check_action_receipt(
+    state: &AppState,
+    sender: Sender,
+    event: &NewEvent,
+) -> Result<bool, ApiFailure> {
+    if !event.meta.contains_key(meta::ACTION_RECEIPT) {
+        return Ok(false);
+    }
+    let receipt = senate_core::ActionReceipt::of_new(event).ok_or_else(|| {
+        ApiFailure::bad_request(format!(
+            "meta.{} is not an action receipt",
+            meta::ACTION_RECEIPT
+        ))
+    })?;
+    receipt.check().map_err(ApiFailure::bad_request)?;
+    let root = match event.thread {
+        Some(root) => state.hub.get(&event.committee, root).await?,
+        None => None,
+    };
+    let Some(root) = root.filter(senate_core::is_action_dispatch) else {
+        return Err(ApiFailure::bad_request(format!(
+            "meta.{} belongs in the thread of an action dispatch",
+            meta::ACTION_RECEIPT
+        )));
+    };
+    if sender != Sender::Senator
+        || !receipt.matches(
+            &event.from,
+            event.on_behalf_of.is_some(),
+            event.source.is_some(),
+            &root,
+        )
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{}: an action receipt is the dispatch's own seat's, written as itself in the dispatch's thread, naming exactly its id and action",
+            meta::ACTION_RECEIPT
+        )));
+    }
+    Ok(receipt.phase.is_terminal())
+}
+
 /// Person-scoped batch authorization ([`senate_core::batch_plan`]).
 ///
 /// - A plan ([`meta::BATCH_PLAN`]) and its revocation
@@ -1905,17 +1980,26 @@ async fn check_status(
     {
         return Ok(());
     }
+    let root = root.filter(|r| r.thread.is_none());
     let task = root.as_ref().filter(|r| {
-        r.thread.is_none()
-            && matches!(r.kind, Kind::Question | Kind::Request)
+        matches!(r.kind, Kind::Question | Kind::Request)
             && r.to
                 .iter()
                 .any(|a| roster.is_agent_address(a) || a.as_child().is_some())
     });
+    let not_a_task =
+        || ApiFailure::bad_request(format!("seq {thread} is not the root of a task thread"));
     let Some(root) = task else {
-        return Err(ApiFailure::bad_request(format!(
-            "seq {thread} is not the root of a task thread"
-        )));
+        // A discussion root (a note, a cross-committee message, one held
+        // for the desk) carries no task, but it can still go stale on the
+        // chair's ledger: it may be archived, and only that.
+        let Some(root) = root.as_ref() else {
+            return Err(not_a_task());
+        };
+        if !is_bare_archive(&payload) {
+            return Err(not_a_task());
+        }
+        return check_discussion_archive(state, roster, event, root).await;
     };
     if let Some((senate, _)) = event.from.as_child() {
         return check_child_status(state, roster, event, root, senate, &payload);
@@ -1936,8 +2020,13 @@ async fn check_status(
         if !assigned {
             // The asker closes its own thread once the answer settles it:
             // `archived` and nothing else, exactly as the addressee could.
+            // So does the committee's current chair, which inherits what a
+            // former chair left open; it reports nothing else on it.
             if asked_it(root, &event.from) {
-                return asker_archive(&payload, &event.from);
+                return asker_archive(&payload, event);
+            }
+            if written_by_chair(state, event).await? {
+                return chair_archive(&payload, event);
             }
             return Err(ApiFailure::forbidden(format!(
                 "{} may only report on threads addressed to it, or archive a thread it asked",
@@ -2013,24 +2102,163 @@ fn asked_it(root: &senate_core::Event, who: &Address) -> bool {
     &root.from == who || root.on_behalf_of.as_ref() == Some(who)
 }
 
-/// What an asker may say of its own thread: that it is archived. No other
-/// state, no steps, links, title, escalation or takeover (its writer's
-/// `reason` and the bridge's `session` may come along).
-fn asker_archive(payload: &StatusPayload, asker: &Address) -> Result<(), ApiFailure> {
-    let only_archived = payload.state == StatusState::Archived
-        && payload.title.is_none()
-        && payload.steps.is_none()
-        && payload.links.is_none()
-        && payload.escalated_to.is_none()
-        && payload.takeover.is_none()
-        && !payload.withdraw;
-    if only_archived {
+/// A status that says only that its thread is archived: no other state, no
+/// title, steps, links, phase, artifacts, next owner, acceptance,
+/// escalation, takeover or withdrawal. Its writer's `reason` and the
+/// bridge's `session` may come along.
+fn is_bare_archive(payload: &StatusPayload) -> bool {
+    let StatusPayload {
+        state,
+        title,
+        steps,
+        links,
+        phase,
+        artifacts,
+        next_owner,
+        awaiting_acceptance,
+        session: _,
+        escalated_to,
+        takeover,
+        reason: _,
+        withdraw,
+    } = payload;
+    *state == StatusState::Archived
+        && title.is_none()
+        && steps.is_none()
+        && links.is_none()
+        && phase.is_none()
+        && artifacts.is_empty()
+        && next_owner.is_none()
+        && !awaiting_acceptance
+        && escalated_to.is_none()
+        && takeover.is_none()
+        && !withdraw
+}
+
+/// The envelope of an archive written by someone the thread is not
+/// addressed to: the senator itself (no proxy, no source), to nobody, with
+/// the status and nothing else that could change state on the way.
+fn is_plain_archive_envelope(event: &NewEvent) -> bool {
+    event.on_behalf_of.is_none()
+        && event.source.is_none()
+        && event.mirror.is_none()
+        && event.to.is_empty()
+        && event.meta.keys().all(|key| key == meta::STATUS)
+}
+
+/// What an asker may say of its own thread: that it is archived, and
+/// nothing else ([`is_bare_archive`], [`is_plain_archive_envelope`]).
+fn asker_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFailure> {
+    if is_bare_archive(payload) && is_plain_archive_envelope(event) {
         Ok(())
     } else {
         Err(ApiFailure::forbidden(format!(
-            "{asker} asked this thread: it may archive it, and report nothing else on it"
+            "{} asked this thread: it may archive it, and report nothing else on it",
+            event.from
         )))
     }
+}
+
+/// What the committee's chair may say of a thread neither addressed to it
+/// nor asked by it: that it is archived, and nothing else.
+fn chair_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFailure> {
+    if is_bare_archive(payload) && is_plain_archive_envelope(event) {
+        Ok(())
+    } else {
+        Err(ApiFailure::forbidden(format!(
+            "{} chairs {}: it may archive this thread, and report nothing else on it",
+            event.from, event.committee
+        )))
+    }
+}
+
+/// Whether `event` is written by the committee's current chair itself: a
+/// senator writing as itself, not by proxy nor from a source. The chair is
+/// read now, so a successor inherits what a former chair left open.
+async fn written_by_chair(state: &AppState, event: &NewEvent) -> Result<bool, ApiFailure> {
+    if event.on_behalf_of.is_some() || event.source.is_some() {
+        return Ok(false);
+    }
+    is_current_chair(state, &event.committee, &event.from).await
+}
+
+/// Whether `who` is `committee`'s chair now.
+pub(super) async fn is_current_chair(
+    state: &AppState,
+    committee: &CommitteeId,
+    who: &Address,
+) -> Result<bool, ApiFailure> {
+    let Some(senator) = who.as_senator() else {
+        return Ok(false);
+    };
+    let chair = state.hub.chair(committee).await?.chair;
+    Ok(chair.as_ref() == Some(senator))
+}
+
+/// Whether `event` names a committee other than its own: it came from
+/// another one ([`Origin`](senate_core::Origin)) or was meant for one
+/// ([`meta::INTENDED`]).
+fn crosses_committees(event: &senate_core::Event) -> bool {
+    senate_core::Origin::of(event)
+        .map(|origin| origin.locator)
+        .into_iter()
+        .chain(senate_core::locator::intended(event))
+        .filter_map(|locator| locator.committee().cloned())
+        .any(|committee| committee != event.committee)
+}
+
+/// A bare archive of a discussion root (no task thread). Its opener may
+/// close it, as may a person writing as themselves; the committee's current
+/// chair may close one that crosses committees or is addressed to the
+/// chair, which is what its ledger lists as owed. Nobody else: an agent
+/// archives no stranger's note.
+async fn check_discussion_archive(
+    state: &AppState,
+    roster: &Roster,
+    event: &NewEvent,
+    root: &senate_core::Event,
+) -> Result<(), ApiFailure> {
+    let refused = || {
+        ApiFailure::forbidden(format!(
+            "{} may archive this discussion only as its opener, a person, or the chair of {}",
+            event.from, event.committee
+        ))
+    };
+    if event.from.as_senator().is_none() {
+        return Err(refused());
+    }
+    if !is_plain_archive_envelope(event) {
+        return Err(refused());
+    }
+    if asked_it(root, &event.from) {
+        return Ok(());
+    }
+    let as_person = !roster.is_agent_address(&event.from)
+        && event
+            .from
+            .as_senator()
+            .and_then(|s| roster.principal(s.name()))
+            .is_some_and(|p| p.kind.is_person());
+    if as_person {
+        return Ok(());
+    }
+    if !written_by_chair(state, event).await? {
+        return Err(refused());
+    }
+    let chair_addressed = root
+        .to
+        .iter()
+        .any(|a| *a == Address::Chair || *a == event.from);
+    let crosses = chair_addressed
+        || root.is_chair_discussion()
+        || crosses_committees(root)
+        || state
+            .hub
+            .thread(&event.committee, root.seq)
+            .await?
+            .iter()
+            .any(crosses_committees);
+    if crosses { Ok(()) } else { Err(refused()) }
 }
 
 async fn events(

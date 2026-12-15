@@ -25,8 +25,12 @@ pub(crate) struct Post {
     pub(crate) operation_id: String,
     pub(crate) message_ref: String,
     pub(crate) thread_ref: Option<String>,
-    /// The platform user natively mentioned, for `post_mentioning`.
+    /// The platform user natively mentioned, for `post_mentioning` and
+    /// `post_bot_mention`.
     pub(crate) mention: Option<String>,
+    /// Posted by `post_bot_mention`: a sub-question to an external bot,
+    /// which closes no reply progress.
+    pub(crate) bot_mention: bool,
 }
 
 /// A private post to one platform user, as the surface received it.
@@ -178,7 +182,8 @@ struct State {
     progress: Vec<ProgressCall>,
     progress_operations: HashSet<String>,
     /// Calls on a message, in the order they reached the surface:
-    /// `start`, `update`, `finish`, and `reply` for a post replying to it.
+    /// `start`, `update`, `finish`, `reply` for a post replying to it, and
+    /// `bot_mention` for a bot's sub-question replying to it.
     timeline: Vec<(String, String)>,
     /// Whether `post_direct` works (off by default, like a plain gateway).
     direct: bool,
@@ -327,7 +332,7 @@ impl FakeSurface {
     }
 
     /// What reached the surface for `message_ref`, in order: `start`,
-    /// `update`, `finish`, `reply`.
+    /// `update`, `finish`, `reply`, `bot_mention`.
     pub(crate) fn timeline(&self, message_ref: &str) -> Vec<String> {
         self.lock()
             .timeline
@@ -426,6 +431,7 @@ impl FakeSurface {
         markdown: &str,
         operation_id: &str,
         mention: Option<&str>,
+        bot_mention: bool,
     ) -> Result<Posted, SurfaceError> {
         let fault = self.lock().faults.pop_front();
         match fault {
@@ -456,7 +462,8 @@ impl FakeSurface {
         }
         let posted = Self::mint(&mut state, &target);
         if let PostTarget::Reply { message_ref, .. } = &target {
-            let entry = (message_ref.clone(), "reply".to_owned());
+            let what = if bot_mention { "bot_mention" } else { "reply" };
+            let entry = (message_ref.clone(), what.to_owned());
             state.timeline.push(entry);
         }
         state.operations.insert(
@@ -470,6 +477,7 @@ impl FakeSurface {
             message_ref: posted.message_ref.clone(),
             thread_ref: posted.thread_ref.clone(),
             mention: mention.map(str::to_owned),
+            bot_mention,
         });
         Ok(posted)
     }
@@ -487,7 +495,8 @@ impl ChatSurface for FakeSurface {
         markdown: &str,
         operation_id: &str,
     ) -> Result<Posted, SurfaceError> {
-        self.post_inner(target, markdown, operation_id, None).await
+        self.post_inner(target, markdown, operation_id, None, false)
+            .await
     }
 
     async fn post_direct(
@@ -548,7 +557,21 @@ impl ChatSurface for FakeSurface {
         if !self.lock().caps.mentions {
             return unsupported("mentions");
         }
-        self.post_inner(target, markdown, operation_id, Some(user))
+        self.post_inner(target, markdown, operation_id, Some(user), false)
+            .await
+    }
+
+    async fn post_bot_mention(
+        &self,
+        target: PostTarget,
+        markdown: &str,
+        bot_user: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        if !self.lock().caps.mentions {
+            return unsupported("mentions");
+        }
+        self.post_inner(target, markdown, operation_id, Some(bot_user), true)
             .await
     }
 

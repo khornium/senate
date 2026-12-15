@@ -39,7 +39,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::{
     ATTACH_HANDSHAKE, Call, Client, HANDSHAKE, MAX_REPLY, Pipe, Reply, pack, read_message, send,
-    session,
+    session, telemetry,
 };
 use crate::ipc::{self, LocalSessionRow, NodeProfile, Request, SessionRow};
 
@@ -62,6 +62,10 @@ pub(crate) const MAX_NODE_CALLS: usize = 16;
 pub(crate) const MAX_NODE_STREAMS: usize = 32;
 /// A tunnel that stayed up this long starts the backoff over.
 const STABLE: Duration = Duration::from_secs(30);
+/// How long a node gathers its sessions' changes before it lists them
+/// again: a burst of hooks from many sessions at once is one listing, and
+/// a busy node lists at most four times a second.
+pub(crate) const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// A frame from the node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +104,24 @@ pub enum NodeUp {
         /// when true; an older node is never asked for one.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drops: bool,
+        /// The node serves `update_status` and `update_apply` calls. Sent
+        /// only when true: an older node, which would drop its tunnel on a
+        /// request it does not know, is never sent one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        update: bool,
+        /// Its own `[update] remote` is in force: an official Developer ID
+        /// signed macOS install whose person confirmed it. The node checks
+        /// this again on every `update_apply`; this is only what the
+        /// control plane shows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        update_remote: bool,
+        /// A newer release the node knows of, from its own last check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_available: Option<String>,
+        /// Where the node's update stands
+        /// ([`crate::update::UpdatePhase::name`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_phase: Option<String>,
     },
     /// Its sessions now.
     SessionsUpdated {
@@ -203,6 +225,17 @@ pub enum NodeStreamTarget {
 }
 
 impl NodeStreamTarget {
+    /// Its name in the log.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::TimelineWatch { .. } => "timeline_watch",
+            Self::Attach { .. } => "attach",
+            Self::Watch { .. } => "watch",
+            Self::SessionDrop { .. } => "session_drop",
+            Self::SessionFileRead { .. } => "session_file_read",
+        }
+    }
+
     /// The session it is of.
     pub fn session(&self) -> &str {
         match self {
@@ -236,6 +269,13 @@ pub struct NodeHello {
     pub profiles: Vec<NodeProfile>,
     pub trusted_repos: Vec<String>,
     pub hardware: Option<String>,
+    /// It serves `update_status` and `update_apply` ([`NodeUp::Hello`]'s
+    /// `update`): `false` for an older node, which is never sent either.
+    pub update: bool,
+    /// Its own `[update] remote` is in force.
+    pub update_remote: bool,
+    pub update_available: Option<String>,
+    pub update_phase: Option<String>,
 }
 
 impl NodeHello {
@@ -249,6 +289,10 @@ impl NodeHello {
             profiles,
             trusted_repos,
             hardware: crate::hardware::this_machine(),
+            update: true,
+            update_remote: false,
+            update_available: None,
+            update_phase: None,
         }
     }
 }
@@ -676,6 +720,10 @@ async fn serve_tunnel<H: NodeHandler>(
         packed: true,
         binary_pack: true,
         drops: true,
+        update: hello.update,
+        update_remote: hello.update_remote,
+        update_available: hello.update_available,
+        update_phase: hello.update_phase,
     })?)
     .await
     .context("the compute node tunnel closed")?;
@@ -684,71 +732,133 @@ async fn serve_tunnel<H: NodeHandler>(
     let keepalive = frame(&NodeUp::Keepalive {})?;
     let calls = Arc::new(Semaphore::new(MAX_NODE_CALLS));
     let streams = Arc::new(Semaphore::new(MAX_NODE_STREAMS));
+    // The control plane's frames are read on their own: a frame is never
+    // cut off half read when the node's sessions change, and the silence
+    // is counted from the last frame, not the last change.
+    let (frames_tx, mut frames) = mpsc::channel::<anyhow::Result<NodeDown>>(MAX_NODE_CALLS);
+    let _reader = {
+        let binary = binary.clone();
+        let mut silence = session::Silence::new(silence);
+        AbortOnDrop(tokio::spawn(async move {
+            let mut reader = Pipe::new(reader);
+            loop {
+                let next = tokio::time::timeout(
+                    silence.limit(),
+                    read_tunnel_frame::<NodeDown, _>(&mut reader, binary.load(Ordering::SeqCst)),
+                )
+                .await;
+                let frame = match next {
+                    Ok(Ok((frame, _))) => frame,
+                    Ok(Err(error)) => {
+                        let _ = frames_tx.send(Err(error)).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let silent = anyhow::anyhow!("the control plane went silent");
+                        let _ = frames_tx.send(Err(silent)).await;
+                        return;
+                    }
+                };
+                silence.heard(matches!(frame, NodeDown::Keepalive {}));
+                // Said before the next frame is read: it may come gzipped.
+                if matches!(frame, NodeDown::EnableBinaryPack {}) {
+                    binary.store(true, Ordering::SeqCst);
+                }
+                if frames_tx.send(Ok(frame)).await.is_err() {
+                    return;
+                }
+            }
+        }))
+    };
     let reading = async {
-        let mut reader = Pipe::new(reader);
+        // Since when changes wait to be listed.
+        let mut dirty: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
-                next = tokio::time::timeout(
-                    silence,
-                    read_tunnel_frame::<NodeDown, _>(&mut reader, binary.load(Ordering::SeqCst)),
-                ) => {
-                    match next.map(|read| read.map(|(frame, _)| frame)) {
-                        Ok(Ok(NodeDown::Call { id, request, user_verified, caller_is_agent })) => {
-                            let Ok(permit) = calls.clone().try_acquire_owned() else {
-                                let busy = NodeUp::Refused {
+                next = frames.recv() => match next {
+                    Some(Ok(NodeDown::Call { id, request, user_verified, caller_is_agent })) => {
+                        let Ok(permit) = calls.clone().try_acquire_owned() else {
+                            let busy = NodeUp::Refused {
+                                id,
+                                message: "too many calls at once on this compute node".into(),
+                            };
+                            if let Ok(bytes) = frame(&busy) {
+                                let _ = up.send(bytes).await;
+                            }
+                            continue;
+                        };
+                        let (handler, up, binary) = (handler.clone(), up.clone(), binary.clone());
+                        tokio::spawn(async move {
+                            let started = tokio::time::Instant::now();
+                            let op = super::app::kind(&request);
+                            let outcome = handler.call(*request, user_verified, caller_is_agent).await;
+                            let answer = match outcome {
+                                Ok(reply) => NodeUp::Reply { id, reply },
+                                Err(message) => NodeUp::Refused { id, message },
+                            };
+                            let bytes = tunnel_frame(&answer, binary.load(Ordering::SeqCst))
+                                .or_else(|_| frame(&NodeUp::Refused {
                                     id,
-                                    message: "too many calls at once on this compute node".into(),
-                                };
-                                if let Ok(bytes) = frame(&busy) {
-                                    let _ = up.send(bytes).await;
-                                }
-                                continue;
-                            };
-                            let (handler, up, binary) = (handler.clone(), up.clone(), binary.clone());
-                            tokio::spawn(async move {
-                                let outcome = handler.call(*request, user_verified, caller_is_agent).await;
-                                let answer = match outcome {
-                                    Ok(reply) => NodeUp::Reply { id, reply },
-                                    Err(message) => NodeUp::Refused { id, message },
-                                };
-                                let bytes = tunnel_frame(&answer, binary.load(Ordering::SeqCst))
-                                    .or_else(|_| frame(&NodeUp::Refused {
-                                        id,
-                                        message: "the reply is too large for the node tunnel".into(),
-                                    }));
-                                if let Ok(bytes) = bytes {
-                                    let _ = up.send(bytes).await;
-                                }
-                                drop(permit);
-                            });
-                        }
-                        Ok(Ok(NodeDown::OpenStream { stream_id, target })) => {
-                            let Ok(permit) = streams.clone().try_acquire_owned() else {
-                                tracing::warn!("too many reverse streams open; one was not opened");
-                                continue;
-                            };
-                            let (client, handler) = (client.clone(), handler.clone());
-                            tokio::spawn(async move {
-                                open_stream(&client, &*handler, stream_id, target).await;
-                                drop(permit);
-                            });
-                        }
-                        Ok(Ok(NodeDown::PackSessions {})) => packing = true,
-                        Ok(Ok(NodeDown::EnableBinaryPack {})) => binary.store(true, Ordering::SeqCst),
-                        Ok(Ok(NodeDown::Keepalive {})) => {}
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => anyhow::bail!("the control plane went silent"),
+                                    message: "the reply is too large for the node tunnel".into(),
+                                }));
+                            let total = started.elapsed();
+                            let bytes_wire = bytes.as_ref().map_or(0, Vec::len);
+                            if total > telemetry::SLOW {
+                                tracing::warn!(target: telemetry::TARGET, op, total_ms = telemetry::ms(total), bytes_wire, via_node = true, "rpc");
+                            } else {
+                                tracing::debug!(target: telemetry::TARGET, op, total_ms = telemetry::ms(total), bytes_wire, via_node = true, "rpc");
+                            }
+                            if let Ok(bytes) = bytes {
+                                let _ = up.send(bytes).await;
+                            }
+                            drop(permit);
+                        });
                     }
-                }
+                    Some(Ok(NodeDown::OpenStream { stream_id, target })) => {
+                        let Ok(permit) = streams.clone().try_acquire_owned() else {
+                            tracing::warn!("too many reverse streams open; one was not opened");
+                            continue;
+                        };
+                        let (client, handler) = (client.clone(), handler.clone());
+                        tokio::spawn(async move {
+                            open_stream(&client, &*handler, stream_id, target).await;
+                            drop(permit);
+                        });
+                    }
+                    Some(Ok(NodeDown::PackSessions {})) => packing = true,
+                    // The reader took it already.
+                    Some(Ok(NodeDown::EnableBinaryPack {} | NodeDown::Keepalive {})) => {}
+                    Some(Err(error)) => return Err(error),
+                    None => return Ok(()),
+                },
+                // Changes that come while one waits are listed with it.
                 () = handler.changed() => {
+                    dirty.get_or_insert_with(tokio::time::Instant::now);
+                }
+                () = async {
+                    match dirty {
+                        Some(since) => tokio::time::sleep_until(since + SESSIONS_DEBOUNCE).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    dirty = None;
+                    let started = tokio::time::Instant::now();
                     let now = handler.sessions().await;
+                    let build = started.elapsed();
                     // An idle node's listing differs only in how long ago
                     // someone typed: nothing to send.
-                    if !now.unchanged_since(&last, last_at.elapsed()) {
+                    let changed = !now.unchanged_since(&last, last_at.elapsed());
+                    let mut bytes_raw = 0;
+                    if changed {
                         let binary = binary.load(Ordering::SeqCst);
-                        if up.send(sessions_frame(&now, packing, binary)?).await.is_err() {
+                        let bytes = sessions_frame(&now, packing, binary)?;
+                        bytes_raw = bytes.len();
+                        if up.send(bytes).await.is_err() {
                             return Ok(());
                         }
+                    }
+                    log_fanout(&now, build, bytes_raw, changed);
+                    if changed {
                         last = now;
                         last_at = tokio::time::Instant::now();
                     }
@@ -766,6 +876,32 @@ async fn serve_tunnel<H: NodeHandler>(
             }
         }),
         () = writing => Ok(()),
+    }
+}
+
+/// Aborts its task when dropped: a tunnel's reader ends with the tunnel.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Log a node's listing: how many rows, how many running, how long it
+/// took to build and how large it went (nothing when unchanged).
+fn log_fanout(sessions: &NodeSessions, build: Duration, bytes_raw: usize, changed: bool) {
+    let rows = sessions.sessions.len() + sessions.local_sessions.len();
+    let running = sessions
+        .sessions
+        .iter()
+        .filter(|row| row.is_running())
+        .count();
+    let build_ms = telemetry::ms(build);
+    if build > telemetry::SLOW_FANOUT {
+        tracing::warn!(target: telemetry::TARGET, rows, running, build_ms, bytes_raw, changed, "sessions_fanout");
+    } else {
+        tracing::debug!(target: telemetry::TARGET, rows, running, build_ms, bytes_raw, changed, "sessions_fanout");
     }
 }
 
@@ -802,10 +938,17 @@ async fn open_stream<H: NodeHandler>(
     stream_id: String,
     target: NodeStreamTarget,
 ) {
-    match client
+    let started = tokio::time::Instant::now();
+    let opened = client
         .call(Call::NodeStream { stream_id }, false, HANDSHAKE)
-        .await
-    {
+        .await;
+    let (kind, open_ms) = (target.kind(), telemetry::ms(started.elapsed()));
+    if opened.is_err() || started.elapsed() > telemetry::SLOW {
+        tracing::warn!(target: telemetry::TARGET, kind, via_node = true, open_ms, ok = opened.is_ok(), "stream_open");
+    } else {
+        tracing::debug!(target: telemetry::TARGET, kind, via_node = true, open_ms, "stream_open");
+    }
+    match opened {
         Ok((stream, Reply::Stream)) => {
             handler
                 .stream(target, NodeStreamConn::new(Box::new(stream)))
@@ -1193,6 +1336,59 @@ mod tests {
         Ok(())
     }
 
+    /// A node says it serves update calls only when it does; a hello from
+    /// before (0.37.x) reads as not serving them, so it is never sent one.
+    #[test]
+    fn the_update_capability_is_said_only_when_true() -> anyhow::Result<()> {
+        let older: NodeUp = serde_json::from_value(serde_json::json!({
+            "type": "hello", "os": "macos", "arch": "aarch64", "version": "0.37.2",
+            "packed": true, "binary_pack": true, "drops": true
+        }))?;
+        assert!(matches!(
+            older,
+            NodeUp::Hello {
+                update: false,
+                update_remote: false,
+                update_available: None,
+                update_phase: None,
+                ..
+            }
+        ));
+        let this = NodeHello::this_machine(Vec::new(), Vec::new());
+        assert!(this.update, "this build serves update calls");
+        assert!(!this.update_remote, "remote updates are off by default");
+        let hello = |update: bool, remote: bool| NodeUp::Hello {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            version: "0.38.0".into(),
+            profiles: Vec::new(),
+            trusted_repos: Vec::new(),
+            sessions: Vec::new(),
+            local_sessions: Vec::new(),
+            hardware: None,
+            packed: true,
+            binary_pack: true,
+            drops: true,
+            update,
+            update_remote: remote,
+            update_available: None,
+            update_phase: None,
+        };
+        let quiet = serde_json::to_value(hello(false, false))?;
+        for key in [
+            "update",
+            "update_remote",
+            "update_available",
+            "update_phase",
+        ] {
+            assert!(quiet.get(key).is_none(), "{key}");
+        }
+        let said = serde_json::to_value(hello(true, true))?;
+        assert_eq!(said["update"], true);
+        assert_eq!(said["update_remote"], true);
+        Ok(())
+    }
+
     /// The hello says the node packs whole frames only when it does, and
     /// one from before reads as not doing so; the control plane's word for
     /// it is a frame of its own; a timeline asks for gzip only when true.
@@ -1210,6 +1406,10 @@ mod tests {
             packed: true,
             binary_pack,
             drops: false,
+            update: false,
+            update_remote: false,
+            update_available: None,
+            update_phase: None,
         };
         assert!(
             serde_json::to_value(hello(false))?

@@ -308,6 +308,10 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 Operator
             }
         }
+        // Installing new code, and confirming a policy that lets this
+        // machine install it unattended or on its control plane's word:
+        // the person's own confirmation ([`always_requires_touch`]).
+        Request::UpdateApply { .. } | Request::UpdatePolicyConfirm { .. } => Presence,
         // The person's own configuration, changed from their own terminal
         // or app: never on a session's authority, whatever the request says.
         Request::SetReviewMode { .. } => Operator,
@@ -469,6 +473,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Status
         | Request::Profiles
         | Request::Machines
+        | Request::UpdateStatus
         | Request::HookDropped(..)
         | Request::Hook(..)
         | Request::SessionHook(..)
@@ -532,6 +537,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Approvals
         | Request::SeatGrants { .. }
         | Request::BatchReceipt { .. }
+        | Request::ActionReceipt { .. }
         | Request::Checkpoint { .. } => SessionOrRead,
     }
 }
@@ -745,6 +751,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::SetUnsafeMode { .. } => {
             "Receiver unsafe mode must be toggled in person from your own terminal or the Senate app"
         }
+        Request::UpdateApply { .. } | Request::UpdatePolicyConfirm { .. } => locale.pick(
+            "只有本人可以更新 Senate 或确认 [update] 策略：请本人在自己的终端运行 `senate update`，或在 Senate app 中操作",
+            "Only the person updates Senate or confirms the [update] policy: ask them to run `senate update` from their own terminal or use the Senate app",
+        ),
         Request::SetReviewMode { .. } => locale.pick(
             "托管会话的审查模式只能由本人设置：请本人在自己的终端运行 `senate session review-mode`，或在 Senate app 的设置中修改",
             "Only the person sets the review mode of hosted sessions: ask them to run `senate session review-mode` from their own terminal or change it in the Senate app's Settings",
@@ -906,6 +916,9 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
                 ..
             }
             | Request::SetUnsafeMode { enabled: true }
+            // New code on this machine, or consent to install it unattended.
+            | Request::UpdateApply { .. }
+            | Request::UpdatePolicyConfirm { .. }
             // An approval enacts what the proposal says: a standing order
             // among them, which may run unattended in a local worktree.
             // The daemon cannot read the proposal before the prompt, so

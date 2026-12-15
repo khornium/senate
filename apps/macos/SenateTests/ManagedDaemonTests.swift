@@ -111,6 +111,52 @@ struct ManagedDaemonTests {
         #expect(last?.contains("setup service install --yes --senated \(managed.installed("senated").path)") == true)
     }
 
+    /// Trap 11: an older Senate.app never puts an older `senated` in place
+    /// of the newer one it finds.
+    @Test func anOlderAppNeverDowngradesTheDaemon() throws {
+        let (managed, _) = try sandbox(version: "0.27.0")
+        try managed.install(path: "/usr/bin:/bin", person: "me")
+        #expect(managed.installedVersion == "0.27.0")
+        let older = ManagedDaemon(helpers: managed.helpers, root: managed.root, home: managed.home,
+                                  links: managed.links, appVersion: "0.26.3", app: managed.app)
+        #expect(!older.needsSync)
+        let same = ManagedDaemon(helpers: managed.helpers, root: managed.root, home: managed.home,
+                                 links: managed.links, appVersion: "0.27.0", app: managed.app)
+        #expect(!same.needsSync)
+        #expect(ManagedDaemon.syncs(from: nil, to: "0.26.0"))
+        #expect(ManagedDaemon.syncs(from: "0.26.0", to: "0.26.1"))
+        #expect(!ManagedDaemon.syncs(from: "0.26.1", to: "0.26.0"))
+        #expect(!ManagedDaemon.syncs(from: "0.26.0", to: "0.26.0-rc.1"))
+    }
+
+    /// The version is recorded only once the service runs on the new
+    /// binaries: a sync that failed is tried again at the next launch.
+    @Test func theVersionIsRecordedOnlyAfterTheServiceIsInstalled() throws {
+        let (managed, _) = try sandbox(version: "0.26.0")
+        try managed.install(path: "/usr/bin:/bin", person: "me")
+        let updated = ManagedDaemon(helpers: managed.helpers, root: managed.root, home: managed.home,
+                                    links: managed.links, appVersion: "0.27.0", app: managed.app)
+        // The service install fails (the copied `senate` exits 1).
+        try Data("#!/bin/sh\necho 'launchctl said no' >&2\nexit 1\n".utf8).write(to: managed.bundled("senate"))
+        #expect(throws: ManagedDaemon.Failure.self) { try updated.sync(path: "/usr/bin:/bin") }
+        #expect(updated.installedVersion == "0.26.0")
+        #expect(updated.needsSync)
+    }
+
+    /// An install the app does not sync (set up with the CLI): the app and
+    /// the daemon out of step, and who is behind.
+    @Test func driftBetweenTheAppAndACLIManagedDaemonIsNamed() {
+        #expect(ManagedDaemon.drift(appVersion: "0.38.0", daemonVersion: "0.37.2", appManaged: false)
+            == .daemonBehind(app: "0.38.0", daemon: "0.37.2"))
+        #expect(ManagedDaemon.drift(appVersion: "0.37.2", daemonVersion: "0.38.0", appManaged: false)
+            == .appBehind(app: "0.37.2", daemon: "0.38.0"))
+        #expect(ManagedDaemon.drift(appVersion: "0.38.0", daemonVersion: "0.38.0", appManaged: false) == nil)
+        #expect(ManagedDaemon.drift(appVersion: "0.38.0", daemonVersion: nil, appManaged: false) == nil)
+        #expect(ManagedDaemon.drift(appVersion: "0.38.0", daemonVersion: "", appManaged: false) == nil)
+        // The app syncs its own daemon (needsSync).
+        #expect(ManagedDaemon.drift(appVersion: "0.38.0", daemonVersion: "0.37.2", appManaged: true) == nil)
+    }
+
     @Test func aFailedSetupSaysWhatSenateSaid() throws {
         let (managed, _) = try sandbox()
         try Data("#!/bin/sh\necho 'no claude on PATH' >&2\nexit 3\n".utf8)

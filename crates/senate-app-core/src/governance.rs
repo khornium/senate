@@ -7,8 +7,9 @@
 //!   and one Inbox item each): the person sees what waits on their vote
 //!   without opening anything.
 //! - A proposal is read whole on demand ([`AppCore::proposal_detail`]):
-//!   its resolution, its effect (an agenda, or a standing order with its
-//!   whole prompt) and its Markdown body.
+//!   its resolution, its effect (an agenda, a standing order with its
+//!   whole prompt, or an action with its exact canonical rendering) and its
+//!   Markdown body.
 //! - Resolving names the revision the person read: a newer one makes the
 //!   server refuse, and the app is told so ([`CoreError::Stale`]) to read
 //!   it again.
@@ -22,6 +23,7 @@
 
 use std::time::SystemTime;
 
+use senate_core::action::escape_visible;
 use senate_core::api::{
     AgendasPage, OrderStateChange, OrderTokenAdmin, OrderTokenResponse, OrderView, OrdersPage,
     PendingMatterView, PendingMattersPage, ProposalAction, ProposalDetail, ProposalStateFilter,
@@ -32,8 +34,8 @@ use senate_core::standing_order::{
     IntakeDispatch, OrderRunOutcome, OrderScope, OrderState, StandingOrderSpec,
 };
 use senate_core::{
-    AgendaRecord, AgendaSpec, AgendaState, CommitteeId, EventId, Locale, Name, ProposalEffect,
-    ProposalState, ProposalVote, Seq, StandingOrderRecord,
+    ActionSpec, AgendaRecord, AgendaSpec, AgendaState, CommitteeId, EventId, Locale, Name,
+    ProposalEffect, ProposalState, ProposalVote, Seq, StandingOrderRecord,
 };
 use senate_machine::ipc::{Request, SessionSelector};
 
@@ -91,6 +93,9 @@ pub enum ProposalEffectKind {
     Agenda,
     /// Enacts (or amends) a standing order.
     StandingOrder,
+    /// Hands one exact, structured action to one seat: approving it writes
+    /// the dispatch.
+    Action,
 }
 
 impl ProposalEffectKind {
@@ -98,6 +103,7 @@ impl ProposalEffectKind {
         match kind {
             "agenda" => Self::Agenda,
             "standing_order" => Self::StandingOrder,
+            "action" => Self::Action,
             _ => Self::Decision,
         }
     }
@@ -232,6 +238,60 @@ impl From<&AgendaSpec> for AgendaSpecView {
     }
 }
 
+/// One param of an action, as the reader shows it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ActionParamView {
+    /// The key, [escaped](senate_core::action::escape_visible).
+    pub key: String,
+    /// The value, [escaped](senate_core::action::escape_visible): no
+    /// hidden character (bidi control, zero-width, control) reaches the
+    /// screen unescaped.
+    pub value: String,
+}
+
+/// The one exact action a proposal would hand to one seat.
+///
+/// Every text field is [escaped](senate_core::action::escape_visible) the
+/// same way [`ActionSpec::render_canonical`] escapes it, so the structured
+/// fields and `canonical` never disagree.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ActionSpecView {
+    /// The executing seat as an address, escaped: `senator::<seat>`,
+    /// exactly as the canonical rendering's `seat:` line shows it.
+    pub seat: String,
+    /// The action's slug: `deploy`.
+    pub action: String,
+    /// Every param, in key order.
+    pub params: Vec<ActionParamView>,
+    /// The full Git commit id it is about.
+    pub commit_sha: Option<String>,
+    /// Nothing is approved or dispatched at or after it.
+    pub expires_at: Option<SystemTime>,
+    /// [`ActionSpec::render_canonical`]: the exact bytes every Senate
+    /// surface (CLI, TUI, apps, the dispatch's body) shows the approver.
+    pub canonical: String,
+}
+
+impl From<&ActionSpec> for ActionSpecView {
+    fn from(spec: &ActionSpec) -> Self {
+        Self {
+            seat: format!("senator::{}", escape_visible(spec.seat.as_str())),
+            action: escape_visible(spec.action.as_str()),
+            params: spec
+                .params
+                .iter()
+                .map(|(key, value)| ActionParamView {
+                    key: escape_visible(key),
+                    value: escape_visible(value),
+                })
+                .collect(),
+            commit_sha: spec.commit_sha.as_deref().map(escape_visible),
+            expires_at: spec.expires_at.map(SystemTime::from),
+            canonical: spec.render_canonical(),
+        }
+    }
+}
+
 /// When an intake delivery makes an order run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum IntakeDispatchView {
@@ -344,6 +404,8 @@ pub struct ProposalDetailView {
     pub effect_kind: ProposalEffectKind,
     pub agenda_spec: Option<AgendaSpecView>,
     pub order_spec: Option<OrderSpecView>,
+    /// The action it would hand over, for [`ProposalEffectKind::Action`].
+    pub action_spec: Option<ActionSpecView>,
     /// The current revision's Markdown, at most [`MAX_BODY_BYTES`].
     pub body_markdown: String,
     /// The body was longer and is cut.
@@ -360,6 +422,11 @@ pub struct ProposalDetailView {
     pub vote: Option<ProposalVoteView>,
     /// The event that resolved it.
     pub resolved_seq: Option<u64>,
+    /// The dispatch, the root `request` to the seat that approving an
+    /// action proposal writes. Only on the detail
+    /// [`AppCore::resolve_proposal`] returns for that approval; a read
+    /// ([`AppCore::proposal_detail`]) leaves it out.
+    pub dispatch_seq: Option<u64>,
 }
 
 /// `text` cut to at most `max` bytes on a character boundary.
@@ -393,10 +460,11 @@ pub(crate) fn detail_view(
     locale: Locale,
 ) -> ProposalDetailView {
     let (body, body_truncated) = cut(&p.body, MAX_BODY_BYTES);
-    let (agenda_spec, order_spec) = match &p.effect {
-        ProposalEffect::Decision => (None, None),
-        ProposalEffect::Agenda { spec } => (Some(spec.into()), None),
-        ProposalEffect::StandingOrder { spec } => (None, Some(order_spec_view(spec, locale))),
+    let (agenda_spec, order_spec, action_spec) = match &p.effect {
+        ProposalEffect::Decision => (None, None, None),
+        ProposalEffect::Agenda { spec } => (Some(spec.into()), None, None),
+        ProposalEffect::StandingOrder { spec } => (None, Some(order_spec_view(spec, locale)), None),
+        ProposalEffect::Action { spec } => (None, None, Some(spec.into())),
     };
     let resolved_at = p
         .state
@@ -419,6 +487,7 @@ pub(crate) fn detail_view(
         effect_kind: ProposalEffectKind::of(p.effect.kind()),
         agenda_spec,
         order_spec,
+        action_spec,
         body_markdown: body.to_string(),
         body_truncated,
         body_html: markdown_html(body),
@@ -428,6 +497,7 @@ pub(crate) fn detail_view(
         supersedes: p.supersedes.map(|s| s.0),
         vote: p.vote.as_ref().map(|v| vote_view(v, resolved_at)),
         resolved_seq: p.resolved_seq.map(|s| s.0),
+        dispatch_seq: None,
     }
 }
 
@@ -773,7 +843,10 @@ impl AppCore {
         match resolved {
             Ok(response) => {
                 self.proposals_changed(committee.clone());
-                Ok(detail_view(&committee, &response.proposal, locale))
+                Ok(ProposalDetailView {
+                    dispatch_seq: response.dispatch_seq.map(|s| s.0),
+                    ..detail_view(&committee, &response.proposal, locale)
+                })
             }
             Err(error) => {
                 // Refused: say so plainly when what was read changed.

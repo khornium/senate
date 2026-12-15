@@ -703,3 +703,129 @@ async fn a_request_without_its_caller_proof_is_refused_as_a_signed_daemon_refuse
     let unproven = world.lock().unwrap().unproven.clone();
     assert_eq!(unproven.len(), refused, "refused: {unproven:?}");
 }
+
+/// On a slow link (150 ms a reply), `sessions` lines arriving faster than
+/// a read takes never put two full-list reads on the wire at once: one
+/// read on its way, the lines meanwhile one more read after it.
+#[tokio::test]
+async fn sessions_reads_are_single_flight_on_a_slow_link() {
+    let (_dir, socket, world) = setup();
+    world.lock().unwrap().sessions = common::hosted_sessions();
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let (driver, _sink) = driver(&socket, Locale::En);
+    until(&driver, "the sessions", |s| s.sessions.len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    world.lock().unwrap().latency = Duration::from_millis(150);
+    let reads = || {
+        daemon
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, Request::Sessions))
+            .count()
+    };
+    let before = reads();
+    // A line every 20 ms for 1.6 s: eighty asks.
+    for i in 0..80 {
+        if i == 40 {
+            world.lock().unwrap().sessions.rows[0].working = true;
+        }
+        daemon.emit(WatchEvent::Sessions);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let most = world.lock().unwrap().max_in_flight.clone();
+    assert_eq!(
+        most.get("sessions").copied(),
+        Some(1),
+        "two sessions reads crossed: {most:?}"
+    );
+    // One read per 300 ms + 150 ms at most, and the trailing one after the
+    // last line.
+    let read = reads() - before;
+    assert!((2..=8).contains(&read), "{read} reads for 80 lines");
+    // The trailing read carried the change made mid-burst.
+    until(&driver, "working", |s| {
+        s.groups.iter().flat_map(|g| &g.sessions).any(|x| x.working)
+    })
+    .await;
+}
+
+/// A status sweep's reads go a few at a time, not one by one, and never
+/// more than the driver's bound (plus the single `sessions` read).
+#[tokio::test]
+async fn the_connect_sweep_reads_concurrently_within_its_bound() {
+    use senate_app_core::link::REFRESH_CONCURRENCY;
+
+    let (_dir, socket, world) = setup();
+    world.lock().unwrap().latency = Duration::from_millis(150);
+    let _daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let started = tokio::time::Instant::now();
+    let (driver, _sink) = driver(&socket, Locale::En);
+    until(&driver, "everything read", |s| {
+        s.online && s.inbox.len() == 2 && s.counts.docket == 2
+    })
+    .await;
+    let took = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let w = world.lock().unwrap();
+    let sweep = w.requests.len();
+    assert!(
+        w.max_in_flight_all >= 2,
+        "the sweep went one by one: {:?}",
+        w.max_in_flight
+    );
+    assert!(
+        w.max_in_flight_all <= REFRESH_CONCURRENCY + 1,
+        "{} at once: {:?}",
+        w.max_in_flight_all,
+        w.max_in_flight
+    );
+    // One by one, the inboxes and the docket alone came after the roster,
+    // status, conferences and proposals: 150 ms each.
+    assert!(
+        took < Duration::from_millis(150) * u32::try_from(sweep).unwrap(),
+        "{took:?} for {sweep} requests"
+    );
+}
+
+/// A restart (a network change, the app back in front) keeps the rows the
+/// person sees until the next `sessions` read replaces them: the list never
+/// goes blank in between.
+#[tokio::test]
+async fn a_reconnect_keeps_the_sessions_until_the_next_read() {
+    let (_dir, socket, world) = setup();
+    world.lock().unwrap().sessions = common::hosted_sessions();
+    let _daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let (driver, sink) = driver(&socket, Locale::En);
+    until(&driver, "the sessions", |s| {
+        s.online && s.sessions.len() == 2
+    })
+    .await;
+    world.lock().unwrap().latency = Duration::from_millis(100);
+    let handed = sink.handed.lock().unwrap().0.len();
+    // Each connection's first status sweeps the roster once.
+    let sweeps = || {
+        daemon_requests(&world)
+            .iter()
+            .filter(|r| matches!(r, Request::Roster))
+            .count()
+    };
+    let swept = sweeps();
+
+    driver.restart();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        let s = state(&driver);
+        assert_eq!(s.sessions.len(), 2, "the sessions went blank on reconnect");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(sweeps() > swept, "it reconnected");
+    assert!(sink.handed.lock().unwrap().0.len() > handed);
+    // Every snapshot handed over since kept them too.
+    let last = sink.handed.lock().unwrap().1.clone().unwrap();
+    assert_eq!(last.sessions.map(|s| s.rows.len()), Some(2));
+}
+
+fn daemon_requests(world: &Mutex<World>) -> Vec<Request> {
+    world.lock().unwrap().requests.clone()
+}

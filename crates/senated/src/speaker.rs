@@ -63,6 +63,40 @@ impl SpeakerSlot {
     }
 }
 
+/// The Speakers of the Senates a machine hosts, for the developer-machine
+/// side's restart onto an installed update.
+pub(crate) type SpeakerSlots = Arc<Mutex<Vec<SpeakerSlot>>>;
+
+/// Whether every Speaker in `slots` is idle: no model call, fallback or
+/// work run in flight. A Speaker that does not settle within
+/// [`senate_machine::daemon::SPEAKER_PROBE`] is busy; one between restarts
+/// (or stopped) has nothing in flight.
+pub(crate) fn idle_probe(slots: SpeakerSlots) -> senate_machine::daemon::IdleProbe {
+    Arc::new(move || {
+        let actors: Vec<ActorRef<SpeakerMsg>> = slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(SpeakerSlot::get)
+            .collect();
+        Box::pin(async move {
+            for actor in actors {
+                // `Settle` answers once the Speaker is idle; a late answer
+                // goes nowhere.
+                let settled =
+                    tokio::time::timeout(senate_machine::daemon::SPEAKER_PROBE, async move {
+                        ractor::call!(actor, SpeakerMsg::Settle)
+                    })
+                    .await;
+                if settled.is_err() {
+                    return false;
+                }
+            }
+            true
+        })
+    })
+}
+
 /// The Speaker under the daemon's supervision: spawned with the same
 /// arguments on every start (it rebuilds everything from the log and its
 /// cursor), stopped on shutdown, and a failure when it stops on its own.

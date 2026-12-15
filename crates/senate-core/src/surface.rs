@@ -153,6 +153,26 @@ pub trait ChatSurface: Send + Sync + 'static {
         unsupported("mentions")
     }
 
+    /// Post a sub-question natively mentioning an external bot (`bot_user`,
+    /// a platform user/bot id) without closing or reusing any reply
+    /// progress open on `target`. Surfaces that render reply progress as
+    /// an editable streaming card must send a fresh platform message here
+    /// rather than finishing the progress card in place: an edited card
+    /// is no new message, and the mentioned bot never hears of it.
+    ///
+    /// By default this is [`post_mentioning`](Self::post_mentioning), for a
+    /// surface whose replies never close progress in place.
+    async fn post_bot_mention(
+        &self,
+        target: PostTarget,
+        markdown: &str,
+        bot_user: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        self.post_mentioning(target, markdown, bot_user, operation_id)
+            .await
+    }
+
     /// Post a card that [`update_card`](Self::update_card) can change in place.
     async fn post_card(
         &self,
@@ -274,8 +294,11 @@ pub trait ChatSurface: Send + Sync + 'static {
     /// or [`post_card`](Self::post_card) with
     /// [`PostTarget::Reply`]) closes the progress in place: the Speaker
     /// sends no [`finish_reply_progress`](Self::finish_reply_progress)
-    /// after its normal reply. Starting progress that is already open is
-    /// not an error.
+    /// after its normal reply. A sub-question to an external bot
+    /// ([`post_bot_mention`](Self::post_bot_mention)) does **not** close
+    /// it: the progress stays open across the bot's hop until the
+    /// Speaker's own reply (or `finish_reply_progress`). Starting progress
+    /// that is already open is not an error.
     async fn start_reply_progress(
         &self,
         _message_ref: &str,
@@ -406,8 +429,15 @@ mod tests {
             Err(SurfaceError::Unsupported(_))
         ));
         assert!(matches!(
-            surface.post_mentioning(target, "hi", "u_1", "op3").await,
+            surface
+                .post_mentioning(target.clone(), "hi", "u_1", "op3")
+                .await,
             Err(SurfaceError::Unsupported(_))
+        ));
+        // A bot mention falls back to a plain mention, unsupported here too.
+        assert!(matches!(
+            surface.post_bot_mention(target, "hi", "ou_bot", "op3b").await,
+            Err(SurfaceError::Unsupported(what)) if what == "mentions"
         ));
         let section = AnnouncementSection {
             title: "t".into(),

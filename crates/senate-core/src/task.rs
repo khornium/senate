@@ -441,6 +441,9 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
         // A standing order's run carries the person's approval that
         // enacted the order: it is not judged again.
         && crate::standing_order::OrderRunPayload::of(event).is_none()
+        // Neither is an action a person approved: the server wrote its
+        // dispatch on that approval.
+        && crate::action::ActionDispatchPayload::of(event).is_none()
         && !event.is_chair_discussion()
         && (event.to.iter().any(|a| people.is_agent_address(a))
             || is_trigger_request_to_chair(event))
@@ -1690,6 +1693,9 @@ pub enum WatchdogPhase {
     SilentRequest,
     /// Delivered work has awaited acceptance with nobody acting on it.
     StaleAcceptance,
+    /// An action dispatch's seat reported `started` and no verified
+    /// `completed` or `failed` followed ([`crate::action`]).
+    ActionStartedSilent,
 }
 
 impl WatchdogPhase {
@@ -1698,6 +1704,7 @@ impl WatchdogPhase {
             Self::OrphanedRecipient => "orphaned_recipient",
             Self::SilentRequest => "silent_request",
             Self::StaleAcceptance => "stale_acceptance",
+            Self::ActionStartedSilent => "action_started_silent",
         }
     }
 }

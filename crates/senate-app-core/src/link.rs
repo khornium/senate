@@ -41,6 +41,16 @@ use crate::model::{Action, Effects, Failure, Model, Notice, Offline, ReadOf, Ref
 /// How often `sessions` is read at most while the daemon keeps saying it
 /// changed.
 const SESSIONS_EVERY: Duration = Duration::from_millis(300);
+/// How many of the driver's own reads (a status sweep's, a line's) are on
+/// their way at once: a sweep of ~20 reads takes a few round trips instead
+/// of twenty, and a paired Mac's request session (16 in flight) keeps room
+/// for what the person taps meanwhile. `sessions` reads outside it, one at
+/// a time.
+pub const REFRESH_CONCURRENCY: usize = 4;
+/// A request slower than this is logged (`senate::link`, warn).
+const SLOW_CALL: Duration = Duration::from_millis(500);
+/// The diagnostics target of the link: connects, sweeps, slow requests.
+const LOG: &str = "senate::link";
 /// The least time between two snapshots handed to the sink while the model
 /// keeps changing: one frame in two or three, sooner than a person sees.
 pub const PUBLISH_EVERY: Duration = Duration::from_millis(40);
@@ -56,6 +66,9 @@ const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_machine::ipc::PAUSE_T
 /// Ensuring the default secretary may start it: as long as a spawn.
 const SPAWN_TIMEOUT: Duration =
     Duration::from_secs(senate_machine::host::REQUEST_TIMEOUT.as_secs() + 15);
+/// Installing a release: a download of up to a few hundred MiB, its
+/// checks and the swap, on the daemon's side.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 tokio::task_local! {
     /// The person verified themselves on this device (Face ID, Touch ID)
@@ -78,6 +91,8 @@ pub enum Link {
 /// can change.
 pub struct RemoteLink {
     session: remote::AppSession,
+    /// The Mac it is, whatever its address: its pinned certificate.
+    identity: String,
 }
 
 impl std::fmt::Debug for RemoteLink {
@@ -160,8 +175,15 @@ impl Link {
 
     /// A paired Mac, with the keys the app keeps for it.
     pub fn remote(credentials: &Credentials) -> anyhow::Result<Self> {
+        let identity = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            credentials.cert.hash(&mut hasher);
+            format!("remote:{:016x}", hasher.finish())
+        };
         Ok(Self::Remote(Arc::new(RemoteLink {
             session: remote::AppSession::new(remote::Client::from_credentials(credentials)?),
+            identity,
         })))
     }
 
@@ -178,6 +200,16 @@ impl Link {
         match self {
             Self::Local(socket) => socket.display().to_string(),
             Self::Remote(remote) => remote.session.at().to_string(),
+        }
+    }
+
+    /// Which daemon this is, whatever address it is reached at: its socket
+    /// here, a paired Mac's pinned certificate there. What the model shows
+    /// of one daemon is not shown as another's.
+    pub fn identity(&self) -> String {
+        match self {
+            Self::Local(socket) => format!("local:{}", socket.display()),
+            Self::Remote(remote) => remote.identity.clone(),
         }
     }
 
@@ -216,15 +248,42 @@ impl Link {
             | Request::OrderRunNow { .. }
             | Request::OrderStatePut { .. }
             | Request::OrderMatterDelete { .. }
-            | Request::OrderTokenManage { .. } => WRITE_TIMEOUT,
+            | Request::OrderTokenManage { .. }
+            | Request::UpdatePolicyConfirm { .. } => WRITE_TIMEOUT,
+            Request::UpdateApply { .. } => UPDATE_TIMEOUT,
             // It waits for the agent's checkpoint (30 s by default) and snapshot.
             Request::Pause { .. } => PAUSE_TIMEOUT,
             Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
             _ => READ_TIMEOUT,
         };
+        // A request that waits on purpose (for the person, a checkpoint, a
+        // spawn) is not slow when it takes long.
+        let waits = senate_machine::app_confirmation::required(request)
+            || timeout != READ_TIMEOUT && timeout != WRITE_TIMEOUT;
         if senate_machine::app_confirmation::required(request) {
             timeout += Duration::from_secs(65);
         }
+        let started = Instant::now();
+        let result = self.call_inner(request, timeout).await;
+        let elapsed = started.elapsed();
+        if !waits && elapsed >= SLOW_CALL {
+            tracing::warn!(
+                target: LOG,
+                kind = request_kind(request),
+                link = %self.describe(),
+                elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                ok = result.is_ok(),
+                "slow request"
+            );
+        }
+        result
+    }
+
+    async fn call_inner<T: DeserializeOwned>(
+        &self,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<T, ClientError> {
         match self {
             Self::Local(socket) => ipc::request(socket, request, CONNECT_TIMEOUT, timeout).await,
             Self::Remote(remote) => {
@@ -290,9 +349,9 @@ impl Link {
                         .app_stream_packed(stream)
                         .await
                         .map_err(|e| remote_error(client.at(), e))?;
-                    // A Mac that keeps the stream alive is gone once it
-                    // has been silent this long.
-                    idle = mode.kept_alive().then_some(remote::SILENCE_LIMIT);
+                    // A Mac from before 0.37.2 sends keepalives every 25 s;
+                    // allow 60 s until a fast (10 s) keepalive proves 25 s is safe.
+                    idle = mode.kept_alive().then_some(remote::LEGACY_SILENCE_LIMIT);
                     packed = mode.packed();
                     Box::new(stream)
                 }
@@ -300,6 +359,7 @@ impl Link {
         Ok(WatchStream {
             reader: BufReader::new(reader),
             idle,
+            last_read: tokio::time::Instant::now(),
             packed,
         })
     }
@@ -540,7 +600,11 @@ pub struct WatchStream {
     reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
     /// How long it may stay silent before it is taken for dead: a paired
     /// Mac that keeps it alive writes a blank line while it is quiet.
+    /// Starts at [`remote::LEGACY_SILENCE_LIMIT`] (60 s) for pre-0.37.2 hosts
+    /// and tightens to [`remote::SILENCE_LIMIT`] (25 s) once a fast keepalive
+    /// arrives within 17 s.
     idle: Option<Duration>,
+    last_read: tokio::time::Instant,
     /// A paired Mac packs its long lines (protocol v9): `:gz <N>` and the
     /// gzip of the line after it.
     packed: bool,
@@ -617,9 +681,21 @@ impl WatchStream {
                 .map_err(|_| ClientError::Timeout)??,
             None => read.await?,
         };
-        buf.map(String::from_utf8)
+        let line = buf
+            .map(String::from_utf8)
             .transpose()
-            .map_err(|e| ClientError::Protocol(e.to_string()))
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if let Some(ref s) = line {
+            let now = tokio::time::Instant::now();
+            if s.trim().is_empty()
+                && self.idle == Some(remote::LEGACY_SILENCE_LIMIT)
+                && now.duration_since(self.last_read) <= Duration::from_secs(17)
+            {
+                self.idle = Some(remote::SILENCE_LIMIT);
+            }
+            self.last_read = now;
+        }
+        Ok(line)
     }
 }
 
@@ -660,8 +736,42 @@ impl Backoff {
     }
 }
 
+/// One read the driver makes to keep the model current: what a
+/// [`Refresh`] comes to, read by read. Each is single-flight
+/// ([`Driver::request`]): one of a kind on its way at a time, and what asks
+/// for it meanwhile is one more read after it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Read {
+    Inbox {
+        agent: SenatorName,
+        committee: CommitteeId,
+    },
+    Approvals,
+    Roster,
+    Status,
+    Docket,
+    Conferences,
+    Aliases,
+    Proposals(CommitteeId),
+    /// After [`SESSIONS_EVERY`], outside [`REFRESH_CONCURRENCY`].
+    Sessions,
+}
+
+/// A read asked for and not done ([`Driver::request`]).
+#[derive(Debug, Default)]
+struct Flight {
+    /// On its way (else waiting its turn).
+    running: bool,
+    /// Asked for again while on its way: once more after it.
+    again: bool,
+    /// How many times it was asked for while on its way, for the log.
+    coalesced: u32,
+}
+
 /// Keeps a [`Model`] current from the daemon and runs the window's actions.
 pub struct Driver<S: Sink> {
+    /// Itself, for the tasks it starts.
+    this: std::sync::Weak<Self>,
     link: Link,
     /// Cuts a reconnect's wait short ([`Driver::reconnect_now`]).
     wake: tokio::sync::Notify,
@@ -674,8 +784,18 @@ pub struct Driver<S: Sink> {
     model: Mutex<Model>,
     sink: S,
     backoff: Backoff,
-    /// A `sessions` read is scheduled ([`SESSIONS_EVERY`]).
-    sessions_due: std::sync::atomic::AtomicBool,
+    /// The reads asked for and not done, each single-flight.
+    flights: Mutex<std::collections::BTreeMap<Read, Flight>>,
+    /// The driver's own reads on their way ([`REFRESH_CONCURRENCY`]).
+    reads: Arc<tokio::sync::Semaphore>,
+    /// One `sessions` read on its way at a time, the driver's or an
+    /// action's: never two full lists crossing on a slow link.
+    sessions_gate: tokio::sync::Mutex<()>,
+    /// Counts connects and disconnects: a `sessions` reply asked for under
+    /// another connection than the current one is dropped.
+    connection: std::sync::atomic::AtomicU64,
+    /// The first status sweep since connecting is still to be timed.
+    sweep_pending: std::sync::atomic::AtomicBool,
     /// The model changed since the sink was last handed it.
     dirty: std::sync::atomic::AtomicBool,
     /// Wakes the publisher ([`Driver::publisher`]) when it did.
@@ -696,7 +816,8 @@ impl Drop for AbortOnDrop {
 
 impl<S: Sink> Driver<S> {
     pub fn new(link: Link, sink: S, backoff: Backoff, locale: Locale) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             link,
             wake: tokio::sync::Notify::new(),
             restarts: std::sync::atomic::AtomicU64::new(0),
@@ -705,7 +826,11 @@ impl<S: Sink> Driver<S> {
             model: Mutex::new(Model::new(locale)),
             sink,
             backoff,
-            sessions_due: std::sync::atomic::AtomicBool::new(false),
+            flights: Mutex::default(),
+            reads: Arc::new(tokio::sync::Semaphore::new(REFRESH_CONCURRENCY)),
+            sessions_gate: tokio::sync::Mutex::new(()),
+            connection: std::sync::atomic::AtomicU64::new(0),
+            sweep_pending: std::sync::atomic::AtomicBool::new(false),
             dirty: std::sync::atomic::AtomicBool::new(false),
             publish: tokio::sync::Notify::new(),
             published: Mutex::new(None),
@@ -802,12 +927,31 @@ impl<S: Sink> Driver<S> {
         let publisher = tokio::spawn(Arc::clone(&self).publisher());
         let _publisher = AbortOnDrop(publisher.abort_handle());
         let mut delay = self.backoff.min;
+        let identity = self.link.identity();
+        // Why the last connection ended, and when it did, for the log.
+        let mut last_end: Option<(Offline, Instant)> = None;
+        let mut connects: u64 = 0;
         loop {
+            let attempt = Instant::now();
             match self.link.watch().await {
                 Ok(mut stream) => {
                     delay = self.backoff.min;
-                    tracing::info!("watching the daemon on {}", self.link.describe());
-                    self.model().connected();
+                    connects += 1;
+                    let connected_at = Instant::now();
+                    tracing::info!(
+                        target: LOG,
+                        link = %self.link.describe(),
+                        connect_ms = ms(connected_at - attempt),
+                        reconnect = connects > 1,
+                        after = ?last_end.as_ref().map(|(reason, _)| reason),
+                        offline_ms = last_end.as_ref().map(|(_, at)| ms(at.elapsed())),
+                        "connected"
+                    );
+                    self.connection
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.sweep_pending
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.model().connected_to(&identity);
                     // A restarted daemon may serve other names.
                     *self.aliases_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self.changed();
@@ -839,7 +983,16 @@ impl<S: Sink> Driver<S> {
                             Err(e) => break Offline::from(&e),
                         }
                     };
-                    tracing::info!("watch stream ended: {reason:?}");
+                    tracing::info!(
+                        target: LOG,
+                        link = %self.link.describe(),
+                        ?reason,
+                        connected_ms = ms(connected_at.elapsed()),
+                        "disconnected"
+                    );
+                    self.connection
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    last_end = Some((reason.clone(), Instant::now()));
                     self.model().disconnected(reason);
                     self.changed();
                 }
@@ -852,7 +1005,12 @@ impl<S: Sink> Driver<S> {
                         first
                     };
                     if first {
-                        tracing::info!("daemon unreachable: {e}");
+                        tracing::info!(
+                            target: LOG,
+                            link = %self.link.describe(),
+                            attempt_ms = ms(attempt.elapsed()),
+                            "daemon unreachable: {e}"
+                        );
                         self.changed();
                     }
                 }
@@ -885,68 +1043,158 @@ impl<S: Sink> Driver<S> {
                     .for_person(committee.as_str(), thread.0, &title, &body),
             }
         }
-        let mut refresh = fx.refresh;
-        // The daemon says `sessions` on every hook of every session: one
-        // read at most every [`SESSIONS_EVERY`], after the latest.
-        if refresh.contains(&Refresh::Sessions) {
-            refresh.retain(|r| *r != Refresh::Sessions);
-            self.sessions_soon();
-        }
-        if refresh.is_empty() {
+        if fx.refresh.is_empty() {
             return;
         }
-        let fx = Effects {
-            refresh,
-            notices: Vec::new(),
-            touched: false,
-        };
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            for r in fx.refresh {
-                this.refresh(r).await;
-            }
-        });
+        // The first status since connecting sets off the sweep that fills
+        // the model: timed, for the log.
+        let sweep = fx.refresh.contains(&Refresh::Roster)
+            && self
+                .sweep_pending
+                .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let reads = self.expand(fx.refresh);
+        self.request(reads, sweep.then(Instant::now));
     }
 
-    /// Read `sessions` once [`SESSIONS_EVERY`] has passed, unless a read
-    /// is already due: what arrives meanwhile is in that read.
-    fn sessions_soon(self: &Arc<Self>) {
-        use std::sync::atomic::Ordering;
-        if self.sessions_due.swap(true, Ordering::AcqRel) {
-            return;
+    /// What `refresh` comes to, read by read, each once.
+    fn expand(&self, refresh: Vec<Refresh>) -> Vec<Read> {
+        let mut reads = Vec::new();
+        for r in refresh {
+            match r {
+                Refresh::Inbox { agent, committee } => reads.push(Read::Inbox { agent, committee }),
+                Refresh::AllInboxes => reads.extend(
+                    self.model()
+                        .targets()
+                        .into_iter()
+                        .map(|(agent, committee)| Read::Inbox { agent, committee }),
+                ),
+                Refresh::Approvals => reads.push(Read::Approvals),
+                Refresh::Roster => reads.extend([Read::Roster, Read::Status]),
+                Refresh::Docket => reads.push(Read::Docket),
+                Refresh::Conferences => reads.push(Read::Conferences),
+                Refresh::Aliases => reads.push(Read::Aliases),
+                Refresh::Sessions => reads.push(Read::Sessions),
+                Refresh::Proposals { committee } => match committee {
+                    Some(c) => reads.push(Read::Proposals(c)),
+                    None => reads.extend(
+                        self.model()
+                            .governance_committees()
+                            .into_iter()
+                            .map(Read::Proposals),
+                    ),
+                },
+            }
         }
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(SESSIONS_EVERY).await;
-            this.sessions_due.store(false, Ordering::Release);
-            this.refresh(Refresh::Sessions).await;
-        });
+        let mut seen = std::collections::BTreeSet::new();
+        reads.retain(|r| seen.insert(r.clone()));
+        reads
+    }
+
+    fn flights(&self) -> MutexGuard<'_, std::collections::BTreeMap<Read, Flight>> {
+        self.flights.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make `reads` in the background, single-flight: a read already
+    /// waiting its turn covers this ask; one on its way is made once more
+    /// after it (never two of a kind at once, so replies never cross);
+    /// any other starts. At most [`REFRESH_CONCURRENCY`] of them are on
+    /// their way at once, and each is folded and published as it comes.
+    /// `sweep`: when the first sweep since connecting began, to log it
+    /// once all its reads are done.
+    fn request(&self, reads: Vec<Read>, sweep: Option<Instant>) {
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let mut jobs = tokio::task::JoinSet::new();
+        {
+            let mut flights = self.flights();
+            for read in reads {
+                match flights.get_mut(&read) {
+                    Some(flight) => {
+                        crate::perf::COALESCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if flight.running {
+                            flight.again = true;
+                            flight.coalesced += 1;
+                        }
+                    }
+                    None => {
+                        flights.insert(read.clone(), Flight::default());
+                        jobs.spawn(Arc::clone(&this).fly(read));
+                    }
+                }
+            }
+        }
+        match sweep {
+            Some(started) => {
+                let ops = jobs.len();
+                tokio::spawn(async move {
+                    while jobs.join_next().await.is_some() {}
+                    tracing::info!(
+                        target: LOG,
+                        link = %this.link.describe(),
+                        ops_count = ops,
+                        sweep_ms = ms(started.elapsed()),
+                        concurrency = REFRESH_CONCURRENCY,
+                        "initial sweep done"
+                    );
+                });
+            }
+            None => jobs.detach_all(),
+        }
+    }
+
+    /// One single-flight read, and again while it was asked for on its way.
+    async fn fly(self: Arc<Self>, read: Read) {
+        loop {
+            let permit = if read == Read::Sessions {
+                // What arrives meanwhile is in this read.
+                tokio::time::sleep(SESSIONS_EVERY).await;
+                None
+            } else {
+                Arc::clone(&self.reads).acquire_owned().await.ok()
+            };
+            let coalesced = {
+                let mut flights = self.flights();
+                let flight = flights.entry(read.clone()).or_default();
+                flight.running = true;
+                flight.again = false;
+                std::mem::take(&mut flight.coalesced)
+            };
+            self.make(&read, coalesced).await;
+            drop(permit);
+            self.changed();
+            let mut flights = self.flights();
+            match flights.get_mut(&read) {
+                Some(flight) if flight.again => flight.running = false,
+                _ => {
+                    flights.remove(&read);
+                    return;
+                }
+            }
+        }
     }
 
     /// Make one read and fold its reply.
-    pub async fn refresh(&self, what: Refresh) {
-        match what {
-            Refresh::Inbox { agent, committee } => self.refresh_inbox(agent, committee).await,
-            Refresh::AllInboxes => {
-                let targets = self.model().targets();
-                for (agent, committee) in targets {
-                    self.refresh_inbox(agent, committee).await;
-                }
+    async fn make(&self, read: &Read, coalesced: u32) {
+        crate::perf::READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match read {
+            Read::Inbox { agent, committee } => {
+                self.refresh_inbox(agent.clone(), committee.clone()).await;
             }
-            Refresh::Approvals => {
-                match self.link.call::<ApprovalsReply>(&Request::Approvals).await {
-                    Ok(reply) => {
-                        let mut m = self.model();
-                        m.set_approvals(reply);
-                        m.clear_read(&ReadOf::Approvals);
-                    }
-                    Err(e) => self.read_failed(ReadOf::Approvals, &e),
+            Read::Approvals => match self.link.call::<ApprovalsReply>(&Request::Approvals).await {
+                Ok(reply) => {
+                    let mut m = self.model();
+                    m.set_approvals(reply);
+                    m.clear_read(&ReadOf::Approvals);
                 }
-            }
-            Refresh::Roster => {
+                Err(e) => self.read_failed(ReadOf::Approvals, &e),
+            },
+            Read::Roster => {
                 if let Ok(roster) = self.link.call(&Request::Roster).await {
                     self.model().roster = roster;
                 }
+            }
+            Read::Status => {
                 if let Ok(status) = self
                     .link
                     .call::<senate_machine::ipc::StatusReply>(&Request::Status)
@@ -955,17 +1203,37 @@ impl<S: Sink> Driver<S> {
                     self.model().status = Some(status);
                 }
             }
-            Refresh::Docket => self.refresh_docket().await,
-            Refresh::Conferences => self.refresh_conferences().await,
-            Refresh::Aliases => self.refresh_aliases(false).await,
-            Refresh::Sessions => self.refresh_sessions().await,
-            Refresh::Proposals { committee } => {
-                let committees = match committee {
-                    Some(c) => vec![c],
-                    None => self.model().governance_committees(),
-                };
-                for committee in committees {
-                    self.refresh_proposals(&committee).await;
+            Read::Docket => self.refresh_docket().await,
+            Read::Conferences => self.refresh_conferences().await,
+            Read::Aliases => self.refresh_aliases(false).await,
+            Read::Proposals(committee) => self.refresh_proposals(committee).await,
+            Read::Sessions => self.read_sessions(coalesced).await,
+        }
+    }
+
+    /// Make the reads of `what` now, a few at a time, and fold their
+    /// replies; returns once all are in.
+    pub async fn refresh(&self, what: Refresh) {
+        let reads = self.expand(vec![what]);
+        match self.this.upgrade() {
+            Some(this) => {
+                let mut jobs = tokio::task::JoinSet::new();
+                for read in reads {
+                    let this = Arc::clone(&this);
+                    jobs.spawn(async move {
+                        let _permit = if read == Read::Sessions {
+                            None
+                        } else {
+                            Arc::clone(&this.reads).acquire_owned().await.ok()
+                        };
+                        this.make(&read, 0).await;
+                    });
+                }
+                while jobs.join_next().await.is_some() {}
+            }
+            None => {
+                for read in reads {
+                    self.make(&read, 0).await;
                 }
             }
         }
@@ -990,8 +1258,34 @@ impl<S: Sink> Driver<S> {
     }
 
     async fn refresh_sessions(&self) {
-        match self.link.call::<SessionsReply>(&Request::Sessions).await {
+        self.read_sessions(0).await;
+    }
+
+    /// Read `sessions`, one read on its way at a time; a reply asked for
+    /// before a reconnect is dropped (the one after it follows).
+    /// `coalesced`: the asks this read covers, for the log.
+    async fn read_sessions(&self, coalesced: u32) {
+        let _gate = self.sessions_gate.lock().await;
+        let connection = self.connection.load(std::sync::atomic::Ordering::Acquire);
+        let started = Instant::now();
+        let reply = self.link.call::<SessionsReply>(&Request::Sessions).await;
+        let elapsed = started.elapsed();
+        if self.connection.load(std::sync::atomic::Ordering::Acquire) != connection {
+            tracing::debug!(
+                target: LOG,
+                elapsed_ms = ms(elapsed),
+                "sessions reply from before a reconnect dropped"
+            );
+            return;
+        }
+        match reply {
             Ok(reply) => {
+                let rows = reply.rows.len();
+                if elapsed >= SLOW_CALL {
+                    tracing::info!(target: LOG, rows, elapsed_ms = ms(elapsed), coalesced_dirty = coalesced, "sessions refreshed");
+                } else {
+                    tracing::debug!(target: LOG, rows, elapsed_ms = ms(elapsed), coalesced_dirty = coalesced, "sessions refreshed");
+                }
                 let notices = {
                     let mut m = self.model();
                     let notices = m.set_sessions(reply);
@@ -1207,6 +1501,18 @@ impl<S: Sink> Driver<S> {
     }
 }
 
+/// A request's `op`, for a log line (`conference`, `inbox`).
+fn request_kind(request: &Request) -> String {
+    serde_json::to_value(request)
+        .ok()
+        .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "?".into())
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn to_value<T: serde::Serialize>(v: T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -1235,7 +1541,8 @@ mod tests {
     fn stream(wire: Vec<u8>, packed: bool) -> WatchStream {
         WatchStream {
             reader: BufReader::new(Box::new(std::io::Cursor::new(wire))),
-            idle: Some(remote::SILENCE_LIMIT),
+            idle: Some(remote::LEGACY_SILENCE_LIMIT),
+            last_read: tokio::time::Instant::now(),
             packed,
         }
     }

@@ -64,7 +64,7 @@ pub(super) const ORDER_PROFILE: &str = "order";
 const RUNS_FILE: &str = "order-runs.json";
 
 /// Environment variables a run's session never gets: what pushes, opens
-/// pull requests or publishes packages.
+/// pull requests, publishes packages or deploys to a cloud account.
 pub(super) const SCRUBBED_ENV: &[&str] = &[
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -76,6 +76,13 @@ pub(super) const SCRUBBED_ENV: &[&str] = &[
     "NPM_TOKEN",
     "NODE_AUTH_TOKEN",
     "TWINE_PASSWORD",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "FLY_API_TOKEN",
+    "VERCEL_TOKEN",
 ];
 
 /// What a run's session reported (`order(action="complete")`).
@@ -286,16 +293,25 @@ pub(super) fn run_prompt(run: &ClaimedOrderRun, worktree: &Path, locale: Locale)
         Locale::Zh => format!(
             "\n## 完成时\n\n\
              1. 如果发现需要人来决定的事，用 `proposal(action=\"create\", ...)` 开一个议案，在 `matters` 里写明它回应的事项（[{matters}]）。\n\
-             2. 然后调用 `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., proposal_seq=..., handled_matters=[...])`。\
-             守护进程会自己核对你的提交、报告这次运行并结束这个会话。\n"
+             2. 如果要开 `effect=\"action\"` 议案来绑定你在 worktree 里的提交：先提交，再读 `git rev-parse HEAD`（40 位小写 SHA），\
+             把它作为 `action_spec` 的 `commit_sha` 传入；之后不要再提交，直接调用 `order(action=\"complete\", proposal_seq=...)`，\
+             这样守护进程在运行结束后核对的 `HEAD` 才会和它一致，否则批准会被拒绝。\n\
+             3. 然后调用 `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., proposal_seq=..., handled_matters=[...])`。\
+             守护进程会自己核对你的提交、报告这次运行并结束这个会话；有提交或议案的运行不会被静默。\n"
         ),
         Locale::En => format!(
             "\n## When you are done\n\n\
              1. If you found something that needs a human decision, open a proposal with \
              `proposal(action=\"create\", ...)`, naming the matters it answers in `matters` ([{matters}]).\n\
-             2. Then call `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., \
+             2. If you open an `effect=\"action\"` proposal binding your worktree commit, you MUST \
+             commit first, read `git rev-parse HEAD` (the 40-character lowercase SHA), pass it as \
+             `commit_sha` in `action_spec`, and make no further commits before \
+             `order(action=\"complete\", proposal_seq=...)`: approval checks it against the `HEAD` \
+             the daemon attests after the run, and refuses a mismatch.\n\
+             3. Then call `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., \
              proposal_seq=..., handled_matters=[...])`. The daemon attests your commit itself, \
-             reports the run and ends this session.\n"
+             reports the run and ends this session; a run that committed or opened a proposal is \
+             never silent.\n"
         ),
     });
     if out.chars().count() > MAX_RUN_PROMPT_CHARS {
@@ -310,7 +326,9 @@ pub(super) fn run_prompt(run: &ClaimedOrderRun, worktree: &Path, locale: Locale)
 
 /// The completion the daemon reports for a run, from what the session said
 /// (`report`, none when it ended or timed out without one) and the commit
-/// it attests itself.
+/// it attests itself. A run that committed or opened a proposal produced
+/// something a person must see: a `clear` report of it is a `finding`, so
+/// `silent_when_green` never hides it.
 pub(super) fn completion(
     report: Option<&RunReport>,
     commit_sha: Option<String>,
@@ -318,7 +336,12 @@ pub(super) fn completion(
 ) -> CompleteOrderRunRequest {
     match (report, failure) {
         (Some(report), _) => CompleteOrderRunRequest {
-            outcome: report.outcome,
+            outcome: match report.outcome {
+                OrderRunOutcome::Clear if commit_sha.is_some() || report.proposal_seq.is_some() => {
+                    OrderRunOutcome::Finding
+                }
+                outcome => outcome,
+            },
             summary: report.summary.clone(),
             proposal_seq: report.proposal_seq,
             commit_sha,
@@ -445,6 +468,21 @@ impl Shared {
             runs.runs.clone()
         };
         self.save_order_runs(&snapshot);
+    }
+
+    /// What keeps the daemon from restarting onto an update ([`super::update`]):
+    /// runs being launched (no session yet: a restart would strand the
+    /// launch), and runs that reported but are not retired yet (a restart
+    /// would leave their retirement to the reaper's two hours).
+    #[cfg_attr(not(any(feature = "updater", test)), allow(dead_code))]
+    pub(crate) fn order_run_blockers(&self) -> (usize, usize) {
+        let runs = self.order_runs_now();
+        (
+            runs.iter()
+                .filter(|run| run.session_id.is_none() && run.report.is_none())
+                .count(),
+            runs.iter().filter(|run| run.report.is_some()).count(),
+        )
     }
 
     /// The run `session` works on, when it is a run session.
@@ -798,7 +836,11 @@ impl Shared {
 /// Claim and run this machine's worktree runs until shutdown.
 pub(super) async fn run(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
-        Box::pin(shared.claim_order_runs()).await;
+        // Draining toward a restart onto an update: nothing new is
+        // claimed; what runs is still reaped.
+        if !shared.update_draining.load(Ordering::SeqCst) {
+            Box::pin(shared.claim_order_runs()).await;
+        }
         shared.reap_order_runs().await;
         tokio::select! {
             _ = tokio::time::sleep(CLAIM_POLL) => {}
@@ -903,6 +945,65 @@ mod tests {
         );
         let timed_out = completion(None, None, Some("took too long".into()));
         assert_eq!(timed_out.error.as_deref(), Some("took too long"));
+    }
+
+    #[test]
+    fn a_run_that_committed_or_proposed_is_never_reported_clear() {
+        let clear = |proposal_seq| RunReport {
+            outcome: OrderRunOutcome::Clear,
+            summary: None,
+            proposal_seq,
+            handled_matters: Vec::new(),
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        // Nothing came of it: clear stays clear (silent when green).
+        assert_eq!(
+            completion(Some(&clear(None)), None, None).outcome,
+            OrderRunOutcome::Clear
+        );
+        // A commit the daemon attests, a proposal, or both: a finding.
+        for (proposal, commit) in [
+            (None, Some(sha.to_owned())),
+            (Some(Seq(60)), None),
+            (Some(Seq(60)), Some(sha.to_owned())),
+        ] {
+            let done = completion(Some(&clear(proposal)), commit.clone(), None);
+            assert_eq!(
+                done.outcome,
+                OrderRunOutcome::Finding,
+                "{proposal:?} {commit:?}"
+            );
+            assert_eq!(done.commit_sha, commit);
+            assert_eq!(done.proposal_seq, proposal);
+        }
+        // A failure stays a failure.
+        let failed = RunReport {
+            outcome: OrderRunOutcome::Failed,
+            ..clear(Some(Seq(60)))
+        };
+        assert_eq!(
+            completion(Some(&failed), Some(sha.into()), None).outcome,
+            OrderRunOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn the_prompt_tells_a_run_how_to_bind_its_commit_to_an_action_proposal() {
+        let run = claimed();
+        let en = run_prompt(&run, Path::new("/wt"), Locale::En);
+        for needle in [
+            "effect=\"action\"",
+            "commit first",
+            "git rev-parse HEAD",
+            "`commit_sha` in `action_spec`",
+            "make no further commits",
+            "order(action=\"complete\", proposal_seq=...)",
+        ] {
+            assert!(en.contains(needle), "{needle}: {en}");
+        }
+        let zh = run_prompt(&run, Path::new("/wt"), Locale::Zh);
+        assert!(zh.contains("git rev-parse HEAD"), "{zh}");
+        assert!(zh.contains("之后不要再提交"), "{zh}");
     }
 
     #[test]
@@ -1087,5 +1188,32 @@ mod tests {
                 .contains("IdentityAgent=none")
         );
         assert_eq!(envs["GH_CONFIG_DIR"].as_deref(), Some("/tmp/empty-gh"));
+    }
+
+    #[test]
+    fn the_scrubbed_environment_withholds_cloud_deploy_credentials() {
+        const CLOUD: &[&str] = &[
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "FLY_API_TOKEN",
+            "VERCEL_TOKEN",
+        ];
+        let mut command = tokio::process::Command::new("true");
+        for name in CLOUD {
+            command.env(name, "secret");
+        }
+        scrub_outbound_credentials(&mut command, Path::new("/tmp/empty-gh"));
+        let envs: std::collections::BTreeMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned())))
+            .collect();
+        for name in CLOUD {
+            assert!(SCRUBBED_ENV.contains(name), "{name} must be listed");
+            assert_eq!(envs.get(*name), Some(&None), "{name} must be removed");
+        }
     }
 }

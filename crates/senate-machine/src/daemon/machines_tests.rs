@@ -23,7 +23,7 @@ async fn test_front(home: &std::path::Path) -> Front {
 
 /// A front of machine `name`, its Senate server reached through `local`
 /// when given.
-async fn test_front_with(
+pub(in crate::daemon) async fn test_front_with(
     home: &std::path::Path,
     name: &str,
     local: Option<crate::client::LocalTransport>,
@@ -212,6 +212,7 @@ impl NodeHandler for TestNode {
             }],
             trusted_repos: vec!["/repo".into()],
             hardware: Some("macbook".into()),
+            ..NodeHello::default()
         }
     }
 
@@ -243,6 +244,15 @@ impl NodeHandler for TestNode {
                     .collect::<Vec<_>>(),
             }))),
             Request::Stop { .. } => Ok(Reply::ok(&serde_json::json!({"stopped": "macbook"}))),
+            Request::UpdateApply { version, .. } => {
+                Ok(Reply::ok(&crate::update::UpdateApplyReply {
+                    version: version.unwrap_or_default(),
+                    phase: crate::update::UpdatePhase::Idle,
+                    restart_required: true,
+                    staged_app_path: None,
+                    notes: vec!["installing".into()],
+                }))
+            }
             _ => Err("not served by this fixture".into()),
         }
     }
@@ -398,6 +408,11 @@ async fn piped_node_with(
         packed,
         binary_pack,
         drops: true,
+        // A node from before update calls (0.37.x).
+        update: false,
+        update_remote: false,
+        update_available: None,
+        update_phase: None,
     };
     write
         .write_all(&node::frame(&hello).unwrap())
@@ -901,6 +916,132 @@ async fn machines_only_a_device_with_the_node_grant_holds_a_tunnel_or_opens_a_st
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!hub.front.machines().online("macbook"));
+}
+
+/// A [`TestNode`] that says it runs `version`, and whether it serves
+/// update calls.
+struct Versioned {
+    inner: Arc<TestNode>,
+    version: &'static str,
+    update: bool,
+}
+
+impl NodeHandler for Versioned {
+    async fn hello(&self) -> NodeHello {
+        NodeHello {
+            version: self.version.into(),
+            update: self.update,
+            update_remote: self.update,
+            update_phase: self.update.then(|| "idle".to_owned()),
+            ..self.inner.hello().await
+        }
+    }
+    async fn sessions(&self) -> NodeSessions {
+        NodeSessions::default()
+    }
+    async fn changed(&self) {
+        self.inner.changed().await;
+    }
+    async fn call(
+        &self,
+        request: Request,
+        user_verified: bool,
+        caller_is_agent: bool,
+    ) -> Result<Reply, String> {
+        self.inner
+            .call(request, user_verified, caller_is_agent)
+            .await
+    }
+    async fn stream(&self, target: NodeStreamTarget, conn: NodeStreamConn) {
+        self.inner.stream(target, conn).await;
+    }
+}
+
+/// `update_apply` with machines goes only to a node that said it serves
+/// it, only once the control plane runs the version, and only the version:
+/// an older node is never sent a request it would drop its tunnel on.
+#[tokio::test]
+async fn machines_a_fleet_update_reaches_only_nodes_that_serve_it_after_the_control_plane() {
+    let hub = Hub::start().await;
+    let current = env!("CARGO_PKG_VERSION");
+    let (older, newer) = (TestNode::new(), TestNode::new());
+    let (_, _stop_older) = hub.connect(
+        "mini",
+        Arc::new(Versioned {
+            inner: older.clone(),
+            version: "0.37.2",
+            update: false,
+        }),
+    );
+    let (_, _stop_newer) = hub.connect(
+        "macbook",
+        Arc::new(Versioned {
+            inner: newer.clone(),
+            version: "0.0.1",
+            update: true,
+        }),
+    );
+    hub.until("both online", |hub| {
+        hub.front.machines().online("mini") && hub.front.machines().online("macbook")
+    })
+    .await;
+
+    // What `machines` shows of each.
+    let listed: MachinesReply = hub.ask(Request::Machines).await;
+    let of = |name: &str| {
+        listed
+            .machines
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .clone()
+    };
+    assert!(!of("mini").update_capable);
+    assert!(of("macbook").update_capable);
+    assert_eq!(of("macbook").update_phase.as_deref(), Some("idle"));
+
+    // The control plane runs the version: the node that serves update
+    // calls is sent only it; the older one is told to update locally.
+    let reply = Box::pin(hub.front.on_update_apply(
+        Some(current.to_owned()),
+        true,
+        vec!["mini".into(), "macbook".into(), "gone".into()],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(reply.version, current);
+    let notes = reply.notes.join("\n");
+    assert!(
+        notes.contains("mini: node is on older Senate; update once locally first"),
+        "{notes}"
+    );
+    assert!(notes.contains("macbook: installing"), "{notes}");
+    assert!(notes.contains("gone: not connected"), "{notes}");
+    assert!(older.calls().is_empty(), "never sent to an older node");
+    let (sent, user_verified, caller_is_agent) = newer.calls().pop().unwrap();
+    assert!(user_verified && !caller_is_agent);
+    assert_eq!(
+        sent,
+        Request::UpdateApply {
+            version: Some(current.to_owned()),
+            restart: true,
+            machines: Vec::new(),
+        }
+    );
+
+    // A version the control plane does not run yet: the node waits for it.
+    let reply = Box::pin(hub.front.on_update_apply(
+        Some("999.0.0".into()),
+        true,
+        vec!["macbook".into()],
+    ))
+    .await
+    .unwrap();
+    let notes = reply.notes.join("\n");
+    assert!(notes.contains("macbook: queued next"), "{notes}");
+    assert!(notes.contains("999.0.0"), "{notes}");
+    assert_eq!(newer.calls().len(), 1, "nothing more was sent");
+    assert!(older.calls().is_empty());
 }
 
 #[tokio::test]
@@ -3156,4 +3297,187 @@ async fn machines_a_session_terminal_on_the_local_socket_is_the_persons() {
             user_verified: true,
         }]
     );
+}
+
+fn app_scopes() -> Scopes {
+    Scopes {
+        app_read: true,
+        app_control: true,
+        ..Scopes::default()
+    }
+}
+
+/// A machine the session reached at v9 that later closes a v9 call
+/// unanswered (a restart, a budget, a network change) is not taken for an
+/// older one: the call fails as the connection's, and the next one is v9
+/// again. A machine never seen at v9 is still asked at v6 when it closes.
+#[tokio::test]
+async fn machines_a_proven_v9_machine_is_never_downgraded_by_a_close() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device("phone", app_scopes());
+    let session = crate::remote::AppSession::new(client);
+    let reply = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(session.metrics().mode, "v9");
+
+    // It closes v9 calls unanswered now, as one from before would.
+    hub.service.speak_at_most(6);
+    session.reset();
+    let error = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap_err();
+    assert!(!error.is::<crate::remote::Closed>(), "{error:#}");
+    assert_ne!(session.metrics().mode, "v5");
+
+    hub.service.speak_at_most(u8::MAX);
+    session.reset();
+    let reply = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(session.metrics().mode, "v9", "kept its protocol");
+
+    // A fresh device never saw it at v9: it gets a v6 session.
+    hub.service.speak_at_most(6);
+    let (_, fresh) = hub.device("tablet", app_scopes());
+    let fresh = crate::remote::AppSession::new(fresh);
+    let reply = within(fresh.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(fresh.metrics().mode, "v6");
+}
+
+/// A device past its budget of concurrent connections is told so, not
+/// closed on: it never takes the machine for an older one.
+#[tokio::test]
+async fn machines_a_device_past_its_budget_is_refused_not_closed() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device("phone", app_scopes());
+    let mut held = Vec::new();
+    let refusal = loop {
+        assert!(held.len() <= 64, "the budget never ran out");
+        match within(client.app_stream_kept_alive(AppStream::Watch)).await {
+            Ok((stream, kept_alive)) => {
+                assert!(kept_alive, "never downgraded");
+                held.push(stream);
+            }
+            Err(error) => break error,
+        }
+    };
+    let refused = refusal
+        .downcast_ref::<crate::remote::Refused>()
+        .unwrap_or_else(|| panic!("not a refusal: {refusal:#}"));
+    assert!(
+        refused.0.contains("too many concurrent connections"),
+        "{refused}"
+    );
+    drop(held);
+    // Its slots come back, and it is still asked at v6 and above.
+    let opened = within(async {
+        loop {
+            if let Ok(opened) = client.app_stream_kept_alive(AppStream::Watch).await {
+                break opened;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(opened.1);
+}
+
+/// The first address a device tries (where it was last reached) takes TCP
+/// and never answers TLS: the next is tried a stagger later, and wins
+/// long before the first would time out.
+#[tokio::test]
+async fn machines_a_dial_races_past_a_blackholed_address() {
+    let hub = Hub::start().await;
+    let (_, client) = hub.device("phone", app_scopes());
+    let real = client.at();
+    // Its backlog takes the TCP handshake; nothing ever speaks TLS.
+    let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client.with_last_working(blackhole.local_addr().unwrap());
+    let session = crate::remote::AppSession::new(client);
+    let started = tokio::time::Instant::now();
+    let reply = within(session.call(&Request::Ping, false, WAIT))
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    let metrics = session.metrics();
+    assert_eq!(metrics.addr, real, "the working address is tried first now");
+    assert!(metrics.connected);
+    assert!(metrics.last_dial_ms.is_some());
+    assert!(metrics.rtt_ewma_ms.is_some());
+}
+
+/// A node whose sessions change in a burst (hooks of many sessions at
+/// once) lists them a few times, not once a hook, and its last change
+/// still reaches the control plane.
+#[tokio::test]
+async fn machines_a_burst_of_session_changes_is_one_listing_and_the_last_arrives() {
+    struct Bursty {
+        inner: Arc<TestNode>,
+        listed: std::sync::atomic::AtomicUsize,
+    }
+    impl NodeHandler for Bursty {
+        async fn hello(&self) -> NodeHello {
+            self.inner.hello().await
+        }
+        async fn sessions(&self) -> NodeSessions {
+            self.listed.fetch_add(1, Ordering::SeqCst);
+            self.inner.sessions().await
+        }
+        async fn changed(&self) {
+            self.inner.changed().await;
+        }
+        async fn call(
+            &self,
+            request: Request,
+            user_verified: bool,
+            caller_is_agent: bool,
+        ) -> Result<Reply, String> {
+            self.inner
+                .call(request, user_verified, caller_is_agent)
+                .await
+        }
+        async fn stream(&self, target: NodeStreamTarget, conn: NodeStreamConn) {
+            self.inner.stream(target, conn).await;
+        }
+    }
+
+    let hub = Hub::start().await;
+    let node = Arc::new(Bursty {
+        inner: TestNode::new(),
+        listed: Default::default(),
+    });
+    let (_device, _stop) = hub.connect("macbook", node.clone());
+    hub.until("the node is online", |hub| {
+        hub.front.machines().online("macbook")
+    })
+    .await;
+    let before = node.listed.load(Ordering::SeqCst);
+    for n in 0..40 {
+        lock(&node.inner.sessions).sessions =
+            vec![row("node-session-1", "claude-node-1", &format!("docs-{n}"))];
+        node.inner.changes.notify_one();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hub.until("the last change arrives", |hub| {
+        hub.front
+            .machines()
+            .sessions()
+            .0
+            .iter()
+            .any(|row| row.alias.as_ref().is_some_and(|a| a.as_str() == "docs-39"))
+    })
+    .await;
+    let listed = node.listed.load(Ordering::SeqCst) - before;
+    assert!(listed <= 4, "listed {listed} times for 40 changes");
 }

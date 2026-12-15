@@ -102,6 +102,13 @@ impl Engine {
             return false;
         };
         let policy = &self.config.external_bots;
+        // Allowed by the config, or seated on this committee by its owner
+        // (for the group it asks in); never with external bots off.
+        let allowed = policy.enabled
+            && (policy.allows(&chat.committee, id)
+                || self
+                    .bot_seat_of(&chat.committee, &chat.from)
+                    .is_some_and(|seat| seat.allows_group(&source.group_id)));
         if !chat.is_directed_to(&Address::Speaker)
             || chat.is_simulated()
             || source.platform != self.surface.platform()
@@ -109,7 +116,7 @@ impl Engine {
                 .from
                 .as_guest()
                 .is_some_and(|g| g.id() == id && g.platform() == source.platform)
-            || !policy.allows(&chat.committee, id)
+            || !allowed
             || !self.committees.get(&chat.committee).is_some_and(|state| {
                 let turns = &state.bot_turns;
                 turns.last == chat.seq && (1..=policy.max_bot_hops).contains(&turns.current)
@@ -254,9 +261,15 @@ fn call_token(call_id: &str) -> String {
 }
 
 impl Engine {
-    /// The bot seats a relay on `committee` may reach: seated, active,
-    /// allowed by `[speaker.external_bots]`, on this platform.
+    /// The bot seats a relay on `committee` may reach: seated, active, on
+    /// this platform, with `[speaker.external_bots]` enabled. A seat is
+    /// an owner's registration on this committee's log, confirmed by them:
+    /// it needs no `allowed_bot_ids` entry as well. External bots off, no
+    /// seat is reachable.
     pub(super) fn bot_seats_here(&self, committee: &CommitteeId) -> Vec<ExternalBotSeat> {
+        if !self.config.external_bots.enabled {
+            return Vec::new();
+        }
         let now = Utc::now();
         let platform = self.surface.platform();
         self.committees
@@ -265,10 +278,7 @@ impl Engine {
                 state
                     .bot_seats
                     .active(now)
-                    .filter(|seat| {
-                        seat.platform == platform
-                            && self.config.external_bots.allows(committee, &seat.bot_id)
-                    })
+                    .filter(|seat| seat.platform == platform && !seat.bot_id.trim().is_empty())
                     .cloned()
                     .collect()
             })
@@ -398,12 +408,60 @@ impl Engine {
             },
         };
         let text = format!("{}\n\n{}", event.body.trim(), call_token(&call.call_id));
-        self.post_mention_address(event, to, group, &address, &text)
+        self.post_bot_call(event, to, group, &call.guest, &text)
             .await?;
         if let Some(chat) = senate_core::OrchestrationMeta::of(event).map(|s| s.chat_seq) {
             self.watch_bot_call(&event.committee, chat, event.seq);
         }
         Ok(Flow::Done)
+    }
+
+    /// Post the call `text` to `to`, natively mentioning `guest` (written
+    /// out as `@<bot_id>` where the surface has no mentions), once,
+    /// recorded as `event`'s copy `target` so the bot's reply to it is
+    /// matched to the call.
+    ///
+    /// Not a reply to the person: any reply progress open on `to` stays
+    /// open across the bot's hop, until the Speaker's own reply closes it.
+    async fn post_bot_call(
+        &self,
+        event: &Event,
+        to: PostTarget,
+        target: String,
+        guest: &senate_core::Guest,
+        text: &str,
+    ) -> Result<(), Stall> {
+        if self.has_copy(&event.committee, event.seq, &target).await? {
+            return Ok(());
+        }
+        let operation = self.op_id(&event.committee, event.seq, &target)?;
+        let committee = Some(&event.committee);
+        let plain = render::with_at(guest.id(), text);
+        let posted = if guest.platform() == self.surface.platform() {
+            match self
+                .call(self.surface.post_bot_mention(
+                    to.clone(),
+                    &self.seat_names().display(committee, text),
+                    guest.id(),
+                    &operation,
+                ))
+                .await?
+            {
+                super::Outcome::Done(posted) => Some(posted),
+                super::Outcome::Unsupported => {
+                    self.post_closing(committee, to, &plain, &operation, false)
+                        .await?
+                }
+                super::Outcome::Refused => None,
+            }
+        } else {
+            self.post_closing(committee, to, &plain, &operation, false)
+                .await?
+        };
+        if let Some(posted) = posted {
+            self.record(event, target, posted).await?;
+        }
+        Ok(())
     }
 
     /// Check `root`'s reply deadline from the mailbox.

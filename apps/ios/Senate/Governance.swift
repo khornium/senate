@@ -43,6 +43,15 @@ final class ProposalReader {
 
     func approve() async { await resolve(approve: true, reason: nil) }
 
+    /// What Face ID says it confirms: approving an action names the action
+    /// and the seat it is handed to.
+    static func verifyReason(_ detail: ProposalDetailView, approve: Bool) -> String {
+        let root = detail.rootSeq
+        guard approve else { return String(localized: "Reject proposal #\(root)") }
+        guard let action = detail.actionSpec else { return String(localized: "Approve proposal #\(root)") }
+        return String(localized: "Approve action \(action.action) for \(action.seat) (#\(root))")
+    }
+
     func reject(reason: String) async { await resolve(approve: false, reason: reason) }
 
     private func resolve(approve: Bool, reason: String?) async {
@@ -53,7 +62,7 @@ final class ProposalReader {
         do {
             self.detail = try await store.speakerCall(
                 "proposal:\(committee):\(root)",
-                reason: approve ? String(localized: "Approve proposal #\(root)") : String(localized: "Reject proposal #\(root)")
+                reason: Self.verifyReason(detail, approve: approve)
             ) { core in
                 try await core.resolveProposal(
                     committee: detail.committee, rootSeq: detail.rootSeq, expectedRevision: detail.revision,
@@ -195,6 +204,7 @@ extension ProposalEffectKind {
         case .decision: String(localized: "Decision")
         case .agenda: String(localized: "Agenda")
         case .standingOrder: String(localized: "Standing Order")
+        case .action: String(localized: "Action")
         }
     }
 
@@ -203,7 +213,29 @@ extension ProposalEffectKind {
         case .decision: "checkmark.seal"
         case .agenda: "list.bullet.clipboard"
         case .standingOrder: "clock.arrow.2.circlepath"
+        case .action: "bolt.shield"
         }
+    }
+}
+
+extension ActionSpecView {
+    /// Whether it expired by `now`: the server then refuses to approve or
+    /// dispatch it.
+    func expired(at now: Date = .now) -> Bool {
+        expiresAt.map { now >= $0 } ?? false
+    }
+
+    /// The structured fields beside the canonical text: the seat, and the
+    /// commit and expiry when it has them.
+    func contractRows(now: Date = .now) -> [(label: String, value: String)] {
+        var rows = [(label: String(localized: "Seat"), value: seat)]
+        if let commitSha { rows.append((String(localized: "Commit"), commitSha)) }
+        if let expiresAt {
+            var value = expiresAt.formatted(date: .abbreviated, time: .standard)
+            if expired(at: now) { value += " · " + String(localized: "expired") }
+            rows.append((String(localized: "Expires"), value))
+        }
+        return rows
     }
 }
 
@@ -385,6 +417,9 @@ struct ProposalReaderView: View {
                 }
                 .padding(.vertical, 4)
             }
+            if let action = detail.actionSpec {
+                ActionContractSection(spec: action)
+            }
             Section(String(localized: "Resolution")) {
                 Text(detail.resolution)
                     .textSelection(.enabled)
@@ -428,6 +463,12 @@ struct ProposalReaderView: View {
                               ?? String(localized: "Rejected by \(vote.by)."), systemImage: "xmark.seal.fill")
                             .foregroundStyle(Theme.danger)
                     }
+                }
+            }
+            if let dispatch = detail.dispatchSeq, let action = detail.actionSpec {
+                Section {
+                    Label(String(localized: "Dispatched to \(action.seat) as #\(dispatch)."), systemImage: "paperplane.fill")
+                        .foregroundStyle(Theme.success)
                 }
             }
             if let error = reader.actionError {
@@ -522,6 +563,68 @@ struct OrderContractSection: View {
             }
         } header: {
             Label(String(localized: "Standing Order Execution Contract"), systemImage: "clock.arrow.2.circlepath")
+        }
+        .listRowBackground(Theme.attentionContainer.opacity(0.45))
+    }
+}
+
+/// An action proposal's contract: the one exact action approving it hands
+/// one seat, its fields, and what the person really approves: the
+/// canonical text every Senate surface shows and the seat receives, byte
+/// for byte, hidden characters escaped.
+struct ActionContractSection: View {
+    let spec: ActionSpecView
+
+    var body: some View {
+        Section {
+            LabeledContent(String(localized: "Action"), value: spec.action)
+                .monospaced()
+            ForEach(Array(spec.contractRows().enumerated()), id: \.offset) { _, row in
+                LabeledContent(row.label, value: row.value)
+                    .monospaced()
+                    .textSelection(.enabled)
+            }
+            if spec.params.isEmpty {
+                LabeledContent(String(localized: "Params"), value: String(localized: "None"))
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(String(localized: "Params")).font(.subheadline.weight(.medium))
+                    ForEach(spec.params, id: \.key) { param in
+                        Text(verbatim: "\(param.key): \(param.value)")
+                            .font(.footnote.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            if spec.expired() {
+                Label(String(localized: "This action has expired: the server refuses to approve or dispatch it."),
+                      systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(Theme.danger)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(String(localized: "Canonical text (exactly what you approve and the seat receives)"))
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Button(String(localized: "Copy Canonical Text"), systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = spec.canonical
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                }
+                ScrollView {
+                    Text(verbatim: spec.canonical)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(maxHeight: 280)
+                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityIdentifier("action-canonical")
+            }
+        } header: {
+            Label(String(localized: "Action Contract"), systemImage: ProposalEffectKind.action.symbol)
         }
         .listRowBackground(Theme.attentionContainer.opacity(0.45))
     }

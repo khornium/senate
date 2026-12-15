@@ -313,6 +313,11 @@ async fn serve_mock(streaming: bool) -> (Mock, String) {
 // The Senate.
 
 async fn senate() -> Running {
+    senate_with(Vec::new()).await
+}
+
+/// A Senate whose `owners` enact rules (and approve actions) everywhere.
+async fn senate_with(owners: Vec<Name>) -> Running {
     let roster = RosterConfig {
         speaker: None,
         secretaries: Default::default(),
@@ -327,12 +332,11 @@ async fn senate() -> Running {
         TokenConfig::with_token(name("alice"), ALICE),
         TokenConfig::with_token(name("bob"), BOB),
     ];
-    let running = Server::start(
-        ServerConfig::new(roster, tokens),
-        Arc::new(MemoryStore::new()),
-    )
-    .await
-    .unwrap();
+    let mut config = ServerConfig::new(roster, tokens);
+    config.owners = owners;
+    let running = Server::start(config, Arc::new(MemoryStore::new()))
+        .await
+        .unwrap();
     // The committee exists once something is said on it.
     post_as(
         &running,
@@ -469,7 +473,11 @@ struct Seated {
 }
 
 async fn seat(streaming: bool) -> Seated {
-    let running = senate().await;
+    seat_with(streaming, Vec::new()).await
+}
+
+async fn seat_with(streaming: bool, owners: Vec<Name>) -> Seated {
+    let running = senate_with(owners).await;
     let (mock, url) = serve_mock(streaming).await;
     let customizer = Arc::new(OnBehalfOf::default());
     let client = A2aClient::connect(Target::parse(&url).unwrap(), customizer.clone())
@@ -1115,4 +1123,138 @@ async fn streaming_json_rpc_error_surfaces_instead_of_empty_stream() {
         msg.contains("unknown contextId: synthetic-client-ctx"),
         "expected JSON-RPC error message, got: {msg}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Approved actions.
+
+/// bob (an owner) proposes an action for the A2A senator with `params`
+/// and approves it; the dispatch.
+async fn approve_action(running: &Running, params: &[(&str, &str)]) -> Event {
+    let spec = senate_core::ActionSpec {
+        seat: senator("a2a-echo"),
+        action: name("deploy-site"),
+        params: params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        commit_sha: Some("0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into()),
+        expires_at: None,
+    };
+    let payload = senate_core::ProposalPayload {
+        v: 1,
+        title: "Deploy".into(),
+        resolution: "Deploy it".into(),
+        effect: senate_core::ProposalEffect::Action { spec },
+        origin_order: None,
+        origin_order_rev: None,
+        matters: Vec::new(),
+        supersedes: None,
+    };
+    let root = post_as(
+        running,
+        BOB,
+        NewEvent::new(committee(), Kind::Note, bob(), "why")
+            .with_meta(senate_core::meta::PROPOSAL, payload.value()),
+    )
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/committees/{}/proposals/{}/resolve",
+            running.base_url(),
+            committee(),
+            root.seq
+        ))
+        .bearer_auth(BOB)
+        .json(&json!({"action": "approve", "expected_revision": root.id}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {text}");
+    let resolved: senate_core::api::ResolveProposalResponse = serde_json::from_str(&text).unwrap();
+    let seq = resolved.dispatch_seq.unwrap();
+    events(running)
+        .await
+        .into_iter()
+        .find(|e| e.seq == seq)
+        .unwrap()
+}
+
+fn receipts(log: &[Event], root: &Event) -> Vec<(Event, senate_core::ActionReceipt)> {
+    log.iter()
+        .filter_map(|e| senate_core::ActionReceipt::verified(e, root).map(|r| (e.clone(), r)))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_action_goes_out_as_text_and_data_and_completes_from_the_task_state() {
+    use senate_core::BatchReceiptPhase as Phase;
+    let s = seat_with(false, vec![name("bob")]).await;
+    let dispatch = approve_action(&s.running, &[("target", "site")]).await;
+    let answer = wait_for(
+        &s.running,
+        "the answer",
+        in_thread(dispatch.seq, Kind::Answer),
+    )
+    .await;
+    assert!(answer.body.contains("echo:"), "{}", answer.body);
+    let log = events(&s.running).await;
+    let got = receipts(&log, &dispatch);
+    let phases: Vec<_> = got.iter().map(|(_, r)| r.phase).collect();
+    assert_eq!(phases, [Phase::Started, Phase::Completed]);
+    let (started, _) = &got[0];
+    assert_eq!(
+        started.id,
+        senate_core::ActionReceipt::event_id(&dispatch.id, Phase::Started)
+    );
+    let (_, completed) = &got[1];
+    assert_eq!(completed.evidence_ref.as_deref(), Some("a2a-task:task-1"));
+    assert_eq!(completed.detail.as_deref(), Some("A2A task completed"));
+    // The started receipt precedes the answer; the completion too.
+    assert!(got.iter().all(|(e, _)| e.seq < answer.seq));
+
+    // One send: the canonical text, then the structured dispatch.
+    let sends = s.mock.sends();
+    assert_eq!(sends.len(), 1);
+    let parts = &sends[0].message["parts"];
+    assert_eq!(parts[0]["text"], json!(dispatch.body));
+    let payload = senate_core::ActionDispatchPayload::of(&dispatch).unwrap();
+    assert_eq!(parts[1]["data"], payload.value());
+    assert_eq!(parts[1]["data"]["spec"]["action"], json!("deploy-site"));
+
+    // The server remembered the outcome.
+    let point_id = senate_core::action::outcome_memory_id(&dispatch.id);
+    wait_for(&s.running, "the outcome point", |e| e.id == point_id).await;
+    s.shutdown.cancel();
+    let _ = s.task.await;
+}
+
+#[tokio::test]
+async fn a_failed_task_fails_the_action_and_a_direct_reply_ends_none() {
+    use senate_core::BatchReceiptPhase as Phase;
+    let s = seat_with(false, vec![name("bob")]).await;
+    let failing = approve_action(&s.running, &[("mode", "fail")]).await;
+    wait_for(
+        &s.running,
+        "the failure",
+        in_thread(failing.seq, Kind::Answer),
+    )
+    .await;
+    let got = receipts(&events(&s.running).await, &failing);
+    let phases: Vec<_> = got.iter().map(|(_, r)| r.phase).collect();
+    assert_eq!(phases, [Phase::Started, Phase::Failed]);
+    assert_eq!(got[1].1.detail.as_deref(), Some("A2A task failed"));
+
+    // A direct message is the agent's text, not a task's state: the
+    // action stays started, for a person to reconcile.
+    let direct = approve_action(&s.running, &[("mode", "direct")]).await;
+    let answer = wait_for(&s.running, "the reply", in_thread(direct.seq, Kind::Answer)).await;
+    assert!(answer.body.contains("direct:"), "{}", answer.body);
+    let got = receipts(&events(&s.running).await, &direct);
+    let phases: Vec<_> = got.iter().map(|(_, r)| r.phase).collect();
+    assert_eq!(phases, [Phase::Started]);
+    s.shutdown.cancel();
+    let _ = s.task.await;
 }

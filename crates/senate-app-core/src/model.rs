@@ -200,8 +200,9 @@ pub struct Model {
     pub inboxes: BTreeMap<(SenatorName, CommitteeId), InboxReply>,
     /// What awaits the Speaker, while one of the person's agents presides.
     pub docket: Option<DocketReply>,
-    /// This machine's hosted sessions, as last read; `None` until read
-    /// since connecting.
+    /// This machine's hosted sessions, as last read; `None` until first
+    /// read. Kept across a reconnect to the same daemon (shown until the
+    /// next read replaces them), dropped for another one.
     pub sessions: Option<SessionsReply>,
     pub last_error: Option<Failure>,
     pub roster: Vec<senate_machine::ipc::RosterCommittee>,
@@ -213,6 +214,8 @@ pub struct Model {
     notified: BTreeSet<String>,
     /// Hosted prompts already notified about, by session and when it opened.
     prompts_notified: BTreeSet<(String, i64)>,
+    /// The daemon last connected to ([`crate::link::Link::identity`]).
+    target: Option<String>,
 }
 
 /// A thread waiting on the person, across the agents whose inbox lists it.
@@ -253,15 +256,28 @@ impl Model {
     }
 
     /// The `watch` stream opened. Its first lines restate everything, so
-    /// what the last connection left is dropped.
+    /// what the last connection left is dropped, but for the hosted
+    /// sessions: the rows the person was looking at stay until the read
+    /// that follows replaces them, rather than the list going blank for a
+    /// round trip on every network change.
     pub fn connected(&mut self) {
         self.online = true;
         self.offline = None;
         self.last_error = None;
         self.approvals.clear();
-        self.sessions = None;
         self.conferences.clear();
         self.proposals.clear();
+    }
+
+    /// [`Model::connected`], to the daemon `target`
+    /// ([`crate::link::Link::identity`]): another daemon's sessions than
+    /// the last one's are not kept.
+    pub fn connected_to(&mut self, target: &str) {
+        if self.target.as_deref() != Some(target) {
+            self.sessions = None;
+            self.target = Some(target.to_string());
+        }
+        self.connected();
     }
 
     /// The daemon cannot be reached (or the stream broke).
@@ -1874,5 +1890,26 @@ mod tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reconnect_to_the_same_daemon_keeps_the_sessions_another_drops_them() {
+        let reply = SessionsReply {
+            rows: Vec::new(),
+            ..Default::default()
+        };
+        let mut m = Model::new(Locale::En);
+        m.connected_to("remote:aa");
+        assert!(m.sessions.is_none());
+        m.set_sessions(reply.clone());
+        m.disconnected(Offline::Closed);
+        // The same Mac, at whatever address: the rows stay until read again.
+        m.connected_to("remote:aa");
+        assert!(m.sessions.is_some(), "kept across a reconnect");
+        m.connected();
+        assert!(m.sessions.is_some());
+        // Another daemon: the last one's rows are not shown as its own.
+        m.connected_to("remote:bb");
+        assert!(m.sessions.is_none(), "dropped for another daemon");
     }
 }

@@ -7,7 +7,6 @@ use senate_core::{Appended, CommitteeId, Event, EventId, MirrorRef, NewEvent, Se
 
 use crate::error::LogError;
 use crate::memory::MemoryStore;
-use crate::pg::PgStore;
 use crate::sqlite::SqliteStore;
 
 /// The `database_url` that selects [`MemoryStore`].
@@ -276,8 +275,8 @@ pub trait LogStore: Send + Sync + 'static {
     }
 }
 
-/// The log's clock: now, truncated to the microsecond precision Postgres
-/// stores, so values round-trip exactly through every store.
+/// The log's clock: now, truncated to microseconds, so values round-trip
+/// exactly through every store.
 pub fn now() -> DateTime<Utc> {
     Utc::now().trunc_subsecs(6)
 }
@@ -310,34 +309,55 @@ pub async fn inspect(database_url: &str) -> Result<Inspection, LogError> {
     if database_url == MEMORY_URL {
         return Ok(Inspection::Memory);
     }
-    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
-        return PgStore::inspect_url(database_url).await;
-    }
     if let Some(path) = database_url.strip_prefix(SQLITE_PREFIX) {
         return SqliteStore::inspect_path(std::path::Path::new(path)).await;
     }
     Err(LogError::Invalid(format!(
-        "database_url must be {MEMORY_URL:?}, a postgres:// URL or {SQLITE_PREFIX}<path>"
+        "database_url must be {MEMORY_URL:?} or {SQLITE_PREFIX}<path>"
     )))
 }
 
 /// Open the store a `database_url` names:
 ///
 /// - [`MEMORY_URL`] (`memory:`): a fresh [`MemoryStore`];
-/// - `postgres://` / `postgresql://`: a [`PgStore`] with its migrations
-///   applied;
 /// - `sqlite:<path>`: a [`SqliteStore`] on that file, created when missing.
 pub async fn connect(database_url: &str) -> Result<Arc<dyn LogStore>, LogError> {
     if database_url == MEMORY_URL {
         return Ok(Arc::new(MemoryStore::new()));
     }
-    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
-        return Ok(Arc::new(PgStore::connect(database_url).await?));
-    }
     if let Some(path) = database_url.strip_prefix(SQLITE_PREFIX) {
         return Ok(Arc::new(SqliteStore::open(path).await?));
     }
     Err(LogError::Invalid(format!(
-        "database_url must be {MEMORY_URL:?}, a postgres:// URL or {SQLITE_PREFIX}<path>"
+        "database_url must be {MEMORY_URL:?} or {SQLITE_PREFIX}<path>"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_postgres_url_is_refused_as_invalid() {
+        for url in [
+            "postgres://senate:secret@127.0.0.1:5432/senate",
+            "postgresql://senate@db/senate",
+        ] {
+            match inspect(url).await {
+                Err(LogError::Invalid(detail)) => {
+                    assert!(detail.contains("memory:"), "{detail}");
+                    assert!(detail.contains("sqlite:<path>"), "{detail}");
+                    assert!(!detail.contains("secret"), "{detail}");
+                }
+                other => panic!("inspect({url}) = {other:?}"),
+            }
+            match connect(url).await {
+                Err(LogError::Invalid(detail)) => {
+                    assert!(detail.contains("sqlite:<path>"), "{detail}");
+                }
+                Err(other) => panic!("connect({url}) = {other:?}"),
+                Ok(_) => panic!("connect({url}) opened a store"),
+            }
+        }
+    }
 }

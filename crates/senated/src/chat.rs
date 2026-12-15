@@ -136,6 +136,9 @@ impl Addressing {
 pub struct PlatformMention {
     pub user: String,
     pub name: String,
+    /// The mentioned account is a bot (an external bot to seat, say).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_bot: bool,
 }
 
 /// One message a chat platform delivered from a group.
@@ -798,10 +801,14 @@ impl Inner {
                 .mentions
                 .iter()
                 .map(|m| {
-                    json!({
+                    let mut mention = json!({
                         "address": sender_address(roster, &self.platform, &m.user).to_string(),
                         "name": m.name,
-                    })
+                    });
+                    if m.is_bot {
+                        mention["is_bot"] = json!(true);
+                    }
+                    mention
                 })
                 .collect();
             chat = chat.with_meta(meta::MENTIONS, Value::Array(mentioned));
@@ -1190,6 +1197,38 @@ impl ChatSurface for RecordingSurface {
         self.posted(posted)
     }
 
+    /// [`post_mentioning`](Self::post_mentioning)'s twin for a sub-question
+    /// to an external bot: simulated, healed and remembered alike, so the
+    /// bot's reply to it is recognised as a reply to the Speaker.
+    async fn post_bot_mention(
+        &self,
+        target: PostTarget,
+        markdown: &str,
+        bot_user: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        let route = self.sim_route(&target, operation_id).await;
+        let text = format!("@{bot_user} {markdown}");
+        if let Some(route) = route.as_ref().filter(|r| !r.live) {
+            return Ok(self.post_offline(route, &text, false, operation_id));
+        }
+        Self::orphaned_sim_target(&target)?;
+        let mut posted = self
+            .inner
+            .surface
+            .post_bot_mention(target.clone(), markdown, bot_user, operation_id)
+            .await;
+        if self.refused_for_want_of_membership(&target, &posted).await {
+            posted = self
+                .inner
+                .surface
+                .post_bot_mention(target, markdown, bot_user, operation_id)
+                .await;
+        }
+        self.record_live(route.as_ref(), &text, false, operation_id, &posted);
+        self.posted(posted)
+    }
+
     async fn post_card(
         &self,
         target: PostTarget,
@@ -1398,6 +1437,70 @@ mod tests {
             odd,
             sender_address(&roster, "chat", "has spaces / and slashes")
         );
+    }
+
+    #[test]
+    fn a_mention_says_it_is_a_bot_only_when_it_is() -> anyhow::Result<()> {
+        let person: PlatformMention = serde_json::from_value(json!({"user":"u_1","name":"Al"}))?;
+        assert!(!person.is_bot);
+        assert_eq!(
+            serde_json::to_value(&person)?,
+            json!({"user":"u_1","name":"Al"})
+        );
+        let bot: PlatformMention =
+            serde_json::from_value(json!({"user":"ou_bot","name":"iBot","is_bot":true}))?;
+        assert!(bot.is_bot);
+        assert_eq!(
+            serde_json::to_value(&bot)?,
+            json!({"user":"ou_bot","name":"iBot","is_bot":true})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_chat_records_which_mentions_are_bots() -> anyhow::Result<()> {
+        let config = crate::SenatedConfig::from_toml_str(
+            "listen = \"127.0.0.1:0\"\ndatabase_url = \"memory:\"\n",
+        )?;
+        let gateway = ChatGateway::new(Arc::new(crate::NoChat));
+        let _mount = gateway.mount().unwrap();
+        let daemon = crate::Assembly::new(config)
+            .component(gateway.clone())
+            .start()
+            .await?;
+        let hub = daemon.hub();
+        let committee = CommitteeId::new("refund")?;
+        hub.append(
+            NewEvent::new(committee.clone(), Kind::Binding, Address::Speaker, "bound")
+                .with_binding(&BindingPayload {
+                    action: BindingAction::Bind,
+                    platform: "none".into(),
+                    group_id: "g".into(),
+                    group_name: None,
+                    role: senate_core::GroupRole::People,
+                }),
+        )
+        .await?;
+        let inbound: Inbound = serde_json::from_value(json!({
+            "group_id":"g", "sender":"u_pm", "message_ref":"m_add",
+            "addressing":"mention", "text":"/bot add @iBot 负责库存",
+            "mentions":[
+                {"user":"ou_bot","name":"iBot","is_bot":true},
+                {"user":"u_al","name":"Al"}
+            ],
+        }))?;
+        let Delivered::Recorded(chat) = gateway.deliver(inbound).await? else {
+            panic!("expected a bound chat");
+        };
+        assert_eq!(
+            chat.meta.get(meta::MENTIONS),
+            Some(&json!([
+                {"address":"guest::none/ou_bot","name":"iBot","is_bot":true},
+                {"address":"guest::none/u_al","name":"Al"}
+            ]))
+        );
+        daemon.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]

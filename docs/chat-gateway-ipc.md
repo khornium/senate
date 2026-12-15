@@ -48,7 +48,7 @@ Each frame is one UTF-8 JSON object followed by LF (`\n`). A frame is at most 1 
 ## Handshake
 
 ```json
-{"type":"hello","version":1,"platform":"chat","token":"<gateway credential>","capabilities":["post","post_direct","post_mentioning","post_card","update_card","pin","create_group","invite","rename_group","set_announcement","adopt_group","release_group","start_reply_progress","update_reply_progress","finish_reply_progress"]}
+{"type":"hello","version":1,"platform":"chat","token":"<gateway credential>","capabilities":["post","post_direct","post_mentioning","post_bot_mention","post_card","update_card","pin","create_group","invite","rename_group","set_announcement","adopt_group","release_group","start_reply_progress","update_reply_progress","finish_reply_progress"]}
 {"type":"ready","version":1}
 ```
 
@@ -89,15 +89,17 @@ To change the advertised ops, stop the old adapter, restart `senated`, then star
 | `group_id` | string | the platform's stable id of the group (not empty) |
 | `group_name` | string or null | its display name |
 | `sender` | string | the platform's id of the sender (not empty) |
+| `sender_is_bot` | bool (optional, default `false`) | `true` when the platform authenticated the sender as a bot account rather than a person |
+| `sender_bot_id` | string or null (optional) | the bot's stable platform id when it differs from `sender` (defaults to `sender` when `sender_is_bot` is `true`) |
 | `message_ref` | string | the platform's id of the message (not empty) |
 | `thread_ref`, `thread_root` | string or null | the thread holding the message, and that thread's root |
 | `reply_to` | string or null | the message this one replies to |
 | `addressing` | `mention`, `reply` or `ambient` | why the platform delivered it: the bot was mentioned, a reply attributed to the bot, or chat that mentions nobody in particular |
-| `mentions` | array of `{"user":string,"name":string}` | who the message mentions, by platform id (`name` may be empty) |
+| `mentions` | array of `{"user":string,"name":string,"is_bot"?:bool}` | who the message mentions, by platform id (`name` may be empty; `is_bot` defaults to `false` and marks an external bot account) |
 | `text` | string | the text |
 | `is_direct` | bool (optional, default `false`) | sent in the sender's one-to-one chat with the bot, not in a group (see [Direct messages](#direct-messages)) |
 
-The nullable fields may be left out, and so may `is_direct`. Senate turns platform ids into addresses itself.
+The nullable fields may be left out, and so may `sender_is_bot`, `sender_bot_id`, `mentions[].is_bot` and `is_direct`. Senate turns platform ids into addresses itself (external bots always become `guest::<platform>/<bot_id>`).
 
 The adapter sends one `inbound` at a time, in platform order, and waits for its `ack` before sending the next. Calls keep flowing in both directions while an inbound waits, because handling a message can itself call the adapter (a `/bind` adopts the group and posts a confirmation).
 
@@ -161,6 +163,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 | `post` (required) | `target`, `markdown`, `operation_id` | posted |
 | `post_direct` | `user`, `markdown`, `operation_id` | posted |
 | `post_mentioning` | `target`, `markdown`, `user`, `operation_id` | posted |
+| `post_bot_mention` | `target`, `markdown`, `user`, `operation_id` | posted |
 | `post_card` | `target`, `card`, `operation_id` | posted |
 | `update_card` | `message_ref`, `card`, `operation_id` | null |
 | `pin` | `message_ref`, `operation_id` | null |
@@ -178,6 +181,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 - **post**: post `markdown` to `target`.
 - **post_direct**: post `markdown` privately to `user`, in the one-to-one chat between the bot and that person (opening it if the platform needs to). Never into a group. See [Direct messages](#direct-messages).
 - **post_mentioning**: the same as `post`, with a native mention of `user` at the start of the message.
+- **post_bot_mention**: post a sub-question to an external bot `user` at `target` as a fresh message with a native mention of `user` (using a message format that triggers bot mention events on the platform, rather than editing an in-flight progress card). It does **not** close any open `reply_progress` on `target`. When the adapter does not advertise `post_bot_mention`, `senated` falls back to `post_mentioning`.
 - **post_card**: post `card` as a message that `update_card` can change in place. The returned `message_ref` is the one later updates receive.
 - **update_card**: replace the whole content of the card posted as `message_ref`. Apply the updates of one card in the order their calls arrive, and handle any revision number the platform needs.
 - **pin**: pin `message_ref` in its group.
@@ -223,7 +227,7 @@ While the Speaker works on a platform message addressed to it (understanding it,
 
 Labels and texts are already in the committee's language.
 
-**A reply closes the progress.** A `post`, `post_mentioning` or `post_card` whose `target` is a `reply` to `message_ref` closes the progress open on it in place, as completed. The Speaker sends no `finish_reply_progress` after it: a normal reply is the end of the progress. The adapter closes it whether the reply is the Speaker's answer, its acknowledgement that it routed the message to a seat, or a request for confirmation. `finish_reply_progress` is only for a turn that ends without a reply.
+**A reply closes the progress.** A `post`, `post_mentioning` or `post_card` whose `target` is a `reply` to `message_ref` closes the progress open on it in place, as completed (`post_bot_mention` does **not** close progress: it posts a fresh sub-question to an external bot while the Speaker keeps working on the person's turn). The Speaker sends no `finish_reply_progress` after a closing reply: a normal reply is the end of the progress. The adapter closes it whether the reply is the Speaker's answer, its acknowledgement that it routed the message to a seat, or a request for confirmation. `finish_reply_progress` is only for a turn that ends without a reply.
 
 Senate sends the ops of one `message_ref` in order, one at a time, and waits for the result of every progress op sent so far before it posts a reply to that message. An update or finish can still arrive after a reply closed the progress (a retry, or a step that was in flight), which is why those are dropped quietly rather than refused. Progress is best effort. Senate does not retry a progress op that failed, sends no more progress for the daemon's lifetime once one is answered `unsupported`, and makes a reply wait at most 30 seconds for progress calls still in flight. A failed progress op never fails the reply.
 

@@ -54,6 +54,7 @@ use crate::registry;
 use crate::rules::check_may_change_state;
 use crate::seats::Seats;
 
+mod actions;
 mod conference;
 mod governance;
 mod joint;
@@ -62,6 +63,9 @@ pub(crate) mod orders;
 pub(crate) mod secretary;
 mod secretary_work;
 pub(crate) mod triggers;
+
+pub use actions::ActionSweep;
+pub(crate) use actions::ResolveError;
 pub(crate) use conference::ConferenceError;
 pub(crate) use secretary_work::SecretaryWorkError;
 

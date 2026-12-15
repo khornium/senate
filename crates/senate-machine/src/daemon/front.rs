@@ -47,7 +47,16 @@ pub(crate) struct Front {
     pub(super) machines: Arc<machines::MachineRegistry>,
     /// On a compute node, its control plane ([`node_mode`]).
     pub(super) hub: Option<Arc<node_mode::HubLink>>,
+    /// Updating Senate here ([`update`]): what is in flight, the drain and
+    /// the restart.
+    pub(crate) update: Arc<update::UpdateRuntime>,
+    /// On a compute node, the control plane's last session listing, shared
+    /// by the callers that ask at once ([`node_mode::HubSessionsCache`]).
+    pub(super) hub_sessions_cache: node_mode::HubSessionsCache,
 }
+
+/// How many drops are received at once ([`Front::session_drops`]).
+pub(super) const SESSION_DROP_PERMITS: usize = 2;
 
 impl Front {
     pub(crate) fn new(
@@ -61,9 +70,17 @@ impl Front {
             crate::remote::local_machine_name(&Paths::new(&senate.home)),
             watch.clone(),
         ));
+        let update = Arc::new(update::UpdateRuntime::new(
+            senate.home.clone(),
+            senate.config.locale,
+            senate.update_draining.clone(),
+        ));
+        let hub_sessions_cache = node_mode::HubSessionsCache::new(watch.subscribe());
         Self {
             machines,
             hub: None,
+            update,
+            hub_sessions_cache,
             observe: None,
             #[cfg(target_os = "macos")]
             observe_consent: None,
@@ -81,7 +98,7 @@ impl Front {
             app_confirmations: Arc::default(),
             #[cfg(target_os = "macos")]
             confirmation_lifetime: std::sync::Mutex::new(crate::app_confirmation::LIFETIME),
-            session_drops: tokio::sync::Semaphore::new(2),
+            session_drops: tokio::sync::Semaphore::new(SESSION_DROP_PERMITS),
             watch,
             app_clients,
         }
@@ -667,6 +684,12 @@ impl Front {
                 "Card writes require a verified session",
             )),
             Request::RemoteControl { command } => self.dispatch_remote_control(command),
+            // Updating Senate is the machine's, not a Senate's.
+            Request::UpdateApply {
+                version,
+                restart,
+                machines,
+            } => wrap(Box::pin(self.on_update_apply(version, restart, machines)).await),
             Request::DeskDecide {
                 committee,
                 seq,
@@ -1260,6 +1283,7 @@ macro_rules! request_selector {
             | Request::Bound { session, .. }
             | Request::Task { session, .. }
             | Request::BatchReceipt { session, .. }
+            | Request::ActionReceipt { session, .. }
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
             | Request::ThreadMutate { session, .. }
@@ -1322,6 +1346,9 @@ macro_rules! request_selector {
             | Request::Schedule { .. }
             | Request::DeskWorker { .. }
             | Request::VerifyHostOperator
+            | Request::UpdateStatus
+            | Request::UpdateApply { .. }
+            | Request::UpdatePolicyConfirm { .. }
             | Request::CallerSession
             | Request::ServerHealth
             | Request::Ping

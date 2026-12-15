@@ -23,6 +23,12 @@ clap = ["dep:clap"]
 # Stand-in caller proofs for a client's tests against a fake daemon
 # (`ipc::fake_proofs`); only senate-app-core's dev-dependency turns it on.
 fake-proofs = []
+# The release engine (`update`): reading, verifying and installing Senate
+# releases, `senate update` and the daemon's own updates. Only the
+# `senate` command (senate-bridge) and `senated` turn it on, so the native
+# apps' core never links archive code. The `[update]` policy and the wire
+# types are always there.
+updater = ["dep:zip", "dep:semver"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
@@ -73,6 +79,8 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tempfile = { workspace = true }
+zip = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 
 # Unix-only for now: hosted terminals (PTY, process groups, termios),
 # peer credentials and pid probing. See docs/windows-plan.md.
@@ -110,6 +118,9 @@ senate-log.workspace = true
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
+# The release engine's own tests, without the `updater` feature.
+zip = { workspace = true }
+semver = { workspace = true }
 
 [lints]
 workspace = true

@@ -11,7 +11,10 @@
 //! app's long lines; version 10 adds a session's drops and file reads
 //! ([`crate::transfer`]), from a paired device and between a compute node
 //! and its control plane; version 11 a compute node's person's terminal
-//! of a session it does not run ([`Call::NodeTerminal`]).
+//! of a session it does not run ([`Call::NodeTerminal`]); version 12 a
+//! compute node's multiplexed connection ([`Call::NodeApiMux`]): its event
+//! streams and its own requests share one connection, each response gzipped
+//! when that saves anything.
 //! A call is sent at its own version, so an older machine still serves the
 //! calls it has.
 mod app;
@@ -26,6 +29,7 @@ pub mod node;
 pub mod node_api;
 mod pack;
 mod session;
+mod telemetry;
 mod terminal;
 mod tls;
 pub mod viewer;
@@ -49,7 +53,7 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = NODE_TERMINAL;
+const VERSION: u8 = NODE_MUX;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
@@ -69,15 +73,26 @@ const PACK_APP: u8 = 9;
 const DROP: u8 = 10;
 /// A compute node's person's terminal of a session another machine runs.
 const NODE_TERMINAL: u8 = 11;
+/// A compute node's multiplexed connection: its event streams and its own
+/// requests on one connection ([`node_api::serve_mux`]).
+const NODE_MUX: u8 = 12;
 /// How long a drop's or a read's head may take to be answered: the
 /// machine may first ask a compute node for it.
 const TRANSFER_HANDSHAKE: Duration = Duration::from_secs(45);
 use authority::MAX_VALID_SECS;
 pub use pack::unpack_line;
-pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
+pub(crate) use session::Silence;
+pub use session::{AppSession, KEEPALIVE, LEGACY_SILENCE_LIMIT, SILENCE_LIMIT};
+pub use telemetry::LinkMetricsSnapshot;
 const HANDSHAKE: Duration = Duration::from_secs(6);
 /// How long one address may take to connect before the next is tried.
-const CONNECT_ATTEMPT: Duration = Duration::from_secs(3);
+const CONNECT_ATTEMPT: Duration = Duration::from_millis(2500);
+/// How long a dial waits on one address before it tries the next one too
+/// (Happy Eyeballs): the first to finish TCP and TLS wins.
+const DIAL_STAGGER: Duration = Duration::from_millis(250);
+/// How long the machine takes to say a device's budget is spent before it
+/// closes the connection.
+const REFUSAL_WRITE: Duration = Duration::from_secs(1);
 const ATTACH_HANDSHAKE: Duration = Duration::from_secs(70);
 const OFFER_TTL: Duration = Duration::from_secs(authority::OFFER_SECONDS);
 const MAX_REQUEST: usize = 4096;
@@ -232,6 +247,17 @@ enum Call {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         caller_is_agent: bool,
     },
+    /// One connection for a compute node's event streams and its own
+    /// requests (v12, [`node_api::serve_mux`]): after the `stream` reply,
+    /// frames of many streams interleaved, each stream's flow bounded by
+    /// the node's credit; `gzip`: long data frames gzipped when that saves
+    /// anything. A machine from before it closes on the call, and the node
+    /// goes back to a connection a stream ([`Call::NodeApi`]) and one a
+    /// request ([`Call::NodeRequest`]).
+    NodeApiMux {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gzip: bool,
+    },
     /// A drop for a session (v10): after a `stream` reply, `wire_size`
     /// bytes, then an `app` reply with the staged path on the machine that
     /// runs it. Granted by `app_control`, or by `attach` for a path pasted
@@ -336,6 +362,7 @@ impl Call {
             | Self::NodeSessionDrop { .. }
             | Self::NodeSessionFileRead { .. } => DROP,
             Self::NodeTerminal { .. } => NODE_TERMINAL,
+            Self::NodeApiMux { .. } => NODE_MUX,
         }
     }
 }
@@ -361,6 +388,17 @@ fn closed_early(error: &anyhow::Error) -> bool {
                         | std::io::ErrorKind::BrokenPipe
                 )
             })
+}
+
+/// Whether the machine closed a call cleanly without answering it: the end
+/// of the stream (with or without TLS's close), not a reset, a timeout or
+/// a dial that failed. Only that says it may not know the call.
+fn closed_cleanly(error: &anyhow::Error) -> bool {
+    error.is::<Closed>()
+        || error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
 /// A refusal's message, made safe to show.
@@ -390,6 +428,15 @@ pub enum AppStream {
 }
 
 impl AppStream {
+    /// Its name in the log.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Watch => "app_watch",
+            Self::Timeline { .. } => "timeline_watch",
+            Self::Activity { .. } => "activity_watch",
+        }
+    }
+
     /// The call that opens it; `gzip`: its long lines packed (v9).
     fn call(self, gzip: bool) -> Call {
         match self {
@@ -1438,6 +1485,7 @@ pub fn forget(paths: &Paths, name: &Name) -> anyhow::Result<()> {
     let path = dir.join("machines").join(format!("{name}.json"));
     let machine: Machine = read(&path).with_context(|| format!("paired machine {name}"))?;
     machine.identity.remove(&dir);
+    let _ = std::fs::remove_file(reached_hint(&dir, name));
     std::fs::remove_file(&path)?;
     Ok(())
 }
@@ -1568,10 +1616,47 @@ pub struct Client {
     /// The address that last connected, tried first: shared by the
     /// client's clones.
     reached: Arc<Mutex<Option<SocketAddr>>>,
+    /// Where the address that last connected is kept for the next process
+    /// (a paired machine's, in a Senate home), best effort.
+    hint: Option<Arc<PathBuf>>,
+    /// The protocols this machine was seen to answer in this process.
+    proven: Arc<Proven>,
+    stats: Arc<telemetry::LinkStats>,
+    /// A compute node's multiplexed connection to this machine, its
+    /// control plane ([`node_api::MuxSlot`]): shared by the client's clones.
+    node_mux: Arc<node_api::MuxSlot>,
+}
+
+/// What a machine was seen to answer: a v9 (packed) or v6 session or
+/// stream. A machine that did is not taken for an older one when a later
+/// call closes unanswered: that is the connection's failure.
+#[derive(Debug, Default)]
+struct Proven {
+    v9: std::sync::atomic::AtomicBool,
+    v6: std::sync::atomic::AtomicBool,
 }
 
 /// An app stream's connection, after the machine accepted it.
 pub type RemoteStream = Pipe<tokio_rustls::client::TlsStream<TcpStream>>;
+
+/// Where a paired machine's last working address is kept beside it.
+fn reached_hint(dir: &Path, name: &Name) -> PathBuf {
+    dir.join("machines").join(format!("{name}.reached"))
+}
+
+/// The last working address kept at `hint`, when it is one.
+fn read_reached_hint(hint: &Path) -> Option<SocketAddr> {
+    std::fs::read_to_string(hint).ok()?.trim().parse().ok()
+}
+
+/// What dialing a machine says of itself in the log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialKind {
+    /// A session or a node's tunnel: logged when it connects.
+    Link,
+    /// A single call or stream: logged only when slow or failed.
+    Routine,
+}
 
 impl Client {
     pub fn open(paths: &Paths, name: &Name) -> anyhow::Result<Self> {
@@ -1579,6 +1664,8 @@ impl Client {
         let machine: Machine = read(&dir.join("machines").join(format!("{name}.json")))
             .with_context(|| format!("paired machine {name}"))?;
         let config = tls::client(&dir, &machine)?;
+        let hint = reached_hint(&dir, name);
+        let reached = read_reached_hint(&hint);
         Ok(Self {
             at: machine.at,
             host: machine.host,
@@ -1587,7 +1674,11 @@ impl Client {
             before_node: Arc::default(),
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
-            reached: Arc::default(),
+            reached: Arc::new(Mutex::new(reached)),
+            hint: Some(Arc::new(hint)),
+            proven: Arc::default(),
+            stats: Arc::default(),
+            node_mux: Arc::default(),
         })
     }
 
@@ -1607,12 +1698,40 @@ impl Client {
             before_pack_app: Arc::default(),
             fallbacks: Arc::default(),
             reached: Arc::default(),
+            hint: None,
+            proven: Arc::default(),
+            stats: Arc::default(),
+            node_mux: Arc::default(),
         })
     }
 
     /// Where the machine is reached.
     pub fn at(&self) -> SocketAddr {
         self.at
+    }
+
+    /// The address the machine last answered at (its paired one, or a
+    /// fallback), else its paired address.
+    pub fn reached_at(&self) -> SocketAddr {
+        locked(&self.reached).unwrap_or(self.at)
+    }
+
+    /// The address the machine last answered at, when it answered.
+    pub fn last_working(&self) -> Option<SocketAddr> {
+        *locked(&self.reached)
+    }
+
+    /// The same machine, tried first at `at` (where it last answered, as
+    /// an app kept it): its pinned key still decides whether it is the one.
+    pub fn with_last_working(&self, at: SocketAddr) -> Self {
+        Self {
+            reached: Arc::new(Mutex::new(Some(at))),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn stats(&self) -> &telemetry::LinkStats {
+        &self.stats
     }
 
     /// The same machine at another address (found again on the network):
@@ -1634,57 +1753,194 @@ impl Client {
     pub fn with_fallbacks(&self, addresses: Vec<String>) -> Self {
         Self {
             fallbacks: Arc::new(addresses),
-            reached: Arc::default(),
+            reached: Arc::new(Mutex::new(*locked(&self.reached))),
             ..self.clone()
         }
     }
 
-    /// A connection to the machine: where it was reached last, its paired
-    /// address, then each fallback. Its key is checked after, wherever it
-    /// was reached.
-    async fn connect(&self) -> anyhow::Result<TcpStream> {
-        if self.fallbacks.is_empty() {
-            return Ok(TcpStream::connect(self.at).await?);
+    /// A connection to the machine, its key checked: where it was reached
+    /// last, its paired address, then each fallback, each started
+    /// [`DIAL_STAGGER`] after the one before (or at once when that one
+    /// failed), every TCP connect within [`CONNECT_ATTEMPT`]. The first to
+    /// finish TCP and TLS wins; the others are dropped.
+    async fn dial(
+        &self,
+        pairing: bool,
+        kind: DialKind,
+    ) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        let started = tokio::time::Instant::now();
+        let server =
+            rustls::pki_types::ServerName::try_from(if pairing { tls::PAIR } else { tls::HOST })?
+                .to_owned();
+        let expected = URL_SAFE_NO_PAD.decode(&self.host)?;
+        let attempt = |at: SocketAddr| {
+            let connector = tokio_rustls::TlsConnector::from(self.config.clone());
+            let (server, expected) = (server.clone(), expected.clone());
+            async move {
+                let begun = tokio::time::Instant::now();
+                let result = async {
+                    let socket = tokio::time::timeout(CONNECT_ATTEMPT, TcpStream::connect(at))
+                        .await
+                        .map_err(|_| anyhow!("connecting to {at} timed out"))??;
+                    let tcp = begun.elapsed();
+                    socket.set_nodelay(true)?;
+                    let tls = connector.connect(server, socket).await?;
+                    ensure!(
+                        tls.get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|chain| chain.first())
+                            .is_some_and(|cert| cert.as_ref() == expected),
+                        "remote host key changed"
+                    );
+                    Ok((tls, tcp, begun.elapsed().saturating_sub(tcp)))
+                }
+                .await;
+                (at, result)
+            }
+        };
+        let mut queue: std::collections::VecDeque<SocketAddr> = std::collections::VecDeque::new();
+        for at in locked(&self.reached).iter().copied().chain([self.at]) {
+            if !queue.contains(&at) {
+                queue.push_back(at);
+            }
         }
-        let reached = *locked(&self.reached);
-        let mut tried = Vec::new();
+        let fallbacks = self.fallbacks.clone();
+        let mut resolving = (!fallbacks.is_empty()).then(|| {
+            Box::pin(async move {
+                let found = futures::future::join_all(
+                    fallbacks
+                        .iter()
+                        .map(|address| tokio::net::lookup_host(address.as_str())),
+                )
+                .await;
+                found
+                    .into_iter()
+                    .flat_map(|found| found.into_iter().flatten())
+                    .collect::<Vec<_>>()
+            })
+        });
+        let mut tried: Vec<SocketAddr> = Vec::new();
+        let mut attempts = FuturesUnordered::new();
+        let mut next = tokio::time::Instant::now();
         let mut last = None;
-        let known = reached.into_iter().chain(std::iter::once(self.at));
-        for at in known {
-            if tried.contains(&at) {
-                continue;
-            }
-            tried.push(at);
-            match tokio::time::timeout(CONNECT_ATTEMPT, TcpStream::connect(at)).await {
-                Ok(Ok(socket)) => {
-                    *locked(&self.reached) = Some(at);
-                    return Ok(socket);
-                }
-                Ok(Err(error)) => last = Some(anyhow::Error::from(error)),
-                Err(_) => last = Some(anyhow!("connecting to {at} timed out")),
-            }
-        }
-        for address in self.fallbacks.iter() {
-            let Ok(found) = tokio::net::lookup_host(address.as_str()).await else {
-                last = Some(anyhow!("could not resolve {address}"));
-                continue;
-            };
-            for at in found {
-                if tried.contains(&at) {
-                    continue;
-                }
+        loop {
+            if tokio::time::Instant::now() >= next
+                && let Some(at) = queue.pop_front()
+            {
                 tried.push(at);
-                match tokio::time::timeout(CONNECT_ATTEMPT, TcpStream::connect(at)).await {
-                    Ok(Ok(socket)) => {
-                        *locked(&self.reached) = Some(at);
-                        return Ok(socket);
+                attempts.push(attempt(at));
+                next = tokio::time::Instant::now() + DIAL_STAGGER;
+                continue;
+            }
+            if attempts.is_empty() && queue.is_empty() && resolving.is_none() {
+                break;
+            }
+            tokio::select! {
+                Some((at, result)) = attempts.next(), if !attempts.is_empty() => match result {
+                    Ok((tls, tcp, handshake)) => {
+                        self.reached_now(at);
+                        self.stats.rtt_sample(tcp);
+                        let took = started.elapsed();
+                        self.stats.dialed(took);
+                        let candidates = tried.len() + queue.len();
+                        let (tcp_ms, tls_ms) = (telemetry::ms(tcp), telemetry::ms(handshake));
+                        if took > telemetry::SLOW {
+                            tracing::warn!(target: telemetry::TARGET, addr = %at, candidates, tcp_ms, tls_ms, total_ms = telemetry::ms(took), outcome = "slow", "dial");
+                        } else if kind == DialKind::Link {
+                            tracing::info!(target: telemetry::TARGET, addr = %at, candidates, tcp_ms, tls_ms, total_ms = telemetry::ms(took), outcome = "ok", "dial");
+                        } else {
+                            tracing::debug!(target: telemetry::TARGET, addr = %at, candidates, tcp_ms, tls_ms, total_ms = telemetry::ms(took), outcome = "ok", "dial");
+                        }
+                        return Ok(tls);
                     }
-                    Ok(Err(error)) => last = Some(anyhow::Error::from(error)),
-                    Err(_) => last = Some(anyhow!("connecting to {at} timed out")),
+                    Err(error) => {
+                        tracing::debug!(target: telemetry::TARGET, addr = %at, error = %format!("{error:#}"), "dial attempt failed");
+                        last = Some(error);
+                        // The next one need not wait out the stagger.
+                        next = tokio::time::Instant::now();
+                    }
+                },
+                found = async { resolving.as_mut().expect("resolving").await }, if resolving.is_some() => {
+                    resolving = None;
+                    for at in found {
+                        if !tried.contains(&at) && !queue.contains(&at) {
+                            queue.push_back(at);
+                        }
+                    }
                 }
+                () = tokio::time::sleep_until(next), if !queue.is_empty() => {}
             }
         }
-        Err(last.unwrap_or_else(|| anyhow!("no address to reach the machine at")))
+        let error = last.unwrap_or_else(|| anyhow!("no address to reach the machine at"));
+        tracing::warn!(
+            target: telemetry::TARGET,
+            addr = %self.at,
+            candidates = tried.len(),
+            total_ms = telemetry::ms(started.elapsed()),
+            outcome = "failed",
+            error = %format!("{error:#}"),
+            "dial"
+        );
+        Err(error)
+    }
+
+    /// The machine answered at `at`: tried first from now on, and by the
+    /// next process too when it is a paired machine of a Senate home.
+    fn reached_now(&self, at: SocketAddr) {
+        let changed = locked(&self.reached).replace(at) != Some(at);
+        if changed && let Some(hint) = &self.hint {
+            // Best effort: a read-only home just dials as before.
+            let saved = hint.parent().map(|dir| -> std::io::Result<()> {
+                let mut file = tempfile::NamedTempFile::new_in(dir)?;
+                std::io::Write::write_all(&mut file, format!("{at}\n").as_bytes())?;
+                file.persist(hint.as_path())?;
+                Ok(())
+            });
+            if let Some(Err(error)) = saved {
+                tracing::debug!(target: telemetry::TARGET, %error, "the machine's working address was not kept");
+            }
+        }
+    }
+
+    /// Note that the machine answered a v9 (`packed`) or v6 session or
+    /// stream.
+    fn proved(&self, packed: bool) {
+        use std::sync::atomic::Ordering;
+        self.proven.v6.store(true, Ordering::Release);
+        if packed {
+            self.proven.v9.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether the machine answered a v9 (`packed`) or v6 session or
+    /// stream in this process.
+    fn proven(&self, packed: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if packed {
+            self.proven.v9.load(Ordering::Acquire)
+        } else {
+            self.proven.v6.load(Ordering::Acquire)
+        }
+    }
+
+    /// A machine that answered `mode` before closed a call of it
+    /// unanswered: the connection failed (a budget, a restart, a network
+    /// change), and the call is made again as it was.
+    fn transient(&self, mode: &'static str) -> anyhow::Error {
+        tracing::warn!(
+            target: telemetry::TARGET,
+            mode,
+            addr = %self.reached_at(),
+            "remote peer closed a call unanswered; keeping its protocol"
+        );
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "the remote machine closed the connection without an answer",
+        )
+        .into()
     }
 
     /// Whether this machine is taken for one from before protocol v6 now.
@@ -1696,6 +1952,7 @@ impl Client {
     /// is asked again after (it may have been upgraded, or the refusal was
     /// the device's budget).
     fn mark_legacy(&self) {
+        tracing::warn!(target: telemetry::TARGET, mode = "v5", addr = %self.reached_at(), "remote peer downgraded");
         *locked(&self.legacy) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
@@ -1708,6 +1965,7 @@ impl Client {
     /// Take this machine for one from before protocol v9 for a while, as
     /// [`Self::mark_legacy`] does for v6.
     fn mark_before_pack_app(&self) {
+        tracing::warn!(target: telemetry::TARGET, mode = "v6", addr = %self.reached_at(), "remote peer downgraded");
         *locked(&self.before_pack_app) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
@@ -1729,22 +1987,13 @@ impl Client {
         pairing: bool,
         timeout: Duration,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
+        let kind = if matches!(call, Call::AppSession { .. } | Call::NodeSession {}) {
+            DialKind::Link
+        } else {
+            DialKind::Routine
+        };
         tokio::time::timeout(timeout, async {
-            let socket = self.connect().await?;
-            socket.set_nodelay(true)?;
-            let server = if pairing { tls::PAIR } else { tls::HOST };
-            let tls = tokio_rustls::TlsConnector::from(self.config.clone())
-                .connect(rustls::pki_types::ServerName::try_from(server)?, socket)
-                .await?;
-            let expected = URL_SAFE_NO_PAD.decode(&self.host)?;
-            ensure!(
-                tls.get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|chain| chain.first())
-                    .is_some_and(|cert| cert.as_ref() == expected),
-                "remote host key changed"
-            );
+            let tls = self.dial(pairing, kind).await?;
             let mut stream = Pipe::new(tls);
             send(
                 &mut stream,
@@ -1754,10 +2003,12 @@ impl Client {
                 },
             )
             .await?;
+            // Only a clean close right after the call says the machine may
+            // not know it; a reset is the connection's.
             let reply = read_message(&mut stream, MAX_REPLY)
                 .await
                 .map_err(|error| {
-                    if closed_early(&error) {
+                    if closed_cleanly(&error) {
                         Closed.into()
                     } else {
                         error
@@ -1916,10 +2167,38 @@ impl Client {
         &self,
         stream: AppStream,
     ) -> anyhow::Result<(RemoteStream, StreamMode)> {
+        let started = tokio::time::Instant::now();
+        let kind = stream.kind();
+        let opened = self.open_stream_packed(stream).await;
+        let open_ms = telemetry::ms(started.elapsed());
+        match &opened {
+            Ok((_, mode)) if started.elapsed() > telemetry::SLOW => {
+                tracing::warn!(target: telemetry::TARGET, kind, via_node = false, open_ms, mode = ?mode, "stream_open");
+            }
+            Ok((_, mode)) => {
+                tracing::debug!(target: telemetry::TARGET, kind, via_node = false, open_ms, mode = ?mode, "stream_open");
+            }
+            Err(error) => {
+                tracing::warn!(target: telemetry::TARGET, kind, via_node = false, open_ms, error = %format!("{error:#}"), "stream_open");
+            }
+        }
+        opened
+    }
+
+    async fn open_stream_packed(
+        &self,
+        stream: AppStream,
+    ) -> anyhow::Result<(RemoteStream, StreamMode)> {
         if !self.legacy() && !self.before_pack_app() {
             match self.call(stream.clone().call(true), false, HANDSHAKE).await {
-                Ok((opened, Reply::Stream)) => return Ok((opened, StreamMode::Packed)),
+                Ok((opened, Reply::Stream)) => {
+                    self.proved(true);
+                    return Ok((opened, StreamMode::Packed));
+                }
                 Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() && self.proven(true) => {
+                    return Err(self.transient("v9"));
+                }
                 Err(error) if error.is::<Closed>() => self.mark_before_pack_app(),
                 Err(error) => return Err(error),
             }
@@ -1946,8 +2225,14 @@ impl Client {
                 .call_at(stream.clone().call(false), SESSION, false, HANDSHAKE)
                 .await
             {
-                Ok((opened, Reply::Stream)) => return Ok((opened, true)),
+                Ok((opened, Reply::Stream)) => {
+                    self.proved(false);
+                    return Ok((opened, true));
+                }
                 Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() && self.proven(false) => {
+                    return Err(self.transient("v6"));
+                }
                 Err(error) if error.is::<Closed>() => self.mark_legacy(),
                 Err(error) => return Err(error),
             }
@@ -2211,16 +2496,29 @@ impl Client {
                 .call(Call::AppSession { gzip: true }, false, HANDSHAKE)
                 .await
             {
-                Ok((stream, Reply::Stream)) => return Ok((stream, true)),
+                Ok((stream, Reply::Stream)) => {
+                    self.proved(true);
+                    return Ok((stream, true));
+                }
                 Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() && self.proven(true) => {
+                    return Err(self.transient("v9"));
+                }
                 Err(error) if error.is::<Closed>() => self.mark_before_pack_app(),
                 Err(error) => return Err(error),
             }
         }
-        let (stream, reply) = self
+        let (stream, reply) = match self
             .call(Call::AppSession { gzip: false }, false, HANDSHAKE)
-            .await?;
+            .await
+        {
+            Err(error) if error.is::<Closed>() && self.proven(false) => {
+                return Err(self.transient("v6"));
+            }
+            opened => opened?,
+        };
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
+        self.proved(false);
         Ok((stream, false))
     }
 
@@ -2317,6 +2615,10 @@ impl Client {
                 before_pack_app: Arc::default(),
                 fallbacks: Arc::default(),
                 reached: Arc::default(),
+                hint: None,
+                proven: Arc::default(),
+                stats: Arc::default(),
+                node_mux: Arc::default(),
             };
             let own = machine.identity.cert.clone();
             let device = client
@@ -2502,17 +2804,32 @@ impl Service {
         }
         let changes = self.changes.subscribe();
         let device = self.device(&id).context("device expired or revoked")?;
-        let _slot = match request {
+        let slot = match request {
             Call::NodeSession {} | Call::NodeStream { .. } => limits.node(id.clone()),
             Call::NodeApi {}
             | Call::NodeApiPool { .. }
+            | Call::NodeApiMux { .. }
             | Call::NodeRequest { .. }
             | Call::NodeSessionDrop { .. }
             | Call::NodeSessionFileRead { .. }
             | Call::NodeTerminal { .. } => limits.node_api(id.clone()),
             _ => limits.device(id.clone()),
-        }
-        .context("remote request budget exhausted")?;
+        };
+        // A device past its budget is told so: a close would read as a
+        // machine from before the call's protocol.
+        let Some(_slot) = slot else {
+            tracing::warn!(
+                target: telemetry::TARGET,
+                device = %device.name,
+                %peer,
+                "remote request budget exhausted; refused"
+            );
+            let message = "too many concurrent connections from this device".to_owned();
+            let _ =
+                tokio::time::timeout(REFUSAL_WRITE, send(&mut wire, &Reply::Refused { message }))
+                    .await;
+            bail!("remote request budget exhausted");
+        };
         drop(admission);
         self.audit.record(&device, "connect", Some(peer), None);
         tokio::select! {
@@ -2639,6 +2956,9 @@ impl Service {
             Call::NodeApiPool { gzip } => {
                 return self.node_api(wire, front, device, peer, Some(gzip)).await;
             }
+            Call::NodeApiMux { gzip } => {
+                return self.node_api_mux(wire, front, device, peer, gzip).await;
+            }
             Call::SessionDrop {
                 session_id,
                 name,
@@ -2749,42 +3069,14 @@ impl Service {
                 user_verified,
                 caller_is_agent,
             } => {
-                let answer = if device.scopes.node {
-                    let kind = app::kind(&request);
-                    match front
-                        .node_up_call(&device.name, *request, user_verified, caller_is_agent)
-                        .await
-                    {
-                        Ok(reply) => {
-                            let outcome = if reply.ok { "ok" } else { "failed" };
-                            self.audit.app_call(
-                                device,
-                                peer,
-                                &kind,
-                                "node",
-                                user_verified,
-                                outcome,
-                            );
-                            Reply::App { reply }
-                        }
-                        Err(message) => {
-                            self.audit.app_call(
-                                device,
-                                peer,
-                                &kind,
-                                "node",
-                                user_verified,
-                                "refused",
-                            );
-                            Reply::Refused { message }
-                        }
-                    }
-                } else {
-                    self.audit.record(device, "node_denied", Some(peer), None);
-                    Reply::Refused {
-                        message: "device has no node grant".into(),
-                    }
-                };
+                let answer = self
+                    .node_request(
+                        front,
+                        (device, peer),
+                        *request,
+                        (user_verified, caller_is_agent),
+                    )
+                    .await;
                 return reply(&mut wire, answer).await;
             }
         };
@@ -3009,6 +3301,82 @@ impl Service {
         let _ = ready.send(());
         let _ = tokio::io::copy_bidirectional(&mut wire, &mut end).await;
         Ok(())
+    }
+
+    /// One of a compute node's own requests ([`Call::NodeRequest`], or a
+    /// call on its multiplexed connection): answered for a device with the
+    /// `node` grant, every one audited.
+    async fn node_request(
+        &self,
+        front: &Arc<crate::daemon::Front>,
+        (device, peer): (&Device, SocketAddr),
+        request: crate::ipc::Request,
+        (user_verified, caller_is_agent): (bool, bool),
+    ) -> Reply {
+        if device.scopes.node {
+            let kind = app::kind(&request);
+            match front
+                .node_up_call(&device.name, request, user_verified, caller_is_agent)
+                .await
+            {
+                Ok(reply) => {
+                    let outcome = if reply.ok { "ok" } else { "failed" };
+                    self.audit
+                        .app_call(device, peer, &kind, "node", user_verified, outcome);
+                    Reply::App { reply }
+                }
+                Err(message) => {
+                    self.audit
+                        .app_call(device, peer, &kind, "node", user_verified, "refused");
+                    Reply::Refused { message }
+                }
+            }
+        } else {
+            self.audit.record(device, "node_denied", Some(peer), None);
+            Reply::Refused {
+                message: "device has no node grant".into(),
+            }
+        }
+    }
+
+    /// A compute node's multiplexed connection ([`Call::NodeApiMux`]): its
+    /// event streams and other Senate API requests sent on to this
+    /// machine's Senate server as [`Self::node_api`] sends them, its own
+    /// requests answered as [`Call::NodeRequest`] is; only for a device
+    /// with the `node` grant.
+    async fn node_api_mux(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+        gzip: bool,
+    ) -> anyhow::Result<()> {
+        if !device.scopes.node {
+            self.audit.record(device, "node_denied", Some(peer), None);
+            let message = "device has no node grant".to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        tracing::info!(target: telemetry::TARGET, device = %device.name, %peer, gzip, "node mux connected");
+        let served = node_api::serve_mux(
+            wire,
+            gzip,
+            node_api::MuxTiming::default(),
+            |request| front.node_api(request),
+            |request, user_verified, caller_is_agent| {
+                self.node_request(
+                    front,
+                    (device, peer),
+                    request,
+                    (user_verified, caller_is_agent),
+                )
+            },
+        )
+        .await;
+        tracing::info!(target: telemetry::TARGET, device = %device.name, %peer, "node mux closed");
+        served
     }
 
     /// One of a compute node's requests to this machine's Senate server
@@ -3393,7 +3761,8 @@ mod tests {
         assert!(parse(r#"{"version":9,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":10,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":11,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":12,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":13,"call":{"op":"list"}}"#)?.supported());
         // A drop or a file read is a v10 call: a v9 envelope does not have it.
         let drop = r#"{"op":"session_drop","session_id":"s","name":"a.png","kind":"file","wire_size":1,"gzip":false,"from_terminal":true}"#;
         assert!(!parse(&format!(r#"{{"version":9,"call":{drop}}}"#))?.supported());
@@ -3515,7 +3884,38 @@ mod tests {
         assert!(!parse(r#"{"version":6,"call":{"op":"app_watch","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session","gzip":true}}"#)?.supported());
         assert!(parse(r#"{"version":9,"call":{"op":"app_session"}}"#)?.supported());
-        assert_eq!(VERSION, NODE_TERMINAL);
+        assert_eq!(VERSION, NODE_MUX);
+        Ok(())
+    }
+
+    /// A node's multiplexed connection is version 12's, and only it: a
+    /// machine from before refuses it (and closes), and the node's other
+    /// calls are sent at their own versions, byte for byte as before.
+    #[test]
+    fn a_node_mux_is_version_twelve_and_older_node_calls_keep_theirs() -> anyhow::Result<()> {
+        fn parse(text: &str) -> anyhow::Result<Envelope> {
+            Ok(serde_json::from_str(text)?)
+        }
+        assert_eq!(Call::NodeApiMux { gzip: true }.version(), 12);
+        assert_eq!(Call::NodeApiMux { gzip: false }.version(), 12);
+        assert_eq!(
+            serde_json::to_string(&Call::NodeApiMux { gzip: true })?,
+            r#"{"op":"node_api_mux","gzip":true}"#
+        );
+        assert!(parse(r#"{"version":12,"call":{"op":"node_api_mux","gzip":true}}"#)?.supported());
+        assert!(!parse(r#"{"version":11,"call":{"op":"node_api_mux","gzip":true}}"#)?.supported());
+        assert_eq!(Call::NodeApi {}.version(), NODE);
+        assert_eq!(Call::NodeApiPool { gzip: true }.version(), POOL);
+        let request = Call::NodeRequest {
+            request: Box::new(crate::ipc::Request::Sessions),
+            user_verified: false,
+            caller_is_agent: false,
+        };
+        assert_eq!(request.version(), NODE);
+        assert_eq!(
+            serde_json::to_string(&request)?,
+            r#"{"op":"node_request","request":{"op":"sessions"}}"#
+        );
         Ok(())
     }
 
@@ -3633,6 +4033,56 @@ mod tests {
         assert!(!closed_early(&anyhow::Error::from(std::io::Error::from(
             std::io::ErrorKind::ConnectionRefused
         ))));
+    }
+
+    #[test]
+    fn remote_only_a_clean_close_says_a_machine_may_not_know_a_call() {
+        assert!(closed_cleanly(&Closed.into()));
+        assert!(closed_cleanly(&anyhow::Error::from(std::io::Error::from(
+            std::io::ErrorKind::UnexpectedEof
+        ))));
+        // A reset, a timeout or a dial that failed is the connection's.
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            assert!(!closed_cleanly(&anyhow::Error::from(std::io::Error::from(
+                kind
+            ))));
+        }
+        assert!(!closed_cleanly(&Refused("no".into()).into()));
+    }
+
+    #[tokio::test]
+    async fn remote_the_working_address_is_kept_for_the_next_process() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (service, _listener) = Service::for_test(&dir.path().join("remote")).await?;
+        let (_, credentials) = service.grant_for_test("phone", Scopes::default())?;
+        let machines = dir.path().join("home-remote").join("machines");
+        std::fs::create_dir_all(&machines)?;
+        let hint = machines.join("studio.reached");
+        let client = Client {
+            hint: Some(Arc::new(hint.clone())),
+            ..Client::from_credentials(&credentials)?
+        };
+        let mesh: SocketAddr = "100.64.0.7:7000".parse()?;
+        client.reached_now(mesh);
+        assert_eq!(read_reached_hint(&hint), Some(mesh));
+        assert_eq!(client.reached_at(), mesh);
+        // A later process starts there; a garbled hint is no address.
+        std::fs::write(&hint, "not an address")?;
+        assert_eq!(read_reached_hint(&hint), None);
+        // A home it cannot write to dials as before.
+        let unwritable = Client {
+            hint: Some(Arc::new(dir.path().join("missing").join("x.reached"))),
+            ..Client::from_credentials(&credentials)?
+        };
+        unwritable.reached_now(mesh);
+        assert_eq!(unwritable.reached_at(), mesh);
+        Ok(())
     }
 
     #[tokio::test]

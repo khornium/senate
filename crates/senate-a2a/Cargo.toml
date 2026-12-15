@@ -11,6 +11,7 @@ description = "An Agent2Agent (A2A v1.0) agent as a Senate senator: agent card d
 senate-core = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+chrono = { workspace = true }
 eventsource-stream = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }

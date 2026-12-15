@@ -10,6 +10,11 @@ on:
         description: "Existing git tag to build and attach binaries to (defaults to ref name when dispatched on a tag)"
         required: false
         type: string
+      dry_run:
+        description: "Build without publishing: macOS signing is optional and nothing is uploaded to the GitHub Release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -18,12 +23,20 @@ concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  # The Apple Team ID every official macOS artifact must be signed by. The
+  # auto-updater and the CDHash pins require it of senate (dev.senate.cli),
+  # senated (dev.senate.daemon) and Senate.app (ai.elata.senate.macos); a fork
+  # with its own Developer ID sets the repository variable instead.
+  SENATE_RELEASE_TEAM_ID: ${{ vars.SENATE_RELEASE_TEAM_ID || 'C9389K29F8' }}
+
 jobs:
   prepare:
     name: Resolve release tag
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      official: ${{ steps.tag.outputs.official }}
     steps:
       - name: Determine tag
         id: tag
@@ -31,6 +44,7 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
@@ -47,7 +61,19 @@ jobs:
               exit 1
               ;;
           esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # Every run except a dry run publishes to the v* release (a pushed
+          # tag, or a dispatch that re-attaches assets to one), so every such
+          # run is official: it must ship Developer ID signed macOS artifacts.
+          if [ "$DRY_RUN" = "true" ]; then
+            official=false
+            echo "::notice::Dry run for $TAG: macOS signing is optional and nothing is published"
+          else
+            official=true
+          fi
+          {
+            echo "tag=$TAG"
+            echo "official=$official"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
@@ -115,15 +141,16 @@ jobs:
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          OFFICIAL: ${{ needs.prepare.outputs.official }}
         run: |
           set -euo pipefail
-          if [ -z "$MACOS_CERT_P12_BASE64" ]; then
-            echo "::warning::MACOS_CERT_P12_BASE64 is not configured; macOS binaries will be ad-hoc signed without SENATE_PERSON_TEAM_ID (hosted sessions require a signed build on macOS)."
+          if [ -z "$MACOS_CERT_P12_BASE64" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
+            if [ "$OFFICIAL" = "true" ]; then
+              echo "::error::MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD are required for an official v* release: macOS auto-update and the CDHash pins accept only Developer ID binaries from team $SENATE_RELEASE_TEAM_ID. Configure both secrets, or dispatch with dry_run to build without publishing."
+              exit 1
+            fi
+            echo "::warning::Dry run without MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD; macOS binaries will be ad-hoc signed without SENATE_PERSON_TEAM_ID and are not published."
             exit 0
-          fi
-          if [ -z "$MACOS_CERT_PASSWORD" ]; then
-            echo "error: MACOS_CERT_PASSWORD must be set when MACOS_CERT_P12_BASE64 is configured" >&2
-            exit 1
           fi
 
           keychain="$RUNNER_TEMP/senate-signing.keychain-db"
@@ -159,6 +186,10 @@ jobs:
             | sed -n 's/^ *organizationalUnitName *= *//p' | head -1)"
           if [ -z "$team" ]; then
             echo "error: could not extract Apple Team ID (subject.OU) from signing certificate $identity" >&2
+            exit 1
+          fi
+          if [ "$team" != "$SENATE_RELEASE_TEAM_ID" ]; then
+            echo "::error::signing certificate $identity is from team $team, but releases must be signed by team $SENATE_RELEASE_TEAM_ID" >&2
             exit 1
           fi
 
@@ -197,6 +228,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
           CROSS: ${{ matrix.cross }}
+          OFFICIAL: ${{ needs.prepare.outputs.official }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
@@ -215,12 +247,18 @@ jobs:
                 --sign "$SIGN_IDENTITY" --timestamp "${stage}/senate"
               codesign --force --options runtime --identifier dev.senate.daemon \
                 --sign "$SIGN_IDENTITY" --timestamp "${stage}/senated"
-              codesign --verify --strict \
-                -R "=anchor apple generic and identifier \"dev.senate.cli\" and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
-                "${stage}/senate"
-              codesign --verify --strict \
-                -R "=anchor apple generic and identifier \"dev.senate.daemon\" and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
-                "${stage}/senated"
+              # The Designated Requirement the updater checks before it
+              # installs: Apple-anchored, this identifier, the release team.
+              if [ -z "${TEAM_ID:-}" ] || [ "$TEAM_ID" != "$SENATE_RELEASE_TEAM_ID" ]; then
+                echo "::error::TEAM_ID '${TEAM_ID:-}' is not the release team $SENATE_RELEASE_TEAM_ID" >&2
+                exit 1
+              fi
+              for pair in senate:dev.senate.cli senated:dev.senate.daemon; do
+                bin="${pair%%:*}" id="${pair#*:}"
+                codesign --verify --strict --verbose=2 \
+                  -R "=anchor apple generic and identifier \"$id\" and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+                  "${stage}/${bin}"
+              done
 
               if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
                 notary_zip="$RUNNER_TEMP/senate-${TAG}-${TARGET}-notary.zip"
@@ -235,6 +273,10 @@ jobs:
                 echo "::warning::APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD not configured; signed macOS CLI binaries were not notarized."
               fi
             else
+              if [ "$OFFICIAL" = "true" ]; then
+                echo "::error::refusing to package ad-hoc signed macOS binaries for an official release" >&2
+                exit 1
+              fi
               codesign --force --sign - "${stage}/senate"
               codesign --force --sign - "${stage}/senated"
             fi
@@ -308,35 +350,48 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
       TAG: ${{ needs.prepare.outputs.tag }}
+      OFFICIAL: ${{ needs.prepare.outputs.official }}
     steps:
-      - name: Skip when macOS signing certificate is unavailable
-        if: ${{ env.MACOS_CERT_P12_BASE64 == '' }}
-        run: echo "MACOS_CERT_P12_BASE64 is not configured; skipping signed Senate.app DMG build"
+      - name: Require macOS signing credentials for official releases
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ]; then
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$OFFICIAL" = "true" ]; then
+            echo "::error::MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD are required for an official v* release: it must ship a Developer ID signed Senate-<version>.dmg (ai.elata.senate.macos, team $SENATE_RELEASE_TEAM_ID). Configure both secrets, or dispatch with dry_run to build without publishing."
+            exit 1
+          fi
+          echo "::notice::Dry run without macOS signing credentials; skipping the Senate.app DMG build"
+          echo "sign=false" >> "$GITHUB_OUTPUT"
 
       - name: Checkout ${{ needs.prepare.outputs.tag }}
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Install Rust toolchain and xcodegen
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
 
       - name: Cache Cargo dependencies
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: release-macos-app
 
       - name: Install xcodegen
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         run: brew install xcodegen
 
       - name: Select Xcode 27
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -349,7 +404,7 @@ jobs:
           swift --version
 
       - name: Import macOS signing certificate and notary profile
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -393,6 +448,10 @@ jobs:
             echo "error: could not extract Apple Team ID (subject.OU) from signing certificate $identity" >&2
             exit 1
           fi
+          if [ "$team" != "$SENATE_RELEASE_TEAM_ID" ]; then
+            echo "::error::signing certificate $identity is from team $team, but releases must be signed by team $SENATE_RELEASE_TEAM_ID" >&2
+            exit 1
+          fi
 
           notarize=0
           if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
@@ -407,11 +466,12 @@ jobs:
           {
             echo "SIGN_KEYCHAIN=$keychain"
             echo "SIGN_IDENTITY=$identity"
+            echo "TEAM_ID=$team"
             echo "NOTARIZE=$notarize"
           } >> "$GITHUB_ENV"
 
       - name: Build, sign, and package Senate.app DMG
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -420,18 +480,53 @@ jobs:
           else
             SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh --no-notarize
           fi
-          # The app carries its own senate and senated (app-managed daemon).
-          for helper in senate senated; do
-            test -x "apps/macos/build/release/Senate.app/Contents/Helpers/$helper"
-          done
           version="${TAG#v}"
           dmg="apps/macos/build/release/Senate-${version}.dmg"
+
+          # Check what ships against the Designated Requirements the updater
+          # and the CDHash pins enforce, before anything is uploaded: the built
+          # Senate.app and its helpers, the DMG, then the Senate.app inside it
+          # (mounted read-only).
+          if [ -z "${TEAM_ID:-}" ] || [ "$TEAM_ID" != "$SENATE_RELEASE_TEAM_ID" ]; then
+            echo "::error::TEAM_ID '${TEAM_ID:-}' is not the release team $SENATE_RELEASE_TEAM_ID" >&2
+            exit 1
+          fi
+          requirement() {
+            printf '=anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s"' "$1" "$TEAM_ID"
+          }
+          verify_app() {
+            local app="$1" plist="$1/Contents/Info.plist"
+            # Nested code is checked for validity, then the bundle itself (not
+            # its helpers) against the app's requirement.
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --strict --verbose=2 -R "$(requirement ai.elata.senate.macos)" "$app"
+            # The app carries its own senate and senated (app-managed daemon).
+            codesign --verify --strict --verbose=2 -R "$(requirement dev.senate.cli)" "$app/Contents/Helpers/senate"
+            codesign --verify --strict --verbose=2 -R "$(requirement dev.senate.daemon)" "$app/Contents/Helpers/senated"
+            bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+            bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+            if [ "$bundle_id" != "ai.elata.senate.macos" ] || [ "$bundle_version" != "$version" ]; then
+              echo "::error::$app is $bundle_id $bundle_version, expected ai.elata.senate.macos $version" >&2
+              exit 1
+            fi
+          }
+          verify_app apps/macos/build/release/Senate.app
+          codesign --verify --strict --verbose=2 \
+            -R "=anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$dmg"
+          mnt="$RUNNER_TEMP/senate-dmg"
+          mkdir -p "$mnt"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
+          trap 'hdiutil detach -force "$mnt" >/dev/null 2>&1 || true' EXIT
+          verify_app "$mnt/Senate.app"
+          hdiutil detach "$mnt" >/dev/null
+          trap - EXIT
+
           mkdir -p dist
           cp "$dmg" "dist/Senate-${version}.dmg"
           (cd dist && shasum -a 256 "Senate-${version}.dmg" > "Senate-${version}.dmg.sha256")
 
       - name: Upload macOS DMG artifact
-        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        if: steps.signing.outputs.sign == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: release-macos-dmg
@@ -450,7 +545,10 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, build, build-macos-app]
+    if: needs.prepare.outputs.official == 'true'
     runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -462,8 +560,42 @@ jobs:
       - name: Generate combined SHA256SUMS.txt
         run: |
           set -euo pipefail
+          shopt -s nullglob
           cd dist
-          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          version="${TAG#v}"
+          assets=(*.tar.gz *.zip *.dmg)
+          # Both macOS artifacts are required: the updater reads them.
+          for required in "senate-${TAG}-aarch64-apple-darwin.tar.gz" "Senate-${version}.dmg"; do
+            if [ ! -s "$required" ]; then
+              echo "::error::required release asset $required is missing or empty" >&2
+              exit 1
+            fi
+          done
+          # Every asset is non-empty, for this tag, and matches the checksum
+          # its build job wrote; every checksum file has its asset.
+          for asset in "${assets[@]}"; do
+            case "$asset" in
+              "senate-${TAG}-"*|"Senate-${version}.dmg") ;;
+              *) echo "::error::unexpected release asset $asset" >&2; exit 1 ;;
+            esac
+            if [ ! -s "$asset" ] || [ ! -s "$asset.sha256" ]; then
+              echo "::error::$asset or its .sha256 is missing or empty" >&2
+              exit 1
+            fi
+            sha256sum -c "$asset.sha256"
+          done
+          for sum in *.sha256; do
+            [ -e "${sum%.sha256}" ] || { echo "::error::$sum has no asset" >&2; exit 1; }
+          done
+          # Hashed here, over exactly the files this run uploads.
+          sorted=()
+          while IFS= read -r name; do sorted+=("$name"); done < <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)
+          sha256sum "${sorted[@]}" > SHA256SUMS.txt
+          if [ ! -s SHA256SUMS.txt ] || [ "$(wc -l < SHA256SUMS.txt)" -ne "${#assets[@]}" ]; then
+            echo "::error::SHA256SUMS.txt does not cover the ${#assets[@]} release assets" >&2
+            exit 1
+          fi
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -471,19 +603,52 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.sha256 dist/SHA256SUMS.txt)
+          assets=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.sha256)
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            # A rerun (say, of a job whose runner was never acquired) finds
+            # the release and some or all of its assets from the earlier
+            # attempt; --clobber replaces them so the rerun completes. Only
+            # an official run gets here, so what it replaces them with is
+            # Developer ID signed and verified above. SHA256SUMS.txt goes
+            # last, so it is never published ahead of the files it hashes.
             gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" --clobber
+            gh release upload "$TAG" --repo "$GH_REPO" dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" --repo "$GH_REPO" \
-              "${assets[@]}" \
+              "${assets[@]}" dist/SHA256SUMS.txt \
               --title "Senate $TAG" \
               --generate-notes
           fi
+
+      - name: Verify published assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          published="$RUNNER_TEMP/published"
+          rm -rf "$published"
+          mkdir -p "$published"
+          # What a client downloads, hashed against the published SHA256SUMS.txt.
+          gh release download "$TAG" --repo "$GH_REPO" --dir "$published" --pattern SHA256SUMS.txt
+          cmp dist/SHA256SUMS.txt "$published/SHA256SUMS.txt"
+          while read -r _ name; do
+            gh release download "$TAG" --repo "$GH_REPO" --dir "$published" --pattern "$name"
+          done < "$published/SHA256SUMS.txt"
+          (cd "$published" && sha256sum -c SHA256SUMS.txt)
+          # An asset attached outside this workflow is not in SHA256SUMS.txt.
+          gh release view "$TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name' \
+            | while read -r name; do
+                case "$name" in
+                  SHA256SUMS.txt|*.sha256) continue ;;
+                esac
+                if ! awk -v n="$name" '$2 == n { found = 1 } END { exit !found }' "$published/SHA256SUMS.txt"; then
+                  echo "::warning::release asset $name is not covered by SHA256SUMS.txt"
+                fi
+              done
 
   update-homebrew-tap:
     name: Update Homebrew tap

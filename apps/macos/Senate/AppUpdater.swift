@@ -3,20 +3,25 @@ import CodableKit
 import CryptoKit
 import Foundation
 import Observation
-import Security
 import SwiftUI
 
 /// Senate.app updating itself from the GitHub release, with nothing but
 /// Foundation, CryptoKit and the system's own tools.
 ///
-/// A check is one HTTPS GET of the latest release (no telemetry): on launch
-/// at most once a day while "Automatically check for updates" is on, and
-/// whenever asked (the Senate menu, Settings). Installing downloads
-/// `Senate-<version>.dmg` and `SHA256SUMS.txt`, refuses a DMG whose SHA-256
-/// is not the one listed, mounts it, refuses an app that is not validly
-/// signed by the same team as this one (and is not Senate at that
-/// version), copies it beside this one, and hands a small script the swap:
-/// it waits for this app to quit, moves the new one into place and opens it.
+/// A check is one HTTPS GET of the latest release (no telemetry). Nothing is
+/// fetched unless the person opted in: "Automatically check for updates"
+/// (off until they turn it on), or a daemon `[update]` policy of `notify` or
+/// `auto` that a local person confirmed (`effective`, never the file's
+/// word alone: agents can write `senate.toml`). Opted in, it looks every
+/// six hours while the app runs; and whenever asked (the Senate menu,
+/// Settings). Installing downloads `Senate-<version>.dmg` (at most 512 MiB)
+/// and `SHA256SUMS.txt`, refuses a DMG whose SHA-256 is not the one listed,
+/// mounts it, refuses an app that is not Senate at that version or does
+/// not satisfy Senate's Developer ID requirement (the app and both of its
+/// helpers, each by its own identifier and team `C9389K29F8`), copies it
+/// beside this one, checks the copy the same way again, and hands a small
+/// script the swap: it waits for this app to quit, moves the new one into
+/// place and opens it.
 @Observable
 final class AppUpdater {
     static let shared = AppUpdater()
@@ -24,7 +29,20 @@ final class AppUpdater {
     nonisolated static let autoCheckKey = "autoCheckUpdates"
     nonisolated static let lastCheckKey = "lastUpdateCheck"
     nonisolated static let latestURL = URL(string: "https://api.github.com/repos/oops-rs/senate/releases/latest")!
-    nonisolated static let checkInterval: TimeInterval = 24 * 60 * 60
+    /// How long after a check the next one is due, while opted in.
+    nonisolated static let checkInterval: TimeInterval = 6 * 60 * 60
+    /// How often the background loop wakes to see whether a check is due
+    /// (a Mac that slept through the due time checks soon after it wakes).
+    nonisolated static let tickInterval: TimeInterval = 60 * 60
+    /// The most a DMG may be: larger is refused, mid-download.
+    nonisolated static let maxDmgBytes: Int64 = 512 * 1024 * 1024
+    /// The most `SHA256SUMS.txt` may be.
+    nonisolated static let maxSumsBytes: Int64 = 1024 * 1024
+    /// Senate's Apple Developer team: the only signer accepted.
+    nonisolated static let teamID = "C9389K29F8"
+    /// The identifiers Senate's release signs with.
+    nonisolated static let appIdentifier = "ai.elata.senate.macos"
+    nonisolated static let helperIdentifiers = ["senate": "dev.senate.cli", "senated": "dev.senate.daemon"]
 
     nonisolated struct Release: Equatable, Sendable {
         let version: String
@@ -51,7 +69,16 @@ final class AppUpdater {
     /// Opens the update window; set by the app once it can open windows.
     @ObservationIgnored var present: (() -> Void)?
     let current: String
+    /// The `[update]` mode in force on this Mac's daemon (`off`, `notify`,
+    /// `auto`), as a local person confirmed it; `off` until read.
+    var daemonMode = "off" {
+        didSet {
+            guard daemonMode != oldValue, optedIn else { return }
+            Task { await self.checkIfDue() }
+        }
+    }
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var periodic: Task<Void, Never>?
 
     init(
         current: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
@@ -61,9 +88,18 @@ final class AppUpdater {
         self.defaults = defaults
     }
 
-    /// On unless turned off.
+    /// Off until the person turns it on: no request leaves this Mac on its
+    /// own before they do.
     var autoCheck: Bool {
-        defaults.object(forKey: Self.autoCheckKey) == nil ? true : defaults.bool(forKey: Self.autoCheckKey)
+        defaults.bool(forKey: Self.autoCheckKey)
+    }
+
+    /// The person asked for background checks: here, or by confirming a
+    /// daemon policy that looks for releases.
+    var optedIn: Bool { Self.optedIn(autoCheck: autoCheck, daemonMode: daemonMode) }
+
+    nonisolated static func optedIn(autoCheck: Bool, daemonMode: String) -> Bool {
+        autoCheck || daemonMode == "notify" || daemonMode == "auto"
     }
 
     var busy: Bool {
@@ -79,11 +115,29 @@ final class AppUpdater {
         return now.timeIntervalSince(last) >= checkInterval
     }
 
-    /// The launch check: only when on and a day has passed; quiet unless
-    /// there is something new.
-    func checkOnLaunch(now: Date = Date()) async {
-        guard Self.dueForCheck(auto: autoCheck, last: defaults.object(forKey: Self.lastCheckKey) as? Date, now: now) else { return }
+    /// A background check: only when opted in and one is due; quiet
+    /// unless there is something new.
+    func checkIfDue(now: Date = Date()) async {
+        guard Self.dueForCheck(auto: optedIn, last: defaults.object(forKey: Self.lastCheckKey) as? Date, now: now) else { return }
         await check(manual: false)
+    }
+
+    /// Check now if due, then every `tickInterval` see whether one is due
+    /// again, for as long as the app runs: a menu-bar app runs for weeks.
+    /// Opted out, each tick does nothing at all. Once.
+    func startPeriodicChecks() {
+        guard periodic == nil else { return }
+        periodic = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.checkIfDue()
+                try? await Task.sleep(for: .seconds(Self.tickInterval))
+            }
+        }
+    }
+
+    func stopPeriodicChecks() {
+        periodic?.cancel()
+        periodic = nil
     }
 
     /// Ask GitHub for the latest release. A manual check always says what
@@ -126,9 +180,11 @@ final class AppUpdater {
                 .appendingPathComponent("senate-update-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: dir) }
-            let sumsFile = try await Self.download(sumsURL, to: dir.appendingPathComponent("SHA256SUMS.txt"), current: current)
+            let sumsFile = try await Self.download(sumsURL, to: dir.appendingPathComponent("SHA256SUMS.txt"),
+                                                   current: current, limit: Self.maxSumsBytes)
             let sums = try String(contentsOf: sumsFile, encoding: .utf8)
-            let dmg = try await Self.download(dmgURL, to: dir.appendingPathComponent(release.dmgName), current: current) { [weak self] fraction in
+            let dmg = try await Self.download(dmgURL, to: dir.appendingPathComponent(release.dmgName),
+                                              current: current, limit: Self.maxDmgBytes) { [weak self] fraction in
                 Task { @MainActor in
                     guard let self, case .downloading = self.phase else { return }
                     self.phase = .downloading(fraction)
@@ -247,20 +303,40 @@ final class AppUpdater {
         return try parseRelease(data)
     }
 
+    /// Download `url` to `destination`: at most `limit` bytes, refused by
+    /// its announced length, cancelled as soon as more arrive, and checked
+    /// again on the file.
     nonisolated static func download(
-        _ url: URL, to destination: URL, current: String,
+        _ url: URL, to destination: URL, current: String, limit: Int64,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
-        let tap = ProgressTap(progress)
-        let (file, response) = try await URLSession.shared.download(for: request(url, current: current), delegate: tap)
+        let tap = ProgressTap(progress, limit: limit)
+        let file: URL
+        let response: URLResponse
+        do {
+            (file, response) = try await URLSession.shared.download(for: request(url, current: current), delegate: tap)
+        } catch {
+            if tap.exceeded { throw Failure(L("update.too_large", url.lastPathComponent)) }
+            throw error
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             try? FileManager.default.removeItem(at: file)
             throw Failure(L("update.http_status", Int64(status)))
         }
+        let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? nil
+        guard !tap.exceeded, !exceeds(limit: limit, announced: response.expectedContentLength, received: size ?? Int64.max) else {
+            try? FileManager.default.removeItem(at: file)
+            throw Failure(L("update.too_large", url.lastPathComponent))
+        }
         try? FileManager.default.removeItem(at: destination)
         try FileManager.default.moveItem(at: file, to: destination)
         return destination
+    }
+
+    /// More than `limit` bytes were announced (`-1`: unknown) or received.
+    nonisolated static func exceeds(limit: Int64, announced: Int64, received: Int64) -> Bool {
+        announced > limit || received > limit
     }
 
     // MARK: Checks
@@ -316,18 +392,48 @@ final class AppUpdater {
         }
     }
 
-    /// The team that signed the code at `url`, if any.
-    nonisolated static func team(of url: URL) -> String? {
-        var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return nil }
-        var info: CFDictionary?
-        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let dict = info as? [String: Any] else { return nil }
-        return dict[kSecCodeInfoTeamIdentifier as String] as? String
+    /// Senate's Developer ID requirement for code signed as `identifier`,
+    /// as `codesign -R` takes it (a leading `=`: the text itself, not a
+    /// file): an Apple-anchored certificate whose leaf is Senate's team.
+    nonisolated static func requirement(_ identifier: String) -> String {
+        "=anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(teamID)\""
     }
 
-    /// Mount the DMG, check its Senate.app and copy it beside `target` (the
-    /// same volume, so the swap is a rename). Returns the copy.
+    /// The `codesign` runs a Senate.app must pass, each exit 0: the bundle
+    /// valid, strictly and with everything nested in it; the bundle against
+    /// Senate's requirement for the app; each helper against its own.
+    nonisolated static func signatureChecks(app: URL) -> [[String]] {
+        let helpers = app.appendingPathComponent("Contents/Helpers", isDirectory: true)
+        return [
+            ["--verify", "--deep", "--strict", app.path],
+            ["--verify", "--strict", "-R", requirement(appIdentifier), app.path],
+        ] + ["senate", "senated"].map { name in
+            ["--verify", "--strict", "-R", requirement(helperIdentifiers[name]!), helpers.appendingPathComponent(name).path]
+        }
+    }
+
+    /// The app at `app` is Senate at `version` (by its bundle) and passes
+    /// every [`signatureChecks`]; else it throws.
+    nonisolated static func verifyApp(_ app: URL, version: String) throws {
+        guard let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+              info["CFBundleIdentifier"] as? String == appIdentifier,
+              info["CFBundleShortVersionString"] as? String == version else {
+            throw Failure(L("update.not_senate", version))
+        }
+        for args in signatureChecks(app: app) {
+            let result = try ManagedDaemon.run(
+                URL(fileURLWithPath: "/usr/bin/codesign"), args,
+                environment: ProcessInfo.processInfo.environment, timeout: 120)
+            guard result.status == 0 else {
+                Log.app.error("update: codesign \(args.joined(separator: " "), privacy: .public): \(result.output, privacy: .public)")
+                throw Failure(L("update.bad_signature"))
+            }
+        }
+    }
+
+    /// Mount the DMG, check its Senate.app, copy it beside `target` (the
+    /// same volume, so the swap is a rename) and check the copy again: what
+    /// is checked is what is swapped in. Returns the copy.
     nonisolated static func stage(dmg: URL, version: String, beside target: URL) throws -> URL {
         let attach = try ManagedDaemon.run(
             URL(fileURLWithPath: "/usr/bin/hdiutil"),
@@ -341,18 +447,7 @@ final class AppUpdater {
                                        environment: ProcessInfo.processInfo.environment, timeout: 60)
         }
         let app = URL(fileURLWithPath: mount).appendingPathComponent("Senate.app", isDirectory: true)
-        guard let bundle = Bundle(url: app),
-              bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
-              bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version else {
-            throw Failure(L("update.not_senate", version))
-        }
-        let verify = try ManagedDaemon.run(
-            URL(fileURLWithPath: "/usr/bin/codesign"), ["--verify", "--deep", "--strict", app.path],
-            environment: ProcessInfo.processInfo.environment, timeout: 120)
-        guard verify.status == 0 else { throw Failure(L("update.bad_signature")) }
-        if let mine = team(of: Bundle.main.bundleURL), team(of: app) != mine {
-            throw Failure(L("update.bad_signature"))
-        }
+        try verifyApp(app, version: version)
         let staged = target.deletingLastPathComponent()
             .appendingPathComponent(".Senate-\(version)-\(UUID().uuidString.prefix(8)).app", isDirectory: true)
         let copy = try ManagedDaemon.run(
@@ -361,6 +456,12 @@ final class AppUpdater {
         guard copy.status == 0 else {
             try? FileManager.default.removeItem(at: staged)
             throw Failure(L("update.not_writable", target.deletingLastPathComponent().path))
+        }
+        do {
+            try verifyApp(staged, version: version)
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
         }
         return staged
     }
@@ -409,20 +510,36 @@ final class AppUpdater {
     }
 }
 
-/// Download progress, from the task's `Progress`.
+/// Download progress, from the task's `Progress`; and the byte cap: the
+/// task is cancelled once more than `limit` bytes are announced or arrive.
 private nonisolated final class ProgressTap: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let report: (@Sendable (Double) -> Void)?
-    private var observation: NSKeyValueObservation?
+    private let limit: Int64
+    private let lock = NSLock()
+    private var observations: [NSKeyValueObservation] = []
+    private var _exceeded = false
+    /// The download was cut off for being larger than `limit`.
+    var exceeded: Bool { lock.withLock { _exceeded } }
 
-    init(_ report: (@Sendable (Double) -> Void)?) {
+    init(_ report: (@Sendable (Double) -> Void)?, limit: Int64) {
         self.report = report
+        self.limit = limit
     }
 
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let limit = self.limit
+        let sizes = task.observe(\.countOfBytesReceived) { [weak self] task, _ in
+            guard let self, AppUpdater.exceeds(limit: limit, announced: task.countOfBytesExpectedToReceive,
+                                               received: task.countOfBytesReceived) else { return }
+            self.lock.withLock { self._exceeded = true }
+            task.cancel()
+        }
+        lock.withLock { observations.append(sizes) }
         guard let report else { return }
-        observation = task.progress.observe(\.fractionCompleted) { progress, _ in
+        let progress = task.progress.observe(\.fractionCompleted) { progress, _ in
             report(progress.fractionCompleted)
         }
+        lock.withLock { observations.append(progress) }
     }
 }
 

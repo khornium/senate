@@ -141,6 +141,34 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         lock.withLock { machinesAsked += 1 }
         return machineList
     }
+    /// What `updateStatus()` answers; `confirmUpdatePolicy` and
+    /// `applyUpdate` change it as the daemon would.
+    var update = fakeUpdateStatus()
+    /// What each `applyUpdate` was given, in order.
+    private(set) var applied: [(version: String?, restart: Bool, machines: [String], userVerified: Bool)] = []
+    func updateStatus() async throws -> UpdateStatusView {
+        try record("updateStatus")
+        return update
+    }
+    func confirmUpdatePolicy(userVerified: Bool) async throws -> UpdateStatusView {
+        try record("confirmUpdatePolicy \(userVerified)")
+        if let pending = update.policy.pendingConfirmation {
+            update.policy.accepted = pending
+            update.policy.effective = pending
+            update.policy.pendingConfirmation = nil
+        }
+        return update
+    }
+    func applyUpdate(version: String?, restart: Bool, machines: [String], userVerified: Bool) async throws -> UpdateApplyView {
+        try record("applyUpdate \(version ?? "latest") \(machines.joined(separator: ","))")
+        lock.withLock { applied.append((version, restart, machines, userVerified)) }
+        let target = version ?? update.latestVersion ?? update.currentVersion
+        update.phase = "swapped"
+        update.phaseVersion = target
+        update.restartPending = true
+        return UpdateApplyView(version: target, phase: "swapped", restartRequired: !restart, stagedAppPath: nil,
+                               notes: machines.map { "\($0): requested" })
+    }
     /// The machine the last `spawnSession` was given.
     var spawnedOn: String??
     func spawnSession(committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?, machine: String?) async throws -> SpawnedSession {
@@ -574,6 +602,8 @@ extension FakeCore {
         }
         d.state = approve ? .approved : .rejected
         d.vote = ProposalVoteView(by: "alice", approved: approve, reason: reason, revision: expectedRevision, at: .now)
+        // Approving an action also writes its dispatch to the seat.
+        d.dispatchSeq = approve && d.effectKind == .action ? rootSeq + 51 : nil
         let resolved = d
         lock.withLock { proposalDetails[key] = resolved }
         return resolved
@@ -645,6 +675,25 @@ func orderSpec(_ name: String = "nightly-audit", state: OrderStateView = .active
         intakeDispatch: .onSchedule, batchLimit: 5, maxPending: 50, state: state)
 }
 
+/// The action an action proposal hands `deployer`, as the core renders it:
+/// hidden characters (a bidi override, a zero-width space) escaped.
+func actionSpec(expiresAt: Date? = Date(timeIntervalSince1970: 1_893_553_445)) -> ActionSpecView {
+    ActionSpecView(
+        seat: "senator::deployer", action: "deploy",
+        params: [ActionParamView(key: "region", value: "eu\\u{200b}-west"),
+                 ActionParamView(key: "target", value: "prod\\u{202e}gnp.exe")],
+        commitSha: "0123456789abcdef0123456789abcdef01234567", expiresAt: expiresAt,
+        canonical: """
+        action: deploy
+        seat: senator::deployer
+        commit_sha: 0123456789abcdef0123456789abcdef01234567
+        expires_at: 2030-01-02T03:04:05Z
+        params:
+          region: eu\\u{200b}-west
+          target: prod\\u{202e}gnp.exe
+        """)
+}
+
 /// An open proposal, read whole.
 func proposalDetail(
     _ root: UInt64, _ title: String, committee: String = "refund-v2",
@@ -655,9 +704,10 @@ func proposalDetail(
         revisionCount: 1, title: title, author: "[senator::claude]", authorDisplay: "claude",
         createdAt: Date(timeIntervalSince1970: 1000), updatedAt: Date(timeIntervalSince1970: 1000), state: .open,
         legacy: legacy, resolution: "Resolve: \(title)", effectKind: effect, agendaSpec: nil,
-        orderSpec: effect == .standingOrder ? orderSpec() : nil, bodyMarkdown: "## Why\n\nIt needs **you**.",
+        orderSpec: effect == .standingOrder ? orderSpec() : nil, actionSpec: effect == .action ? actionSpec() : nil,
+        bodyMarkdown: "## Why\n\nIt needs **you**.",
         bodyTruncated: false, bodyHtml: "<h2>Why</h2>", originOrder: "triage", originOrderRev: 3,
-        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil)
+        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil, dispatchSeq: nil)
 }
 
 /// The Governance sheet's read of refund-v2.
@@ -821,9 +871,29 @@ func entry(_ seq: UInt64, _ text: String, user: Bool = false) -> TimelineEntry {
 /// A machine of the control plane, as `machines()` answers.
 func machineSummary(
     _ name: String, controlPlane: Bool = false, here: Bool = false, online: Bool = true,
-    profiles: [LaunchProfileView] = [], hardware: String? = nil
+    profiles: [LaunchProfileView] = [], hardware: String? = nil, version: String = "0.34.1",
+    updateCapable: Bool = false, updateAvailable: String? = nil, updatePhase: String? = nil
 ) -> MachineSummary {
     MachineSummary(
         name: name, isLocal: controlPlane, isHere: here, online: online, os: "macos", arch: "aarch64",
-        version: "0.34.1", sessionCount: 1, profiles: profiles, hardware: hardware)
+        version: version, sessionCount: 1, profiles: profiles, hardware: hardware,
+        updateCapable: updateCapable, updateAvailable: updateAvailable, updatePhase: updatePhase)
+}
+
+/// An `[update]` policy, as the core reports it.
+nonisolated func updateConfig(_ mode: String, remote: Bool = false) -> UpdateConfigView {
+    UpdateConfigView(mode: mode, remote: remote)
+}
+
+/// `updateStatus()` of a daemon running 0.37.2 that knows of 0.38.0, whose
+/// `senate.toml` asks for `auto` with `remote` a person never confirmed: in
+/// force, `off`.
+nonisolated func fakeUpdateStatus(current: String = "0.37.2", pending: UpdateConfigView? = updateConfig("auto", remote: true)) -> UpdateStatusView {
+    UpdateStatusView(
+        currentVersion: current, latestVersion: "0.38.0", updateAvailable: true,
+        policy: UpdatePolicyView(
+            configured: pending ?? updateConfig("off"), accepted: updateConfig("off"), effective: updateConfig("off"),
+            pendingConfirmation: pending, clampReason: nil, clampDetail: nil, configError: nil, capable: true),
+        phase: "available", phaseVersion: "0.38.0", phaseError: nil, restartPending: false,
+        stagedAppPath: nil, highWaterVersion: nil, lastCheckedAt: nil)
 }

@@ -48,7 +48,11 @@ fn render(reply: &MachinesReply, now: DateTime<Utc>, locale: Locale) -> String {
         .map(|machine| {
             [
                 machine.name.clone(),
-                status(machine, machine.name == reply.local, now, locale),
+                with_update(
+                    status(machine, machine.name == reply.local, now, locale),
+                    machine,
+                    locale,
+                ),
                 role(machine, locale),
                 os_arch(machine),
                 machine.session_count.to_string(),
@@ -104,6 +108,32 @@ fn status(machine: &MachineInfo, here: bool, now: DateTime<Utc>, locale: Locale)
         }
         None => offline.to_owned(),
     }
+}
+
+/// `status`, and where the machine's update stands when there is
+/// something to say: an update in progress or failed, else a newer
+/// release it knows of.
+fn with_update(status: String, machine: &MachineInfo, locale: Locale) -> String {
+    match update_note(machine, locale) {
+        Some(note) => locale.pick(format!("{status}，{note}"), format!("{status}, {note}")),
+        None => status,
+    }
+}
+
+fn update_note(machine: &MachineInfo, locale: Locale) -> Option<String> {
+    match machine.update_phase.as_deref() {
+        Some("staged" | "swapped") => {
+            return Some(locale.pick("更新中…", "updating…").to_owned());
+        }
+        Some("failed") => return Some(locale.pick("更新失败", "update failed").to_owned()),
+        _ => {}
+    }
+    let version = machine
+        .update_available
+        .as_deref()
+        .filter(|version| !version.is_empty())?;
+    let version = version.trim_start_matches('v');
+    Some(locale.pick(format!("可更新到 v{version}"), format!("update v{version}")))
 }
 
 fn role(machine: &MachineInfo, locale: Locale) -> String {
@@ -172,6 +202,9 @@ mod tests {
             trusted_repos: Vec::new(),
             session_count: 0,
             hardware: None,
+            update_capable: false,
+            update_available: None,
+            update_phase: None,
         }
     }
 
@@ -247,6 +280,40 @@ mod tests {
         assert_eq!(profiles(&node), "review");
         node.profiles = vec![profile(&"x".repeat(40))];
         assert_eq!(profiles(&node), "x".repeat(40), "one name is never dropped");
+    }
+
+    #[test]
+    fn the_status_says_where_an_update_stands() {
+        let now = Utc::now();
+        let mut studio = machine("studio", true, true);
+        studio.update_available = Some("0.38.0".to_owned());
+        let mut mini = machine("mini", false, true);
+        mini.update_available = Some("v0.38.0".to_owned());
+        mini.update_phase = Some("swapped".to_owned());
+        let mut laptop = machine("laptop", false, true);
+        laptop.update_phase = Some("failed".to_owned());
+        let mut quiet = machine("quiet", false, true);
+        quiet.update_phase = Some("idle".to_owned());
+        quiet.update_available = Some(String::new());
+        let reply = MachinesReply {
+            local: "studio".to_owned(),
+            machines: vec![studio, mini, laptop, quiet],
+        };
+        let text = render(&reply, now, Locale::En);
+        let lines: Vec<&str> = text.lines().collect();
+        let column = |name: &str| lines[0].find(name).unwrap();
+        let cell = |line: &str| line[column("STATUS")..column("ROLE")].trim().to_owned();
+        assert_eq!(cell(lines[1]), "online (here), update v0.38.0");
+        assert_eq!(cell(lines[2]), "online, updating…");
+        assert_eq!(cell(lines[3]), "online, update failed");
+        assert_eq!(cell(lines[4]), "online");
+        assert_eq!(
+            &lines[1][column("ROLE")..column("OS/ARCH")],
+            "control plane  "
+        );
+        let zh = render(&reply, now, Locale::Zh);
+        assert!(zh.contains("可更新到 v0.38.0"), "{zh}");
+        assert!(zh.contains("更新中…"), "{zh}");
     }
 
     #[test]

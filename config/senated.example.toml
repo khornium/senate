@@ -20,10 +20,7 @@ listen = "127.0.0.1:7878"
 
 # Where the log is kept.
 #   "memory:"              in this process only; lost on restart (trying it out, tests)
-#   "sqlite:<path>"        one file on disk, for a single machine; created if missing
-#   "postgres://…"         Postgres, for a shared server; migrations apply at startup.
-#                          scripts/deploy/docker-compose.yml runs a matching database:
-#                          postgres://senate:senate@127.0.0.1:5432/senate
+#   "sqlite:<path>"        one file on disk; created if missing, migrated at startup
 database_url = "memory:"
 
 # The language text for people is written in, "en" or "zh". A committee has

@@ -1,4 +1,4 @@
--- The embedded store's schema: the Postgres tables, in SQLite's types.
+-- The embedded store's schema.
 
 -- The log's identity (`LogStore::epoch`). At most one row, minted when the
 -- file is created.

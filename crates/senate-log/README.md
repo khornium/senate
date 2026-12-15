@@ -11,10 +11,9 @@ The committee log: one append-only log per committee, with cursors, mirror refs 
 | URL | Store | For |
 |---|---|---|
 | `memory:` | `MemoryStore` | tests and dev mode |
-| `sqlite:<path>` | `SqliteStore` | a developer machine (one embedded file) |
-| `postgres://…` | `PgStore` | a server (sqlx, embedded migrations) |
+| `sqlite:<path>` | `SqliteStore` | a persistent log (one embedded file) |
 
-All three pass the same conformance suite. Besides the events keyed by `(committee, seq)`, a store keeps the small side tables a restart needs: named cursors, outbound mirror refs, and the latest bridge heartbeat per agent.
+Both pass the same conformance suite. Besides the events keyed by `(committee, seq)`, a store keeps the small side tables a restart needs: named cursors, outbound mirror refs, and the latest bridge heartbeat per agent.
 
 The server is the only component that holds a `LogStore`; everything else reaches the log through `senate_core::Hub`.
 

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LocalAuthentication
 import Network
@@ -442,6 +443,9 @@ final class RemoteReach {
     private var browser: NWBrowser?
     private var rotation: Task<Void, Never>?
     private var resolving = false
+    /// Wi‑Fi ↔ Ethernet, another network, a VPN: reconnect at once.
+    private let network = NetworkWatch()
+    private var wake: (any NSObjectProtocol)?
 
     init(machine: RemoteMachine, core: any AppCoreProtocol, store: RemoteMachineStore, online: @escaping () -> Bool) {
         machineId = machine.id
@@ -452,6 +456,15 @@ final class RemoteReach {
 
     func start() {
         browse()
+        // A connection made before the network changed, or before the Mac
+        // slept, may be dead without a word: make it again now rather than
+        // waiting out its keepalives.
+        network.start { [weak self] in self?.reconnect("the network changed") }
+        wake = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reconnect("the Mac woke") }
+        }
         rotation = Task { [weak self] in
             var next = 1
             while !Task.isCancelled {
@@ -471,7 +484,15 @@ final class RemoteReach {
         }
     }
 
+    private func reconnect(_ why: String) {
+        Log.app.info("remote: reconnecting, \(why, privacy: .public)")
+        core?.restartConnection()
+    }
+
     func stop() {
+        network.stop()
+        if let wake { NSWorkspace.shared.notificationCenter.removeObserver(wake) }
+        wake = nil
         browser?.cancel()
         browser = nil
         rotation?.cancel()

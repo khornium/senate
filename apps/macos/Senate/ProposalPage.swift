@@ -3,10 +3,11 @@ import SwiftUI
 import SenateCore
 
 /// One proposal, read whole before a vote: its number and revision, who
-/// opened it and where, what approving it does (the resolution, and a
-/// standing order's whole execution contract, every byte of its prompt),
-/// its Markdown body; then Approve or Reject with a reason. The vote names
-/// the revision shown: a newer one is read again first.
+/// opened it and where, what approving it does (an action's exact canonical
+/// text, the resolution, and a standing order's whole execution contract,
+/// every byte of its prompt), its Markdown body; then Approve or Reject
+/// with a reason. The vote names the revision shown: a newer one is read
+/// again first.
 struct ProposalPage: View {
     let store: CoreStore
     @State private var reader: ProposalReader
@@ -29,6 +30,9 @@ struct ProposalPage: View {
                                 .accessibilityIdentifier("proposal-stale")
                         }
                         ProposalHeader(detail: detail)
+                        if let action = detail.actionSpec {
+                            ActionContractCard(spec: action)
+                        }
                         ResolutionBox(text: detail.resolution, committee: detail.committee)
                         if let spec = detail.orderSpec {
                             OrderContractCard(spec: spec)
@@ -51,6 +55,11 @@ struct ProposalPage: View {
                         }
                         if let vote = detail.vote {
                             VoteLine(vote: vote)
+                        }
+                        if let dispatch = detail.dispatchSeq, let action = detail.actionSpec {
+                            Notice(text: L("action.dispatched", action.seat, Int64(dispatch)),
+                                   symbol: "paperplane.fill", tint: Theme.success, fill: Theme.successContainer)
+                                .accessibilityIdentifier("action-dispatched")
                         }
                     }
                     .frame(maxWidth: Theme.readingWidth, alignment: .leading)
@@ -304,9 +313,83 @@ struct OrderContractCard: View {
     }
 }
 
+/// An action proposal's contract: the one exact action approving it hands
+/// one seat, its fields, and what the person really approves: the
+/// canonical text every Senate surface shows and the seat receives, byte
+/// for byte, hidden characters escaped.
+struct ActionContractCard: View {
+    let spec: ActionSpecView
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            HStack(spacing: Theme.Space.s) {
+                Image(systemName: ProposalEffectKind.action.symbol).foregroundStyle(Theme.attention)
+                Text(verbatim: L("action.contract")).font(Theme.Fonts.heading)
+                Spacer()
+                Text(verbatim: spec.action).font(Theme.Fonts.code).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Grid(alignment: .leading, horizontalSpacing: Theme.Space.l, verticalSpacing: Theme.Space.xs) {
+                ForEach(Array(spec.contractRows().enumerated()), id: \.offset) { _, row in
+                    ContractRow(label: row.label, value: row.value, mono: true)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    Text(verbatim: L("action.params"))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(.secondary)
+                        .gridColumnAlignment(.trailing)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if spec.params.isEmpty {
+                            Text(verbatim: L("action.params_none")).font(Theme.Fonts.row).foregroundStyle(.secondary)
+                        }
+                        ForEach(spec.params, id: \.key) { param in
+                            Text(verbatim: "\(param.key): \(param.value)")
+                                .font(Theme.Fonts.code)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            if spec.expired() {
+                Notice(text: L("action.expired_notice"), symbol: "clock.badge.exclamationmark", tint: Theme.danger,
+                       fill: Theme.dangerContainer)
+            }
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack {
+                    Text(verbatim: L("action.canonical")).font(Theme.Fonts.label)
+                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(spec.canonical, forType: .string)
+                    } label: {
+                        Label(L("action.copy_canonical"), systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+                ScrollView {
+                    Text(verbatim: spec.canonical)
+                        .font(Theme.Fonts.code)
+                        .foregroundStyle(Theme.onSurface)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Theme.Space.m)
+                }
+                .frame(minHeight: 80, maxHeight: 320)
+                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
+                .accessibilityIdentifier("action-canonical")
+            }
+        }
+        .padding(Theme.Space.l)
+        .background(Theme.attentionContainer.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.attention.opacity(0.35)))
+    }
+}
+
 private struct ContractRow: View {
     let label: String
     let value: String
+    var mono = false
 
     var body: some View {
         GridRow {
@@ -315,7 +398,7 @@ private struct ContractRow: View {
                 .foregroundStyle(.secondary)
                 .gridColumnAlignment(.trailing)
             Text(verbatim: value)
-                .font(Theme.Fonts.row)
+                .font(mono ? Theme.Fonts.code : Theme.Fonts.row)
                 .textSelection(.enabled)
         }
     }
