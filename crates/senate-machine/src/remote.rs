@@ -741,7 +741,7 @@ impl Identity {
             rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
         let id = uuid::Uuid::new_v4().to_string();
         let secret = signing_key.serialize_der();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         if !_isolated_test {
             match security_framework::passwords::set_generic_password(
                 "dev.senate.remote",
@@ -4173,6 +4173,9 @@ mod tests {
             &std::fs::symlink_metadata(&host_dir)?
         ));
         let host_json = host_dir.join("host.json");
+        let identity: Identity = read(&host_json)?;
+        assert!(!identity.keychain);
+        assert!(!identity.secret(&host_dir)?.is_empty());
         assert!(crate::fsmode::private(
             &host_json,
             &std::fs::symlink_metadata(&host_json)?

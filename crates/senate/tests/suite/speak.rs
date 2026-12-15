@@ -1273,6 +1273,38 @@ async fn watch_json_is_one_object_per_line_and_a_named_committee_filters() {
     );
 }
 
+/// The daemon runs in-process. Give each notification test its own
+/// authority store without changing the environment of parallel tests.
+/// Windows already keeps the store under the harness home.
+#[cfg(unix)]
+fn run_with_private_authority() -> bool {
+    use senate_bridge::testenv;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "SENATE_SPEAK_NOTIFICATION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let root = testenv::short_tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    testenv::isolate(&mut cmd, root.path());
+    let result = cmd
+        .env(CHILD, "1")
+        .env("TMPDIR", root.path())
+        .env("HOME", root.path())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && out(&result).contains("1 passed"),
+        "{}{}",
+        out(&result),
+        err(&result)
+    );
+    true
+}
+
 /// A machine whose daemon posts through `rec` with a short burst window.
 async fn machine_notifying(rec: &std::sync::Arc<Recording>, config: &str) -> Harness {
     let mut h = Harness::new().await;
@@ -1303,6 +1335,10 @@ fn answer_to_alice(root: Seq, body: &str) -> NewEvent {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_desktop_is_told_once_per_burst_and_says_who_and_the_first_line() {
+    #[cfg(unix)]
+    if run_with_private_authority() {
+        return;
+    }
     let rec = Recording::new();
     let h = machine_notifying(&rec, "").await;
     let root = h.server.append(
@@ -1354,6 +1390,10 @@ async fn the_desktop_is_told_once_per_burst_and_says_who_and_the_first_line() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seat_senate_cannot_push_to_nudges_the_desktop_once_per_message() {
+    #[cfg(unix)]
+    if run_with_private_authority() {
+        return;
+    }
     let rec = Recording::new();
     // s1 runs in a terminal Senate does not host, with no inbox: what a
     // peer sends it waits for its next hook.
@@ -1392,6 +1432,10 @@ async fn a_seat_senate_cannot_push_to_nudges_the_desktop_once_per_message() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_daemon_stays_quiet_while_the_app_is_connected_and_when_it_is_turned_off() {
+    #[cfg(unix)]
+    if run_with_private_authority() {
+        return;
+    }
     // An app client that shows notifications itself.
     let rec = Recording::new();
     let h = machine_notifying(&rec, "").await;
@@ -1434,6 +1478,10 @@ async fn the_daemon_stays_quiet_while_the_app_is_connected_and_when_it_is_turned
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_notifier_never_disturbs_delivery() {
+    #[cfg(unix)]
+    if run_with_private_authority() {
+        return;
+    }
     let rec = Recording::new().failing();
     let h = machine_notifying(&rec, "").await;
     let root = h.server.append(
