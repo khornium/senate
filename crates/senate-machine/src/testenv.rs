@@ -40,7 +40,7 @@ pub const OWNER_ENV: &str = "SENATE_TEST_OWNER";
 
 /// What a spawned binary must never inherit from the process running the
 /// tests.
-pub const INHERITED: [&str; 17] = [
+pub const INHERITED: [&str; 19] = [
     STRICT_IDENTITY_ENV,
     OWNER_ENV,
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -55,6 +55,8 @@ pub const INHERITED: [&str; 17] = [
     "SENATE_VERBOSE",
     "ANTIGRAVITY_CONVERSATION_ID",
     crate::host::HOSTED_CLAUDE_ENV,
+    crate::host::HOSTED_AGY_ENV,
+    crate::paths::HOSTED_HOME_ENV,
     "SENATED_CONFIG",
     "RUST_LOG",
     CONFINE_ENV,

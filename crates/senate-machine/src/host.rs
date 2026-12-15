@@ -863,6 +863,8 @@ pub(crate) fn start(
         .arg(session.session_id)
         .arg("--program")
         .arg(session.program)
+        .env_remove(HOSTED_CLAUDE_ENV)
+        .env_remove(HOSTED_AGY_ENV)
         .env(HOME_ENV, paths.home())
         .env(crate::paths::HOSTED_HOME_ENV, paths.home())
         .stdin(Stdio::piped())

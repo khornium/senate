@@ -980,6 +980,7 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
     )
     .unwrap();
     assert_eq!(report(&["setup", "doctor", "--json"])["status"], "fail");
+    let probes = std::fs::read(root.join("probes")).unwrap();
     let service = run(&[
         "setup",
         "service",
@@ -992,7 +993,8 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
             && !String::from_utf8_lossy(&service.stdout).contains("codex app-server daemon"),
         "{service:?}"
     );
-    assert!(!root.join("actions").exists() && !root.join("probes").exists());
+    assert!(!root.join("actions").exists());
+    assert_eq!(std::fs::read(root.join("probes")).unwrap(), probes);
     assert_eq!(
         report(&["setup", "doctor", "--fix", "--json"])["status"],
         "ok"
