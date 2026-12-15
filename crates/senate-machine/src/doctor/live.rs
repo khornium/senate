@@ -116,6 +116,53 @@ async fn probe_codex(paths: &Paths) -> Option<Result<(), CodexProbe>> {
     )
 }
 
+/// Where [`gather`] asks after the Senate this machine's bridge serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Served {
+    /// The daemon asks it (`Request::ServerHealth` over its socket): the
+    /// machine's own Senate, or a compute node's control plane. `key` is
+    /// the server the daemon records the log epoch under.
+    Daemon { key: String },
+    /// Asked directly at `server_url` with the machine's token.
+    Http { url: String, token: String },
+}
+
+/// The server a compute node's daemon serves (and records the log epoch
+/// under) for control plane `hub`: the name `daemon::start_node` gives it.
+pub(crate) fn node_server(hub: &str) -> String {
+    format!("http://{hub}.node.invalid")
+}
+
+/// Which Senate [`gather`] asks after, and how: `hosted` is `Some` when
+/// `[local]` is set, with the machine's own Senate's address when it has
+/// one; `node` is the `[node]` table.
+/// `None` when there is nothing to ask: the daemon that would ask is down,
+/// or no Senate is configured (an empty `server_url` is never asked).
+pub(crate) fn served_target(
+    config: &BridgeConfig,
+    hosted: Option<Option<String>>,
+    node: Option<&crate::config::NodeConfig>,
+    daemon_up: bool,
+) -> Option<Served> {
+    if let Some(address) = hosted {
+        // The machine's own Senate runs inside the daemon.
+        return address
+            .filter(|_| daemon_up)
+            .map(|key| Served::Daemon { key });
+    }
+    if config.server_url.trim().is_empty() {
+        // A compute node reaches its control plane's Senate only through
+        // the daemon's tunnel.
+        return node.filter(|_| daemon_up).map(|node| Served::Daemon {
+            key: node_server(node.hub.as_str()),
+        });
+    }
+    Some(Served::Http {
+        url: config.server_url.clone(),
+        token: config.token.clone(),
+    })
+}
+
 async fn probe(url: &str, token: &str) -> Probe {
     let me = match ApiClient::new(url, token) {
         Ok(client) => match tokio::time::timeout(ASK, client.me()).await {
@@ -214,20 +261,25 @@ pub async fn gather(paths: &Paths) -> Live {
             )
             .into());
     }
-    let served = if live.hosted {
-        // The machine's own Senate runs inside the daemon.
-        hosted_address(paths)
-            .filter(|_| live.daemon.is_ok())
-            .map(|url| (url, None))
-    } else {
-        Some((config.server_url.clone(), Some(config.token.clone())))
-    };
+    let node = crate::config::NodeConfig::load(&paths.config())
+        .ok()
+        .flatten();
+    let served = served_target(
+        &config,
+        live.hosted.then(|| hosted_address(paths)),
+        node.as_ref(),
+        live.daemon.is_ok(),
+    );
     if hosted.under_a_parent(&config) {
         live.parent = Some(probe(&config.server_url, &config.token).await);
         live.registration = UplinkStatus::read(&paths.hosted(HOSTED_KEY));
     }
-    let Some((url, token)) = served else {
+    let Some(served) = served else {
         return live;
+    };
+    let (url, token) = match served {
+        Served::Daemon { key } => (key, None),
+        Served::Http { url, token } => (url, Some(token)),
     };
     live.served = Some(match &token {
         Some(token) => probe(&url, token).await,
@@ -244,10 +296,16 @@ pub async fn gather(paths: &Paths) -> Live {
                 reply.me
             })
             .map_err(|error| error.to_string());
-            Probe {
-                url: url.clone(),
-                me,
-            }
+            // A compute node's server is only a name for its tunnel: say
+            // which control plane answers instead.
+            let url = match &node {
+                Some(node) if !live.hosted => config.locale.pick(
+                    format!("控制平面 {}", node.hub),
+                    format!("control plane {}", node.hub),
+                ),
+                _ => url.clone(),
+            };
+            Probe { url, me }
         }
     });
     let Ok(store) = Store::open_read_only(&paths.state_db()) else {

@@ -1662,8 +1662,11 @@ fn docket_entry(
         seq: e.seq.0,
         root_seq: primary.map(|_| e.thread.unwrap_or(e.seq).0),
         can_decide,
+        // Forwardable as the daemon's desk decides it (`desk_destination`):
+        // a cross-committee request or question. Only a request can also
+        // be authorized; the desk item's actions say which.
         can_forward: can_decide
-            && e.kind == Kind::Request
+            && matches!(e.kind, Kind::Request | Kind::Question)
             && e.thread.is_none()
             && e.to.contains(&Address::Speaker)
             && item.intended.is_some(),
@@ -1719,6 +1722,36 @@ pub(crate) mod inbox_fixtures {
     use senate_core::InvitedSeat;
     use senate_core::conference::{Signoff, SignoffRow};
     use std::time::Duration;
+
+    #[test]
+    fn a_cross_committee_question_or_request_on_the_desk_can_be_forwarded() {
+        let bob = Address::senator(&"bob".parse().unwrap());
+        let item = |kind: Kind, intended: bool| {
+            let mut event =
+                senate_core::NewEvent::new("billing".parse().unwrap(), kind, bob.clone(), "body")
+                    .to(Address::Speaker);
+            if intended {
+                event = event.with_meta(
+                    senate_core::meta::INTENDED,
+                    serde_json::json!("other::senator::alice"),
+                );
+            }
+            DocketItem {
+                event: event.into_event(senate_core::Seq(7), Utc::now()),
+                awaiting: Awaiting::Addressed,
+                intended: intended.then(|| "other::senator::alice".parse().unwrap()),
+            }
+        };
+        for kind in [Kind::Request, Kind::Question] {
+            let entry = docket_entry(&item(kind.clone(), true), Locale::En, true, None);
+            assert!(entry.can_decide && entry.can_forward, "{kind:?}");
+            assert_eq!(entry.target_committee.as_deref(), Some("other"));
+            // Not for another committee, or not the Speaker's to decide.
+            assert!(!docket_entry(&item(kind.clone(), false), Locale::En, true, None).can_forward);
+            assert!(!docket_entry(&item(kind, true), Locale::En, false, None).can_forward);
+        }
+        assert!(!docket_entry(&item(Kind::Note, true), Locale::En, true, None).can_forward);
+    }
 
     #[test]
     fn conference_seats_expose_their_latest_signoff() {
