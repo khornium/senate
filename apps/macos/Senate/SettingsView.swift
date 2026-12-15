@@ -192,7 +192,6 @@ struct GeneralSettings: View {
     @State private var login = LoginItem()
     @AppStorage(CoreStore.homeKey) private var home = ""
     @AppStorage(InputBar.livePeekKey) private var secretaryLivePeek = true
-    @AppStorage(AppUpdater.autoCheckKey) private var autoCheckUpdates = true
     var managed: ManagedDaemon = .forApp()
     var updater: AppUpdater = .shared
     @State private var draft = ""
@@ -227,26 +226,7 @@ struct GeneralSettings: View {
             } footer: {
                 Text(verbatim: LFallback("settings.applies_immediately", "Changes above apply immediately."))
             }
-            Section {
-                Toggle(L("settings.updates_auto"), isOn: $autoCheckUpdates)
-                LabeledContent(L("settings.updates_version")) {
-                    HStack {
-                        Text(verbatim: updater.current).foregroundStyle(.secondary)
-                        if case let .available(release) = updater.phase {
-                            Text(verbatim: L("settings.updates_available", release.version))
-                                .foregroundStyle(Theme.primary)
-                        }
-                    }
-                }
-                HStack {
-                    Spacer()
-                    Button(L("update.check")) { Task { await updater.check(manual: true) } }
-                        .disabled(updater.busy)
-                        .accessibilityIdentifier("settings-check-updates")
-                }
-            } header: {
-                Text(verbatim: L("settings.updates"))
-            }
+            UpdatesSection(app: app, updater: updater, managed: managed)
             Section {
                 LabeledContent(L("settings.home_in_use")) {
                     Text(verbatim: app.senateHome ?? "—")
@@ -296,6 +276,7 @@ struct GeneralSettings: View {
             login.refresh()
             draft = home
         }
+        .task { await app.refreshUpdateStatus(updater: updater) }
     }
 
     /// The Senate home is the one Senate.app set up and runs: shown, not

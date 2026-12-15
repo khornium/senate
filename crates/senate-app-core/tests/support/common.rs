@@ -382,6 +382,9 @@ pub struct World {
     pub max_in_flight: std::collections::BTreeMap<String, usize>,
     /// The most plain requests on their way at once, of any `op`.
     pub max_in_flight_all: usize,
+    /// What `update_status` reads ([`update_status`]); `update_policy_confirm`
+    /// and `update_apply` change it as the daemon would.
+    pub update: senate_machine::ipc::UpdateStatusReply,
 }
 
 /// Proposals, agendas and standing orders the fake serves.
@@ -471,7 +474,39 @@ impl World {
             in_flight: Default::default(),
             max_in_flight: Default::default(),
             max_in_flight_all: 0,
+            update: update_status(),
         }
+    }
+}
+
+/// `update_status` of a machine running 0.37.2 that knows of 0.38.0, whose
+/// `senate.toml` asks for `auto` and `remote` a person never confirmed: in
+/// force, `off`.
+pub fn update_status() -> senate_machine::ipc::UpdateStatusReply {
+    use senate_machine::config::{UpdateConfig, UpdateMode};
+    let asked = UpdateConfig {
+        mode: UpdateMode::Auto,
+        remote: true,
+    };
+    senate_machine::ipc::UpdateStatusReply {
+        current_version: "0.37.2".into(),
+        latest_version: Some("0.38.0".into()),
+        update_available: true,
+        policy: senate_machine::ipc::UpdatePolicyStatus {
+            configured: asked,
+            accepted: UpdateConfig::OFF,
+            effective: UpdateConfig::OFF,
+            pending_confirmation: Some(asked),
+            clamp_reason: None,
+            config_error: None,
+            capable: true,
+        },
+        state: senate_machine::update::UpdateStateRecord {
+            phase: senate_machine::update::UpdatePhase::Available {
+                version: "0.38.0".into(),
+            },
+            ..Default::default()
+        },
     }
 }
 
@@ -1717,6 +1752,44 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             } else {
                 Reply::ok(&posted(thread.unwrap_or(Seq(200))))
             }
+        }
+        Request::UpdateStatus => Reply::ok(&w.update),
+        // As the daemon does: refused when the file says something other
+        // than what the person was shown; else in force.
+        Request::UpdatePolicyConfirm { expected } => {
+            let policy = &mut w.update.policy;
+            if expected.is_some() && expected != Some(policy.configured) {
+                Reply::err(IpcError::bad_request(
+                    "fake: [update] changed since it was shown",
+                ))
+            } else {
+                policy.accepted = policy.configured;
+                policy.effective = policy.configured;
+                policy.pending_confirmation = None;
+                Reply::ok(&*policy)
+            }
+        }
+        Request::UpdateApply {
+            version,
+            restart,
+            machines,
+        } => {
+            let version = version
+                .or_else(|| w.update.latest_version.clone())
+                .unwrap_or_default();
+            let phase = senate_machine::update::UpdatePhase::Swapped {
+                version: version.clone(),
+                prior_daemon_cdhash: None,
+                staged_app_path: None,
+            };
+            w.update.state.phase = phase.clone();
+            Reply::ok(&senate_machine::ipc::UpdateApplyReply {
+                version,
+                phase,
+                restart_required: !restart,
+                staged_app_path: None,
+                notes: machines.iter().map(|m| format!("{m}: requested")).collect(),
+            })
         }
         other => Reply::err(IpcError::bad_request(format!("fake: {other:?}"))),
     }

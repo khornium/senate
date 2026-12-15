@@ -157,6 +157,12 @@ final class AppModel {
     /// nodes. Empty until read, or when the daemon cannot say.
     var clusterMachines: [MachineSummary] = []
     @ObservationIgnored private var clusterSeat = ""
+    /// The daemon's update status, as last read (`core.updateStatus()`):
+    /// its version, the release it knows of, its `[update]` policy and
+    /// where its update stands. Nil until read, or when it cannot say.
+    var updateStatus: UpdateStatusView?
+    /// What the last `applyUpdate` said, for Settings to show.
+    var updateApplied: UpdateApplyView?
     /// Touch ID before a Speaker-level act or an attach on a paired Mac.
     @ObservationIgnored var verifyUserAction: (String) async throws -> Void = { try await RemoteUserVerification.verify(reason: $0) }
     @ObservationIgnored private var reach: RemoteReach?
@@ -290,6 +296,8 @@ final class AppModel {
         state = .placeholder
         clusterMachines = []
         clusterSeat = ""
+        updateStatus = nil
+        updateApplied = nil
         for window in windows { window.restarted() }
         connect()
     }
@@ -334,6 +342,65 @@ final class AppModel {
         if read != clusterMachines { clusterMachines = read }
     }
 
+    // MARK: Updates
+
+    /// Read the daemon's update status again (`updateStatus`). On this
+    /// Mac, its confirmed `[update]` mode is what opts the app's own
+    /// release checks in (`AppUpdater.daemonMode`); a paired Mac's never
+    /// does.
+    func refreshUpdateStatus(updater: AppUpdater? = nil) async {
+        guard let core, state.online else { return }
+        guard let read = try? await core.updateStatus(), self.core === core else { return }
+        if read != updateStatus { updateStatus = read }
+        if !isRemote { Self.updater(updater)?.daemonMode = read.policy.effective.mode }
+    }
+
+    /// The updater a daemon policy opts in: the one given, else the app's
+    /// own when it runs as the app (never a test host's).
+    private static func updater(_ given: AppUpdater?) -> AppUpdater? {
+        given ?? (CoreStore.isAppRun ? AppUpdater.shared : nil)
+    }
+
+    /// The person confirms the `[update]` policy `senate.toml` asks for
+    /// (Touch ID here first on a paired Mac; the daemon asks on its own).
+    @discardableResult
+    func confirmUpdatePolicy(report: CoreStore? = nil, updater: AppUpdater? = nil) async -> Bool {
+        await run("update-policy", report: report) { core in
+            let status = try await core.confirmUpdatePolicy(
+                userVerified: self.verifyUser(L("remote.verify.update_policy")))
+            self.updateStatus = status
+            if !self.isRemote { Self.updater(updater)?.daemonMode = status.policy.effective.mode }
+        }
+    }
+
+    /// Install a release on the daemon's machine, then on the compute nodes
+    /// `machines`, each restarting onto it once idle: the person's own act
+    /// (Touch ID). `version` nil: the latest.
+    @discardableResult
+    func applyUpdate(version: String? = nil, machines: [String] = [], report: CoreStore? = nil) async -> Bool {
+        let done = await run("update-apply", report: report) { core in
+            self.updateApplied = try await core.applyUpdate(
+                version: version, restart: true, machines: machines,
+                userVerified: self.verifyUser(L("remote.verify.update_apply")))
+        }
+        await refreshUpdateStatus()
+        await refreshMachines()
+        return done
+    }
+
+    /// Whether an update is on its way now (Settings' buttons wait).
+    var updating: Bool { busy.contains("update-apply") || busy.contains("update-policy") }
+
+    /// This app and the daemon it shows run different versions on an
+    /// install the app does not sync itself (`ManagedDaemon.Drift`); nil
+    /// for a paired Mac, whose daemon is not this app's.
+    func updateDrift(_ managed: ManagedDaemon = .forApp()) -> ManagedDaemon.Drift? {
+        guard !isRemote, let status = updateStatus else { return nil }
+        let synced = managed.isAppManaged && managed.manages(homeInUse: senateHome)
+        return ManagedDaemon.drift(appVersion: managed.appVersion, daemonVersion: status.currentVersion,
+                                   appManaged: synced)
+    }
+
     func handle(_ event: CoreEvent) {
         switch event {
         case let .state(next): Perf.measure("apply", "\(next.inbox.count) threads") { apply(next) }
@@ -365,7 +432,12 @@ final class AppModel {
         let cluster = next.online ? clusterSignature(next) : "offline"
         if cluster != clusterSeat {
             clusterSeat = cluster
-            if next.online { Task { await refreshMachines() } }
+            if next.online {
+                Task {
+                    await refreshMachines()
+                    await refreshUpdateStatus()
+                }
+            }
         }
     }
 
@@ -625,7 +697,8 @@ final class AppModel {
                         openWindow(id: AppUpdater.windowID)
                     }
                     await self.syncManagedDaemon()
-                    await AppUpdater.shared.checkOnLaunch()
+                    // Nothing is fetched unless the person opted in.
+                    AppUpdater.shared.startPeriodicChecks()
                 }
             }
         }

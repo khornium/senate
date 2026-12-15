@@ -22,7 +22,20 @@ struct MachinesSettings: View {
                 } else {
                     ForEach(app.clusterMachines, id: \.name) { machine in
                         ClusterMachineRow(machine: machine, remote: app.isRemote,
-                                          editor: renamesHere(machine) ? editor : nil)
+                                          editor: renamesHere(machine) ? editor : nil,
+                                          update: updateAction(machine))
+                    }
+                    if fleetUpdates {
+                        HStack {
+                            if app.updating { ProgressView().controlSize(.small) }
+                            Spacer()
+                            Button(L("update.fleet_all")) {
+                                Task { await app.applyUpdate(machines: FleetUpdate.targets(app.clusterMachines)) }
+                            }
+                            .disabled(app.updating || FleetUpdate.targets(app.clusterMachines).isEmpty)
+                            .help(L("update.fleet_all_help"))
+                            .accessibilityIdentifier("settings-machines-update-all")
+                        }
                     }
                 }
             } header: {
@@ -80,6 +93,27 @@ struct MachinesSettings: View {
         } message: { _ in
             Text(verbatim: L("remote.remove_message"))
         }
+    }
+
+    /// The daemon the app talks to is the control plane, with compute
+    /// nodes: it can update them.
+    private var fleetUpdates: Bool {
+        app.hasMultipleMachines && FleetUpdate.hereIsControlPlane(app.clusterMachines)
+    }
+
+    /// A row's Update button, when it has one: the control plane (the
+    /// daemon the app talks to) with a newer release, or a compute node
+    /// that may be updated (`FleetUpdate.canUpdate`). Either way the
+    /// control plane goes first, then the node; Touch ID asks first.
+    private func updateAction(_ machine: MachineSummary) -> (() -> Void)? {
+        guard FleetUpdate.hereIsControlPlane(app.clusterMachines), !app.updating else { return nil }
+        if machine.isLocal {
+            guard machine.updateAvailable != nil || app.updateStatus?.updateAvailable == true else { return nil }
+            return { Task { await app.applyUpdate() } }
+        }
+        let controlPlane = app.clusterMachines.first(where: \.isLocal)?.version
+        guard FleetUpdate.canUpdate(machine, controlPlaneVersion: controlPlane) else { return nil }
+        return { Task { await app.applyUpdate(machines: [machine.name]) } }
     }
 
     /// The row of this very Mac, while the app shows it and its
@@ -185,6 +219,8 @@ private struct ClusterMachineRow: View {
     let remote: Bool
     /// This Mac's `senate.toml`, to rename it there; nil for any other row.
     var editor: ConfigEditor?
+    /// Update it now; nil: no Update button.
+    var update: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Space.s) {
@@ -200,6 +236,9 @@ private struct ClusterMachineRow: View {
                         .lineLimit(1)
                     ForEach(Array(MachineTag.tags(machine, remote: remote).enumerated()), id: \.offset) { _, tag in
                         Chip(text: tag.title, tone: tag == .thisMac ? .accent : .neutral)
+                    }
+                    if let chip = UpdateText.machineChip(machine) {
+                        Chip(text: chip, tone: machine.updatePhase == "failed" ? .danger : .attention)
                     }
                 }
                 Text(verbatim: platform)
@@ -220,6 +259,11 @@ private struct ClusterMachineRow: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
+            if let update {
+                Button(L("update.machine_update"), action: update)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings-machines-update-\(machine.name)")
+            }
             if let editor {
                 MachineRenameButton(
                     current: editor.draft?.machineName ?? "",
@@ -236,7 +280,7 @@ private struct ClusterMachineRow: View {
             }
         }
         .padding(.vertical, 2)
-        .accessibilityElement(children: editor == nil ? .combine : .contain)
+        .accessibilityElement(children: editor == nil && update == nil ? .combine : .contain)
     }
 
     private var platform: String {

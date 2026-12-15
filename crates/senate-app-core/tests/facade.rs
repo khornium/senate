@@ -1743,9 +1743,9 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
             trusted_repos: vec!["/srv/repo".into()],
             session_count: 1,
             hardware: Some("macstudio".into()),
-            update_capable: false,
-            update_available: None,
-            update_phase: None,
+            update_capable: true,
+            update_available: Some("0.38.0".into()),
+            update_phase: Some("available".into()),
         });
     }
     let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
@@ -1783,6 +1783,9 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
                 session_count: 0,
                 profiles: vec![],
                 hardware: None,
+                update_capable: false,
+                update_available: None,
+                update_phase: None,
             },
             senate_app_core::MachineSummary {
                 name: "studio".into(),
@@ -1800,6 +1803,9 @@ async fn sessions_name_their_machine_and_spawn_goes_where_asked() {
                     note: "long reviews".into(),
                 }],
                 hardware: Some("macstudio".into()),
+                update_capable: true,
+                update_available: Some("0.38.0".into()),
+                update_phase: Some("available".into()),
             },
         ]
     );
@@ -2416,6 +2422,120 @@ async fn a_cluster_sessions_terminal_opens_through_the_local_daemon() {
     assert!(
         error.contains("machine macbook cannot be reached now"),
         "{error}"
+    );
+    drop(daemon);
+}
+
+/// Updating from the app: the status reads the daemon's policy and
+/// release; confirming sends exactly the policy the daemon said waits, and
+/// nothing when none does; applying sends a version and machine names only,
+/// refusing anything else before the wire.
+#[tokio::test]
+async fn update_status_confirm_and_apply_speak_the_daemons_terms() {
+    use senate_machine::config::{UpdateConfig, UpdateMode};
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+
+    let status = core.update_status().await.unwrap();
+    assert_eq!(status.current_version, "0.37.2");
+    assert_eq!(status.latest_version.as_deref(), Some("0.38.0"));
+    assert!(status.update_available);
+    assert_eq!(status.phase, "available");
+    assert_eq!(status.policy.effective.mode, "off");
+    assert!(!status.policy.effective.remote);
+    let pending = status.policy.pending_confirmation.clone().unwrap();
+    assert_eq!((pending.mode.as_str(), pending.remote), ("auto", true));
+    assert!(status.policy.capable);
+
+    let confirmed = core.confirm_update_policy(false).await.unwrap();
+    assert_eq!(confirmed.policy.pending_confirmation, None);
+    assert_eq!(confirmed.policy.effective.mode, "auto");
+    assert!(confirmed.policy.effective.remote);
+    let asked = UpdateConfig {
+        mode: UpdateMode::Auto,
+        remote: true,
+    };
+    let confirms = |daemon: &FakeDaemon| {
+        daemon
+            .requests()
+            .into_iter()
+            .filter(|r| matches!(r, Request::UpdatePolicyConfirm { .. }))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        confirms(&daemon),
+        vec![Request::UpdatePolicyConfirm {
+            expected: Some(asked)
+        }]
+    );
+    // Nothing waits now: nothing is sent.
+    let again = core.confirm_update_policy(false).await.unwrap();
+    assert_eq!(again.policy.effective.mode, "auto");
+    assert_eq!(confirms(&daemon).len(), 1);
+
+    // The file changed after the person was shown it: the daemon refuses.
+    world.lock().unwrap().update.policy.pending_confirmation = Some(UpdateConfig {
+        mode: UpdateMode::Notify,
+        remote: false,
+    });
+    assert!(matches!(
+        core.confirm_update_policy(false).await,
+        Err(CoreError::Failed { message }) if message.contains("changed")
+    ));
+
+    let applied = core
+        .apply_update(
+            Some(" v0.38.0 ".into()),
+            true,
+            vec!["macbook".into(), "".into(), "macbook".into()],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.version, "v0.38.0");
+    assert_eq!(applied.phase, "swapped");
+    assert!(!applied.restart_required);
+    assert_eq!(applied.notes, vec!["macbook: requested".to_string()]);
+    let latest = core.apply_update(None, false, vec![], false).await.unwrap();
+    assert_eq!(latest.version, "0.38.0");
+    assert!(latest.restart_required);
+    assert_eq!(core.update_status().await.unwrap().phase, "swapped");
+
+    for (version, machines) in [
+        (
+            Some("https://example.com/senate.tar.gz".to_string()),
+            vec![],
+        ),
+        (None, vec!["no such/machine".to_string()]),
+    ] {
+        assert!(matches!(
+            core.apply_update(version, true, machines, false).await,
+            Err(CoreError::Invalid { .. })
+        ));
+    }
+    let applies: Vec<Request> = daemon
+        .requests()
+        .into_iter()
+        .filter(|r| matches!(r, Request::UpdateApply { .. }))
+        .collect();
+    assert_eq!(
+        applies,
+        vec![
+            Request::UpdateApply {
+                version: Some("v0.38.0".into()),
+                restart: true,
+                machines: vec!["macbook".into()],
+            },
+            Request::UpdateApply {
+                version: None,
+                restart: false,
+                machines: vec![],
+            },
+        ],
+        "the refused ones never reached the daemon"
     );
     drop(daemon);
 }

@@ -227,6 +227,9 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
     func machines() async throws -> [MachineSummary] { [] }
+    func updateStatus() async throws -> UpdateStatusView { fatalError() }
+    func confirmUpdatePolicy(userVerified _: Bool) async throws -> UpdateStatusView { fatalError() }
+    func applyUpdate(version _: String?, restart _: Bool, machines _: [String], userVerified _: Bool) async throws -> UpdateApplyView { fatalError() }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
     func newDeskActionId() -> String { "id" }
     func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener, userVerified _: Bool) throws -> TerminalStream { fatalError() }

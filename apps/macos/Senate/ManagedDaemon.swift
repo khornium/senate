@@ -11,10 +11,11 @@ import Foundation
 /// writes for Claude Code, Codex and agy, carry no `SENATE_HOME`, so a home
 /// anywhere else would leave them talking to no daemon.
 ///
-/// A `.managed-by-app` marker in `bin/` holds the app version the binaries
-/// came from; one in the home says Senate.app set it up. `senate update`
-/// refuses either (crates/senate-bridge/src/update.rs): Senate.app updates
-/// them.
+/// A `.managed-by-app` marker in `bin/` holds the app version the service
+/// last ran from: written only once the service was installed on the new
+/// binaries, so a sync that failed half way is tried again. One in the home
+/// says Senate.app set it up. `senate update` refuses either
+/// (crates/senate-bridge/src/update.rs): Senate.app updates them.
 nonisolated struct ManagedDaemon: Sendable {
     static let marker = ".managed-by-app"
     static let binaries = ["senate", "senated"]
@@ -94,11 +95,43 @@ nonisolated struct ManagedDaemon: Sendable {
         return homeIsFree ? .install : nil
     }
 
-    /// The app's own binaries are older or newer than the app (it was
-    /// updated, or replaced by another version): copy them again and
-    /// restart the service on them.
+    /// The app is newer than the binaries it installed (it was updated):
+    /// copy them again and restart the service on them. Only ever forward:
+    /// an older Senate.app (another copy, a rollback) never puts an older
+    /// `senated` in place of a newer one.
     var needsSync: Bool {
-        isAppManaged && hasHelpers && installedVersion != appVersion
+        isAppManaged && hasHelpers && Self.syncs(from: installedVersion, to: appVersion)
+    }
+
+    /// Whether the binaries of `installed` (nil: none recorded) are
+    /// replaced by the app's at `app`: strictly newer only.
+    static func syncs(from installed: String?, to app: String) -> Bool {
+        AppUpdater.isNewer(app, than: installed ?? "0")
+    }
+
+    /// Senate.app and the daemon it talks to run different versions on an
+    /// install the app does not manage (set up with the CLI, or updated
+    /// apart): who is behind.
+    enum Drift: Equatable {
+        /// The daemon (and the CLI beside it) is older than the app: offer
+        /// to update it to the app's version.
+        case daemonBehind(app: String, daemon: String)
+        /// The app is older than the daemon: it updates itself.
+        case appBehind(app: String, daemon: String)
+    }
+
+    /// The drift between this app and a daemon reporting `daemonVersion`;
+    /// nil when they agree, the daemon's version is unknown, or the app
+    /// syncs the daemon itself (`appManaged`: `needsSync`).
+    static func drift(appVersion: String, daemonVersion: String?, appManaged: Bool) -> Drift? {
+        guard !appManaged, let daemonVersion, !daemonVersion.isEmpty else { return nil }
+        if AppUpdater.isNewer(appVersion, than: daemonVersion) {
+            return .daemonBehind(app: appVersion, daemon: daemonVersion)
+        }
+        if AppUpdater.isNewer(daemonVersion, than: appVersion) {
+            return .appBehind(app: appVersion, daemon: daemonVersion)
+        }
+        return nil
     }
 
     /// Whether Settings shows the home as the app's own, not to be changed there.
@@ -113,9 +146,9 @@ nonisolated struct ManagedDaemon: Sendable {
 
     /// Install and start: copy the binaries, mark the home, run
     /// `senate setup --local --yes` (the profile, the harness integrations,
-    /// the service), and link the CLI into `~/.local/bin` where nothing is.
-    /// Also how an app-managed daemon that stopped is started again: setup
-    /// changes only what is missing.
+    /// the service), record the version, and link the CLI into
+    /// `~/.local/bin` where nothing is. Also how an app-managed daemon that
+    /// stopped is started again: setup changes only what is missing.
     func install(path: String, person: String) throws {
         try copyHelpers()
         try markHome()
@@ -125,14 +158,17 @@ nonisolated struct ManagedDaemon: Sendable {
         if app.standardizedFileURL.path != "/Applications/Senate.app" {
             try installService(path: path)
         }
+        try writeVersionMarker()
         linkCLI()
     }
 
-    /// After an app update: the new binaries, and the service reinstalled
-    /// so it runs the new `senated`.
+    /// After an app update: the new binaries, the service reinstalled so it
+    /// runs the new `senated`, then the version recorded. A failure leaves
+    /// the old version recorded, so the next launch tries again.
     func sync(path: String) throws {
         try copyHelpers()
         try installService(path: path)
+        try writeVersionMarker()
     }
 
     private func installService(path: String) throws {
@@ -144,7 +180,8 @@ nonisolated struct ManagedDaemon: Sendable {
 
     /// Copy both helpers into `bin/` (each beside the old one under a
     /// temporary name, then renamed over it: a running `senated` keeps the
-    /// file it started from), mode 0755, and record the app version.
+    /// file it started from), mode 0755. The version is recorded apart
+    /// (`writeVersionMarker`), once the service runs on them.
     func copyHelpers() throws {
         let fm = FileManager.default
         try fm.createDirectory(at: bin, withIntermediateDirectories: true)
@@ -157,6 +194,10 @@ nonisolated struct ManagedDaemon: Sendable {
                 throw Failure(message: "could not install \(installed(name).path): \(String(cString: strerror(errno)))")
             }
         }
+    }
+
+    /// Record the app version the installed binaries came from.
+    func writeVersionMarker() throws {
         try Data((appVersion + "\n").utf8).write(to: bin.appendingPathComponent(Self.marker), options: .atomic)
     }
 

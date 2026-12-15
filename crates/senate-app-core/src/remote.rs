@@ -434,6 +434,18 @@ pub struct MachineSummary {
     /// `macbook`; `None` when unknown (an older node, not a Mac).
     #[uniffi(default = None)]
     pub hardware: Option<String>,
+    /// It may be updated on its control plane's word: an official install
+    /// whose own `[update] remote` a local person confirmed. `false` for
+    /// an older node, which says nothing.
+    #[uniffi(default = false)]
+    pub update_capable: bool,
+    /// A newer Senate release it knows of.
+    #[uniffi(default = None)]
+    pub update_available: Option<String>,
+    /// Where its update stands: `idle`, `available`, `staged`, `swapped`
+    /// or `failed`.
+    #[uniffi(default = None)]
+    pub update_phase: Option<String>,
 }
 
 impl MachineSummary {
@@ -449,6 +461,9 @@ impl MachineSummary {
             session_count: u32::try_from(m.session_count).unwrap_or(u32::MAX),
             profiles: m.profiles.into_iter().map(Into::into).collect(),
             hardware: m.hardware,
+            update_capable: m.update_capable,
+            update_available: m.update_available,
+            update_phase: m.update_phase,
         }
     }
 }
