@@ -1010,12 +1010,15 @@ impl Shared {
         );
         let shared = self.clone();
         tokio::spawn(async move {
-            let mut command = tokio::process::Command::new(&shared.companion_config.claude_bin);
-            command.env(crate::paths::HOME_ENV, &shared.home);
+            let mut command = companion::fork_command(
+                &shared.companion_config.claude_bin,
+                &base.session_id,
+                &shared.host_binary,
+                &shared.home,
+            );
             shared.config.remove_webhook_secrets(&mut command);
             let outcome = companion::run(
                 &shared.companion_config,
-                &base.session_id,
                 &base.cwd,
                 &sid,
                 command,

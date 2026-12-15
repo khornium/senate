@@ -30,7 +30,7 @@
 //!
 //! It holds no state. Each tool call goes to the daemon over [`crate::ipc`]
 //! with a [`SessionSelector`] naming the calling session:
-//! `CLAUDE_CODE_SESSION_ID` when Claude exports it, plus the Claude pid
+//! `CLAUDE_CODE_SESSION_ID` when Claude exports it, otherwise the Claude pid
 //! (`CLAUDE_PID`, else this process's parent) as the fallback the daemon uses
 //! after `/clear` changes the session id under a running MCP server. Under
 //! Codex the environment says nothing about the session (the server is a
@@ -1512,14 +1512,15 @@ pub struct SenateMcp {
 /// [`ENV_SESSION`](crate::companion::ENV_SESSION) alone.
 pub fn selector_from_env() -> SessionSelector {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    if let Some(companion) = var(crate::companion::ENV_SESSION) {
+    // An explicit ID must never fall back to an unrelated session by PID.
+    if let Some(id) = var(crate::companion::ENV_SESSION).or_else(|| var("CLAUDE_CODE_SESSION_ID")) {
         return SessionSelector {
-            session_id: Some(companion),
+            session_id: Some(id),
             claude_pid: None,
         };
     }
     SessionSelector {
-        session_id: var("CLAUDE_CODE_SESSION_ID"),
+        session_id: None,
         claude_pid: var("CLAUDE_PID")
             .and_then(|p| p.parse().ok())
             .or_else(|| Some(crate::kernel_process::parent_id())),
@@ -4665,15 +4666,18 @@ fn role_description(
 
 /// Codex includes its calling thread ID in each tool call's metadata.
 pub fn codex_thread(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    meta.get("threadId")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            meta.get("x-codex-turn-metadata")?
-                .get("thread_id")?
-                .as_str()
-        })
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+    let direct = meta.get("threadId");
+    let nested = meta
+        .get("x-codex-turn-metadata")
+        .and_then(|v| v.get("thread_id"));
+    if direct.is_some() && nested.is_some() && direct != nested {
+        return None;
+    }
+    direct
+        .or(nested)?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// agy advertises the root conversation even for a call from a subagent;
@@ -4693,11 +4697,21 @@ impl SenateMcp {
     /// its threads).
     fn for_request(&self, context: &RequestContext<RoleServer>) -> Option<Self> {
         let (runtime, session_id) = match self.runtime {
-            Runtime::Acp => return None, // The owning client pinned the MCP process.
-            Runtime::Agy => (Runtime::Agy, agy_session_from_meta(&context.meta)),
-            Runtime::Claude | Runtime::Codex => {
+            // Before --runtime codex the shared shim relied on the client's
+            // initialize handshake. A threadId alone never changes runtime.
+            Runtime::Claude
+                if std::env::var_os(crate::host::HOSTED_CLAUDE_ENV).is_none()
+                    && context.peer.peer_info().is_some_and(|info| {
+                        info.client_info.name.to_ascii_lowercase().contains("codex")
+                    }) =>
+            {
+                // A legacy client can still use an explicitly pinned
+                // selector when the request has no thread metadata.
                 (Runtime::Codex, Some(codex_thread(&context.meta)?))
             }
+            Runtime::Acp | Runtime::Claude => return None, // The owning client pinned the MCP process.
+            Runtime::Agy => (Runtime::Agy, agy_session_from_meta(&context.meta)),
+            Runtime::Codex => (Runtime::Codex, codex_thread(&context.meta)),
         };
         let mut this = self.clone();
         this.runtime = runtime;
@@ -4742,9 +4756,12 @@ impl ServerHandler for SenateMcp {
             );
         }
         if this.selector == SessionSelector::default()
-            && (CHAIR_TOOLS.contains(&request.name.as_ref())
-                || PRESIDING_TOOLS.contains(&request.name.as_ref())
-                || request.name == SPAWN_TOOL)
+            || (this.runtime == Runtime::Claude
+                && (context.meta.contains_key("threadId")
+                    || context
+                        .meta
+                        .get("x-codex-turn-metadata")
+                        .is_some_and(|v| v.get("thread_id").is_some())))
         {
             let reason = this.locale.pick(
                 "此调用缺少会话身份。",

@@ -244,11 +244,31 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// Run one companion to completion (or `max_secs`): resume `resume` as a
-/// fork in `cwd`, as session `session_id`, the daemon's home being `home`.
+/// Inline configuration lives only for the lifetime of the child. Claude
+/// shadows just this server, preserving other user-configured servers.
+pub(crate) fn fork_command(
+    program: &Path,
+    resume: &str,
+    bridge: &Path,
+    home: &Path,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    let config = serde_json::json!({"mcpServers": {"senate": {
+        "command": bridge, "args": ["--home", home, "mcp"],
+        "env": {"SENATE_HOME": home}
+    }}});
+    command
+        .args(["-p", "--resume", resume, "--fork-session"])
+        .env(crate::paths::HOME_ENV, home)
+        .env(crate::paths::HOSTED_HOME_ENV, home)
+        .arg("--mcp-config")
+        .arg(config.to_string());
+    command
+}
+
+/// Run the prepared fork in `cwd` as `session_id` until completion or timeout.
 pub(crate) async fn run(
     config: &CompanionConfig,
-    resume: &str,
     cwd: &Path,
     session_id: &str,
     mut command: tokio::process::Command,
@@ -256,7 +276,6 @@ pub(crate) async fn run(
     on_spawn: impl FnOnce(u32),
 ) -> Outcome {
     let spawned = command
-        .args(["-p", "--resume", resume, "--fork-session"])
         .args(["--output-format", "json"])
         .args(["--allowedTools", ALLOWED_TOOLS])
         .args(["--disallowedTools", DISALLOWED_TOOLS])
@@ -316,6 +335,18 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_mcp_config_pins_its_own_home() {
+        let home = Path::new("/tmp/instance a");
+        let cmd = fork_command(Path::new("claude"), "id", Path::new("/bin/senate"), home);
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args[4], "--mcp-config");
+        let config: serde_json::Value = serde_json::from_str(args[5].to_str().unwrap()).unwrap();
+        let server = &config["mcpServers"]["senate"];
+        assert_eq!(server["args"], serde_json::json!(["--home", home, "mcp"]));
+        assert_eq!(server["env"]["SENATE_HOME"], serde_json::json!(home));
+    }
 
     #[test]
     fn the_prompt_names_the_agent_in_either_language() {
