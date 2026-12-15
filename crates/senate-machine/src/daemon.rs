@@ -225,10 +225,12 @@ mod session_timeline;
 use crate::host::evidence::{self, Hook};
 mod spawn_attempt;
 mod terminal_use;
+pub(crate) mod update;
 
 pub(crate) use dispatch::on_heap;
 use dispatch::{send_ipc_line, serve_ipc, serve_watch};
 pub(crate) use front::Front;
+pub use update::{IdleProbe, SPEAKER_PROBE, UpdateRestart};
 
 /// Largest single inbox message, in chars.
 pub const INBOX_MAX_CHARS: usize = 20_000;
@@ -826,6 +828,9 @@ pub(crate) struct Shared {
     order_runs: Mutex<order_runner::OrderRuns>,
     /// Wakes the order runner: a stream saw a worktree run dispatched.
     order_wake: Notify,
+    /// The daemon drains toward a restart onto an installed update: no
+    /// worktree run is claimed ([`update`]).
+    pub(crate) update_draining: Arc<std::sync::atomic::AtomicBool>,
     /// Seats whose session ended, stopped or paused on purpose: they leave
     /// at once instead of waiting out [`Departures`]' grace.
     explicit_departures: Mutex<BTreeMap<Seat, Instant>>,
@@ -894,6 +899,20 @@ impl DaemonHandle {
             .await
     }
 
+    /// What says whether the Speaker run beside this daemon is idle, for
+    /// the restart onto an installed update ([`update`]).
+    pub fn set_idle_probe(&self, probe: IdleProbe) {
+        self.front.update.set_speaker_probe(probe);
+    }
+
+    /// Resolves when the daemon decided to restart onto an installed
+    /// update: its owner then stops it without
+    /// [`Self::pause_for_shutdown`] (every hosted session keeps running)
+    /// and exits 0, for the service manager to start the new program.
+    pub fn update_restart(&self) -> UpdateRestart {
+        self.front.update.restart_requested()
+    }
+
     /// SIGTERM's first step, for each Senate with `pause_on_shutdown`:
     /// pause every running hosted session, within
     /// [`Timing::shutdown_pause`]. A session not paused by then is recorded
@@ -933,6 +952,14 @@ pub struct ShutdownPauser {
 }
 
 impl ShutdownPauser {
+    /// Decide a restart onto an installed update, as a finished drain does
+    /// (tests of the daemon's owner).
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn request_update_restart(&self) {
+        self.front.update.begin_restart();
+    }
+
     /// See [`DaemonHandle::pause_for_shutdown`].
     pub async fn pause(&self) {
         let pauses = self
@@ -1000,29 +1027,50 @@ impl ShutdownPauser {
     }
 }
 
-/// Run until SIGINT or SIGTERM.
+/// Why a daemon stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// SIGINT (a person at its terminal): nothing is paused.
+    Interrupt,
+    /// SIGTERM (a service manager, the system): `pause_on_shutdown`
+    /// pauses the hosted sessions first.
+    Terminate,
+    /// It restarts onto an installed update: nothing is paused, and it
+    /// exits 0 for the service manager to start the new program.
+    UpdateRestart,
+}
+
+/// Run until SIGINT or SIGTERM, or until the daemon restarts onto an
+/// installed update.
 pub async fn run(options: DaemonOptions) -> anyhow::Result<()> {
     let handle = start(options).await?;
+    let mut restart = handle.update_restart();
     #[cfg(unix)]
-    let terminated = {
+    let reason = {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            r = tokio::signal::ctrl_c() => { r?; false }
-            _ = term.recv() => true,
+            r = tokio::signal::ctrl_c() => { r?; ExitReason::Interrupt }
+            _ = term.recv() => ExitReason::Terminate,
+            () = restart.requested() => ExitReason::UpdateRestart,
         }
     };
     // A Windows console process gets ctrl-c (and ctrl-break, close).
     #[cfg(windows)]
-    let terminated = {
-        tokio::signal::ctrl_c().await?;
-        false
+    let reason = tokio::select! {
+        r = tokio::signal::ctrl_c() => { r?; ExitReason::Interrupt }
+        () = restart.requested() => ExitReason::UpdateRestart,
     };
-    tracing::info!("shutting down");
-    if terminated {
+    stop(handle, reason).await;
+    Ok(())
+}
+
+/// Stop `handle` for `reason`: only SIGTERM pauses the hosted sessions.
+pub async fn stop(handle: DaemonHandle, reason: ExitReason) {
+    tracing::info!(?reason, "shutting down");
+    if reason == ExitReason::Terminate {
         handle.pause_for_shutdown().await;
     }
     handle.shutdown().await;
-    Ok(())
 }
 
 pub async fn start(options: DaemonOptions) -> anyhow::Result<DaemonHandle> {
@@ -1372,9 +1420,14 @@ async fn start_bridge(
         local::Listener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
     crate::fsmode::set_mode(&socket, 0o600)?;
 
+    // Bound: a swap to the version now running is done.
+    front.settle_update();
+    front.update.refresh_info(None);
+
     let (shutdown, rx) = watch::channel(false);
     let mut tasks = vec![
         tokio::spawn(serve_ipc(front.clone(), listener, rx.clone())),
+        tokio::spawn(update::schedule(front.clone(), rx.clone())),
         tokio::spawn(delivery_check::recover(
             shared.clone(),
             recovering,
@@ -1658,6 +1711,7 @@ impl Shared {
             chair_moved: Mutex::new(BTreeSet::new()),
             order_runs: Mutex::default(),
             order_wake: Notify::new(),
+            update_draining: Arc::default(),
             explicit_departures: Mutex::default(),
             cover_open: Mutex::new(BTreeSet::new()),
         }))

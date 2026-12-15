@@ -30,6 +30,83 @@ const HUB_SPAWN_TIMEOUT: Duration = Duration::from_secs(180);
 const HUB_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pipe between a gzipped timeline stream and its packing.
 const TIMELINE_PIPE: usize = 64 * 1024;
+/// How long the control plane's session listing serves the callers that
+/// ask after it ([`HubSessionsCache`]).
+pub(crate) const HUB_SESSIONS_TTL: Duration = Duration::from_millis(1500);
+
+/// The control plane's last session listing on a compute node: callers
+/// that ask at once share one call to the control plane (the first asks,
+/// the others wait for its answer), and for [`HUB_SESSIONS_TTL`] after it
+/// the answer serves them all, unless this machine's sessions changed
+/// since. Only the control plane's part is kept: this machine's own
+/// sessions are read for each caller.
+pub(crate) struct HubSessionsCache {
+    state: tokio::sync::Mutex<HubSessionsState>,
+}
+
+struct HubSessionsState {
+    /// This machine's watch events: a change of sessions drops the
+    /// listing.
+    events: broadcast::Receiver<WatchEvent>,
+    /// The listing and when it came, for an agent's view (0) and the
+    /// person's (1).
+    entries: [Option<(Instant, Reply)>; 2],
+}
+
+impl HubSessionsState {
+    /// Whether this machine's sessions changed since last looked (a missed
+    /// event counts as a change).
+    fn changed(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            match self.events.try_recv() {
+                Ok(WatchEvent::Sessions) | Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    changed = true;
+                }
+                Ok(_) => {}
+                Err(_) => return changed,
+            }
+        }
+    }
+}
+
+impl HubSessionsCache {
+    pub(crate) fn new(events: broadcast::Receiver<WatchEvent>) -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(HubSessionsState {
+                events,
+                entries: [None, None],
+            }),
+        }
+    }
+
+    /// The control plane's listing for `person`'s view: fresh enough from
+    /// the last call, or from one `fetch` that every caller now waits on.
+    pub(crate) async fn listing<F>(&self, person: bool, fetch: impl FnOnce() -> F) -> Reply
+    where
+        F: Future<Output = Reply>,
+    {
+        let mut state = self.state.lock().await;
+        if state.changed() {
+            state.entries = [None, None];
+        }
+        let slot = usize::from(person);
+        if let Some((at, reply)) = &state.entries[slot]
+            && at.elapsed() < HUB_SESSIONS_TTL
+        {
+            return reply.clone();
+        }
+        let reply = fetch().await;
+        // A change while it was asked: the answer may be from before it.
+        let changed = state.changed();
+        if changed {
+            state.entries = [None, None];
+        } else if reply.ok {
+            state.entries[slot] = Some((Instant::now(), reply.clone()));
+        }
+        reply
+    }
+}
 
 /// A compute node's control plane: its name here, the way to reach it,
 /// and whether the node's tunnel to it is up now.
@@ -118,6 +195,16 @@ pub(crate) struct FrontNode {
 }
 
 impl FrontNode {
+    /// `hello` with what this machine says of its update.
+    fn with_update(&self, mut hello: NodeHello) -> NodeHello {
+        let info = self.front.update.local_info();
+        hello.update = true;
+        hello.update_remote = info.remote;
+        hello.update_available = info.available;
+        hello.update_phase = info.phase;
+        hello
+    }
+
     pub(crate) fn new(front: Arc<Front>, hub: String) -> Self {
         let changes = SessionChanges::new(front.watch().subscribe());
         Self {
@@ -167,7 +254,11 @@ impl SessionChanges {
 
 /// What a node runs for its control plane: the person's session acts and
 /// reads that routing sends, nothing else.
-fn node_admits(request: &Request) -> bool {
+///
+/// `update_status`, and `update_apply` under the node's own gate
+/// ([`super::update::node_gate`]); never `update_policy_confirm`, which
+/// only a person on the node confirms.
+pub(crate) fn node_admits(request: &Request) -> bool {
     matches!(
         request,
         Request::Ping
@@ -179,6 +270,8 @@ fn node_admits(request: &Request) -> bool {
             | Request::Stop { .. }
             | Request::ApproveSession { .. }
             | Request::FindSession { .. }
+            | Request::UpdateStatus
+            | Request::UpdateApply { .. }
     )
 }
 
@@ -196,8 +289,10 @@ impl NodeHandler for FrontNode {
                 profiles: me.profiles,
                 trusted_repos: me.trusted_repos,
                 hardware: me.hardware,
+                ..NodeHello::this_machine(Vec::new(), Vec::new())
             })
-            .unwrap_or_else(|| NodeHello::this_machine(Vec::new(), Vec::new()))
+            .map(|hello| self.with_update(hello))
+            .unwrap_or_else(|| self.with_update(NodeHello::this_machine(Vec::new(), Vec::new())))
     }
 
     async fn sessions(&self) -> NodeSessions {
@@ -222,6 +317,23 @@ impl NodeHandler for FrontNode {
     ) -> Result<Reply, String> {
         if !node_admits(&request) {
             return Err("this request is not served for a control plane".into());
+        }
+        // Updating this machine: its own policy, the person, and only a
+        // version string from the control plane.
+        if let Request::UpdateApply {
+            version,
+            restart,
+            machines,
+        } = request
+        {
+            tracing::info!(hub = %self.hub, user_verified, caller_is_agent, "the control plane asks this machine to update");
+            return Box::pin(self.front.on_node_update_apply(
+                version,
+                restart,
+                &machines,
+                (user_verified, caller_is_agent),
+            ))
+            .await;
         }
         // A Speaker-level act needs the person's verification, as from a
         // paired device of this machine's own.
@@ -266,6 +378,11 @@ impl NodeHandler for FrontNode {
             "serving a control plane's request"
         );
         let front = self.front.clone();
+        let counted = super::update::counts_as_write(&request);
+        if counted && front.update.restarting() {
+            return Err(super::update::restarting_refusal().message);
+        }
+        let _write = counted.then(|| self.front.update.write());
         Ok(Box::pin(
             approval_guard::VERIFIED_ORIGIN.scope(NODE_ORIGIN, async move {
                 Box::pin(front.dispatch_authorized(request)).await
@@ -548,7 +665,10 @@ impl Front {
             local_rows: Vec::new(),
             ..local.clone()
         };
-        let reply = hub.call(&Request::Sessions, !person).await;
+        let reply = self
+            .hub_sessions_cache
+            .listing(person, || hub.call(&Request::Sessions, !person))
+            .await;
         if let Some(theirs) = reply
             .ok
             .then_some(reply.result)
@@ -707,6 +827,59 @@ mod tests {
         // Nothing since: it waits for the refresh.
         changes.next(node::NODE_REFRESH).await;
         assert_eq!(started.elapsed(), node::NODE_REFRESH);
+    }
+
+    /// Callers that ask a node for every machine's sessions at once share
+    /// one call to the control plane; its answer serves the next ones for
+    /// a moment, unless this machine's sessions changed.
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_session_listings_share_one_call_to_the_control_plane() {
+        use std::sync::atomic::AtomicUsize;
+        let (watch, events) = broadcast::channel(16);
+        let cache = Arc::new(HubSessionsCache::new(events));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ask = |cache: Arc<HubSessionsCache>, calls: Arc<AtomicUsize>, person: bool| async move {
+            cache
+                .listing(person, || async {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Reply::ok(&n)
+                })
+                .await
+        };
+        // Eight at once: one call, one answer for all.
+        let replies =
+            futures::future::join_all((0..8).map(|_| ask(cache.clone(), calls.clone(), true)))
+                .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(replies.iter().all(|reply| reply.result == Some(1.into())));
+        // Fresh: served from the last answer.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        ask(cache.clone(), calls.clone(), true).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The agents' view is a listing of its own.
+        ask(cache.clone(), calls.clone(), false).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // This machine's sessions changed: asked again at once.
+        let _ = watch.send(WatchEvent::Sessions);
+        let reply = ask(cache.clone(), calls.clone(), true).await;
+        assert_eq!(reply.result, Some(3.into()));
+        // Other events change nothing.
+        let _ = watch.send(WatchEvent::Roles);
+        ask(cache.clone(), calls.clone(), true).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // Stale after its moment.
+        tokio::time::sleep(HUB_SESSIONS_TTL).await;
+        ask(cache.clone(), calls.clone(), true).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // A failed answer is not kept.
+        let _ = watch.send(WatchEvent::Sessions);
+        let failed = cache
+            .listing(true, || async { Reply::err(IpcError::bad_request("down")) })
+            .await;
+        assert!(!failed.ok);
+        ask(cache.clone(), calls.clone(), true).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     /// Missed changes (a lagging subscription) are a change too.

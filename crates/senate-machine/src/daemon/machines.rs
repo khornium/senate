@@ -286,6 +286,10 @@ impl MachineRegistry {
             packed,
             binary_pack,
             drops,
+            update,
+            update_remote,
+            update_available,
+            update_phase,
         } = hello
         else {
             return None;
@@ -332,6 +336,10 @@ impl MachineRegistry {
                     profiles,
                     trusted_repos,
                     hardware,
+                    update,
+                    update_remote,
+                    update_available,
+                    update_phase,
                 },
                 binary_pack,
                 drops,
@@ -537,11 +545,39 @@ impl MachineRegistry {
                 trusted_repos: node.hello.trusted_repos.clone(),
                 session_count: node.sessions.len() + node.local_sessions.len(),
                 hardware: node.hello.hardware.clone(),
-                update_capable: false,
-                update_available: None,
-                update_phase: None,
+                // Only a node that serves update calls, and whose own
+                // `[update] remote` is in force, may be updated from here.
+                update_capable: node.hello.update && node.hello.update_remote,
+                update_available: node.hello.update_available.clone(),
+                update_phase: node.hello.update_phase.clone(),
             })
             .collect()
+    }
+
+    /// What `update_apply` needs to know of node `name` before it sends
+    /// one: its version and whether it serves update calls at all. `None`
+    /// when it is not connected.
+    #[cfg_attr(not(any(feature = "updater", test)), allow(dead_code))]
+    pub(crate) fn update_facts(&self, name: &str) -> Option<(String, bool)> {
+        lock(&self.state)
+            .nodes
+            .get(name)
+            .map(|node| (node.hello.version.clone(), node.hello.update))
+    }
+
+    /// The names of the connected nodes.
+    #[cfg_attr(not(any(feature = "updater", test)), allow(dead_code))]
+    pub(crate) fn online_names(&self) -> Vec<String> {
+        lock(&self.state).nodes.keys().cloned().collect()
+    }
+
+    /// Calls waiting on a node's answer, and reverse streams waiting for a
+    /// node to open them, now: the daemon does not restart under either.
+    #[cfg_attr(not(any(feature = "updater", test)), allow(dead_code))]
+    pub(crate) fn in_flight(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        let calls = state.nodes.values().map(|node| node.pending.len()).sum();
+        (calls, state.streams.len())
     }
 
     /// Run `request` on node `name` and wait for its reply, at most
@@ -743,7 +779,7 @@ impl Front {
         }
     }
 
-    async fn forward(
+    pub(super) async fn forward(
         &self,
         node: &str,
         request: Request,
@@ -1028,6 +1064,7 @@ impl Front {
             .map(|reply| reply.rows.len() + reply.local_rows.len())
             .unwrap_or_default();
         let hello = NodeHello::this_machine(profiles, trusted_repos);
+        let local_update = self.update.local_info();
         let mut machines = vec![MachineInfo {
             name: self.machines.local().to_owned(),
             is_local: true,
@@ -1041,9 +1078,10 @@ impl Front {
             trusted_repos: hello.trusted_repos,
             session_count,
             hardware: hello.hardware,
-            update_capable: false,
-            update_available: None,
-            update_phase: None,
+            // This machine's own: its person may update it.
+            update_capable: local_update.capable,
+            update_available: local_update.available,
+            update_phase: local_update.phase,
         }];
         let online = self.machines.machines();
         let mut offline: Vec<MachineInfo> = self
@@ -1152,4 +1190,4 @@ impl Front {
 
 #[cfg(test)]
 #[path = "machines_tests.rs"]
-mod tests;
+pub(super) mod tests;

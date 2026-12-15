@@ -104,6 +104,24 @@ pub enum NodeUp {
         /// when true; an older node is never asked for one.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drops: bool,
+        /// The node serves `update_status` and `update_apply` calls. Sent
+        /// only when true: an older node, which would drop its tunnel on a
+        /// request it does not know, is never sent one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        update: bool,
+        /// Its own `[update] remote` is in force: an official Developer ID
+        /// signed macOS install whose person confirmed it. The node checks
+        /// this again on every `update_apply`; this is only what the
+        /// control plane shows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        update_remote: bool,
+        /// A newer release the node knows of, from its own last check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_available: Option<String>,
+        /// Where the node's update stands
+        /// ([`crate::update::UpdatePhase::name`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_phase: Option<String>,
     },
     /// Its sessions now.
     SessionsUpdated {
@@ -251,6 +269,13 @@ pub struct NodeHello {
     pub profiles: Vec<NodeProfile>,
     pub trusted_repos: Vec<String>,
     pub hardware: Option<String>,
+    /// It serves `update_status` and `update_apply` ([`NodeUp::Hello`]'s
+    /// `update`): `false` for an older node, which is never sent either.
+    pub update: bool,
+    /// Its own `[update] remote` is in force.
+    pub update_remote: bool,
+    pub update_available: Option<String>,
+    pub update_phase: Option<String>,
 }
 
 impl NodeHello {
@@ -264,6 +289,10 @@ impl NodeHello {
             profiles,
             trusted_repos,
             hardware: crate::hardware::this_machine(),
+            update: true,
+            update_remote: false,
+            update_available: None,
+            update_phase: None,
         }
     }
 }
@@ -691,6 +720,10 @@ async fn serve_tunnel<H: NodeHandler>(
         packed: true,
         binary_pack: true,
         drops: true,
+        update: hello.update,
+        update_remote: hello.update_remote,
+        update_available: hello.update_available,
+        update_phase: hello.update_phase,
     })?)
     .await
     .context("the compute node tunnel closed")?;
@@ -1303,6 +1336,59 @@ mod tests {
         Ok(())
     }
 
+    /// A node says it serves update calls only when it does; a hello from
+    /// before (0.37.x) reads as not serving them, so it is never sent one.
+    #[test]
+    fn the_update_capability_is_said_only_when_true() -> anyhow::Result<()> {
+        let older: NodeUp = serde_json::from_value(serde_json::json!({
+            "type": "hello", "os": "macos", "arch": "aarch64", "version": "0.37.2",
+            "packed": true, "binary_pack": true, "drops": true
+        }))?;
+        assert!(matches!(
+            older,
+            NodeUp::Hello {
+                update: false,
+                update_remote: false,
+                update_available: None,
+                update_phase: None,
+                ..
+            }
+        ));
+        let this = NodeHello::this_machine(Vec::new(), Vec::new());
+        assert!(this.update, "this build serves update calls");
+        assert!(!this.update_remote, "remote updates are off by default");
+        let hello = |update: bool, remote: bool| NodeUp::Hello {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            version: "0.38.0".into(),
+            profiles: Vec::new(),
+            trusted_repos: Vec::new(),
+            sessions: Vec::new(),
+            local_sessions: Vec::new(),
+            hardware: None,
+            packed: true,
+            binary_pack: true,
+            drops: true,
+            update,
+            update_remote: remote,
+            update_available: None,
+            update_phase: None,
+        };
+        let quiet = serde_json::to_value(hello(false, false))?;
+        for key in [
+            "update",
+            "update_remote",
+            "update_available",
+            "update_phase",
+        ] {
+            assert!(quiet.get(key).is_none(), "{key}");
+        }
+        let said = serde_json::to_value(hello(true, true))?;
+        assert_eq!(said["update"], true);
+        assert_eq!(said["update_remote"], true);
+        Ok(())
+    }
+
     /// The hello says the node packs whole frames only when it does, and
     /// one from before reads as not doing so; the control plane's word for
     /// it is a frame of its own; a timeline asks for gzip only when true.
@@ -1320,6 +1406,10 @@ mod tests {
             packed: true,
             binary_pack,
             drops: false,
+            update: false,
+            update_remote: false,
+            update_available: None,
+            update_phase: None,
         };
         assert!(
             serde_json::to_value(hello(false))?

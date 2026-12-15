@@ -435,10 +435,9 @@ impl Shared {
             Request::UpdatePolicyConfirm { expected } => {
                 wrap(self.on_update_policy_confirm(expected))
             }
-            // Wave 2 serves it: the drain, the restart and the fan-out to
-            // compute nodes.
+            // The front serves it: it is the machine's, and its nodes'.
             Request::UpdateApply { .. } => Reply::err(IpcError::bad_request(
-                "this senated cannot apply updates yet; run `senate update` from your own terminal",
+                "updates are served by the daemon's front",
             )),
             // The front serves these: they span Senates.
             Request::VerifyHostOperator => Reply::ok(&()),
@@ -1243,7 +1242,14 @@ async fn serve_connection(
                     }
                     _ => None,
                 };
+                // A write in flight holds off a restart onto an update; once
+                // the restart is decided, no new one starts.
+                let counted = decoded.as_ref().is_ok_and(super::update::counts_as_write);
+                let _write = counted.then(|| shared.update.write());
                 match decoded {
+                    Ok(_) if counted && shared.update.restarting() => {
+                        (Reply::err(super::update::restarting_refusal()), false)
+                    }
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
                     Ok(request)
                         if shared.user_presence_auth
@@ -1259,6 +1265,7 @@ async fn serve_connection(
                     // A desk worker asking for an execution authorization:
                     // its proxy, or the person's one-shot confirmation.
                     Ok(request) if approval_guard::person_confirmed_for_agent(&request) => {
+                        let _confirming = shared.update.confirmation();
                         let reply = Box::pin(shared.agent_initiated_dispatch(
                             approval_guard::PresencePeer {
                                 operator: person_peer,
@@ -1282,6 +1289,10 @@ async fn serve_connection(
                                     &request,
                                 )) =>
                     {
+                        // The update's own confirmation is no blocker of
+                        // the restart it asks for.
+                        let _confirming = (!matches!(request, Request::UpdateApply { .. }))
+                            .then(|| shared.update.confirmation());
                         let reply = Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
                             origin,
                             shared.app_confirmed_dispatch(

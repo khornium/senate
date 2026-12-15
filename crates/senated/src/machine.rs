@@ -86,6 +86,7 @@ use tokio::net::TcpListener;
 use crate::assembly::{Assembly, AssemblyError, Senated};
 use crate::component::{Component, ComponentContext, GaveUp, Supervisor};
 use crate::config::SenatedConfig;
+use crate::speaker::SpeakerSlots;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MachineError {
@@ -152,10 +153,31 @@ pub struct Machine {
     watches: Vec<SecretaryWatch>,
     /// The running developer-machine side's shutdown pause.
     pauser: Pauser,
+    /// Set when the developer-machine side restarts onto an installed
+    /// update ([`daemon::DaemonHandle::update_restart`]).
+    restart: tokio::sync::watch::Receiver<bool>,
+    /// How many times the shutdown pause ran (tests).
+    #[cfg(test)]
+    paused: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Where the developer-machine side leaves its shutdown pause while it runs.
 type Pauser = Arc<std::sync::Mutex<Option<daemon::ShutdownPauser>>>;
+
+/// What the developer-machine side raises to restart the whole process
+/// onto an installed update.
+type Restart = Arc<tokio::sync::watch::Sender<bool>>;
+
+/// Why [`Machine::serve`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// SIGINT or SIGTERM.
+    Signal,
+    /// The developer-machine side restarts onto an installed update: the
+    /// process exits 0 without pausing a hosted session, for its service
+    /// manager to start the new program.
+    UpdateRestart,
+}
 
 /// What the hosted Senate is, before it starts.
 struct Plan {
@@ -172,6 +194,9 @@ struct Plan {
     token: String,
     dir: std::path::PathBuf,
 }
+
+/// How long a restart onto an update waits for a Speaker to settle.
+const SPEAKER_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long the machine waits for the Senate above's `/v1/me` at start.
 pub const PARENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -372,6 +397,9 @@ impl Machine {
             bridge.validate().map_err(MachineError::Invalid)?;
         }
         let pauser = Pauser::default();
+        let (restart, restarting) = tokio::sync::watch::channel(false);
+        let restart: Restart = Arc::new(restart);
+        let speakers = SpeakerSlots::default();
         // A separate grant store belongs to the carrier Senate. A broken
         // observer store must not prevent deliberation on an existing Senate.
         let (observe, observe_consent) = plans
@@ -401,6 +429,8 @@ impl Machine {
             observe: observe.clone(),
             observe_consent,
             pauser: pauser.clone(),
+            restart: restart.clone(),
+            speakers: speakers.clone(),
             options: DaemonOptions {
                 paths: paths.clone(),
                 config: bridge.clone(),
@@ -467,6 +497,12 @@ impl Machine {
                     key: p.key.clone(),
                     source,
                 })?;
+            if let Some(slot) = daemon.speaker_slot() {
+                speakers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(slot);
+            }
             tracing::info!(
                 senate = %daemon.hub.senate_path(),
                 dir = %p.key,
@@ -502,6 +538,9 @@ impl Machine {
             uplink,
             watches,
             pauser,
+            restart: restarting,
+            #[cfg(test)]
+            paused: Arc::default(),
         })
     }
 
@@ -542,10 +581,12 @@ impl Machine {
             .map_err(|e| MachineError::Invalid(format!("{e:#}")))?;
         tracing::info!(hub = %node.hub, "starting as a compute node");
         let pauser = Pauser::default();
+        let (restart, restarting) = tokio::sync::watch::channel(false);
         let side = Arc::new(NodeMachine {
             node,
             fixture,
             pauser: pauser.clone(),
+            restart: Arc::new(restart),
             options: DaemonOptions {
                 paths,
                 config: config.clone(),
@@ -562,6 +603,9 @@ impl Machine {
             uplink: None,
             watches: Vec::new(),
             pauser,
+            restart: restarting,
+            #[cfg(test)]
+            paused: Arc::default(),
         })
     }
 
@@ -609,6 +653,9 @@ impl Machine {
     /// The developer-machine side's `pause_on_shutdown`
     /// ([`daemon::DaemonHandle::pause_for_shutdown`]), when it is running.
     pub async fn pause_for_shutdown(&self) {
+        #[cfg(test)]
+        self.paused
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pauser = self
             .pauser
             .lock()
@@ -651,24 +698,62 @@ impl Machine {
         }
     }
 
-    /// Serve until SIGINT or SIGTERM, or until a component kept failing.
+    /// Serve until SIGINT or SIGTERM, until the developer-machine side
+    /// restarts onto an installed update, or until a component kept
+    /// failing.
     pub async fn run_until_signal(self) -> anyhow::Result<()> {
-        let failed = tokio::select! {
-            signal = crate::assembly::shutdown_signal() => {
+        self.serve(crate::assembly::shutdown_signal())
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::run_until_signal`] with `signal` resolving at SIGINT
+    /// (`false`) or SIGTERM (`true`).
+    pub async fn serve(
+        self,
+        signal: impl std::future::Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<Exit> {
+        let mut restart = self.restart.clone();
+        let (exit, failed) = tokio::select! {
+            signal = signal => {
                 if signal? {
                     // SIGTERM: `pause_on_shutdown` pauses the hosted
                     // sessions while every Senate is still up.
                     self.pause_for_shutdown().await;
                 }
-                None
+                (Exit::Signal, None)
             }
-            why = self.failed() => Some(why),
+            () = async {
+                if restart.wait_for(|wanted| *wanted).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                // Nothing is paused: every hosted session keeps running
+                // across the restart, and the service manager starts the
+                // swapped program.
+                tracing::info!("restarting onto the installed Senate update; hosted sessions keep running");
+                self.settle_speakers().await;
+                (Exit::UpdateRestart, None)
+            }
+            why = self.failed() => (Exit::Signal, Some(why)),
         };
         tracing::info!("shutting down");
         self.shutdown().await;
         match failed {
             Some(why) => Err(anyhow::anyhow!("{why}")),
-            None => Ok(()),
+            None => Ok(exit),
+        }
+    }
+
+    /// Let every hosted Senate's Speaker finish what is in flight, briefly.
+    async fn settle_speakers(&self) {
+        for senate in &self.senates {
+            if tokio::time::timeout(SPEAKER_SETTLE, senate.daemon.settle_speaker())
+                .await
+                .is_err()
+            {
+                tracing::warn!(senate = %senate.key, "the Speaker did not settle before the restart");
+            }
         }
     }
 }
@@ -998,6 +1083,22 @@ struct DeveloperMachine {
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     options: DaemonOptions,
     pauser: Pauser,
+    restart: Restart,
+    speakers: SpeakerSlots,
+}
+
+/// Run `handle` until `ctx` stops it, raising `restart` when it asks to be
+/// restarted onto an installed update (the machine then stops it, without
+/// the shutdown pause).
+async fn serve_side(handle: &daemon::DaemonHandle, ctx: &ComponentContext, restart: &Restart) {
+    let mut wanted = handle.update_restart();
+    tokio::select! {
+        () = ctx.shutdown.cancelled() => {}
+        () = wanted.requested() => {
+            let _ = restart.send(true);
+            ctx.shutdown.cancelled().await;
+        }
+    }
 }
 
 #[async_trait]
@@ -1049,7 +1150,8 @@ impl Component for DeveloperMachine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = pauser;
         };
         set(Some(handle.shutdown_pauser()));
-        ctx.shutdown.cancelled().await;
+        handle.set_idle_probe(crate::speaker::idle_probe(self.speakers.clone()));
+        serve_side(&handle, &ctx, &self.restart).await;
         set(None);
         handle.shutdown().await;
         Ok(())
@@ -1063,6 +1165,7 @@ struct NodeMachine {
     fixture: bool,
     options: DaemonOptions,
     pauser: Pauser,
+    restart: Restart,
 }
 
 #[async_trait]
@@ -1088,7 +1191,7 @@ impl Component for NodeMachine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = pauser;
         };
         set(Some(handle.shutdown_pauser()));
-        ctx.shutdown.cancelled().await;
+        serve_side(&handle, &ctx, &self.restart).await;
         set(None);
         handle.shutdown().await;
         Ok(())
@@ -1575,6 +1678,81 @@ mod tests {
         );
         machine.shutdown().await;
         Ok(())
+    }
+
+    /// The machine a restart test runs: one hosted Senate, its
+    /// developer-machine side up.
+    async fn running_machine(dir: &std::path::Path) -> Machine {
+        let paths = Paths::new(dir.join("senate"));
+        let config: BridgeConfig = toml::from_str("person = \"alice\"\n").unwrap();
+        let hosted: Hosted = toml::from_str("[local]\nname = \"north-desk\"\n").unwrap();
+        let machine = Machine::start_with(paths, config, hosted, quiet())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while machine
+                .pauser
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the developer-machine side started");
+        machine
+    }
+
+    /// A restart onto an installed update stops the machine without the
+    /// shutdown pause (every hosted session keeps running) and ends well,
+    /// for the service manager to start the new program; SIGTERM still
+    /// pauses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_update_restart_exits_without_pausing_a_hosted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = running_machine(dir.path()).await;
+        let paused = machine.paused.clone();
+        let pauser = machine
+            .pauser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap();
+        // The daemon decides it, as a finished drain does.
+        pauser.request_update_restart();
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            machine.serve(std::future::pending()),
+        )
+        .await
+        .expect("the machine stopped")
+        .unwrap();
+        assert_eq!(exit, Exit::UpdateRestart);
+        assert_eq!(paused.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // SIGTERM, for contrast: the shutdown pause runs.
+        let dir = tempfile::tempdir().unwrap();
+        let machine = running_machine(dir.path()).await;
+        let paused = machine.paused.clone();
+        let exit = machine.serve(async { Ok(true) }).await.unwrap();
+        assert_eq!(exit, Exit::Signal);
+        assert_eq!(paused.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_speaker_probe_is_idle_without_a_speaker() {
+        let probe = crate::speaker::idle_probe(crate::speaker::SpeakerSlots::default());
+        assert!(probe().await);
+        let slots = crate::speaker::SpeakerSlots::default();
+        slots
+            .lock()
+            .unwrap()
+            .push(crate::speaker::SpeakerSlot::default());
+        assert!(
+            crate::speaker::idle_probe(slots)().await,
+            "a Speaker between restarts has nothing in flight"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

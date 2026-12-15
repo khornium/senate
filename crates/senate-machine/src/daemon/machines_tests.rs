@@ -23,7 +23,7 @@ async fn test_front(home: &std::path::Path) -> Front {
 
 /// A front of machine `name`, its Senate server reached through `local`
 /// when given.
-async fn test_front_with(
+pub(in crate::daemon) async fn test_front_with(
     home: &std::path::Path,
     name: &str,
     local: Option<crate::client::LocalTransport>,
@@ -212,6 +212,7 @@ impl NodeHandler for TestNode {
             }],
             trusted_repos: vec!["/repo".into()],
             hardware: Some("macbook".into()),
+            ..NodeHello::default()
         }
     }
 
@@ -243,6 +244,15 @@ impl NodeHandler for TestNode {
                     .collect::<Vec<_>>(),
             }))),
             Request::Stop { .. } => Ok(Reply::ok(&serde_json::json!({"stopped": "macbook"}))),
+            Request::UpdateApply { version, .. } => {
+                Ok(Reply::ok(&crate::update::UpdateApplyReply {
+                    version: version.unwrap_or_default(),
+                    phase: crate::update::UpdatePhase::Idle,
+                    restart_required: true,
+                    staged_app_path: None,
+                    notes: vec!["installing".into()],
+                }))
+            }
             _ => Err("not served by this fixture".into()),
         }
     }
@@ -398,6 +408,11 @@ async fn piped_node_with(
         packed,
         binary_pack,
         drops: true,
+        // A node from before update calls (0.37.x).
+        update: false,
+        update_remote: false,
+        update_available: None,
+        update_phase: None,
     };
     write
         .write_all(&node::frame(&hello).unwrap())
@@ -901,6 +916,132 @@ async fn machines_only_a_device_with_the_node_grant_holds_a_tunnel_or_opens_a_st
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!hub.front.machines().online("macbook"));
+}
+
+/// A [`TestNode`] that says it runs `version`, and whether it serves
+/// update calls.
+struct Versioned {
+    inner: Arc<TestNode>,
+    version: &'static str,
+    update: bool,
+}
+
+impl NodeHandler for Versioned {
+    async fn hello(&self) -> NodeHello {
+        NodeHello {
+            version: self.version.into(),
+            update: self.update,
+            update_remote: self.update,
+            update_phase: self.update.then(|| "idle".to_owned()),
+            ..self.inner.hello().await
+        }
+    }
+    async fn sessions(&self) -> NodeSessions {
+        NodeSessions::default()
+    }
+    async fn changed(&self) {
+        self.inner.changed().await;
+    }
+    async fn call(
+        &self,
+        request: Request,
+        user_verified: bool,
+        caller_is_agent: bool,
+    ) -> Result<Reply, String> {
+        self.inner
+            .call(request, user_verified, caller_is_agent)
+            .await
+    }
+    async fn stream(&self, target: NodeStreamTarget, conn: NodeStreamConn) {
+        self.inner.stream(target, conn).await;
+    }
+}
+
+/// `update_apply` with machines goes only to a node that said it serves
+/// it, only once the control plane runs the version, and only the version:
+/// an older node is never sent a request it would drop its tunnel on.
+#[tokio::test]
+async fn machines_a_fleet_update_reaches_only_nodes_that_serve_it_after_the_control_plane() {
+    let hub = Hub::start().await;
+    let current = env!("CARGO_PKG_VERSION");
+    let (older, newer) = (TestNode::new(), TestNode::new());
+    let (_, _stop_older) = hub.connect(
+        "mini",
+        Arc::new(Versioned {
+            inner: older.clone(),
+            version: "0.37.2",
+            update: false,
+        }),
+    );
+    let (_, _stop_newer) = hub.connect(
+        "macbook",
+        Arc::new(Versioned {
+            inner: newer.clone(),
+            version: "0.0.1",
+            update: true,
+        }),
+    );
+    hub.until("both online", |hub| {
+        hub.front.machines().online("mini") && hub.front.machines().online("macbook")
+    })
+    .await;
+
+    // What `machines` shows of each.
+    let listed: MachinesReply = hub.ask(Request::Machines).await;
+    let of = |name: &str| {
+        listed
+            .machines
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .clone()
+    };
+    assert!(!of("mini").update_capable);
+    assert!(of("macbook").update_capable);
+    assert_eq!(of("macbook").update_phase.as_deref(), Some("idle"));
+
+    // The control plane runs the version: the node that serves update
+    // calls is sent only it; the older one is told to update locally.
+    let reply = Box::pin(hub.front.on_update_apply(
+        Some(current.to_owned()),
+        true,
+        vec!["mini".into(), "macbook".into(), "gone".into()],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(reply.version, current);
+    let notes = reply.notes.join("\n");
+    assert!(
+        notes.contains("mini: node is on older Senate; update once locally first"),
+        "{notes}"
+    );
+    assert!(notes.contains("macbook: installing"), "{notes}");
+    assert!(notes.contains("gone: not connected"), "{notes}");
+    assert!(older.calls().is_empty(), "never sent to an older node");
+    let (sent, user_verified, caller_is_agent) = newer.calls().pop().unwrap();
+    assert!(user_verified && !caller_is_agent);
+    assert_eq!(
+        sent,
+        Request::UpdateApply {
+            version: Some(current.to_owned()),
+            restart: true,
+            machines: Vec::new(),
+        }
+    );
+
+    // A version the control plane does not run yet: the node waits for it.
+    let reply = Box::pin(hub.front.on_update_apply(
+        Some("999.0.0".into()),
+        true,
+        vec!["macbook".into()],
+    ))
+    .await
+    .unwrap();
+    let notes = reply.notes.join("\n");
+    assert!(notes.contains("macbook: queued next"), "{notes}");
+    assert!(notes.contains("999.0.0"), "{notes}");
+    assert_eq!(newer.calls().len(), 1, "nothing more was sent");
+    assert!(older.calls().is_empty());
 }
 
 #[tokio::test]
