@@ -69,7 +69,10 @@ pub(super) fn check_person_author(is_person: bool) -> Result<(), IpcError> {
             .try_with(|origin| {
                 !matches!(
                     *origin,
-                    "app" | "person-terminal" | super::remote_app::REMOTE_APP
+                    "app"
+                        | "person-terminal"
+                        | super::remote_app::REMOTE_APP
+                        | super::node_mode::NODE_PERSON_ORIGIN
                 )
             })
             .unwrap_or(false)
@@ -2026,13 +2029,17 @@ mod tests {
             "app",
             "remote-app",
             "remote-node",
+            "remote-node-person",
         ] {
             VERIFIED_ORIGIN
                 .scope(origin, async {
                     assert!(check_person_author(false).is_ok());
                     assert_eq!(
                         check_person_author(true).is_ok(),
-                        matches!(origin, "person-terminal" | "app" | "remote-app")
+                        matches!(
+                            origin,
+                            "person-terminal" | "app" | "remote-app" | "remote-node-person"
+                        )
                     );
                 })
                 .await;

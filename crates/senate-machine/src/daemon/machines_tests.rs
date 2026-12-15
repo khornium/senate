@@ -28,6 +28,15 @@ pub(in crate::daemon) async fn test_front_with(
     name: &str,
     local: Option<crate::client::LocalTransport>,
 ) -> Front {
+    test_front_configured(home, name, local, |_| {}).await
+}
+
+async fn test_front_configured(
+    home: &std::path::Path,
+    name: &str,
+    local: Option<crate::client::LocalTransport>,
+    configure: impl FnOnce(&mut Common),
+) -> Front {
     let paths = Paths::new(home);
     paths.ensure_home().unwrap();
     let mut config =
@@ -51,7 +60,7 @@ pub(in crate::daemon) async fn test_front_with(
         (timing.backoff_base, timing.backoff_max),
         watch.clone(),
     ));
-    let common = Common {
+    let mut common = Common {
         scope_fixture: false,
         local,
         owned_codex_backends: false,
@@ -68,6 +77,7 @@ pub(in crate::daemon) async fn test_front_with(
         home: paths.home().to_path_buf(),
         codex_sessions: Arc::new(Mutex::new(BTreeMap::new())),
     };
+    configure(&mut common);
     let shared = Shared::open(config, &paths.state_db(), 0, &common, true).unwrap();
     Front::new(shared, relay, watch, Arc::default())
 }
@@ -1253,6 +1263,101 @@ async fn machines_a_nodes_timeline_and_terminals_reach_a_paired_device_over_mtls
 }
 
 // ---- a daemon serving as a node ----------------------------------------
+
+/// The fake runtime owns its host directory until the daemon acknowledges
+/// publication. Descriptor 3 is the readiness pipe, kept apart from libtest.
+#[cfg(unix)]
+#[test]
+fn node_runtime_fixture() -> anyhow::Result<()> {
+    use std::io::Read;
+    let Some(dir) = std::env::var_os("SENATE_TEST_NODE_RUNTIME").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let owner = std::fs::File::create_new(dir.join("owner"))?;
+    owner.lock()?;
+    std::fs::write(dir.join("child-pid"), std::process::id().to_string())?;
+    std::fs::write("/dev/fd/3", [crate::host::READY])?;
+    let mut ack = [0];
+    std::io::stdin().read_exact(&mut ack)?;
+    assert_eq!(ack, [crate::host::PUBLISHED]);
+    std::fs::remove_file(dir.join("unpublished"))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn front_node_publishes_a_person_launch_with_its_ready_audit() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = crate::testenv::short_tempdir()?;
+    let binary = dir.path().join("senate");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+export SENATE_TEST_NODE_RUNTIME="$SENATE_HOME/hosts/$2"
+exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
+"#,
+    )?;
+    crate::fsmode::set_mode(&binary, 0o700)?;
+    let audits = Arc::new(Mutex::new(Vec::new()));
+    let log = audits.clone();
+    let local: crate::client::LocalTransport = Arc::new(move |request| {
+        let log = log.clone();
+        Box::pin(async move {
+            let body = match (request.method().as_str(), request.url().path()) {
+                ("GET", "/v1/me") => {
+                    json!({"person":"alice","people":["alice"],"committees":["west"]})
+                }
+                ("GET", "/v1/committee-aliases") => json!({}),
+                ("PUT", path) if path.starts_with("/v1/aliases/") => json!("claude1"),
+                ("GET", "/v1/committees/west/events") => json!({"events":[],"has_more":false}),
+                ("POST", "/v1/committees/west/events") => {
+                    let event: senate_core::NewEvent =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    lock(&log).push(event.clone());
+                    json!({"event":event.into_event(Seq(1), chrono::Utc::now()), "duplicate":false})
+                }
+                _ => {
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .body(String::new())
+                        .unwrap()
+                        .into());
+                }
+            };
+            Ok(http::Response::new(body.to_string()).into())
+        })
+    });
+    let front = test_front_configured(dir.path(), "studio", Some(local), |common| {
+        common.scope_fixture = true;
+        #[cfg(target_os = "macos")]
+        {
+            common.protected_hosting = true;
+        }
+        common.host_binary = binary;
+        common.companion_config.claude_bin = std::env::current_exe().unwrap();
+    })
+    .await;
+    let node = super::super::node_mode::FrontNode::new(Arc::new(front), "hub".into());
+    let mut request = spawn(None, SessionSelector::default());
+    if let Request::Spawn { cwd, .. } = &mut request {
+        *cwd = dir.path().to_path_buf().into();
+    }
+    let denied = node.call(request.clone(), false, true).await.unwrap();
+    assert_eq!(denied.error.unwrap().code, codes::NOT_A_PERSON);
+    assert!(lock(&audits).is_empty());
+    let reply = node.call(request, true, false).await.unwrap();
+    assert!(reply.ok, "{reply:?}");
+    let audits = lock(&audits);
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].from, Address::senior(&"alice".parse()?));
+    assert_eq!(audits[0].meta["verified_origin"], "remote-node-person");
+    assert_eq!(
+        audits[0].meta["hosted_lifecycle"],
+        json!(["started", reply.result.unwrap()["senator"]])
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn receivers_refuse_agent_spawns_before_local_authorization() {

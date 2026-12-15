@@ -366,11 +366,14 @@ impl NodeHandler for FrontNode {
             return Err(super::update::restarting_refusal().message);
         }
         let _write = counted.then(|| self.front.update.write());
-        Ok(Box::pin(
-            approval_guard::VERIFIED_ORIGIN.scope(NODE_ORIGIN, async move {
-                Box::pin(front.dispatch_authorized(request)).await
-            }),
-        )
+        Ok(Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
+            if caller_is_agent {
+                NODE_ORIGIN
+            } else {
+                NODE_PERSON_ORIGIN
+            },
+            async move { Box::pin(front.dispatch_authorized(request)).await },
+        ))
         .await)
     }
 
@@ -508,6 +511,8 @@ pub(super) fn agent_spawn_refusal() -> Reply {
 
 /// The origin the log records for a control plane's act on a node.
 pub(crate) const NODE_ORIGIN: &str = "remote-node";
+/// Only the control plane's person calls can author a local person audit.
+pub(crate) const NODE_PERSON_ORIGIN: &str = "remote-node-person";
 
 impl Front {
     /// The control plane to route through: on a compute node, for a
@@ -515,7 +520,7 @@ impl Front {
     /// served here).
     pub(super) fn hub_route(&self) -> Option<&Arc<HubLink>> {
         let from_hub = approval_guard::VERIFIED_ORIGIN
-            .try_with(|origin| *origin == NODE_ORIGIN)
+            .try_with(|origin| matches!(*origin, NODE_ORIGIN | NODE_PERSON_ORIGIN))
             .unwrap_or(false);
         self.hub.as_ref().filter(|_| !from_hub)
     }
