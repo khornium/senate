@@ -16,6 +16,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast -- --test-threads=4
 ```
 
+### Retiring a PostgreSQL log
+
+Senate refuses `postgres://` and `postgresql://` URLs with an invalid
+database scheme error. The error omits credentials and no local SQLite
+file is created. There is no automated PostgreSQL-to-SQLite migration.
+
+Before upgrading, stop writes and archive or retain the old PostgreSQL
+database separately for historical access. Set `database_url` to
+`sqlite:<path>` with a fresh path in a private directory. Starting the
+server initializes an empty log with a new epoch. The old events and
+cursors remain in PostgreSQL.
+
 ## 2. Version
 
 ```sh
@@ -51,10 +63,10 @@ git commit -am "Release 0.14.0"
 ## 4. Dry run
 
 ```sh
-cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --dry-run
+cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclude senate-uniffi-bindgen --dry-run
 ```
 
-`senate-e2e` and `senate-app-core` are `publish = false`. The dry run
+`senate-e2e`, `senate-app-core` and `senate-uniffi-bindgen` are `publish = false`. The dry run
 packages and builds every crate as crates.io will see it; fix what it finds
 and amend the release commit before going on.
 
@@ -65,7 +77,7 @@ Each of these is done by hand, on the owner's word:
 ```sh
 git tag v0.14.0
 git push origin main v0.14.0
-cargo publish --workspace --exclude senate-e2e --exclude senate-app-core
+cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclude senate-uniffi-bindgen
 ```
 
 Cargo orders the crates by their dependencies. Publish `senate-host` before
