@@ -344,9 +344,9 @@ impl Link {
                         .app_stream_packed(stream)
                         .await
                         .map_err(|e| remote_error(client.at(), e))?;
-                    // A Mac that keeps the stream alive is gone once it
-                    // has been silent this long.
-                    idle = mode.kept_alive().then_some(remote::SILENCE_LIMIT);
+                    // A Mac from before 0.37.2 sends keepalives every 25 s;
+                    // allow 60 s until a fast (10 s) keepalive proves 25 s is safe.
+                    idle = mode.kept_alive().then_some(remote::LEGACY_SILENCE_LIMIT);
                     packed = mode.packed();
                     Box::new(stream)
                 }
@@ -354,6 +354,7 @@ impl Link {
         Ok(WatchStream {
             reader: BufReader::new(reader),
             idle,
+            last_read: tokio::time::Instant::now(),
             packed,
         })
     }
@@ -594,7 +595,11 @@ pub struct WatchStream {
     reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
     /// How long it may stay silent before it is taken for dead: a paired
     /// Mac that keeps it alive writes a blank line while it is quiet.
+    /// Starts at [`remote::LEGACY_SILENCE_LIMIT`] (60 s) for pre-0.37.2 hosts
+    /// and tightens to [`remote::SILENCE_LIMIT`] (25 s) once a fast keepalive
+    /// arrives within 17 s.
     idle: Option<Duration>,
+    last_read: tokio::time::Instant,
     /// A paired Mac packs its long lines (protocol v9): `:gz <N>` and the
     /// gzip of the line after it.
     packed: bool,
@@ -671,9 +676,21 @@ impl WatchStream {
                 .map_err(|_| ClientError::Timeout)??,
             None => read.await?,
         };
-        buf.map(String::from_utf8)
+        let line = buf
+            .map(String::from_utf8)
             .transpose()
-            .map_err(|e| ClientError::Protocol(e.to_string()))
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if let Some(ref s) = line {
+            let now = tokio::time::Instant::now();
+            if s.trim().is_empty()
+                && self.idle == Some(remote::LEGACY_SILENCE_LIMIT)
+                && now.duration_since(self.last_read) <= Duration::from_secs(17)
+            {
+                self.idle = Some(remote::SILENCE_LIMIT);
+            }
+            self.last_read = now;
+        }
+        Ok(line)
     }
 }
 
@@ -1519,7 +1536,8 @@ mod tests {
     fn stream(wire: Vec<u8>, packed: bool) -> WatchStream {
         WatchStream {
             reader: BufReader::new(Box::new(std::io::Cursor::new(wire))),
-            idle: Some(remote::SILENCE_LIMIT),
+            idle: Some(remote::LEGACY_SILENCE_LIMIT),
+            last_read: tokio::time::Instant::now(),
             packed,
         }
     }
