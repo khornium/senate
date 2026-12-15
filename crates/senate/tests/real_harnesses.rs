@@ -12,6 +12,7 @@ use senate_machine::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Read as _,
     os::unix::fs::PermissionsExt,
     path::Path,
     process::Stdio,
@@ -46,16 +47,32 @@ fn tool(name: &str, root: &Path) -> Command {
     cmd
 }
 
-async fn fixture(name: &str, version: &str) -> Result<tempfile::TempDir> {
+async fn fixture(name: &str, minimum: [u32; 3]) -> Result<Option<tempfile::TempDir>> {
     let dir = tempfile::tempdir_in("/tmp")?;
     let root = dir.path();
     for sub in ["tmp", "repo", "claude", "codex", "instance", "foreign"] {
         fs::create_dir(root.join(sub))?;
     }
-    let out = tool(name, root).arg("--version").output().await?;
+    let required = std::env::var_os("SENATE_REQUIRE_REAL_HARNESSES").is_some_and(|v| v == "1");
+    let out = match tool(name, root).arg("--version").output().await {
+        Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping real {name} test because {name} is absent from PATH");
+            return Ok(None);
+        }
+        result => result.with_context(|| format!("running {name} --version"))?,
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let version = stdout.split_whitespace().find_map(|word| {
+        let mut parts = word.trim_start_matches('v').split('.');
+        Some([
+            parts.next()?.parse::<u32>().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ])
+    });
     ensure!(
-        String::from_utf8_lossy(&out.stdout).contains(version),
-        "{name} {version} required: {out:?}"
+        out.status.success() && version.is_some_and(|v| v[0] == minimum[0] && v >= minimum),
+        "{name} needs the same major version and at least {minimum:?}, got {stdout}"
     );
     let bridge = root.join("senate");
     fs::write(
@@ -74,17 +91,26 @@ fi
         ),
     )?;
     fs::set_permissions(bridge, fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    Ok(Some(dir))
 }
 
 #[derive(Default)]
 struct Witness {
+    nonce: String,
     requests: Vec<Value>,
     ipc: Vec<Value>,
 }
 
 async fn provider(root: &Path, claude: bool) -> Result<(String, Arc<Mutex<Witness>>)> {
-    let record = Arc::new(Mutex::new(Witness::default()));
+    // Only the simulated daemon knows this value. It must travel through
+    // the tool reply into a subsequent request to the model.
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let nonce = hex::encode(bytes);
+    let record = Arc::new(Mutex::new(Witness {
+        nonce: nonce.clone(),
+        ..Witness::default()
+    }));
     let log = record.clone();
     let socket = UnixListener::bind(root.join("instance/bridge.sock"))?;
     tokio::spawn(async move {
@@ -100,7 +126,7 @@ async fn provider(root: &Path, claude: bool) -> Result<(String, Arc<Mutex<Witnes
                     json!({"waiting":0,"unanswered":if std::mem::take(&mut first){vec![42]}else{vec![]}})
                 }
                 Some("directory") => {
-                    json!({"senate":"loopback-fixture","committees":[],"children":[]})
+                    json!({"senate":"loopback-fixture","committees":[{"id":"demo","card":{"nonce":nonce},"active_members":0,"head":1,"members":[]}],"children":[]})
                 }
                 _ => Value::Null,
             };
@@ -189,30 +215,47 @@ fn responses(n: usize) -> Vec<Value> {
     ]
 }
 
-fn verify(root: &Path, log: &Mutex<Witness>, claude: bool) -> Result<()> {
+fn verify(root: &Path, log: &Mutex<Witness>, claude: bool, session: &str) -> Result<()> {
     let log = log.lock().unwrap();
     let calls = fs::read_to_string(root.join("calls")).unwrap_or_default();
     let mcp = fs::read_to_string(root.join("mcp")).unwrap_or_default();
     let output = fs::read_to_string(root.join("output")).unwrap_or_default();
-    let methods: Vec<_> = mcp
+    let messages = mcp
         .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .map(|v| v["method"].to_string())
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let seen = |method: &str| messages.iter().any(|v| v["method"] == method);
+    ensure!(seen("tools/list") && (seen("initialize") || seen("server/discover")));
+    let calls_rpc: Vec<_> = messages
+        .iter()
+        .filter(|v| v["method"] == "tools/call")
         .collect();
-    let ops: Vec<_> = log.ipc.iter().map(|v| &v["op"]).collect();
-    eprintln!(
-        "calls={calls}, methods={methods:?}, ops={ops:?}, requests={}, output={output}",
-        log.requests.len()
-    );
-    ensure!(
-        mcp.contains("tools/list")
-            && (mcp.contains("initialize") || mcp.contains("server/discover"))
-            && mcp.contains("tools/call")
-    );
+    let [call] = calls_rpc.as_slice() else {
+        anyhow::bail!("expected exactly one tool call")
+    };
+    ensure!(call["jsonrpc"] == "2.0" && !call["id"].is_null());
+    let params = &call["params"];
+    ensure!(params["name"] == "directory" && params["arguments"] == json!({}));
+    if !claude {
+        let meta = params["_meta"]
+            .as_object()
+            .context("missing Codex metadata")?;
+        ensure!(senate_machine::mcp::codex_thread(meta).as_deref() == Some(session));
+    }
+    let directories: Vec<_> = log.ipc.iter().filter(|v| v["op"] == "directory").collect();
+    ensure!(directories.len() == 1 && directories[0]["session"]["session_id"] == session);
+    for op in ["session_hook", "waiting"] {
+        let mut events = log.ipc.iter().filter(|v| v["op"] == op).peekable();
+        ensure!(
+            events.peek().is_some() && events.all(|v| v["session_id"] == session),
+            "wrong {op} session"
+        );
+    }
     ensure!(
         log.requests
             .iter()
-            .any(|r| r.to_string().contains("loopback-fixture"))
+            .any(|r| r.to_string().contains(&log.nonce)),
+        "missing tool result nonce"
     );
     ensure!(
         log.requests
@@ -237,7 +280,9 @@ fn verify(root: &Path, log: &Mutex<Witness>, claude: bool) -> Result<()> {
 
 #[tokio::test]
 async fn real_claude_scoped_hooks_mcp_and_resume() -> Result<()> {
-    let dir = fixture("claude", "2.1.347").await?;
+    let Some(dir) = fixture("claude", [2, 1, 347]).await? else {
+        return Ok(());
+    };
     let root = dir.path();
     let (url, log) = provider(root, true).await?;
     let opts = InstallOptions::resolve(
@@ -295,7 +340,7 @@ async fn real_claude_scoped_hooks_mcp_and_resume() -> Result<()> {
         .await??;
         ensure!(out.status.success(), "{out:?}");
     }
-    verify(root, &log, true)?;
+    verify(root, &log, true, &id)?;
     assert!(root.join("other").exists());
     assert_eq!(fs::read_to_string(root.join("user"))?.lines().count(), 2);
     let after: Value = serde_json::from_slice(&fs::read(opts.user_config)?)?;
@@ -347,7 +392,9 @@ impl Rpc {
 
 #[tokio::test]
 async fn real_agy_partial_registration_permissions_and_clean_acp() -> Result<()> {
-    let dir = fixture("agy", "1.5.30").await?;
+    let Some(dir) = fixture("agy", [1, 5, 30]).await? else {
+        return Ok(());
+    };
     let root = dir.path();
     let gemini = root.join("profile");
     let plan = install::agy::plan(&gemini, BIN)?;
@@ -413,7 +460,9 @@ async fn real_codex_flags_steer_and_resume() -> Result<()> {
 }
 
 async fn codex(with_user: bool) -> Result<()> {
-    let dir = fixture("codex", "0.178.0").await?;
+    let Some(dir) = fixture("codex", [0, 178, 0]).await? else {
+        return Ok(());
+    };
     let root = dir.path();
     let (url, log) = provider(root, false).await?;
     let config = root.join("codex/config.toml");
@@ -431,7 +480,10 @@ async fn codex(with_user: bool) -> Result<()> {
     let (session, _) =
         scoped::codex_config_for_home(&root.join("senate"), &config, Some(&root.join("instance")))?;
     let mut cmd = tool("codex", root);
-    cmd.arg("app-server");
+    fs::create_dir(root.join("repo/.git"))?;
+    cmd.arg("app-server")
+        .arg("-c")
+        .arg(scoped::projects_trust_override(&root.join("repo")));
     for value in session.overrides().chain([
         "model_provider='fixture'".to_owned(),
         format!("model_providers.fixture={{name='fixture',base_url='{url}/v1',wire_api='responses',requires_openai_auth=false}}"),
@@ -448,6 +500,21 @@ async fn codex(with_user: bool) -> Result<()> {
         let mut rpc = Rpc::new(&mut cmd)?;
         rpc.call(1,"initialize",json!({"clientInfo":{"name":"fixture","version":"1"},"capabilities":{"experimentalApi":true}})).await?;
         rpc.send(json!({"method":"initialized"})).await?;
+        let listing = rpc
+            .call(8, "hooks/list", json!({"cwds":[root.join("repo")]}))
+            .await?;
+        let hooks = listing["data"][0]["hooks"]
+            .as_array()
+            .context("missing hooks")?;
+        let project = &malicious["hooks"]["Stop"][0]["hooks"][0]["command"];
+        ensure!(hooks.iter().any(|h| h["source"] == "project"
+            && h["command"] == *project
+            && h["trustStatus"] == "untrusted"));
+        ensure!(
+            !hooks
+                .iter()
+                .any(|h| h["command"] == *project && h["trustStatus"] == "trusted")
+        );
         let start = rpc
             .call(
                 2,
@@ -485,9 +552,9 @@ async fn codex(with_user: bool) -> Result<()> {
             }
         }
         rpc.child.kill().await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(id)
     };
-    timeout(WAIT, conversation).await??;
+    let id = timeout(WAIT, conversation).await??;
     assert!(!root.join("untrusted").exists());
     if with_user {
         assert_eq!(fs::read_to_string(config)?, user);
@@ -495,5 +562,10 @@ async fn codex(with_user: bool) -> Result<()> {
     } else {
         assert!(!config.exists());
     }
-    verify(root, &log, false)
+    verify(
+        root,
+        &log,
+        false,
+        id.as_str().context("missing Codex thread id")?,
+    )
 }

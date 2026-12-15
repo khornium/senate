@@ -1139,9 +1139,13 @@ pub fn main() -> ExitCode {
     completion::complete();
     crate::update::remove_aside_beside_self();
     if let Some((home, event, runtime)) = fast_hook(std::env::args_os().skip(1)) {
-        if home.map(Paths::set_process_home).transpose().is_ok() {
-            run_hook(event, runtime);
+        if let Some(home) = home
+            && let Err(error) = Paths::set_process_home(home)
+        {
+            eprintln!("senate: {error}");
+            return ExitCode::FAILURE;
         }
+        run_hook(event, runtime);
         return ExitCode::SUCCESS;
     }
     let terminal = Terminal::stdout();

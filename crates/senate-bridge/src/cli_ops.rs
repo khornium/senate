@@ -315,6 +315,13 @@ pub(super) fn run_mcp(
     init_logging("senate_bridge=warn");
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
+    if flag.is_none() && !agy && acp_session.is_none() && a2a_secretary.is_none() {
+        return runtime(false)?.block_on(
+            mcp::SenateMcp::flagless(paths.socket())
+                .with_locale(locale)
+                .serve_stdio(),
+        );
+    }
     let (harness, selector) = match RuntimeFlag::chosen(flag, false, agy) {
         Some(Runtime::Agy) => (Runtime::Agy, SessionSelector::default()),
         Some(Runtime::Codex) => (Runtime::Codex, SessionSelector::default()),

@@ -167,13 +167,39 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        let command = || {
+        let isolated = || {
             let mut cmd = tokio::process::Command::new("codex");
             cmd.current_dir(project.path())
                 .env("HOME", home.path())
                 .env("CODEX_HOME", home.path())
-                .kill_on_drop(true)
-                .args(["app-server", "--strict-config", "-c"])
+                .kill_on_drop(true);
+            cmd
+        };
+        let required = std::env::var_os("SENATE_REQUIRE_REAL_HARNESSES").is_some_and(|v| v == "1");
+        let version = match isolated().arg("--version").output().await {
+            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Skipping real Codex app-server test because codex is absent from PATH");
+                return;
+            }
+            other => other.expect("codex --version failed"),
+        };
+        let stdout = String::from_utf8_lossy(&version.stdout);
+        let compatible = stdout.split_whitespace().any(|word| {
+            let mut parts = word.split('.');
+            parts.next() == Some("0")
+                && parts
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|minor| minor >= 178)
+                && parts.next().is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        assert!(
+            version.status.success() && compatible,
+            "Codex 0.178.0 or newer 0.x required, got {stdout}"
+        );
+        let command = || {
+            let mut cmd = isolated();
+            cmd.args(["app-server", "--strict-config", "-c"])
                 .arg(super::super::projects_trust_override(project.path()))
                 .args(
                     fixture()
@@ -182,11 +208,11 @@ mod tests {
                 );
             cmd
         };
-        let result = command().arg("--print-startup-config").output().await;
-        let output = match result {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            other => other.unwrap(),
-        };
+        let output = command()
+            .arg("--print-startup-config")
+            .output()
+            .await
+            .unwrap();
         // A fresh CODEX_HOME can produce benign alias warnings on stderr.
         assert!(output.status.success(), "strict startup config failed");
         let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

@@ -786,7 +786,7 @@ pub struct OpenCommitteeParams {
     #[serde(default)]
     pub alias: Option<String>,
     /// The chair's one-line duty on the committee, written
-    /// "<repo/module> + <specific work>". Required where the Senate's
+    /// `<repo/module> + <specific work>`. Required where the Senate's
     /// `seat_duty_policy` is `require`.
     #[serde(default)]
     pub duty: Option<String>,
@@ -1504,6 +1504,7 @@ pub struct SenateMcp {
     call_timeout: Duration,
     locale: Locale,
     runtime: Runtime,
+    legacy_discovery: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -1538,11 +1539,8 @@ pub async fn serve_stdio(
     SenateMcp::new(daemon_socket, selector)
         .with_locale(locale)
         .with_runtime(runtime)
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+        .serve_stdio()
+        .await
 }
 
 /// `senator::codex, *` → addresses an `ask` may go to: agents, or whichever
@@ -2134,13 +2132,33 @@ impl SenateMcp {
             call_timeout: CALL_TIMEOUT,
             locale: Locale::default(),
             runtime: Runtime::Claude,
+            legacy_discovery: false,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Legacy flagless launch. Only the implicit parent PID fallback
+    /// permits runtime discovery. Explicit selectors always stay pinned.
+    pub fn flagless(daemon_socket: PathBuf) -> Self {
+        let mut server = Self::new(daemon_socket, selector_from_env());
+        server.legacy_discovery = server.selector.session_id.is_none()
+            && std::env::var_os("CLAUDE_PID").is_none()
+            && std::env::var_os(crate::host::HOSTED_CLAUDE_ENV).is_none();
+        server
+    }
+
+    pub async fn serve_stdio(self) -> anyhow::Result<()> {
+        self.serve(rmcp::transport::stdio())
+            .await?
+            .waiting()
+            .await?;
+        Ok(())
     }
 
     /// Select the runtime's per-call session metadata.
     pub fn with_runtime(mut self, runtime: Runtime) -> Self {
         self.runtime = runtime;
+        self.legacy_discovery = false;
         self
     }
 
@@ -4701,7 +4719,7 @@ impl SenateMcp {
             // initialize handshake (or MCP 2026-07-28 stateless discovery
             // clientInfo). A threadId alone never changes runtime.
             Runtime::Claude
-                if std::env::var_os(crate::host::HOSTED_CLAUDE_ENV).is_none()
+                if self.legacy_discovery
                     && (context.peer.peer_info().is_some_and(|info| {
                         info.client_info.name.to_ascii_lowercase().contains("codex")
                     }) || (context.peer.peer_info().is_none()
@@ -4712,8 +4730,6 @@ impl SenateMcp {
                             .and_then(serde_json::Value::as_str)
                             .is_some_and(|name| name.to_ascii_lowercase().contains("codex")))) =>
             {
-                // A legacy client can still use an explicitly pinned
-                // selector when the request has no thread metadata.
                 (Runtime::Codex, Some(codex_thread(&context.meta)?))
             }
             Runtime::Acp | Runtime::Claude => return None, // The owning client pinned the MCP process.

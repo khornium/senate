@@ -47,33 +47,18 @@ impl McpClient {
         locale: Locale,
         runtime: Runtime,
     ) -> Self {
-        Self::start_named(daemon_socket, selector, locale, runtime, "test").await
-    }
-
-    /// As Codex connects: it names itself `codex-mcp-client`.
-    async fn start_codex(daemon_socket: PathBuf, selector: SessionSelector) -> Self {
         Self::start_named(
-            daemon_socket,
-            selector,
-            Locale::En,
-            Runtime::Claude,
-            "codex-mcp-client",
+            SenateMcp::new(daemon_socket, selector)
+                .with_locale(locale)
+                .with_runtime(runtime),
+            "test",
         )
         .await
     }
 
-    async fn start_named(
-        daemon_socket: PathBuf,
-        selector: SessionSelector,
-        locale: Locale,
-        runtime: Runtime,
-        client_name: &str,
-    ) -> Self {
+    async fn start_named(mcp: SenateMcp, client_name: &str) -> Self {
         let (client, server) = tokio::io::duplex(1 << 20);
         tokio::spawn(async move {
-            let mcp = SenateMcp::new(daemon_socket, selector)
-                .with_locale(locale)
-                .with_runtime(runtime);
             let running = mcp.serve(server).await.unwrap();
             let _ = running.waiting().await;
         });
@@ -109,17 +94,10 @@ impl McpClient {
     /// Connect using MCP 2026-07-28 stateless discovery (`server/discover`
     /// with per-request `_meta`, no `initialize` handshake), as Codex 0.172+
     /// negotiates with rmcp 3.x.
-    async fn start_discover(
-        daemon_socket: PathBuf,
-        selector: SessionSelector,
-        runtime: Runtime,
-        client_name: Option<&str>,
-    ) -> Self {
+    async fn start_discover(mcp: SenateMcp, client_name: Option<&str>) -> Self {
         let (client, server) = tokio::io::duplex(1 << 20);
         tokio::spawn(async move {
-            let mcp = SenateMcp::new(daemon_socket, selector)
-                .with_locale(Locale::En)
-                .with_runtime(runtime);
+            let mcp = mcp.with_locale(Locale::En);
             let running = mcp.serve(server).await.unwrap();
             let _ = running.waiting().await;
         });
@@ -1651,13 +1629,27 @@ async fn a_codex_tool_call_is_resolved_by_the_thread_in_its_meta() {
     let above = std::os::unix::process::parent_id();
     assert!(h.store().sessions_below(above).unwrap().is_empty());
 
-    // The shim's own selector points elsewhere; the Codex call's _meta wins.
-    let mut mcp = McpClient::start_codex(
-        h.socket(),
-        SessionSelector {
-            session_id: Some("claude-session".into()),
-            claude_pid: Some(above),
-        },
+    // A client name and a known Codex thread cannot override a pinned
+    // session or an explicit Claude launch.
+    for server in [
+        SenateMcp::new(h.socket(), selector("claude-session")),
+        SenateMcp::flagless(h.socket()).with_runtime(Runtime::Claude),
+    ] {
+        let mut pinned =
+            McpClient::start_named(server.with_locale(Locale::En), "codex-mcp-client").await;
+        let denied = pinned
+            .request(
+                "tools/call",
+                json!({
+                    "name":"catch_up","arguments":{},"_meta":{"threadId":"thread-b"}
+                }),
+            )
+            .await;
+        assert_eq!(denied["isError"], true, "{denied}");
+    }
+    let mut mcp = McpClient::start_named(
+        SenateMcp::flagless(h.socket()).with_locale(Locale::En),
+        "codex-mcp-client",
     )
     .await;
     let r = mcp
@@ -2015,7 +2007,11 @@ async fn a_codex_session_lists_every_role_tool_and_is_refused_by_role() {
         .await
         .unwrap();
 
-    let mut codex = McpClient::start_codex(h.socket(), selector("x1")).await;
+    let mut codex = McpClient::start_named(
+        SenateMcp::new(h.socket(), selector("x1")).with_locale(Locale::En),
+        "codex-mcp-client",
+    )
+    .await;
     let tools = codex.request("tools/list", json!({})).await;
     let tools = tools["tools"].as_array().unwrap();
     let description = |name: &str| {
@@ -2547,13 +2543,8 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
     // 1. Legacy Codex config (`args = ["mcp"]` -> default Runtime::Claude) over
     // MCP 2026-07-28 `server/discover`: `tools/list` carries no threadId and
     // no `initialize` happened, so client identity comes from `_meta`.
-    let mut codex = McpClient::start_discover(
-        h.socket(),
-        SessionSelector::default(),
-        Runtime::Claude,
-        Some("codex-mcp-client"),
-    )
-    .await;
+    let mut codex =
+        McpClient::start_discover(SenateMcp::flagless(h.socket()), Some("codex-mcp-client")).await;
     let listed = codex
         .request(
             "tools/list",
@@ -2595,9 +2586,11 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
 
     // 2. Explicit `senate mcp --runtime codex` also exposes the full tool set
     // even when optional `clientInfo` is omitted from `_meta`.
-    let mut codex_explicit =
-        McpClient::start_discover(h.socket(), SessionSelector::default(), Runtime::Codex, None)
-            .await;
+    let mut codex_explicit = McpClient::start_discover(
+        SenateMcp::new(h.socket(), SessionSelector::default()).with_runtime(Runtime::Codex),
+        None,
+    )
+    .await;
     let explicit_listed = codex_explicit
         .request("tools/list", json!({ "_meta": discover_meta(None) }))
         .await;
@@ -2616,9 +2609,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
 
     // 3. Non-Codex MCP 2026-07-28 client sees the same role-annotated catalog.
     let mut non_codex_ordinary = McpClient::start_discover(
-        h.socket(),
-        selector("ordinary-fresh"),
-        Runtime::Claude,
+        SenateMcp::new(h.socket(), selector("ordinary-fresh")).with_runtime(Runtime::Claude),
         Some("claude-code"),
     )
     .await;
@@ -2640,9 +2631,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         );
     }
     let mut non_codex_secretary = McpClient::start_discover(
-        h.socket(),
-        selector("sec-resumed"),
-        Runtime::Claude,
+        SenateMcp::new(h.socket(), selector("sec-resumed")).with_runtime(Runtime::Claude),
         Some("claude-code"),
     )
     .await;
