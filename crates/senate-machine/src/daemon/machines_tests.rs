@@ -1255,6 +1255,39 @@ async fn machines_a_nodes_timeline_and_terminals_reach_a_paired_device_over_mtls
 // ---- a daemon serving as a node ----------------------------------------
 
 #[tokio::test]
+async fn receivers_refuse_agent_spawns_before_local_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::start().await;
+    hub.allow_agent_spawns_on("studio");
+    let node = super::super::node_mode::FrontNode::new(
+        Arc::new(test_front(dir.path()).await),
+        "studio".into(),
+    );
+    let mut request = spawn(Some("studio"), SessionSelector::default());
+    if let Request::Spawn { prompt, cwd, .. } = &mut request {
+        *cwd = ipc::SpawnDirectory::Worktree {
+            repo: dir.path().join("untrusted"),
+            name: "probe".into(),
+            base: None,
+            branch: None,
+        };
+        *prompt = Some("Do not post this as the person".into());
+    }
+    for reply in [
+        node.call(request.clone(), false, true).await.unwrap(),
+        hub.front
+            .node_up_call("laptop", request, false, true)
+            .await
+            .unwrap(),
+    ] {
+        let error = reply.error.unwrap();
+        assert_eq!(error.code, codes::NOT_A_PERSON);
+        assert!(error.message.contains("receiving machine"));
+    }
+    assert!(node.sessions().await.sessions.is_empty());
+}
+
+#[tokio::test]
 async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_policy() {
     let dir = tempfile::tempdir().unwrap();
     let front = Arc::new(test_front(&dir.path().join("node")).await);
@@ -1276,18 +1309,7 @@ async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_po
             .contains("Face ID")
     );
     assert!(node.call(approve, true, false).await.is_ok());
-    // An agent may only start a plain session.
-    let mut chair = spawn(None, SessionSelector::default());
-    if let Request::Spawn { chair: c, .. } = &mut chair {
-        *c = true;
-    }
-    assert!(node.call(chair, false, true).await.is_err());
-    assert!(
-        node.call(Request::Status, false, true)
-            .await
-            .unwrap_err()
-            .contains("only start")
-    );
+    assert!(node.call(Request::Status, false, true).await.is_err());
     // A timeline stream of a session it does not have is refused.
     let (hub_end, node_end) = tokio::io::duplex(4096);
     node.stream(

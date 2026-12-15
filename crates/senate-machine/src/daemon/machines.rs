@@ -980,49 +980,27 @@ impl Front {
             "serving a compute node's request"
         );
         let person = !caller_is_agent;
-        let call = approval_guard::VERIFIED_ORIGIN.scope(super::remote_app::REMOTE_APP, async {
+        let origin = if person {
+            super::remote_app::REMOTE_APP
+        } else {
+            "session"
+        };
+        let call = approval_guard::VERIFIED_ORIGIN.scope(origin, async {
             match request {
-                Request::Sessions => self.with_node_sessions(
-                    wrap(self.primary().on_sessions(person).await),
-                    person,
-                ),
+                Request::Sessions => {
+                    self.with_node_sessions(wrap(self.primary().on_sessions(person).await), person)
+                }
                 Request::Spawn {
                     machine: Some(ref target),
                     ..
                 } if target.as_str() != self.machines.local() => {
                     self.spawn_on_node_as(request, caller_is_agent).await
                 }
+                Request::Spawn { .. } if caller_is_agent => super::node_mode::agent_spawn_refusal(),
                 Request::Spawn {
-                    ref mut machine,
-                    secretary,
-                    chair,
-                    ref model,
-                    ..
+                    ref mut machine, ..
                 } => {
                     *machine = None;
-                    if caller_is_agent {
-                        let local = self.machines.local().to_owned();
-                        let paths = Paths::new(&self.primary().home);
-                        if !crate::remote::agent_spawn_allowed(&paths, &local) {
-                            return Reply::err(IpcError::new(
-                                codes::NOT_A_PERSON,
-                                format!(
-                                    "An agent on compute node {node} may not start a session on {local} on its own. Ask the person, or add \"{local}\" to [remote] allow_agent_spawn_from in {local}'s senate.toml."
-                                ),
-                            ));
-                        }
-                        if secretary || chair {
-                            return Reply::err(IpcError::new(
-                                codes::NOT_A_PERSON,
-                                "Only a person may start a chair or a secretary on another machine.",
-                            ));
-                        }
-                        if let Some(refused) =
-                            self.primary().refuse_agent_acp_override_for(true, model)
-                        {
-                            return refused;
-                        }
-                    }
                     Box::pin(self.dispatch_authorized(request)).await
                 }
                 request => Box::pin(self.dispatch_authorized(request)).await,

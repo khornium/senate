@@ -348,27 +348,10 @@ impl NodeHandler for FrontNode {
             *selector = SessionSelector::default();
         }
         if caller_is_agent {
-            match &request {
-                Request::Spawn {
-                    chair,
-                    secretary,
-                    model,
-                    ..
-                } => {
-                    if *chair || *secretary {
-                        return Err("an agent may not start a chair or a secretary here".into());
-                    }
-                    if model.acp.permission_mode.is_some()
-                        || model.acp.trust_senate_tools
-                        || !model.acp.command.is_empty()
-                    {
-                        return Err(
-                            "an agent must use a configured profile for ACP settings".into()
-                        );
-                    }
-                }
-                _ => return Err("an agent may only start a session on this machine".into()),
-            }
+            return match request {
+                Request::Spawn { .. } => Ok(agent_spawn_refusal()),
+                _ => Err("an agent may not dispatch requests on this machine".into()),
+            };
         }
         tracing::info!(
             hub = %self.hub,
@@ -512,6 +495,15 @@ pub(super) fn not_served_for_a_node(reply: &Reply) -> bool {
             .message
             .contains("this request is not served for a compute node")
     })
+}
+
+/// Protocol v7 clears the remote session selector. Dispatching that
+/// default selector would grant local person authority, even for worktrees.
+pub(super) fn agent_spawn_refusal() -> Reply {
+    Reply::err(IpcError::new(
+        codes::NOT_A_PERSON,
+        "Cross-machine agent spawn authority is not preserved on the receiving machine. Ask the person to start the session.",
+    ))
 }
 
 /// The origin the log records for a control plane's act on a node.
