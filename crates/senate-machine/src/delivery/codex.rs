@@ -269,9 +269,12 @@ impl CodexError {
         matches!(self, Self::DaemonDown { .. })
     }
 }
+use agentamer::harness::codex::ExpectedHook;
 pub(crate) use agentamer::harness::codex::client::CodexModel;
 pub use agentamer::harness::codex::client::ThreadState;
-use agentamer::harness::codex::client::{Client, HookCoverageState, RpcError};
+use agentamer::harness::codex::client::{
+    Client, HookCoverageReport, HookCoverageScope, HookCoverageState, RpcError,
+};
 
 // A changed command is evidence of drift only when we can identify the
 // handler. Never use a command prefix as positive evidence of trust.
@@ -456,6 +459,32 @@ impl AppServer {
         })
     }
 
+    // Only a dedicated, single-session server can use workspace diagnostics
+    // when Codex cannot list hooks by thread. Preserve any thread result.
+    async fn dedicated_hook_coverage(
+        &mut self,
+        thread_id: &str,
+        cwd: &Path,
+        expected: &[ExpectedHook],
+    ) -> HookCoverageReport {
+        let report = self
+            .client
+            .check_hook_coverage_with_owner(
+                Some(thread_id),
+                Some(cwd),
+                expected,
+                is_senate_hook_command,
+            )
+            .await;
+        if report.scope == HookCoverageScope::Unavailable {
+            return self
+                .client
+                .check_hook_coverage_with_owner(None, Some(cwd), expected, is_senate_hook_command)
+                .await;
+        }
+        report
+    }
+
     /// A short-lived, unsubscribed connection keeps diagnostics off the
     /// thread's approval stream and out of the launch critical path.
     pub(crate) async fn check_session_hooks(
@@ -472,13 +501,7 @@ impl AppServer {
             let mut server = Self::connect(&transport).await.ok()?;
             Some(
                 server
-                    .client
-                    .check_hook_coverage_with_owner(
-                        Some(&thread_id),
-                        Some(&cwd),
-                        &expected,
-                        is_senate_hook_command,
-                    )
+                    .dedicated_hook_coverage(&thread_id, &cwd, &expected)
                     .await,
             )
         };
@@ -495,9 +518,10 @@ impl AppServer {
         match report.overall {
             Verified => {}
             Missing | Disabled | Untrusted => tracing::warn!(
-                state = ?report.overall, events = ?report.events, warnings_count = report.warnings_count, "{message}"
+                scope = ?report.scope, state = ?report.overall, events = ?report.events,
+                warnings_count = report.warnings_count, "{message}"
             ),
-            _ => tracing::debug!(events = ?report.events, "{message}"),
+            _ => tracing::debug!(scope = ?report.scope, events = ?report.events, "{message}"),
         }
     }
 
@@ -967,6 +991,58 @@ impl DeliveryAdapter for CodexAppServerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dedicated_hooks_only_fall_back_when_thread_scope_is_unavailable() {
+        use agentamer::harness::codex::ExpectedHookSource;
+        use tokio::io::AsyncWriteExt;
+
+        let expected = [ExpectedHook {
+            event: "Stop".into(),
+            source: ExpectedHookSource::SessionFlags,
+            key: None,
+            expected_hash: "stop-hash".into(),
+            timeout_sec: 10,
+        }];
+        let listing = json!({"data":[{"cwd":"/work","hooks":[]}]});
+        for (thread_reply, scope) in [
+            (json!({"id":2,"result":listing}), HookCoverageScope::Thread),
+            (
+                json!({"id":2,"error":{"code":-32602}}),
+                HookCoverageScope::Workspace,
+            ),
+        ] {
+            // Preload short WebSocket replies for initialize, thread and workspace.
+            let (stream, mut peer) = tokio::io::duplex(4096);
+            peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .await
+                .unwrap();
+            for reply in [
+                json!({"id":1,"result":{}}),
+                thread_reply,
+                json!({"id":3,"result":listing}),
+            ] {
+                let bytes = serde_json::to_vec(&reply).unwrap();
+                assert!(bytes.len() < 126);
+                peer.write_all(&[0x81, bytes.len() as u8]).await.unwrap();
+                peer.write_all(&bytes).await.unwrap();
+            }
+            peer.shutdown().await.unwrap();
+            let ws = WebSocket::handshake(Box::new(stream)).await.unwrap();
+            let client = Client::initialize(ws, CLIENT_NAME, "test", false)
+                .await
+                .unwrap();
+            let mut server = AppServer {
+                client,
+                _child: None,
+            };
+            let report = server
+                .dedicated_hook_coverage("thread-1", Path::new("/work"), &expected)
+                .await;
+            assert_eq!(report.scope, scope);
+            assert_eq!(report.overall, HookCoverageState::Missing);
+        }
+    }
 
     #[test]
     fn recognizes_only_senate_hook_invocations() {

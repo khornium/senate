@@ -358,8 +358,12 @@ installation registered for Codex MCP. A missing or stale hash leaves the
 session handler in place.
 
 After publication a separate connection checks `hooks/list` in the background
-with a three-second timeout. Disabled or untrusted `sessionFlags` declarations
-produce a warning. No server response or command text enters the log.
+with a three-second timeout. Senate queries the thread first. Only when
+thread coverage is unavailable does the dedicated single-session server
+get a second query for the workspace, for compatibility with Codex 0.178.0.
+The result keeps its workspace scope. A missing, disabled or untrusted
+thread hook still produces a warning. Diagnostics include the scope and
+omit raw server responses and command text.
 An explicitly shared server cannot receive these flags, so the daemon checks
 the global MCP registration and required trusted hooks before connecting.
 

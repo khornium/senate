@@ -3726,7 +3726,7 @@ mod relay_tests {
             unix_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
             Some("15;0")
         );
-        let unix_trust = codex_backend::projects_trust_override(&dir);
+        let trust = codex_backend::projects_trust_override(&dir);
         assert_eq!(
             arguments(&unix_cmd),
             vec![
@@ -3736,7 +3736,7 @@ mod relay_tests {
                 "-c",
                 "check_for_update_on_startup=false",
                 "-c",
-                &unix_trust,
+                &trust,
                 "--cd",
                 &canonical.to_string_lossy(),
                 "--",
@@ -3744,11 +3744,10 @@ mod relay_tests {
             ]
         );
 
-        // Windows ConPTY path (ws:// remote + bearer token env + verbatim \\?\ prefix stripped)
-        let win_raw = Path::new(r"\\?\C:\Users\alice\.senate");
-        let win_cmd = configure_runtime_command(&LaunchContext {
+        // The WebSocket transport uses the same native workspace and a bearer token.
+        let ws_cmd = configure_runtime_command(&LaunchContext {
             runtime: HostedRuntime::Codex,
-            cwd: win_raw,
+            cwd: &dir,
             session: &session,
             id: &id,
             dir: temp.path(),
@@ -3757,13 +3756,11 @@ mod relay_tests {
         })
         .unwrap();
         assert_eq!(
-            win_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
+            ws_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
             Some("0;15")
         );
-        let win_trust =
-            codex_backend::projects_trust_override(Path::new(r"\\?\C:\Users\alice\.senate"));
         assert_eq!(
-            arguments(&win_cmd),
+            arguments(&ws_cmd),
             vec![
                 "resume",
                 "--remote",
@@ -3773,18 +3770,30 @@ mod relay_tests {
                 "-c",
                 "check_for_update_on_startup=false",
                 "-c",
-                &win_trust,
+                &trust,
                 "--cd",
-                r"C:\Users\alice\.senate",
+                &canonical.to_string_lossy(),
                 "--",
                 "thread-123",
             ]
         );
         assert_eq!(
-            win_cmd
+            ws_cmd
                 .environment(CODEX_WS_TOKEN_ENV)
                 .and_then(|v| v.to_str()),
             Some("ws-secret")
+        );
+    }
+
+    #[test]
+    fn codex_strips_windows_verbatim_prefixes_without_opening_the_path() {
+        assert_eq!(
+            codex_backend::strip_verbatim_path(Path::new(r"\\?\C:\Users\alice\.senate")),
+            Path::new(r"C:\Users\alice\.senate")
+        );
+        assert_eq!(
+            codex_backend::strip_verbatim_path(Path::new(r"\\?\UNC\server\share")),
+            Path::new(r"\\server\share")
         );
     }
 
