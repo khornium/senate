@@ -29,11 +29,12 @@ pub fn short_revision(id: &EventId) -> String {
     text[cut..].to_owned()
 }
 
-/// `decision`, `agenda` or `standing_order` in words.
+/// `decision`, `agenda`, `standing_order` or `action` in words.
 pub fn effect_label(kind: &str, l: Locale) -> &'static str {
     match kind {
         "agenda" => l.pick("议程", "agenda"),
         "standing_order" => l.pick("常设令", "standing order"),
+        "action" => l.pick("动作", "action"),
         _ => l.pick("决定", "decision"),
     }
 }
@@ -308,6 +309,10 @@ pub fn proposal_markdown(d: &ProposalDetail, l: Locale, full_ids: bool) -> Strin
         ProposalEffect::StandingOrder { spec } => {
             let _ = write!(out, "\n## {}\n\n", l.pick("常设令", "Standing order"));
             out.push_str(&order_spec_markdown(spec, l));
+        }
+        ProposalEffect::Action { spec } => {
+            let _ = write!(out, "\n## {}\n\n", l.pick("动作", "Action"));
+            verbatim(&mut out, &spec.render_canonical());
         }
     }
     let _ = write!(out, "\n## {}\n\n", l.pick("说明", "Body"));
@@ -694,6 +699,80 @@ pub(crate) mod tests {
         let zh = proposal_markdown(&d, Locale::Zh, false);
         assert!(zh.contains("常设令 · 待表决"), "{zh}");
         assert!(zh.contains("每次运行的指令（完整原文）"), "{zh}");
+    }
+
+    fn action_spec() -> senate_core::ActionSpec {
+        let mut params = std::collections::BTreeMap::new();
+        // A bidi override and a zero-width space a reader must see.
+        params.insert("target".to_owned(), "prod\u{202e}gnp.exe".to_owned());
+        params.insert("tag".to_owned(), "v1\u{200b}.2 ```` x".to_owned());
+        senate_core::ActionSpec {
+            seat: "deployer".parse().unwrap(),
+            action: Name::new("deploy").unwrap(),
+            params,
+            commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn an_action_proposal_shows_its_canonical_spec_whole_with_hidden_characters_escaped() {
+        let spec = action_spec();
+        let d = detail(
+            ProposalEffect::Action { spec: spec.clone() },
+            "## Why\nShip it.",
+        );
+        let canonical = spec.render_canonical();
+        let en = proposal_markdown(&d, Locale::En, true);
+        assert!(en.contains("action · open"), "{en}");
+        assert!(en.contains("## Action\n\n"), "{en}");
+        // Whole, in a fence its own backtick run cannot end.
+        assert!(
+            en.contains(&format!("`````text\n{canonical}\n`````")),
+            "{en}"
+        );
+        assert!(en.contains("seat: senator::deployer"), "{en}");
+        assert!(
+            en.contains("commit_sha: 0123456789abcdef0123456789abcdef01234567"),
+            "{en}"
+        );
+        // Hidden characters show as escapes; none reaches the reader raw.
+        assert!(en.contains("target: prod\\u{202e}gnp.exe"), "{en}");
+        assert!(en.contains("tag: v1\\u{200b}.2"), "{en}");
+        assert!(!en.contains('\u{202e}') && !en.contains('\u{200b}'), "{en}");
+        let zh = proposal_markdown(&d, Locale::Zh, false);
+        assert!(zh.contains("动作 · 待表决"), "{zh}");
+        assert!(zh.contains("## 动作"), "{zh}");
+        assert!(zh.contains(&canonical), "{zh}");
+    }
+
+    #[test]
+    fn an_action_proposal_row_names_its_effect() {
+        let d = detail(
+            ProposalEffect::Action {
+                spec: action_spec(),
+            },
+            "",
+        );
+        let summary = ProposalSummary {
+            root_seq: d.root_seq,
+            title: "Deploy \u{202e}fix".into(),
+            effect: d.effect.kind().to_owned(),
+            author: d.author.clone(),
+            state: d.state,
+            legacy: false,
+            revision: d.revision.clone(),
+            revision_count: d.revision_count,
+            origin_order: Some(Name::new("nightly-audit").unwrap()),
+            vote: None,
+            opened_at: d.opened_at,
+            updated_at: d.updated_at,
+        };
+        let en = proposal_row(&summary, Locale::En);
+        assert!(en.starts_with("#77 · action · open · r2 · Deploy"), "{en}");
+        assert!(en.ends_with("← nightly-audit"), "{en}");
+        let zh = proposal_row(&summary, Locale::Zh);
+        assert!(zh.starts_with("#77 · 动作 · 待表决 · r2"), "{zh}");
     }
 
     #[test]

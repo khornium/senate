@@ -74,10 +74,11 @@ pub use ffi::{
     visible_committee_groups,
 };
 pub use governance::{
-    ActiveOrderRunView, AgendaSpecView, AgendaView, CommitteeGovernanceView, IntakeDispatchView,
-    OrderLifecycleAction, OrderOutcomeView, OrderRejectionView, OrderSpecView, OrderStateView,
-    PendingMatterItemView, ProposalDetailView, ProposalEffectKind, ProposalFilterView,
-    ProposalStateView, ProposalSummaryView, ProposalVoteView, StandingOrderView,
+    ActionParamView, ActionSpecView, ActiveOrderRunView, AgendaSpecView, AgendaView,
+    CommitteeGovernanceView, IntakeDispatchView, OrderLifecycleAction, OrderOutcomeView,
+    OrderRejectionView, OrderSpecView, OrderStateView, PendingMatterItemView, ProposalDetailView,
+    ProposalEffectKind, ProposalFilterView, ProposalStateView, ProposalSummaryView,
+    ProposalVoteView, StandingOrderView,
 };
 pub use reads::{
     ConferenceDetailView, DeskAction, DeskChoice, DeskItemView, DeskOutcomeKind, DeskOutcomeView,

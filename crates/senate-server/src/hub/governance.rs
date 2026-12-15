@@ -2,6 +2,8 @@
 //! through the hub: the committee's [`GovernanceFold`] and who may enact
 //! what.
 
+use chrono::{DateTime, Utc};
+use senate_core::action::{ActionDispatchPayload, attestation_refusal};
 use senate_core::api::{
     AgendasPage, OFFICE_COMMITTEE, OrderStateChange, ProposalAction, ProposalDetail,
     ProposalStateFilter, ProposalsPage, PutAgendaRequest, ResolveProposalRequest,
@@ -15,7 +17,7 @@ use senate_core::{
 };
 use serde_json::json;
 
-use super::ServerHub;
+use super::{ResolveError, ServerHub};
 
 impl ServerHub {
     /// Read the committee's proposals, agendas and standing orders, folded
@@ -66,7 +68,7 @@ impl ServerHub {
 
     /// Whether `person` (a person, checked by the caller) may approve or
     /// reject a proposal with `effect`: a decision is any person's who may
-    /// write to the committee; an agenda or a standing order is
+    /// write to the committee; an agenda, a standing order or an action is
     /// [`ServerHub::may_enact_rules`].
     pub(crate) async fn may_resolve(
         &self,
@@ -76,9 +78,9 @@ impl ServerHub {
     ) -> Result<bool, HubError> {
         match effect {
             ProposalEffect::Decision => self.can_access_committee(person, committee, None).await,
-            ProposalEffect::Agenda { .. } | ProposalEffect::StandingOrder { .. } => {
-                self.may_enact_rules(person, committee).await
-            }
+            ProposalEffect::Agenda { .. }
+            | ProposalEffect::StandingOrder { .. }
+            | ProposalEffect::Action { .. } => self.may_enact_rules(person, committee).await,
         }
     }
 }
@@ -159,8 +161,8 @@ impl ServerHub {
             .await
     }
 
-    /// Approve or reject one revision as `actor`: one event in the
-    /// proposal's thread, checked and written under the governance gate.
+    /// Approve or reject one revision as `actor`, a person with access to
+    /// the committee (checked here): [`ServerHub::resolve_governance`].
     pub(crate) async fn governance_resolve(
         &self,
         actor: &Name,
@@ -169,15 +171,35 @@ impl ServerHub {
         request: ResolveProposalRequest,
     ) -> Result<(ResolveProposalResponse, bool), HubError> {
         self.require_person_access(actor, committee).await?;
+        Ok(self
+            .resolve_governance(actor, committee, root, request, Utc::now())
+            .await?)
+    }
+
+    /// The one resolve path (HTTP, CLI, apps and the Speaker's chat all
+    /// come here): approve or reject one revision as `actor`, whose
+    /// personhood and access the caller checked. One event in the
+    /// proposal's thread, checked and written under the governance gate;
+    /// approving an action also writes its dispatch, a root `request` to
+    /// the seat with the derived id. `true` with it when a standing order
+    /// was enacted, so the scheduler looks again.
+    pub(crate) async fn resolve_governance(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        root: Seq,
+        request: ResolveProposalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(ResolveProposalResponse, bool), ResolveError> {
         if let ProposalAction::Reject {
             reason: Some(reason),
         } = &request.action
         {
             senate_core::governance::check_block("reason", reason, MAX_REJECTION_REASON_CHARS)
-                .map_err(HubError::Rejected)?;
+                .map_err(ResolveError::BadRequest)?;
         }
         let gate = self.governance_gate.lock().await;
-        let (proposal, next_rev) = self
+        let (proposal, next_rev, attestation) = self
             .with_governance(committee, |g| {
                 g.proposals().get(root).cloned().map(|p| {
                     let next = match &p.effect {
@@ -186,38 +208,40 @@ impl ServerHub {
                         }
                         _ => 0,
                     };
-                    (p, next)
+                    let attestation = attestation_refusal(g.actions(), &p);
+                    (p, next, attestation)
                 })
             })
             .await?
             .ok_or_else(|| {
-                HubError::NotFound(format!("no proposal at seq {root} on {committee}"))
+                ResolveError::NotFound(format!("no proposal at seq {root} on {committee}"))
             })?;
         if proposal.legacy {
-            return Err(HubError::Rejected(format!(
+            return Err(ResolveError::Conflict(format!(
                 "proposal #{root} is in the older form: the Speaker asks people to confirm it"
             )));
         }
         if proposal.state.is_terminal() {
-            return Err(HubError::Rejected(format!(
+            return Err(ResolveError::Conflict(format!(
                 "proposal #{root} is already {:?}",
                 proposal.state
             )));
         }
         if proposal.revision != request.expected_revision {
-            return Err(HubError::Rejected(format!(
+            return Err(ResolveError::Conflict(format!(
                 "proposal #{root} is at revision {}, not {}: read it again",
                 proposal.revision, request.expected_revision
             )));
         }
         if !self.may_resolve(actor, committee, &proposal.effect).await? {
-            return Err(HubError::Rejected(format!(
+            return Err(ResolveError::Forbidden(format!(
                 "{actor} may not resolve a {} proposal on {committee}",
                 proposal.effect.kind()
             )));
         }
         let by = Address::senior(actor);
         let revision = request.expected_revision.clone();
+        let mut dispatch = None;
         let mut event = match request.action {
             ProposalAction::Reject { reason } => {
                 let mut body = format!("Rejected proposal #{root}: {}", proposal.title);
@@ -289,6 +313,30 @@ impl ServerHub {
                         .with_meta(meta::STANDING_ORDER, record.value())
                         .with_meta(meta::PROPOSAL_VOTE, vote)
                     }
+                    ProposalEffect::Action { spec } => {
+                        if let Some(why) = self.action_refusal(committee, spec, now).await? {
+                            return Err(ResolveError::Conflict(format!(
+                                "proposal #{root} cannot be approved: {why}"
+                            )));
+                        }
+                        if let Some(why) = attestation {
+                            return Err(ResolveError::Conflict(format!(
+                                "proposal #{root} cannot be approved: {why}"
+                            )));
+                        }
+                        dispatch = ActionDispatchPayload::for_proposal(&proposal, actor.clone());
+                        NewEvent::new(
+                            committee.clone(),
+                            Kind::Note,
+                            by.clone(),
+                            format!(
+                                "Approved action proposal #{root}: {}\n\n{}",
+                                proposal.title,
+                                spec.render_canonical()
+                            ),
+                        )
+                        .with_meta(meta::PROPOSAL_VOTE, vote)
+                    }
                 }
             }
         };
@@ -297,18 +345,32 @@ impl ServerHub {
             event = event.to(proposal.author.clone());
         }
         let appended = self.commit_server(event).await?;
+        // The vote is in the log; the dispatch follows under the same
+        // gate. Should it fail, the recovery sweep writes it with the same
+        // derived id.
+        let dispatch_seq = match dispatch {
+            Some(dispatch) => match self.commit_server(dispatch.event(committee.clone())).await {
+                Ok(appended) => Some(appended.event.seq),
+                Err(error) => {
+                    tracing::warn!(%committee, %root, %error, "action dispatch not written; the sweep retries it");
+                    None
+                }
+            },
+            None => None,
+        };
         drop(gate);
         let enacted = matches!(proposal.effect, ProposalEffect::StandingOrder { .. });
         let proposal = self
             .governance_proposal(committee, root)
             .await?
             .ok_or_else(|| {
-                HubError::NotFound(format!("no proposal at seq {root} on {committee}"))
+                ResolveError::NotFound(format!("no proposal at seq {root} on {committee}"))
             })?;
         Ok((
             ResolveProposalResponse {
                 event_seq: appended.event.seq,
                 proposal,
+                dispatch_seq,
             },
             enacted,
         ))

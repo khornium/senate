@@ -745,7 +745,7 @@ impl Shared {
         mut status: StatusPayload,
         id: Option<EventId>,
         acting: Acting,
-        batch_receipt: Option<crate::ipc::BatchReceiptInput>,
+        receipt: Option<crate::ipc::TaskReceipt>,
     ) -> Result<Posted, IpcError> {
         let (session, committee) =
             self.session_and_committee(selector, acting.committee.clone())?;
@@ -774,7 +774,9 @@ impl Shared {
             });
         let from = self.speaker_for(session.as_ref(), &committee, &acting)?;
         let mut event = Self::status_event(committee.clone(), from, root.seq, &status, id);
-        if let Some(input) = batch_receipt {
+        if let Some(crate::ipc::TaskReceipt::Action(input)) = receipt {
+            event = self.with_action_receipt(event, &root, input)?;
+        } else if let Some(crate::ipc::TaskReceipt::Batch(input)) = receipt {
             // The runner's report names the dispatch exactly as its root
             // does; only the dispatch's execution seat makes one.
             let receipt = senate_core::BatchReceipt::for_dispatch(
@@ -800,6 +802,46 @@ impl Shared {
                 .map_err(internal)?;
         }
         Ok(posted)
+    }
+
+    /// `event` (a status in the thread of `root`) carrying the seat's
+    /// [`senate_core::ActionReceipt`] on the action dispatch `root`, under
+    /// the receipt's derived id: refused unless `root` is an action
+    /// dispatch and the event's sender is its one addressee.
+    fn with_action_receipt(
+        &self,
+        event: NewEvent,
+        root: &Event,
+        input: crate::ipc::ActionReceiptInput,
+    ) -> Result<NewEvent, IpcError> {
+        let receipt = senate_core::ActionReceipt::for_dispatch(
+            root,
+            input.phase,
+            input.evidence_ref,
+            input.detail,
+        )
+        .ok_or_else(|| {
+            IpcError::bad_request(self.locale.pick(
+                "action_receipt 只能用在 action_dispatch 请求的 thread 上；这个 thread 的根不是",
+                "action_receipt goes only on the thread of an action_dispatch request; this thread's root is not one",
+            ))
+        })?;
+        receipt.check().map_err(IpcError::bad_request)?;
+        if !receipt.matches(
+            &event.from,
+            event.on_behalf_of.is_some(),
+            event.source.is_some(),
+            root,
+        ) {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "动作回执只能由该派发请求指定的执行席位本身给出",
+                "an action receipt is given only by the seat the dispatch is addressed to, as itself",
+            )));
+        }
+        let id = senate_core::ActionReceipt::event_id(&root.id, receipt.phase);
+        Ok(event
+            .with_id(id)
+            .with_meta(meta::ACTION_RECEIPT, receipt.value()))
     }
 
     /// The session's agent hands a thread on: to `to`, a person, or with

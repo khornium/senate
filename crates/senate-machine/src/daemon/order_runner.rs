@@ -293,16 +293,25 @@ pub(super) fn run_prompt(run: &ClaimedOrderRun, worktree: &Path, locale: Locale)
         Locale::Zh => format!(
             "\n## 完成时\n\n\
              1. 如果发现需要人来决定的事，用 `proposal(action=\"create\", ...)` 开一个议案，在 `matters` 里写明它回应的事项（[{matters}]）。\n\
-             2. 然后调用 `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., proposal_seq=..., handled_matters=[...])`。\
-             守护进程会自己核对你的提交、报告这次运行并结束这个会话。\n"
+             2. 如果要开 `effect=\"action\"` 议案来绑定你在 worktree 里的提交：先提交，再读 `git rev-parse HEAD`（40 位小写 SHA），\
+             把它作为 `action_spec` 的 `commit_sha` 传入；之后不要再提交，直接调用 `order(action=\"complete\", proposal_seq=...)`，\
+             这样守护进程在运行结束后核对的 `HEAD` 才会和它一致，否则批准会被拒绝。\n\
+             3. 然后调用 `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., proposal_seq=..., handled_matters=[...])`。\
+             守护进程会自己核对你的提交、报告这次运行并结束这个会话；有提交或议案的运行不会被静默。\n"
         ),
         Locale::En => format!(
             "\n## When you are done\n\n\
              1. If you found something that needs a human decision, open a proposal with \
              `proposal(action=\"create\", ...)`, naming the matters it answers in `matters` ([{matters}]).\n\
-             2. Then call `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., \
+             2. If you open an `effect=\"action\"` proposal binding your worktree commit, you MUST \
+             commit first, read `git rev-parse HEAD` (the 40-character lowercase SHA), pass it as \
+             `commit_sha` in `action_spec`, and make no further commits before \
+             `order(action=\"complete\", proposal_seq=...)`: approval checks it against the `HEAD` \
+             the daemon attests after the run, and refuses a mismatch.\n\
+             3. Then call `order(action=\"complete\", outcome=\"clear\"|\"finding\", summary=..., \
              proposal_seq=..., handled_matters=[...])`. The daemon attests your commit itself, \
-             reports the run and ends this session.\n"
+             reports the run and ends this session; a run that committed or opened a proposal is \
+             never silent.\n"
         ),
     });
     if out.chars().count() > MAX_RUN_PROMPT_CHARS {
@@ -317,7 +326,9 @@ pub(super) fn run_prompt(run: &ClaimedOrderRun, worktree: &Path, locale: Locale)
 
 /// The completion the daemon reports for a run, from what the session said
 /// (`report`, none when it ended or timed out without one) and the commit
-/// it attests itself.
+/// it attests itself. A run that committed or opened a proposal produced
+/// something a person must see: a `clear` report of it is a `finding`, so
+/// `silent_when_green` never hides it.
 pub(super) fn completion(
     report: Option<&RunReport>,
     commit_sha: Option<String>,
@@ -325,7 +336,12 @@ pub(super) fn completion(
 ) -> CompleteOrderRunRequest {
     match (report, failure) {
         (Some(report), _) => CompleteOrderRunRequest {
-            outcome: report.outcome,
+            outcome: match report.outcome {
+                OrderRunOutcome::Clear if commit_sha.is_some() || report.proposal_seq.is_some() => {
+                    OrderRunOutcome::Finding
+                }
+                outcome => outcome,
+            },
             summary: report.summary.clone(),
             proposal_seq: report.proposal_seq,
             commit_sha,
@@ -910,6 +926,65 @@ mod tests {
         );
         let timed_out = completion(None, None, Some("took too long".into()));
         assert_eq!(timed_out.error.as_deref(), Some("took too long"));
+    }
+
+    #[test]
+    fn a_run_that_committed_or_proposed_is_never_reported_clear() {
+        let clear = |proposal_seq| RunReport {
+            outcome: OrderRunOutcome::Clear,
+            summary: None,
+            proposal_seq,
+            handled_matters: Vec::new(),
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        // Nothing came of it: clear stays clear (silent when green).
+        assert_eq!(
+            completion(Some(&clear(None)), None, None).outcome,
+            OrderRunOutcome::Clear
+        );
+        // A commit the daemon attests, a proposal, or both: a finding.
+        for (proposal, commit) in [
+            (None, Some(sha.to_owned())),
+            (Some(Seq(60)), None),
+            (Some(Seq(60)), Some(sha.to_owned())),
+        ] {
+            let done = completion(Some(&clear(proposal)), commit.clone(), None);
+            assert_eq!(
+                done.outcome,
+                OrderRunOutcome::Finding,
+                "{proposal:?} {commit:?}"
+            );
+            assert_eq!(done.commit_sha, commit);
+            assert_eq!(done.proposal_seq, proposal);
+        }
+        // A failure stays a failure.
+        let failed = RunReport {
+            outcome: OrderRunOutcome::Failed,
+            ..clear(Some(Seq(60)))
+        };
+        assert_eq!(
+            completion(Some(&failed), Some(sha.into()), None).outcome,
+            OrderRunOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn the_prompt_tells_a_run_how_to_bind_its_commit_to_an_action_proposal() {
+        let run = claimed();
+        let en = run_prompt(&run, Path::new("/wt"), Locale::En);
+        for needle in [
+            "effect=\"action\"",
+            "commit first",
+            "git rev-parse HEAD",
+            "`commit_sha` in `action_spec`",
+            "make no further commits",
+            "order(action=\"complete\", proposal_seq=...)",
+        ] {
+            assert!(en.contains(needle), "{needle}: {en}");
+        }
+        let zh = run_prompt(&run, Path::new("/wt"), Locale::Zh);
+        assert!(zh.contains("git rev-parse HEAD"), "{zh}");
+        assert!(zh.contains("之后不要再提交"), "{zh}");
     }
 
     #[test]

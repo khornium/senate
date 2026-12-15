@@ -165,6 +165,93 @@ import SenateCore
         #expect(manual.intakeLine == L("order.intake.none"))
     }
 
+    // MARK: Action proposals
+
+    @Test func anActionProposalIsInNeedsYouWithItsOwnBadge() {
+        let action = proposalDetail(320, "Deploy the refund fix", effect: .action).summary
+        #expect(action.effectKind == .action)
+        let store = store(withProposals([action]))
+        let needsMe = store.state.inboxFeed.items(matching: .needsMe, committee: nil, codex: [])
+        #expect(needsMe.map(\.id).contains("proposal:refund-v2:320"))
+        #expect(ProposalEffectKind.action.symbol == "bolt.shield")
+        #expect(ProposalEffectKind.action.title == (appLanguage().hasPrefix("zh") ? "动作" : "Action"))
+        // Its own words, not another kind's.
+        let others: [ProposalEffectKind] = [.decision, .agenda, .standingOrder]
+        #expect(!others.map(\.title).contains(ProposalEffectKind.action.title))
+        #expect(!others.map(\.symbol).contains(ProposalEffectKind.action.symbol))
+    }
+
+    @Test func theReaderShowsAnActionsExactCanonicalTextThenItsDispatch() async throws {
+        core.proposalDetails["refund-v2:320"] = proposalDetail(320, "Deploy the refund fix", effect: .action)
+        let store = store(withProposals([]))
+        let reader = ProposalReader(store: store, committee: "refund-v2", root: 320)
+        await reader.load()
+        let spec = try #require(reader.detail?.actionSpec)
+        #expect(reader.detail?.orderSpec == nil && reader.detail?.agendaSpec == nil)
+        // The core's bytes, shown as they are: hidden characters escaped,
+        // none of them raw.
+        #expect(spec.canonical == actionSpec().canonical)
+        #expect(spec.canonical.hasPrefix("action: deploy\nseat: senator::deployer\n"))
+        #expect(spec.canonical.hasSuffix("  region: eu\\u{200b}-west\n  target: prod\\u{202e}gnp.exe"))
+        #expect(!spec.canonical.unicodeScalars.contains { [0x202E, 0x200B].contains($0.value) })
+        #expect(spec.params.map(\.key) == ["region", "target"])
+        #expect(reader.detail?.dispatchSeq == nil)
+        #expect(reader.canVote)
+
+        await reader.approve()
+        #expect(core.calls.contains("resolve refund-v2 320 01JF3ZKQ7Y8N2B5C9XK3QA approve"))
+        #expect(reader.detail?.state == .approved)
+        #expect(reader.detail?.dispatchSeq == 371)
+        #expect(reader.detail?.actionSpec == spec)
+        #expect(L("action.dispatched", spec.seat, Int64(371)).contains("senator::deployer"))
+    }
+
+    @Test func rejectingAnActionDispatchesNothing() async {
+        core.proposalDetails["refund-v2:320"] = proposalDetail(320, "Deploy the refund fix", effect: .action)
+        let store = store(withProposals([]))
+        let reader = ProposalReader(store: store, committee: "refund-v2", root: 320)
+        await reader.load()
+        await reader.reject(reason: "wrong commit")
+        #expect(reader.detail?.state == .rejected)
+        #expect(reader.detail?.dispatchSeq == nil)
+    }
+
+    @Test func anActionsFieldsSayWhoRunsWhatUntilWhen() {
+        let spec = actionSpec()
+        let before = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(!spec.expired(at: before))
+        let rows = spec.contractRows(now: before)
+        #expect(rows.map { $0.label } == [L("action.seat"), L("action.commit"), L("action.expires")])
+        #expect(rows[0].value == "senator::deployer")
+        #expect(rows[1].value == "0123456789abcdef0123456789abcdef01234567")
+        #expect(!rows[2].value.contains(L("action.expired")))
+        // At its expiry it is expired, and says so.
+        let at = Date(timeIntervalSince1970: 1_893_553_445)
+        #expect(spec.expired(at: at))
+        #expect(spec.contractRows(now: at)[2].value.hasSuffix(L("action.expired")))
+        // No commit, no expiry: the seat alone, never expired.
+        var bare = actionSpec(expiresAt: nil)
+        bare.commitSha = nil
+        #expect(!bare.expired())
+        #expect(bare.contractRows().map { $0.value } == ["senator::deployer"])
+    }
+
+    @Test func touchIDNamesTheActionApproved() {
+        let action = proposalDetail(320, "Deploy", effect: .action)
+        let approving = CoreStore.verifyReason(action, approve: true)
+        #expect(approving.contains("deploy") && approving.contains("senator::deployer"))
+        #expect(CoreStore.verifyReason(action, approve: false) == L("remote.verify.proposal"))
+        #expect(CoreStore.verifyReason(proposalDetail(300, "Audit"), approve: true) == L("remote.verify.proposal"))
+    }
+
+    @Test func everyActionLabelIsTranslated() {
+        for key in ["proposal.effect.action", "action.contract", "action.seat", "action.commit", "action.expires",
+                    "action.expired", "action.expired_notice", "action.params", "action.params_none",
+                    "action.canonical", "action.copy_canonical", "remote.verify.action"] {
+            #expect(L(key) != key, "\(key) is missing")
+        }
+    }
+
     // MARK: The Governance sheet
 
     @Test func governanceLoadsAndActs() async {

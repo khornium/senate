@@ -63,6 +63,8 @@ The hooks are installed for the whole machine, so they run in every `claude`, `c
 - `search`: Search committee logs with trigram similarity and full-text matching.
 - `post`: Record intermediate discoveries and status updates to the log.
 - `propose_decision`: Submit a formal proposal for human confirmation.
+- `proposal`: Write a revisable proposal the person approves. `effect` is `decision` (default), `agenda`, `standing_order`, or `action`. An action proposal takes `action_spec = {seat, action, params?, commit_sha?, expires_at?}`: one exact action for one seat. Every surface shows the spec's canonical rendering, whole and fenced, with hidden characters escaped. The person runs `senate proposal create --effect action --seat <senator> --action <slug> [--param KEY=VALUE ...]`.
+- `status` with `action_receipt`: When a person approves an action proposal, the server sends the seat a root request marked `[action_dispatch: proposal #…, authorized by …, dispatch_id=…]`. Before any side effect, the seat reports `status(thread, state="processing", action_receipt={phase:"started"})`. When done, it reports `status(thread, state="archived", action_receipt={phase:"completed"|"failed", evidence_ref, detail})`. The daemon writes each receipt with its derived id, so a retry is stored once. It refuses a receipt on any thread that is not an action dispatch, or from anyone but the dispatch's addressee.
 - `checkpoint`: Record git commit hashes and branch progress.
 - `join`: Switch or bind the current session to a committee. From a session Senate does not host, it also registers the session.
 - `card`: Replace the bound seat card or the committee card if you chair it.

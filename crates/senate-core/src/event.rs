@@ -1000,6 +1000,17 @@ pub mod meta {
     /// ([`OrderRunPayload`](crate::standing_order::OrderRunPayload)).
     /// Written only by the server's order engine.
     pub const ORDER_RUN: &str = "order_run";
+    /// On the root `request` the server writes when a person approves an
+    /// action proposal: an
+    /// [`ActionDispatchPayload`](crate::action::ActionDispatchPayload).
+    /// Written only by the server's governance resolution; refused from
+    /// every client.
+    pub const ACTION_DISPATCH: &str = "action_dispatch";
+    /// On the seat's event in an action dispatch's own thread: an
+    /// [`ActionReceipt`](crate::action::ActionReceipt), its typed report
+    /// that it started, completed or failed exactly that dispatch. Only the
+    /// dispatch's one addressee writes it, as itself.
+    pub const ACTION_RECEIPT: &str = "action_receipt";
 }
 
 fn flag(event: &Event, key: &str) -> bool {

@@ -32,6 +32,20 @@
 //! | `completed`, or a direct message | `answer` with the artifacts' text, then `status` active |
 //! | `failed`, `canceled`, `rejected`, an error | `answer` saying so, then `status` active |
 //!
+//! # Actions
+//!
+//! A root `request` carrying an approved action's dispatch
+//! ([`senate_core::action`], addressed to exactly this senator, its id the
+//! derived one) is sent as the canonical text part (its body) plus a
+//! structured data part (the [`ActionDispatchPayload`] as JSON). Before the
+//! agent sees it the seat writes one durable `started` receipt, keyed on
+//! the dispatch id so a retry stores it once; if that cannot be written,
+//! nothing runs. `completed` or `failed` is written only from the A2A
+//! task's terminal protocol state (`completed`; `failed`, `canceled`,
+//! `rejected`), never from the agent's text, a direct message, a timeout
+//! or a lost connection: those leave the action `started` for a person to
+//! reconcile. An expired action is not started.
+//!
 //! # Delivery
 //!
 //! At most once: the senator's `delivered` cursor moves past a message
@@ -48,8 +62,8 @@ use senate_core::api::{self, Heartbeat};
 use senate_core::event::is_provisional;
 use senate_core::task::{TRIAGE_WAIT_SECS, TriagePayload, TriageVerdict, needs_triage};
 use senate_core::{
-    Address, CommitteeId, DutyPayload, Event, Kind, NewEvent, People, SenatorName, Seq,
-    StatusPayload, StatusState, Step,
+    ActionDispatchPayload, ActionReceipt, Address, BatchReceiptPhase, CommitteeId, DutyPayload,
+    Event, Kind, NewEvent, People, SenatorName, Seq, StatusPayload, StatusState, Step, meta,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,7 +74,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{A2aClient, Attribution, Sent};
 use crate::duty::{from_card, truncate};
-use crate::protocol::{Artifact, Message, TaskState, Update, parts_text};
+use crate::protocol::{Artifact, Message, Part, TaskState, Update, parts_text};
 use crate::senate::{SenateApi, StreamItem};
 
 /// Longest answer posted; the rest is cut with a note.
@@ -633,9 +647,63 @@ impl Inner {
             }
             .to_owned(),
         );
-        self.status(key, started).await;
+        let action = self.action_of(&event);
+        if let Some(dispatch) = &action {
+            if let Some(at) = dispatch
+                .spec
+                .expires_at
+                .filter(|_| dispatch.spec.expired(chrono::Utc::now()))
+            {
+                self.answer(
+                    key,
+                    &thread.asker,
+                    format!(
+                        "The action expired at {}; it was not started.",
+                        at.to_rfc3339()
+                    ),
+                )
+                .await;
+                let mut done = StatusPayload::new(StatusState::Active);
+                done.phase = Some("action expired".to_owned());
+                self.status(key, done).await;
+                return;
+            }
+            started.phase = Some("action started".to_owned());
+            if !self
+                .action_receipt(
+                    key,
+                    &event,
+                    &started,
+                    BatchReceiptPhase::Started,
+                    None,
+                    None,
+                )
+                .await
+            {
+                // No durable `started`: nothing runs.
+                self.answer(
+                    key,
+                    &thread.asker,
+                    "Could not record that the action started, so it was not run.".to_owned(),
+                )
+                .await;
+                let mut done = StatusPayload::new(StatusState::Active);
+                done.phase = Some("action not started".to_owned());
+                self.status(key, done).await;
+                return;
+            }
+        } else {
+            self.status(key, started).await;
+        }
 
-        let message = self.message(&thread, &event);
+        let mut message = self.message(&thread, &event);
+        if let Some(dispatch) = &action {
+            message.parts.push(Part {
+                data: Some(dispatch.value()),
+                media_type: Some("application/json".to_owned()),
+                ..Part::default()
+            });
+        }
         let mut progress = Progress::new(self.config.status_debounce);
         let mut disconnected = false;
         let outcome = tokio::select! {
@@ -659,11 +727,75 @@ impl Inner {
                 Err(_) => Outcome::TimedOut,
             },
         };
+        if action.is_some()
+            && let Some(phase) = terminal_phase(&outcome, progress.terminal.as_ref())
+        {
+            let evidence = progress
+                .task_id
+                .as_ref()
+                .map(|id| format!("a2a-task:{id}"))
+                .filter(|e| e.chars().count() <= senate_core::action::MAX_ACTION_EVIDENCE_CHARS);
+            let detail = progress
+                .terminal
+                .as_ref()
+                .map(|state| format!("A2A task {state}"));
+            let mut status = StatusPayload::new(StatusState::Processing);
+            status.phase = Some(format!("action {}", phase.wire()));
+            self.action_receipt(key, &event, &status, phase, evidence, detail)
+                .await;
+        }
         self.report(key, &thread, &attribution, progress.task_id, outcome)
             .await;
         if disconnected && let Some(connection) = &self.connection {
             connection.send_replace(Connection::AgentFailed);
         }
+    }
+
+    /// The approved action `event` hands this senator: a root request
+    /// carrying a dispatch with the derived id, addressed to exactly it.
+    fn action_of(&self, event: &Event) -> Option<ActionDispatchPayload> {
+        ActionDispatchPayload::of(event).filter(|d| {
+            d.id() == event.id && &d.spec.seat == self.senator() && event.to == [self.me.clone()]
+        })
+    }
+
+    /// Write the action receipt of `phase` on the dispatch `root`, on a
+    /// status event whose id is derived from (dispatch, phase): a retry is
+    /// stored once. A few tries; `false` when it could not be written.
+    async fn action_receipt(
+        &self,
+        key: &ThreadKey,
+        root: &Event,
+        status: &StatusPayload,
+        phase: BatchReceiptPhase,
+        evidence_ref: Option<String>,
+        detail: Option<String>,
+    ) -> bool {
+        let Some(receipt) = ActionReceipt::for_dispatch(root, phase, evidence_ref, detail)
+            .filter(|r| r.check().is_ok())
+        else {
+            return false;
+        };
+        let event = NewEvent::new(
+            key.committee.clone(),
+            Kind::Status,
+            self.me.clone(),
+            status_body(status),
+        )
+        .with_id(ActionReceipt::event_id(&root.id, phase))
+        .in_thread(key.root)
+        .with_meta(StatusPayload::META_KEY, json!(status))
+        .with_meta(meta::ACTION_RECEIPT, receipt.value());
+        for attempt in 0..3u32 {
+            match self.api.append(&event).await {
+                Ok(_) => return true,
+                Err(error) => {
+                    tracing::warn!(committee = %key.committee, root = %key.root, phase = phase.wire(), attempt, "action receipt not written: {error:#}");
+                    tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
+                }
+            }
+        }
+        false
     }
 
     fn message(&self, thread: &A2aThread, event: &Event) -> Message {
@@ -781,6 +913,9 @@ impl Inner {
         };
         if let Some(context) = &context {
             self.adopt_context(key, context);
+        }
+        if state.is_terminal() {
+            progress.terminal = Some(state.clone());
         }
         if state.is_terminal() || state.is_interrupted() {
             let artifacts = progress.artifacts_text();
@@ -981,6 +1116,20 @@ impl Inner {
     }
 }
 
+/// The terminal receipt a turn's outcome earns, from the A2A task's
+/// protocol state alone: `completed` for a task that completed; `failed`
+/// for one that failed, was canceled or rejected. A direct message, the
+/// agent's text, a timeout, an error or a stop earn none.
+fn terminal_phase(outcome: &Outcome, terminal: Option<&TaskState>) -> Option<BatchReceiptPhase> {
+    match (outcome, terminal?) {
+        (Outcome::Completed(_), TaskState::Completed) => Some(BatchReceiptPhase::Completed),
+        (Outcome::Ended(..), TaskState::Failed | TaskState::Canceled | TaskState::Rejected) => {
+            Some(BatchReceiptPhase::Failed)
+        }
+        _ => None,
+    }
+}
+
 /// What came of a turn.
 #[derive(Debug)]
 enum Outcome {
@@ -996,6 +1145,8 @@ enum Outcome {
 /// One turn's accumulated task, artifacts and progress reporting.
 struct Progress {
     task_id: Option<String>,
+    /// The task's terminal protocol state, once it reached one.
+    terminal: Option<TaskState>,
     artifacts: Vec<(String, Artifact)>,
     debounce: Duration,
     last: Option<(String, Instant)>,
@@ -1005,6 +1156,7 @@ impl Progress {
     fn new(debounce: Duration) -> Self {
         Self {
             task_id: None,
+            terminal: None,
             artifacts: Vec::new(),
             debounce,
             last: None,
@@ -1271,6 +1423,39 @@ fn status_body(status: &StatusPayload) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_tasks_terminal_state_ends_an_action() {
+        use senate_core::BatchReceiptPhase as Phase;
+        let done = || Outcome::Completed("all good".into());
+        assert_eq!(
+            terminal_phase(&done(), Some(&TaskState::Completed)),
+            Some(Phase::Completed)
+        );
+        // A direct message or a local runtime's text: no task state.
+        assert_eq!(terminal_phase(&done(), None), None);
+        for state in [TaskState::Failed, TaskState::Canceled, TaskState::Rejected] {
+            assert_eq!(
+                terminal_phase(&Outcome::Ended(state.clone(), String::new()), Some(&state)),
+                Some(Phase::Failed),
+                "{state}"
+            );
+        }
+        // Never on a timeout, an error, a stop or a wait for input, whatever
+        // the last state seen.
+        for outcome in [
+            Outcome::TimedOut,
+            Outcome::Error("connection reset".into()),
+            Outcome::Stopped,
+            Outcome::NeedsInput(TaskState::InputRequired, "name?".into()),
+        ] {
+            assert_eq!(
+                terminal_phase(&outcome, Some(&TaskState::Completed)),
+                None,
+                "{outcome:?}"
+            );
+        }
+    }
 
     #[test]
     fn progress_debounces_and_dedupes() {

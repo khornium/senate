@@ -574,6 +574,8 @@ extension FakeCore {
         }
         d.state = approve ? .approved : .rejected
         d.vote = ProposalVoteView(by: "alice", approved: approve, reason: reason, revision: expectedRevision, at: .now)
+        // Approving an action also writes its dispatch to the seat.
+        d.dispatchSeq = approve && d.effectKind == .action ? rootSeq + 51 : nil
         let resolved = d
         lock.withLock { proposalDetails[key] = resolved }
         return resolved
@@ -645,6 +647,25 @@ func orderSpec(_ name: String = "nightly-audit", state: OrderStateView = .active
         intakeDispatch: .onSchedule, batchLimit: 5, maxPending: 50, state: state)
 }
 
+/// The action an action proposal hands `deployer`, as the core renders it:
+/// hidden characters (a bidi override, a zero-width space) escaped.
+func actionSpec(expiresAt: Date? = Date(timeIntervalSince1970: 1_893_553_445)) -> ActionSpecView {
+    ActionSpecView(
+        seat: "senator::deployer", action: "deploy",
+        params: [ActionParamView(key: "region", value: "eu\\u{200b}-west"),
+                 ActionParamView(key: "target", value: "prod\\u{202e}gnp.exe")],
+        commitSha: "0123456789abcdef0123456789abcdef01234567", expiresAt: expiresAt,
+        canonical: """
+        action: deploy
+        seat: senator::deployer
+        commit_sha: 0123456789abcdef0123456789abcdef01234567
+        expires_at: 2030-01-02T03:04:05Z
+        params:
+          region: eu\\u{200b}-west
+          target: prod\\u{202e}gnp.exe
+        """)
+}
+
 /// An open proposal, read whole.
 func proposalDetail(
     _ root: UInt64, _ title: String, committee: String = "refund-v2",
@@ -655,9 +676,10 @@ func proposalDetail(
         revisionCount: 1, title: title, author: "[senator::claude]", authorDisplay: "claude",
         createdAt: Date(timeIntervalSince1970: 1000), updatedAt: Date(timeIntervalSince1970: 1000), state: .open,
         legacy: legacy, resolution: "Resolve: \(title)", effectKind: effect, agendaSpec: nil,
-        orderSpec: effect == .standingOrder ? orderSpec() : nil, bodyMarkdown: "## Why\n\nIt needs **you**.",
+        orderSpec: effect == .standingOrder ? orderSpec() : nil, actionSpec: effect == .action ? actionSpec() : nil,
+        bodyMarkdown: "## Why\n\nIt needs **you**.",
         bodyTruncated: false, bodyHtml: "<h2>Why</h2>", originOrder: "triage", originOrderRev: 3,
-        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil)
+        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil, dispatchSeq: nil)
 }
 
 /// The Governance sheet's read of refund-v2.

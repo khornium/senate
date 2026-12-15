@@ -12,7 +12,10 @@
 //! - `silent_request`: a released `request` has had no status or answer
 //!   from a recipient for `request_silent_secs`;
 //! - `stale_acceptance`: delivered work has awaited acceptance for
-//!   `stale_acceptance_secs`.
+//!   `stale_acceptance_secs`;
+//! - `action_started_silent`: an action dispatch's seat reported a verified
+//!   `started` and, for `action_started_secs`, no verified `completed` or
+//!   `failed` ([`senate_core::action`]).
 //!
 //! A report is one `note` from `committee` in the thread, carrying
 //! `meta["watchdog"]` ([`WatchdogPayload`]), to the chair and the person
@@ -146,11 +149,16 @@ async fn check(
         roster: Some(&roster),
         now,
     };
+    let started = started_actions(hub, committee).await?;
     for thread in board.threads(None) {
         let Some(obligations) = board.obligations(thread.root) else {
             continue;
         };
-        for stall in stalls(&board, thread, obligations, config, inputs) {
+        let mut found = stalls(&board, thread, obligations, config, inputs);
+        if let Some(action) = started.get(&thread.root) {
+            found.extend(action_stall(thread, obligations, action, config, now));
+        }
+        for stall in found {
             let appended = hub
                 .append(note(hub.locale(), committee, thread, &stall))
                 .await?;
@@ -167,6 +175,70 @@ async fn check(
         }
     }
     Ok(())
+}
+
+/// An action dispatch whose seat reported `started` and nothing verified
+/// after it.
+struct StartedAction {
+    seat: String,
+    approver: Option<Name>,
+    receipt: Seq,
+    at: DateTime<Utc>,
+}
+
+/// The action dispatches on `committee` with a verified `started` receipt
+/// and no verified terminal one, by root.
+async fn started_actions(
+    hub: &ServerHub,
+    committee: &CommitteeId,
+) -> Result<BTreeMap<Seq, StartedAction>, HubError> {
+    hub.with_governance(committee, |g| {
+        let actions = g.actions();
+        actions
+            .dispatches()
+            .filter(|root| actions.terminal(root.seq).is_none())
+            .filter_map(|root| {
+                let (receipt, at) = actions.started(root.seq)?;
+                Some((
+                    root.seq,
+                    StartedAction {
+                        seat: root.to.first()?.to_string(),
+                        approver: root.from.as_senator().map(|s| s.name().clone()),
+                        receipt,
+                        at,
+                    },
+                ))
+            })
+            .collect()
+    })
+    .await
+}
+
+/// The `action_started_silent` stall of one thread, unless it is not
+/// open, too young, or already reported for this `started` receipt.
+fn action_stall(
+    thread: &ThreadSummary,
+    obligations: &ThreadObligations,
+    action: &StartedAction,
+    config: &WatchdogConfig,
+    now: DateTime<Utc>,
+) -> Option<Stall> {
+    let open = thread.state != StatusState::Archived
+        && thread.state != StatusState::Suspended
+        && thread.escalation.is_none()
+        && thread.takeover.is_none();
+    let age_secs = u64::try_from((now - action.at).num_seconds()).unwrap_or(0);
+    let phase = WatchdogPhase::ActionStartedSilent;
+    (open
+        && age_secs >= config.action_started_secs
+        && !obligations.reported(phase, &action.seat, action.receipt))
+    .then(|| Stall {
+        phase,
+        recipient: action.seat.clone(),
+        window: (action.receipt, action.at),
+        age_secs,
+        accountable: action.approver.clone(),
+    })
 }
 
 /// The unreported stalls of one thread, at most one per recipient and
@@ -317,6 +389,12 @@ fn body(l: Locale, thread: &ThreadSummary, stall: &Stall) -> String {
         ),
         (WatchdogPhase::StaleAcceptance, Locale::En) => format!(
             "Watchdog: the delivery on \"{title}\" has awaited acceptance by {who} for {age}. Next: review & archive, or follow up. The watchdog never accepts on anyone's behalf."
+        ),
+        (WatchdogPhase::ActionStartedSilent, Locale::Zh) => format!(
+            "看门狗：动作「{title}」由 {who} 报告已开始 {age}，至今没有核实的完成或失败回执。批准人：{owner}。下一步：向席位核实后对账；看门狗不会重放或取消动作。"
+        ),
+        (WatchdogPhase::ActionStartedSilent, Locale::En) => format!(
+            "Watchdog: action \"{title}\" was reported started by {who} {age} ago, with no verified completed or failed receipt since. Approved by: {owner}. Next: check with the seat and reconcile; the watchdog never replays or cancels an action."
         ),
     }
 }

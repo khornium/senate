@@ -22,6 +22,25 @@ nonisolated func orderSpec(_ name: String = "nightly-audit", state: OrderStateVi
         intakeDispatch: .onSchedule, batchLimit: 5, maxPending: 50, state: state)
 }
 
+/// The action an action proposal hands `deployer`, as the core renders it:
+/// hidden characters (a bidi override, a zero-width space) escaped.
+nonisolated func actionSpec(expiresAt: Date? = Date(timeIntervalSince1970: 1_893_553_445)) -> ActionSpecView {
+    ActionSpecView(
+        seat: "senator::deployer", action: "deploy",
+        params: [ActionParamView(key: "region", value: "eu\\u{200b}-west"),
+                 ActionParamView(key: "target", value: "prod\\u{202e}gnp.exe")],
+        commitSha: "0123456789abcdef0123456789abcdef01234567", expiresAt: expiresAt,
+        canonical: """
+        action: deploy
+        seat: senator::deployer
+        commit_sha: 0123456789abcdef0123456789abcdef01234567
+        expires_at: 2030-01-02T03:04:05Z
+        params:
+          region: eu\\u{200b}-west
+          target: prod\\u{202e}gnp.exe
+        """)
+}
+
 nonisolated func proposalDetail(
     _ root: UInt64, _ title: String, committee: String = "refund-v2",
     effect: ProposalEffectKind = .standingOrder, legacy: Bool = false
@@ -31,9 +50,10 @@ nonisolated func proposalDetail(
         revisionCount: 1, title: title, author: "[senator::claude]", authorDisplay: "claude",
         createdAt: Date(timeIntervalSince1970: 1000), updatedAt: Date(timeIntervalSince1970: 1000), state: .open,
         legacy: legacy, resolution: "Resolve: \(title)", effectKind: effect, agendaSpec: nil,
-        orderSpec: effect == .standingOrder ? orderSpec() : nil, bodyMarkdown: "## Why\n\nIt needs **you**.",
+        orderSpec: effect == .standingOrder ? orderSpec() : nil, actionSpec: effect == .action ? actionSpec() : nil,
+        bodyMarkdown: "## Why\n\nIt needs **you**.",
         bodyTruncated: false, bodyHtml: "<h2>Why</h2>", originOrder: "triage", originOrderRev: 3,
-        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil)
+        matters: ["REF-1"], supersedes: nil, vote: nil, resolvedSeq: nil, dispatchSeq: nil)
 }
 
 nonisolated func governanceView(committee: String = "refund-v2") -> CommitteeGovernanceView {
@@ -155,6 +175,90 @@ struct GovernanceTests {
         let legacy = ProposalReader(store: store, committee: "refund-v2", root: 280)
         await legacy.load()
         #expect(!legacy.canVote)
+    }
+
+    // MARK: Action proposals
+
+    @Test func anActionProposalIsInTheInboxWithItsOwnBadge() {
+        var state = makeAppState()
+        state.openProposals = [proposalDetail(320, "Deploy the refund fix", effect: .action).summary]
+        state.inboxFeed = projectInboxFeed(state: state, agentFilter: nil, query: nil)
+        let needsMe = InboxSections.build(feed: state.inboxFeed, filter: .needsMe)
+        #expect(needsMe.proposals.map(\.rootSeq) == [320])
+        #expect(needsMe.proposals.first?.effectKind == .action)
+        #expect(ProposalEffectKind.action.symbol == "bolt.shield")
+        let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        #expect(ProposalEffectKind.action.title == (zh ? "动作" : "Action"))
+        let others: [ProposalEffectKind] = [.decision, .agenda, .standingOrder]
+        #expect(!others.map(\.title).contains(ProposalEffectKind.action.title))
+        #expect(!others.map(\.symbol).contains(ProposalEffectKind.action.symbol))
+    }
+
+    @Test func approvingAnActionShowsItsExactTextNamesItForFaceIDAndReportsTheDispatch() async throws {
+        var asked: [String] = []
+        let (store, core) = await self.store { asked.append($0) }
+        core.proposalDetails = ["refund-v2:320": proposalDetail(320, "Deploy the refund fix", effect: .action)]
+        let reader = ProposalReader(store: store, committee: "refund-v2", root: 320)
+        await reader.load()
+        let spec = try #require(reader.detail?.actionSpec)
+        #expect(reader.detail?.orderSpec == nil && reader.detail?.agendaSpec == nil)
+        // The core's bytes, shown as they are: hidden characters escaped,
+        // none of them raw.
+        #expect(spec.canonical == actionSpec().canonical)
+        #expect(spec.canonical.hasPrefix("action: deploy\nseat: senator::deployer\n"))
+        #expect(spec.canonical.hasSuffix("  region: eu\\u{200b}-west\n  target: prod\\u{202e}gnp.exe"))
+        #expect(!spec.canonical.unicodeScalars.contains { [0x202E, 0x200B].contains($0.value) })
+        #expect(reader.canVote)
+
+        await reader.approve()
+        // Face ID names the action and the seat it is handed to.
+        #expect(asked.count == 1)
+        #expect(asked.first?.contains("deploy") == true)
+        #expect(asked.first?.contains("senator::deployer") == true)
+        #expect(core.calls.contains("resolve refund-v2 320 01JF3ZKQ7Y8N2B5C9XK3QA approve verified=true"))
+        #expect(reader.detail?.state == .approved)
+        #expect(reader.detail?.dispatchSeq == 371)
+        #expect(reader.detail?.actionSpec == spec)
+    }
+
+    @Test func noActionIsApprovedWhenFaceIDIsDeclined() async {
+        let (store, core) = await self.store { _ in throw Refused() }
+        core.proposalDetails = ["refund-v2:320": proposalDetail(320, "Deploy the refund fix", effect: .action)]
+        let reader = ProposalReader(store: store, committee: "refund-v2", root: 320)
+        await reader.load()
+        await reader.approve()
+        #expect(!core.calls.contains { $0.hasPrefix("resolve") })
+        #expect(reader.actionError != nil)
+        #expect(reader.detail?.state == .open)
+        #expect(reader.detail?.dispatchSeq == nil)
+    }
+
+    @Test func faceIDReasonsNameWhatIsDecided() {
+        let action = proposalDetail(320, "Deploy", effect: .action)
+        let order = proposalDetail(300, "Nightly audit")
+        #expect(ProposalReader.verifyReason(action, approve: true).contains("deploy"))
+        #expect(!ProposalReader.verifyReason(order, approve: true).contains("deploy"))
+        #expect(ProposalReader.verifyReason(action, approve: false) == ProposalReader.verifyReason(
+            proposalDetail(320, "Other", effect: .decision), approve: false))
+    }
+
+    @Test func anActionsFieldsSayWhoRunsWhatUntilWhen() {
+        let spec = actionSpec()
+        let before = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(!spec.expired(at: before))
+        let rows = spec.contractRows(now: before)
+        #expect(rows.count == 3)
+        #expect(rows[0].value == "senator::deployer")
+        #expect(rows[1].value == "0123456789abcdef0123456789abcdef01234567")
+        let expiredWord = String(localized: "expired")
+        #expect(!rows[2].value.contains(expiredWord))
+        let at = Date(timeIntervalSince1970: 1_893_553_445)
+        #expect(spec.expired(at: at))
+        #expect(spec.contractRows(now: at)[2].value.hasSuffix(expiredWord))
+        var bare = actionSpec(expiresAt: nil)
+        bare.commitSha = nil
+        #expect(!bare.expired())
+        #expect(bare.contractRows().map { $0.value } == ["senator::deployer"])
     }
 
     @Test func contractLinesSayHowAnOrderRuns() {

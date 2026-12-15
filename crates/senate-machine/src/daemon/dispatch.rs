@@ -785,10 +785,23 @@ impl Shared {
                     agent: None,
                     as_person: false,
                 };
-                wrap(
-                    on_heap(|| self.on_task(&session, thread, status, id, acting, Some(receipt)))
-                        .await,
-                )
+                let receipt = Some(crate::ipc::TaskReceipt::Batch(receipt));
+                wrap(on_heap(|| self.on_task(&session, thread, status, id, acting, receipt)).await)
+            }
+            Request::ActionReceipt {
+                session,
+                thread,
+                status,
+                receipt,
+            } => {
+                let acting = Acting {
+                    committee: None,
+                    agent: None,
+                    as_person: false,
+                };
+                // The daemon writes it with the receipt's derived id.
+                let receipt = Some(crate::ipc::TaskReceipt::Action(receipt));
+                wrap(on_heap(|| self.on_task(&session, thread, status, None, acting, receipt)).await)
             }
             Request::Escalate {
                 session,

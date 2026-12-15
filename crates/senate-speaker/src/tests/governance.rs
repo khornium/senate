@@ -993,3 +993,178 @@ async fn commands_are_read_in_another_group_of_the_same_committee() {
     assert!(last_text(&rig).contains(&format!("#{} [open] Adopt X", root.seq)));
     rig.stop().await;
 }
+
+// ----- action proposals ----------------------------------------------------------------
+
+/// An action for alice's agent whose params hide a bidi override and carry a
+/// backtick run longer than a plain fence, plus a value longer than any
+/// card body cut.
+fn action_spec() -> senate_core::ActionSpec {
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("target".to_owned(), "prod\u{202e}gnp.exe".to_owned());
+    params.insert("note".to_owned(), "run ```` then ``` done".to_owned());
+    params.insert("long".to_owned(), "x".repeat(2_000));
+    senate_core::ActionSpec {
+        seat: super::rig::agent_path("alice"),
+        action: name("deploy"),
+        params,
+        commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        expires_at: None,
+    }
+}
+
+fn dispatches(rig: &Rig) -> Vec<(Event, senate_core::ActionDispatchPayload)> {
+    rig.hub
+        .events(&refund())
+        .into_iter()
+        .filter_map(|e| senate_core::ActionDispatchPayload::of(&e).map(|d| (e, d)))
+        .collect()
+}
+
+#[track_caller]
+fn assert_whole_spec(text: &str, spec: &senate_core::ActionSpec) {
+    let canonical = spec.render_canonical();
+    assert!(text.contains(&canonical), "{text}");
+    // Hidden characters reach people escaped, never raw.
+    assert!(text.contains("prod\\u{202e}gnp.exe"), "{text}");
+    assert!(!text.contains('\u{202e}'), "{text}");
+    // A fence longer than any backtick run inside wraps it.
+    assert!(
+        text.contains(&format!("`````\n{canonical}\n`````")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_action_card_shows_the_whole_canonical_spec_and_only_a_governor_approves_it() {
+    let rig = start_in(hub().await, Locale::Zh).await;
+    let spec = action_spec();
+    let p = payload(
+        "Deploy the fix",
+        ProposalEffect::Action { spec: spec.clone() },
+    );
+    let root = rig
+        .append(proposal_note(&p, "## Why\n\nthe fix is green"))
+        .await;
+    rig.settle().await;
+
+    let posted = card(&rig, &format!("议案 #{}", root.seq));
+    let text = &posted.markdown;
+    assert!(text.contains("【动作 `deploy`】"), "{text}");
+    assert!(text.contains("[senator::claude]"), "{text}");
+    assert_whole_spec(text, &spec);
+
+    // A person on the roster who may not enact rules is refused.
+    rig.append(reply("alice", "批准", "m_alice", root.seq, &posted))
+        .await;
+    rig.settle().await;
+    assert_eq!(state_of(&rig, root.seq).await, ProposalState::Open);
+    assert!(last_text(&rig).contains("未执行"), "{}", last_text(&rig));
+    assert!(dispatches(&rig).is_empty());
+
+    // A guest is refused before the hub is asked.
+    rig.append(reply(STRANGER, "批准", "m_guest", root.seq, &posted))
+        .await;
+    rig.settle().await;
+    assert_eq!(state_of(&rig, root.seq).await, ProposalState::Open);
+    assert!(dispatches(&rig).is_empty());
+
+    // The governor's reply approves it; the dispatch goes to the seat and
+    // the answer restates what it carries.
+    rig.append(reply("pm", "批准", "m_pm", root.seq, &posted))
+        .await;
+    rig.settle().await;
+    assert_eq!(state_of(&rig, root.seq).await, ProposalState::Approved);
+    let sent = dispatches(&rig);
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    let (event, dispatch) = &sent[0];
+    assert_eq!(dispatch.spec, spec);
+    assert_eq!(dispatch.authorized_by, name("pm"));
+    assert_eq!(event.to, vec![Address::senator(&spec.seat)]);
+    let said = rig
+        .surface
+        .posts()
+        .into_iter()
+        .map(|p| p.markdown)
+        .find(|m| m.contains("已批准议案"))
+        .expect("approved");
+    assert!(
+        said.contains(&format!(
+            "已派发给 [senator::claude]（请求 #{}）",
+            event.seq
+        )),
+        "{said}"
+    );
+    assert_whole_spec(&said, &spec);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn approving_an_action_by_command_restates_the_canonical_spec_first() {
+    let rig = start_in(hub().await, Locale::En).await;
+    let spec = action_spec();
+    let p = payload(
+        "Deploy the fix",
+        ProposalEffect::Action { spec: spec.clone() },
+    );
+    let root = rig.append(proposal_note(&p, "body")).await;
+    rig.settle().await;
+    let posted = card(&rig, &format!("Proposal #{}", root.seq));
+    assert!(
+        posted.markdown.contains("[Action `deploy`]"),
+        "{}",
+        posted.markdown
+    );
+    assert_whole_spec(&posted.markdown, &spec);
+
+    rig.append(mention(
+        "bob",
+        &format!("/proposal show {}", root.seq),
+        "m_show",
+    ))
+    .await;
+    rig.settle().await;
+    assert_whole_spec(&last_text(&rig), &spec);
+
+    let ask = rig
+        .append(mention(
+            "pm",
+            &format!("/proposal approve {}", root.seq),
+            "m_ap",
+        ))
+        .await;
+    rig.settle().await;
+    let restated = rig.surface.posts().last().unwrap().clone();
+    assert!(
+        restated
+            .markdown
+            .contains("It dispatches this action to [senator::claude]"),
+        "{}",
+        restated.markdown
+    );
+    assert_whole_spec(&restated.markdown, &spec);
+    assert_eq!(state_of(&rig, root.seq).await, ProposalState::Open);
+    assert!(dispatches(&rig).is_empty());
+
+    rig.append(in_thread(
+        "pm",
+        "yes",
+        "m_ok",
+        ask.seq,
+        restated.thread_ref.clone(),
+        &restated.message_ref,
+    ))
+    .await;
+    rig.settle().await;
+    assert_eq!(state_of(&rig, root.seq).await, ProposalState::Approved);
+    let sent = dispatches(&rig);
+    assert_eq!(sent.len(), 1);
+    assert_said(
+        &rig,
+        &format!(
+            "Dispatched to [senator::claude] as request #{}:",
+            sent[0].0.seq
+        ),
+    );
+    rig.stop().await;
+}

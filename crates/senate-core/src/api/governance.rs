@@ -59,11 +59,15 @@ pub struct ResolveProposalRequest {
     pub expected_revision: EventId,
 }
 
-/// The single event the resolution wrote, and the proposal after it.
+/// The event the resolution wrote, and the proposal after it. Approving
+/// an action proposal also writes its dispatch, a root `request` to the
+/// seat: `dispatch_seq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolveProposalResponse {
     pub event_seq: Seq,
     pub proposal: ProposalDetail,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_seq: Option<Seq>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

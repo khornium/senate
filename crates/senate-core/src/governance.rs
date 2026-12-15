@@ -8,6 +8,7 @@
 //! approval of a proposal), a standing order only as the approval of a
 //! proposal enacting exactly that order (or a later state change of it).
 
+use crate::action::ActionFold;
 use crate::address::Address;
 use crate::agenda::{AgendaFold, AgendaRecord};
 use crate::event::{Event, meta};
@@ -61,6 +62,7 @@ pub fn check_text(field: &str, text: &str) -> Result<(), String> {
 pub struct GovernanceFold {
     head: Seq,
     proposals: ProposalFold,
+    actions: ActionFold,
     agendas: AgendaFold,
     orders: StandingOrderFold,
 }
@@ -82,6 +84,11 @@ impl GovernanceFold {
         &self.agendas
     }
 
+    /// Action dispatches, receipts, attested commits and outcome points.
+    pub fn actions(&self) -> &ActionFold {
+        &self.actions
+    }
+
     pub fn orders(&self) -> &StandingOrderFold {
         &self.orders
     }
@@ -96,6 +103,7 @@ impl GovernanceFold {
             return;
         }
         self.proposals.observe(event);
+        self.actions.observe(event);
         // Written as a person, never as an agent, the Speaker or the
         // server's other addresses.
         if !matches!(event.from, Address::Senator(_)) {

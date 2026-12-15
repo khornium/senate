@@ -4,15 +4,14 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use senate_core::api::{
-    AgendasPage, ProposalAction, ProposalDetail, ProposalStateFilter, ProposalsPage,
-    ProposalsQuery, PutAgendaRequest, ResolveProposalRequest, ResolveProposalResponse,
+    AgendasPage, ProposalDetail, ProposalStateFilter, ProposalsPage, ProposalsQuery,
+    PutAgendaRequest, ResolveProposalRequest, ResolveProposalResponse,
 };
-use senate_core::proposal::MAX_REJECTION_REASON_CHARS;
 use senate_core::{
-    Address, AgendaRecord, AgendaSpec, CommitteeId, Kind, Name, NewEvent, ProposalEffect,
-    ProposalState, ProposalVote, Seq, StandingOrderRecord, meta,
+    Address, AgendaRecord, AgendaSpec, CommitteeId, Kind, Name, NewEvent, ProposalState, Seq, meta,
 };
-use serde_json::json;
+
+use crate::hub::ResolveError;
 
 use super::{ApiFailure, AppState, CallerCommittee, Person, committee_id, json_body, query};
 
@@ -108,9 +107,11 @@ pub(super) async fn get(
     Ok(Json(detail(&state, &committee, root).await?))
 }
 
-/// Approve or reject one revision: one event in the proposal's thread,
-/// checked and written under the governance gate, its revision checked
-/// again by the committee's writer.
+/// Approve or reject one revision, as the person calling: the same
+/// resolution as every other surface ([`ServerHub::resolve_governance`]),
+/// its refusals answered 400, 403, 404 or 409.
+///
+/// [`ServerHub::resolve_governance`]: crate::hub::ServerHub
 pub(super) async fn resolve(
     State(state): State<AppState>,
     person: Person,
@@ -126,145 +127,26 @@ pub(super) async fn resolve(
         .require_committee_access(&person, &committee, caller.0.as_ref())
         .await?;
     require_person(&state, &person)?;
-    if let ProposalAction::Reject {
-        reason: Some(reason),
-    } = &request.action
-    {
-        senate_core::governance::check_block("reason", reason, MAX_REJECTION_REASON_CHARS)
-            .map_err(ApiFailure::bad_request)?;
-    }
-    let hub = &state.hub;
-    let _gate = hub.governance_gate.lock().await;
-    let (proposal, next_rev) = hub
-        .with_governance(&committee, |g| {
-            g.proposals().get(root).cloned().map(|p| {
-                let next = match &p.effect {
-                    ProposalEffect::StandingOrder { spec } => g.orders().next_revision(&spec.name),
-                    _ => 0,
-                };
-                (p, next)
-            })
-        })
-        .await?
-        .ok_or_else(|| {
-            ApiFailure::not_found(format!("no proposal at seq {root} on {committee}"))
-        })?;
-    if proposal.legacy {
-        return Err(ApiFailure::conflict(format!(
-            "proposal #{root} is in the older form: the Speaker asks people to confirm it"
-        )));
-    }
-    if proposal.state.is_terminal() {
-        return Err(ApiFailure::conflict(format!(
-            "proposal #{root} is already {:?}",
-            proposal.state
-        )));
-    }
-    if proposal.revision != request.expected_revision {
-        return Err(ApiFailure::conflict(format!(
-            "proposal #{root} is at revision {}, not {}: read it again",
-            proposal.revision, request.expected_revision
-        )));
-    }
-    if !hub
-        .may_resolve(&person.0, &committee, &proposal.effect)
-        .await?
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "{} may not resolve a {} proposal on {committee}",
-            person.0,
-            proposal.effect.kind()
-        )));
-    }
-    let by = Address::senior(&person.0);
-    let revision = request.expected_revision.clone();
-    let mut event = match request.action {
-        ProposalAction::Reject { reason } => {
-            let mut body = format!("Rejected proposal #{root}: {}", proposal.title);
-            if let Some(reason) = &reason {
-                body.push_str("\n\n");
-                body.push_str(reason.trim());
-            }
-            NewEvent::new(committee.clone(), Kind::Note, by.clone(), body).with_meta(
-                meta::PROPOSAL_VOTE,
-                ProposalVote::Rejected {
-                    by: person.0.clone(),
-                    revision,
-                    reason,
-                }
-                .value(),
-            )
-        }
-        ProposalAction::Approve => {
-            let vote = ProposalVote::Approved {
-                by: person.0.clone(),
-                revision,
-            }
-            .value();
-            match &proposal.effect {
-                ProposalEffect::Decision => {
-                    let mut event = NewEvent::new(
-                        committee.clone(),
-                        Kind::Decision,
-                        by.clone(),
-                        format!("{} (proposal #{root})", proposal.resolution.trim()),
-                    )
-                    .with_meta(meta::PROPOSAL_VOTE, vote)
-                    .with_meta(meta::PROPOSED_BY, json!(proposal.author.to_string()));
-                    if let Some(old) = proposal.supersedes {
-                        event = event.with_meta(meta::SUPERSEDES, json!(old.0));
-                    }
-                    event
-                }
-                ProposalEffect::Agenda { spec } => {
-                    let record = AgendaRecord::new(spec.clone(), person.0.clone(), Some(root));
-                    NewEvent::new(
-                        committee.clone(),
-                        Kind::Note,
-                        by.clone(),
-                        format!("Agenda {}: {} (proposal #{root})", spec.name, spec.title),
-                    )
-                    .with_meta(meta::AGENDA, record.value())
-                    .with_meta(meta::PROPOSAL_VOTE, vote)
-                }
-                ProposalEffect::StandingOrder { spec } => {
-                    let record = StandingOrderRecord {
-                        spec: spec.clone(),
-                        revision: next_rev,
-                        approved_by: person.0.clone(),
-                        proposal: root,
-                        state_changed_by: None,
-                        seq: Seq::ZERO,
-                        updated_at: chrono::DateTime::default(),
-                    };
-                    NewEvent::new(
-                        committee.clone(),
-                        Kind::Note,
-                        by.clone(),
-                        format!(
-                            "Standing order {} enacted at revision {next_rev}: {} (proposal #{root})",
-                            spec.name, spec.title
-                        ),
-                    )
-                    .with_meta(meta::STANDING_ORDER, record.value())
-                    .with_meta(meta::PROPOSAL_VOTE, vote)
-                }
-            }
-        }
-    };
-    event = event.in_thread(root);
-    if matches!(proposal.author, Address::Senator(_)) && proposal.author != by {
-        event = event.to(proposal.author.clone());
-    }
-    let appended = hub.commit_server(event).await?;
-    drop(_gate);
-    if matches!(proposal.effect, ProposalEffect::StandingOrder { .. }) {
+    let (resolved, enacted) = state
+        .hub
+        .resolve_governance(&person.0, &committee, root, request, chrono::Utc::now())
+        .await?;
+    if enacted {
         state.orders.wake();
     }
-    Ok(Json(ResolveProposalResponse {
-        event_seq: appended.event.seq,
-        proposal: detail(&state, &committee, root).await?,
-    }))
+    Ok(Json(resolved))
+}
+
+impl From<ResolveError> for ApiFailure {
+    fn from(error: ResolveError) -> Self {
+        match error {
+            ResolveError::BadRequest(message) => Self::bad_request(message),
+            ResolveError::Forbidden(message) => Self::forbidden(message),
+            ResolveError::NotFound(message) => Self::not_found(message),
+            ResolveError::Conflict(message) => Self::conflict(message),
+            ResolveError::Hub(error) => error.into(),
+        }
+    }
 }
 
 pub(super) async fn agendas(

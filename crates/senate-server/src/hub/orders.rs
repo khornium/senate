@@ -552,6 +552,12 @@ impl OrderEngine {
             }
         };
         for committee in committees {
+            // At startup (the first tick) and on every tick: write any
+            // approved action's dispatch a crash left out, and any outcome
+            // point a verified receipt is owed.
+            if let Err(error) = self.hub.sweep_actions(&committee, now).await {
+                tracing::warn!(%committee, %error, "action sweep failed");
+            }
             let orders = match self
                 .hub
                 .with_governance(&committee, |g| {

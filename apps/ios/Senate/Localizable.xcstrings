@@ -302,6 +302,26 @@
         }
       }
     },
+    "Action" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "动作"
+          }
+        }
+      }
+    },
+    "Action Contract" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "动作契约"
+          }
+        }
+      }
+    },
     "Active" : {
       "localizations" : {
         "zh-Hans" : {
@@ -575,6 +595,16 @@
     "Approve %lld desk requests" : {
 
     },
+    "Approve action %@ for %@ (#%llu)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "批准将动作 %@ 交给 %@（#%llu）"
+          }
+        }
+      }
+    },
     "Approve Desk Requests" : {
 
     },
@@ -826,6 +856,16 @@
         }
       }
     },
+    "Canonical text (exactly what you approve and the seat receives)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规范文本（即你所批准、席位所收到的确切内容）"
+          }
+        }
+      }
+    },
     "chair" : {
 
     },
@@ -950,6 +990,16 @@
         }
       }
     },
+    "Commit" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提交"
+          }
+        }
+      }
+    },
     "Committee" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1039,6 +1089,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "复制"
+          }
+        }
+      }
+    },
+    "Copy Canonical Text" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制规范文本"
           }
         }
       }
@@ -1225,6 +1285,16 @@
         }
       }
     },
+    "Dispatched to %@ as #%llu." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已派发给 %@（#%llu）。"
+          }
+        }
+      }
+    },
     "Docket" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -1259,6 +1329,26 @@
     },
     "Escalations & Desk" : {
 
+    },
+    "expired" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已过期"
+          }
+        }
+      }
+    },
+    "Expires" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "过期时间"
+          }
+        }
+      }
     },
     "failed" : {
       "localizations" : {
@@ -2260,6 +2350,16 @@
         }
       }
     },
+    "Params" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "参数"
+          }
+        }
+      }
+    },
     "Paste Image" : {
 
     },
@@ -2913,6 +3013,16 @@
     "Search conversations" : {
 
     },
+    "Seat" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "执行席位"
+          }
+        }
+      }
+    },
     "Seats" : {
       "localizations" : {
         "zh-Hans" : {
@@ -3340,6 +3450,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "思考"
+          }
+        }
+      }
+    },
+    "This action has expired: the server refuses to approve or dispatch it." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此动作已过期：服务器将拒绝批准或派发。"
           }
         }
       }

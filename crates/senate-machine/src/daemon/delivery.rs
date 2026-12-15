@@ -1107,9 +1107,9 @@ impl Shared {
             Request::Join { session, .. } | Request::JoinAs { session, .. } => ("join", session),
             Request::Post { session, .. } => ("post", session),
             Request::Duty { session, .. } => ("duty", session),
-            Request::Task { session, .. } | Request::BatchReceipt { session, .. } => {
-                ("status", session)
-            }
+            Request::Task { session, .. }
+            | Request::BatchReceipt { session, .. }
+            | Request::ActionReceipt { session, .. } => ("status", session),
             Request::ThreadMutate { session, .. } => ("thread operation", session),
             Request::Escalate { session, .. } => ("escalate", session),
             Request::Take { session, .. } => ("take", session),

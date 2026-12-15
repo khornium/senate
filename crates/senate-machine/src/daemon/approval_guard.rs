@@ -532,6 +532,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Approvals
         | Request::SeatGrants { .. }
         | Request::BatchReceipt { .. }
+        | Request::ActionReceipt { .. }
         | Request::Checkpoint { .. } => SessionOrRead,
     }
 }
