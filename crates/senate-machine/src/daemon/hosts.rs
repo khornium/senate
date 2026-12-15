@@ -1029,9 +1029,10 @@ impl Shared {
                 .map_err(internal)?
                 .is_some_and(|p| p.phase.is_some())
         {
-            return Err(IpcError::bad_request(
-                "Claude transcript missing; refusing an empty wake",
-            ));
+            return Err(IpcError::bad_request(self.locale.pick(
+                "找不到 Claude 对话记录，已取消唤醒以免打开空白对话。",
+                "Claude transcript missing. Refusing an empty wake",
+            )));
         }
         let recorded = self
             .store
@@ -1586,7 +1587,14 @@ impl Shared {
             (None, None) => None,
         };
         let mut ignored_codex_listen = false;
-        let codex_backend = if runtime == HostedRuntime::Codex && self.owned_codex_backends {
+        // Exercise the broker and lease on unsigned debug fixtures only.
+        // The normal fixture uses a shared fake, never the installed Codex.
+        let fixture_backend = cfg!(all(debug_assertions, target_os = "macos"))
+            && self.scope_fixture
+            && program == paths.home().join("fixture-dedicated-codex");
+        let codex_backend = if runtime == HostedRuntime::Codex
+            && (self.owned_codex_backends || fixture_backend)
+        {
             use crate::delivery::codex::HostedAppServer;
             if codex_config.hosted_app_server == HostedAppServer::Dedicated {
                 if codex_config.listen.is_some() {
@@ -1598,6 +1606,7 @@ impl Shared {
                 Some(
                     host::codex_backend::Unpublished::start(
                         &self.config,
+                        self.scope_fixture,
                         &paths,
                         &id,
                         &self.host_binary,

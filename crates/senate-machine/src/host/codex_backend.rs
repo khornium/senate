@@ -94,6 +94,7 @@ fn bind_backend_home(cmd: &mut Command, paths: &Paths) {
 impl Unpublished {
     pub(crate) async fn start(
         config: &crate::BridgeConfig,
+        fixture: bool,
         paths: &Paths,
         id: &EventId,
         bridge: &Path,
@@ -117,6 +118,11 @@ impl Unpublished {
         let mut launcher = background_command(bridge);
         config.remove_webhook_secrets(&mut launcher);
         bind_backend_home(&mut launcher, paths);
+        if fixture {
+            launcher
+                .env("CODEX_HOME", paths.home().join("fixture-codex-profile"))
+                .env("HOME", paths.home());
+        }
         let mut child = launcher
             .arg("session-codex-backend")
             .arg(id.to_string())

@@ -3026,3 +3026,176 @@ async fn hibernation_shared_codex_refuses_work_and_reattaches_without_a_turn() {
     restored.stop();
     h.stop().await;
 }
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
+    use senate_bridge::session::pid_alive;
+    use senate_core::{Kind, NewEvent};
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let root = h.paths.home().canonicalize().unwrap();
+    let program = root.join("fixture-dedicated-codex");
+    std::fs::write(&program, include_str!("hosted/dedicated_codex.py")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        h.paths.config(),
+        format!(
+            "[codex]\nbin={program:?}\nhosted_app_server='dedicated'\nlisten='unix://{}/unused'\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    h.server.state.inner.lock().unwrap().triaged = false;
+    start(&mut h).await;
+    let (seat, terminal) = Terminal::spawn(&h, project, HostedRuntime::Codex).await;
+    let thread = &seat.session_id;
+    let processes = |t: &Terminal| {
+        let read = |p: PathBuf| {
+            serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap()["pid"]
+                .as_u64()
+                .unwrap() as u32
+        };
+        let host = read(t.socket.with_file_name("host-process"));
+        let tui = read(t.socket.with_file_name("actor"));
+        let app = read(root.join("cx").join(t.host_id()).join("owner"));
+        let [supervisor, backend, mcp]: [u32; 3] =
+            serde_json::from_slice(&std::fs::read(root.join(format!("backend-{app}"))).unwrap())
+                .unwrap();
+        assert_eq!(app, backend);
+        let pids = [tui, host, supervisor, app, mcp];
+        assert!(pids.iter().copied().all(pid_alive));
+        pids
+    };
+    let calls = |app: u32| {
+        std::fs::read_to_string(root.join(format!("calls-{app}")))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let old = processes(&terminal);
+    assert_eq!(
+        std::fs::read_to_string(root.join(format!("tui-{}", old[0]))).unwrap(),
+        *thread
+    );
+    let request = Request::Hibernate {
+        senator: seat.senator.clone().into(),
+    };
+    ipc::request::<()>(&h.socket(), &request, WAIT, WAIT)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while old.iter().copied().any(pid_alive) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dedicated process survived release");
+    assert!(!root.join("cx").join(terminal.host_id()).exists());
+    assert!(!terminal.socket.exists());
+    assert!(
+        !calls(old[3])
+            .iter()
+            .any(|c| c[0] == "turn/start" || c[0] == "turn/interrupt")
+    );
+    // Recreate the daemon with no resident terminal and an existing chair.
+    h.stop().await;
+    {
+        let mut state = h.server.state.inner.lock().unwrap();
+        state.chair = Some((seat.senator.clone(), true));
+        state.heartbeats.clear();
+    }
+    h.config.resume_on_start = true;
+    h.config.committees.clear();
+    start(&mut h).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if h.server
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .heartbeats
+                .iter()
+                .any(|(_, _, beat)| {
+                    beat.agent == seat.senator
+                        && beat.sessions == 0
+                        && !beat.left
+                        && !beat.paused
+                        && beat.hosted == Some(true)
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("no on-demand chair heartbeat");
+    assert!(!h.store().session(thread).unwrap().unwrap().is_live());
+    let body = "unique question for the dormant Codex seat";
+    let event = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::senior(&h.config.person),
+            body,
+        )
+        .to(Address::Chair),
+    );
+    tokio::time::timeout(WAIT, async {
+        while !h
+            .store()
+            .item(&seat.senator, &committee(), event.seq)
+            .unwrap()
+            .is_some_and(|i| i.status == senate_bridge::state::ItemStatus::Delivered)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("message did not wake and deliver");
+    let fresh = Terminal::from_launch(&h, &seat).await;
+    assert_eq!(
+        h.server.state.inner.lock().unwrap().chair,
+        Some((seat.senator.clone(), true))
+    );
+    let new = processes(&fresh);
+    assert!(new.iter().all(|pid| !old.contains(pid)));
+    assert_eq!(
+        std::fs::read_to_string(root.join(format!("tui-{}", new[0]))).unwrap(),
+        *thread
+    );
+    let log = calls(new[3]);
+    assert!(!log.iter().any(|c| c[0] == "thread/start"));
+    assert!(
+        log.iter()
+            .any(|c| c[0] == "thread/resume" && c[1] == thread.as_str())
+    );
+    let pushes: Vec<_> = log
+        .iter()
+        .filter(|c| c[0] == "turn/start" || c[0] == "turn/steer")
+        .collect();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0][1], thread.as_str());
+    assert_eq!(pushes[0][2].to_string().matches(body).count(), 1);
+    ipc::request::<()>(&h.socket(), &request, WAIT, WAIT)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while new.iter().copied().any(pid_alive) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let final_log = calls(new[3]);
+    assert_eq!(
+        final_log
+            .iter()
+            .filter(|c| c[0] == "turn/start" || c[0] == "turn/steer")
+            .count(),
+        1
+    );
+    h.stop().await;
+}
