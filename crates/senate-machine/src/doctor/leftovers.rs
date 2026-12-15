@@ -27,7 +27,6 @@ struct Leftover {
     /// The server's name, or the hook's event (`SessionStart`; for agy,
     /// `<hook name>.<event>`).
     name: String,
-    command: String,
     file: PathBuf,
 }
 
@@ -55,20 +54,20 @@ fn stray_hook(command: &str, exe: &Path) -> bool {
     is_bridge(&program) && program != exe
 }
 
-/// Every string under a `command` key in `value`, with its path.
-fn commands(value: &Value, at: &str, out: &mut Vec<(String, String)>) {
+/// Keep only the path of each stray handler. Its command may contain secrets.
+fn stray_handlers(value: &Value, at: &str, exe: &Path, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (key, v) in map {
                 match (key.as_str(), v) {
-                    ("command", Value::String(c)) => out.push((at.to_owned(), c.clone())),
-                    _ => commands(v, &join(at, key), out),
+                    ("command", Value::String(c)) if stray_hook(c, exe) => out.push(at.to_owned()),
+                    _ => stray_handlers(v, &join(at, key), exe, out),
                 }
             }
         }
         Value::Array(items) => {
             for v in items {
-                commands(v, at, out);
+                stray_handlers(v, at, exe, out);
             }
         }
         _ => {}
@@ -96,11 +95,10 @@ fn hooks(
         None => (doc, ""),
     };
     let mut found = Vec::new();
-    commands(doc, at, &mut found);
+    stray_handlers(doc, at, exe, &mut found);
     found
         .into_iter()
-        .filter(|(_, command)| stray_hook(command, exe))
-        .map(|(at, command)| Leftover {
+        .map(|at| Leftover {
             runtime,
             kind: "hook",
             // Named by its event (and agy's hook name), not the nesting.
@@ -109,7 +107,6 @@ fn hooks(
                 .filter(|s| *s != "hooks")
                 .collect::<Vec<_>>()
                 .join("."),
-            command,
             file: file.to_owned(),
         })
         .collect()
@@ -125,16 +122,10 @@ fn servers(runtime: &'static str, servers: Option<&Value>, file: &Path) -> Vec<L
         .filter(|(name, _)| name.as_str() != SERVER_NAME)
         .filter_map(|(name, server)| {
             let command = server.get("command")?.as_str()?;
-            let args: Vec<&str> = server
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
             is_bridge(&program_of(command)).then(|| Leftover {
                 runtime,
                 kind: "mcp",
                 name: name.clone(),
-                command: format!("{command} {}", args.join(" ")).trim().to_owned(),
                 file: file.to_owned(),
             })
         })
@@ -215,37 +206,16 @@ pub fn checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
     found
         .iter()
         .map(|left| {
-            let gone =
-                program_of(&left.command).is_absolute() && !program_of(&left.command).exists();
-            let gone = if gone {
-                l.pick("（程序已不存在）", " (its program is gone)")
-            } else {
-                ""
-            };
             let what = match left.kind {
                 "mcp" => l.pick("MCP 服务器", "MCP server"),
                 _ => l.pick("钩子", "hook"),
             };
-            let found = match fix(left) {
-                Some(_) => l.pick(
-                    format!("{what} {} 运行 `{}`{gone}", left.name, left.command),
-                    format!("{what} {} runs `{}`{gone}", left.name, left.command),
-                ),
-                None => l.pick(
-                    format!(
-                        "{what} {} 运行 `{}`{gone}：从 {} 中删掉它",
-                        left.name,
-                        left.command,
-                        left.file.display()
-                    ),
-                    format!(
-                        "{what} {} runs `{}`{gone}: remove it from {}",
-                        left.name,
-                        left.command,
-                        left.file.display()
-                    ),
-                ),
-            };
+            let found = format!(
+                "{} {what} {} ({})",
+                left.runtime,
+                left.name,
+                left.file.display()
+            );
             Check::warn(
                 format!("leftovers.{}.{}.{}", left.runtime, left.kind, left.name),
                 found,

@@ -359,6 +359,7 @@ fn check_event(expected: &ExpectedHook, hooks: &[Value]) -> EventHookCoverage {
         }
         let pinned = match (&expected.key, h.get("key")) {
             (Some(key), Some(actual)) if actual == key => true,
+            (Some(_), _) if exact => return outcome(Unknown, "missing or conflicting hook key"),
             (Some(_), _) => continue,
             _ => false,
         };
@@ -1066,9 +1067,9 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("key");
-        assert_ne!(coverage(&expected, &list), Verified);
+        assert_eq!(coverage(&expected, &list), Unknown);
         list["data"][0]["hooks"][0]["key"] = json!("different");
-        assert_ne!(coverage(&expected, &list), Verified);
+        assert_eq!(coverage(&expected, &list), Unknown);
         expected[0].key = None;
         assert_eq!(coverage(&expected, &list), Unknown);
     }

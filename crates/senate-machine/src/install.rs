@@ -476,11 +476,17 @@ pub(crate) fn equivalent(current: &Path, exe: &Path, home: &Path) -> bool {
     recognized && matches!((digest(current), digest(exe)), (Ok(a), Ok(b)) if a == b)
 }
 
+// A global registration runs in the harness's working directory, which
+// need not be where setup or uninstall is running.
+pub(crate) fn pin_matches(pin: &Path, home: &Path) -> bool {
+    pin.is_absolute() && crate::paths::same_home(pin, home)
+}
+
 pub(crate) fn env_matches(env: &Value, home: &Path) -> bool {
     env.get("SENATE_HOME").is_none_or(|value| {
         value
             .as_str()
-            .is_some_and(|s| crate::paths::same_home(Path::new(s), home))
+            .is_some_and(|s| pin_matches(Path::new(s), home))
     })
 }
 
@@ -496,12 +502,19 @@ pub(crate) fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a
 // A live file (including a symlink) must prove its identity.
 fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
     let path = Path::new(command);
+    let missing = |candidate: &Path| {
+        candidate
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
     equivalent(current, path, home)
         || (path.has_root()
             && senate_name(command)
-            && path
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+            && missing(path)
+            && (path.extension().is_some()
+                || ["exe", "cmd", "bat"]
+                    .iter()
+                    .all(|ext| missing(&path.with_extension(ext)))))
 }
 
 fn runtime_flags(flags: &[&str], runtime: &str) -> bool {
@@ -527,8 +540,7 @@ pub(crate) fn senate_mcp(
     stdio_entry(entry)
         && matches!(rest, ["mcp", flags @ ..] if flags.is_empty() || runtime_flags(flags, runtime))
         && (overlay
-            || (pin.is_none_or(|p| crate::paths::same_home(home, p))
-                && env_matches(&entry["env"], home)))
+            || (pin.is_none_or(|p| pin_matches(p, home)) && env_matches(&entry["env"], home)))
         && entry["command"]
             .as_str()
             .is_some_and(|cmd| senate_program(current, cmd, home))
@@ -589,7 +601,7 @@ pub(crate) fn is_runtime_hook(
     let (pin, rest) = split_home(&args);
     matches!(rest, ["hook", sub, flags @ ..] if *sub == subcommand &&
         (runtime_flags(flags, runtime) || (runtime == "claude" && flags.is_empty())))
-        && pin.is_none_or(|p| crate::paths::same_home(p, paths.home()))
+        && pin.is_none_or(|p| pin_matches(p, paths.home()))
         && senate_program(current, exe, paths.home())
 }
 
@@ -1254,6 +1266,36 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn global_registrations_cannot_pin_an_installer_relative_home() -> anyhow::Result<()> {
+        let home = std::env::current_dir()?;
+        let exe = std::env::current_exe()?;
+        for args in [json!(["--home", ".", "mcp"]), json!(["--home=.", "mcp"])] {
+            let entry = json!({"command":exe, "args":args});
+            assert!(!senate_mcp(&entry, &exe, &home, "claude", false));
+        }
+        assert!(!env_matches(&json!({"SENATE_HOME":"."}), &home));
+        assert!(env_matches(&json!({"SENATE_HOME":home}), &home));
+        Ok(())
+    }
+
+    #[test]
+    fn extensionless_legacy_path_must_have_no_executable_sibling() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = std::env::current_exe()?;
+        let base = dir.path().join("senate");
+        let legacy = || senate_program(&exe, base.to_str().unwrap(), dir.path());
+        assert!(legacy());
+        for ext in ["exe", "cmd", "bat"] {
+            let sibling = base.with_extension(ext);
+            std::fs::write(&sibling, b"foreign")?;
+            crate::fsmode::set_mode(&sibling, 0o700)?;
+            assert!(!legacy());
+            std::fs::remove_file(sibling)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn quoting() {

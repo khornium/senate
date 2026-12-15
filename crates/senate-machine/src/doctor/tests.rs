@@ -373,13 +373,13 @@ fn another_bridge_and_an_old_senate_path_are_leftovers() {
     settings["hooks"]["SessionStart"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"hooks": [{"type": "command", "command": "/u/.cargo/bin/acme-bridge hook session-start"}]}));
+        .push(json!({"hooks": [{"type": "command", "command": "/u/.cargo/bin/acme-bridge hook session-start --token private-hook"}]}));
     write_json(&opts.settings_path(), &settings);
     write_json(
         &opts.user_config,
         &json!({"mcpServers": {
             "senate": {"command": exe, "args": ["mcp"]},
-            "acme": {"command": "/u/.cargo/bin/acme-bridge", "args": ["mcp"]},
+            "acme": {"command": "/u/.cargo/bin/acme-bridge", "args": ["mcp", "private-arg"]},
             "senate-old": {"command": "/old/senate-bridge", "args": ["mcp"]},
             "github": {"command": "npx", "args": ["github-mcp"]},
         }}),
@@ -421,11 +421,11 @@ fn another_bridge_and_an_old_senate_path_are_leftovers() {
     );
     let hook = by_id(&checks, "leftovers.claude.hook.SessionStart");
     assert_eq!(hook.fix, None);
-    assert!(
-        hook.found.contains("acme-bridge hook session-start"),
-        "{hook:?}"
-    );
-    assert!(hook.found.contains("its program is gone"), "{hook:?}");
+    assert!(hook.found.contains("claude hook SessionStart"), "{hook:?}");
+    let rendered = format!("{checks:?}");
+    for secret in ["acme-bridge", "private-hook", "private-arg", "/old/senate"] {
+        assert!(!rendered.contains(secret), "{secret}");
+    }
     assert!(hook.found.contains("settings.json"), "{hook:?}");
 }
 

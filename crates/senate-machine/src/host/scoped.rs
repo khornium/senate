@@ -73,7 +73,7 @@ fn registered_bridge(
         && env_matches(&server["env"], home)
         && pin.map_or_else(
             || neutral || server["env"].get("SENATE_HOME").is_some(),
-            |p| crate::paths::same_home(p, home),
+            |p| install::pin_matches(p, home),
         )
         && server["command"]
             .as_str()
@@ -190,7 +190,7 @@ fn classify_claude(
             }
             if !pin.map_or_else(
                 || env_matches(&settings["env"], home),
-                |p| crate::paths::same_home(p, home),
+                |p| install::pin_matches(p, home),
             ) {
                 return Incompatible("SENATE_HOME");
             }
@@ -375,7 +375,7 @@ impl CodexUser<'_> {
                             .iter()
                             .all(|env| env_matches(env, self.home))
                     },
-                    |p| crate::paths::same_home(p, self.home),
+                    |p| install::pin_matches(p, self.home),
                 );
                 let correct_argv = matches!(rest,
                     ["hook",s,"--runtime","codex"] | ["hook",s,"--codex"] |
@@ -526,7 +526,7 @@ pub(super) fn agy_plan(gemini: &Path, bridge: &Path, home: &Path) -> Result<AgyP
             && env.get(crate::companion::ENV_COMPANION).is_none()
             && env.get(crate::paths::HOSTED_HOME_ENV).is_none_or(|v| {
                 v.as_str()
-                    .is_some_and(|s| crate::paths::same_home(Path::new(s), home))
+                    .is_some_and(|s| install::pin_matches(Path::new(s), home))
             })
     };
     let mcp = if let Some(server) = servers["mcpServers"].get(SERVER_NAME) {
@@ -584,7 +584,7 @@ pub(super) fn agy_plan(gemini: &Path, bridge: &Path, home: &Path) -> Result<AgyP
                             .is_some_and(|t| t >= if event == "SessionStart" { 10 } else { 5 }))
                         && inherits_host(&group["env"])
                         && inherits_host(&handler["env"])
-                        && pin.is_none_or(|p| crate::paths::same_home(p, home))
+                        && pin.is_none_or(|p| install::pin_matches(p, home))
                         && rest == ["hook", sub, "--runtime", "agy"],
                     "Disabled, duplicate or conflicting agy {event} hook in ~/.gemini/config/hooks.json / agy 全局 {event} 钩子已禁用、重复或冲突"
                 );
