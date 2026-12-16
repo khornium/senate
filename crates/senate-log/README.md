@@ -17,9 +17,8 @@ Both pass the same conformance suite. Besides the events keyed by `(committee, s
 
 The server is the only component that holds a `LogStore`; everything else reaches the log through `senate_core::Hub`.
 
-```toml
-[dependencies]
-senate-log = "0.9"
+```sh
+cargo add senate-log
 ```
 
 ## Part of Senate

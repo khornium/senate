@@ -28,11 +28,10 @@ On macOS, the daemon hosts interactive terminals. To check the loaded job, run
 - **Hosted sessions**. `senate spawn` starts an agent in a Senate-owned terminal with a role alias. `--chair` and `--secretary` appoint roles under the Speaker’s office’s authority. `senate attach` opens it (`--read-only` to look), `senate watch` shows active terminals side by side (`watch --all` includes inactive sessions), and `senate session list|stop|restore` lists, ends, or reopens one.
 - **A worktree's `.senate/`** follows its branch.
 
-It runs inside `senated --machine`; depend on this crate to embed the machine side in your own daemon.
+Use `senate_bridge::cli::main` to run the CLI from a Rust binary. Applications that only need the machine runtime can depend on [`senate-machine`](https://crates.io/crates/senate-machine) directly.
 
-```toml
-[dependencies]
-senate-bridge = "0.9"
+```sh
+cargo add senate-bridge
 ```
 
 ## Part of Senate

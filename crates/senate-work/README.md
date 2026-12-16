@@ -11,11 +11,10 @@ The Speaker's hands: coding work done on a person's request, on a branch of the 
 - **`Forge`**: opens the pull request. `GhForge` uses `gh`; `NoForge` delivers the branch alone.
 - **`testing`** (feature `testing`): fake runner and forge.
 
-Used by the built-in Speaker when `[speaker.work]` is configured.
+Used by the built-in Speaker when `[work]` is configured.
 
-```toml
-[dependencies]
-senate-work = "0.9"
+```sh
+cargo add senate-work
 ```
 
 ## Part of Senate

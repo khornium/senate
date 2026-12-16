@@ -13,9 +13,8 @@ The built-in Speaker: it presides over a Senate, backed by a model, as the only 
 
 Runs inside [`senated`](https://crates.io/crates/senated) when a model is configured.
 
-```toml
-[dependencies]
-senate-speaker = "0.9"
+```sh
+cargo add senate-speaker
 ```
 
 ## Part of Senate

@@ -22,10 +22,11 @@ Senate has no chat platform of its own. A layer that connects it to a company's 
 - the built-in Speaker when a model is configured,
 - the machine side (bridge, uplink to a parent Senate) when run with `--machine`.
 
-```toml
-[dependencies]
-senated = "0.9"
+```sh
+cargo add senated
 ```
+
+Try the [standalone example](https://github.com/oops-rs/senate/blob/main/crates/senated/examples/embedded.rs) with an in-memory log and a supervised component. The [embedding guide](https://github.com/oops-rs/senate/blob/main/docs/setup.md#extensibility--custom-daemons) covers the extension points.
 
 ## A chat platform in its own process
 

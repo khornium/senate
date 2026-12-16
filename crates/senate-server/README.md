@@ -14,9 +14,8 @@ The Senate server: the supervision tree over the log, the HTTP/SSE API for bridg
 
 Most people run it through [`senated`](https://crates.io/crates/senated) rather than embedding it directly.
 
-```toml
-[dependencies]
-senate-server = "0.9"
+```sh
+cargo add senate-server
 ```
 
 ## Part of Senate

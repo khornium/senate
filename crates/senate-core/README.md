@@ -18,9 +18,8 @@ Senate's contracts: everything that crosses a crate or process boundary, defined
 
 Anyone writing a Senate component or client in Rust: a chat gateway, a custom Speaker, a tool that reads the log. It has no I/O of its own.
 
-```toml
-[dependencies]
-senate-core = "0.9"
+```sh
+cargo add senate-core
 ```
 
 ## Part of Senate

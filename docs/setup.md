@@ -347,39 +347,27 @@ Then set up Senate as in Mode 1. `senate setup init` and `senate setup service i
 
 ## Extensibility & Custom Daemons
 
-The `senated` crate is both an executable daemon and an assembly library. Private enterprise layers can embed Senate to add proprietary authentication, custom metrics, external Speaker tools (`Assembly::external_tools`), and chat bridges without maintaining forks:
+You can run `senated` as a daemon or use its Rust library to build your own. From the Senate workspace root, run the [standalone example](../crates/senated/examples/embedded.rs):
 
-```rust
-use std::sync::Arc;
-use senated::{Assembly, ChatGateway, SenatedConfig, component_fn};
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let config = SenatedConfig::load("senated.toml".as_ref())?;
-
-    // Mount custom chat surface (Slack, Discord, …)
-    let platform: Arc<dyn senate_core::ChatSurface> = Arc::new(MyChatPlatform::connect(&config)?);
-    let gateway = ChatGateway::new(platform);
-
-    let daemon = Assembly::new(config)
-        .chat_gateway(gateway.clone())?
-        .auth(Arc::new(MyEnterpriseSso::new())) // Custom corporate SSO
-        .component(component_fn("transport", move |ctx| {
-            let gateway = gateway.clone();
-            async move {
-                // Background transport delivery loop
-                ctx.shutdown.cancelled().await;
-                Ok(())
-            }
-        }))
-        .start()
-        .await?;
-
-    daemon.run_until_signal().await
-}
+```sh
+cargo run --locked -p senated --example embedded
 ```
 
-For the local adapter socket protocol specification and lifecycle details, see [docs/chat-gateway-ipc.md](chat-gateway-ipc.md).
+The example starts an in-memory Senate on a temporary loopback port. A supervised component reads the committee count through `ctx.hub` and sends it to the host application. The host shuts down the daemon and prints `Committees with events: 0`. The sample uses a synthetic identity and a disposable token. It needs no personal profile, model or chat account.
+
+In your own Rust project, run `cargo add senated anyhow` and `cargo add tokio --features macros,rt-multi-thread,sync,time` to use the example as `src/main.rs`. Replace the sample configuration before using real data or accepting connections from other machines.
+
+### Choosing an extension point
+
+| Application need | Public API |
+| --- | --- |
+| Identify callers and supply membership | Use `Assembly::auth` for token lookup and `Assembly::roster` for people and roles. |
+| Bring a log store | Pass a `LogStore` to `Assembly::store`, or configure SQLite with `database_url`. |
+| Run a supervised service | Register a `Component` with `Assembly::component`. Read the log through `ComponentContext::hub` and listen for cancellation on `shutdown`. |
+| Customize the built-in session | Supply a model through `Assembly::brain` or a tool provider through `Assembly::external_tools`. |
+| Connect a chat platform | Supply a `ChatSurface` to `ChatGateway::new` and register the gateway with `Assembly::chat_gateway`, or use [local gateway IPC](chat-gateway-ipc.md) for a separate process. |
+
+A component that fails may be restarted. Rebuild its state from the log and check for work already completed before retrying. See the [assembly tests](../crates/senated/tests/assembly.rs) for a custom authenticator, roster and component working together.
 
 ## Testing & Verification
 
