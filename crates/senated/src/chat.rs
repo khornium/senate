@@ -249,7 +249,7 @@ pub struct ChatGateway {
     join_message: Option<JoinMessage>,
 }
 
-type JoinMessage = fn(&str, Option<&str>) -> String;
+pub type JoinMessage = fn(&str, Option<&str>) -> String;
 
 struct Inner {
     surface: Arc<dyn ChatSurface>,

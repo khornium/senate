@@ -111,6 +111,7 @@ pub struct Assembly {
     /// The gateway mounted with [`Assembly::chat_gateway`]: it serves
     /// simulated chat (`senate chat send`).
     gateway: Option<ChatGateway>,
+    remote_join_message: Option<crate::chat::JoinMessage>,
     components: Vec<Arc<dyn Component>>,
     /// Where `secretary.toml` is read, and the file the configuration came
     /// from.
@@ -137,6 +138,7 @@ impl Assembly {
             hands: None,
             chats: Vec::new(),
             gateway: None,
+            remote_join_message: None,
             components: Vec::new(),
             secretary_dir: None,
             config_file: None,
@@ -258,6 +260,12 @@ impl Assembly {
         Ok(self.chat(mount).component(gateway))
     }
 
+    /// Enable admission notices on the configured IPC chat gateway.
+    pub fn remote_join_messages(mut self, render: crate::chat::JoinMessage) -> Self {
+        self.remote_join_message = Some(render);
+        self
+    }
+
     /// Run `component` beside the server, supervised with the rest.
     pub fn component(mut self, component: impl Component) -> Self {
         self.components.push(Arc::new(component));
@@ -295,6 +303,7 @@ impl Assembly {
             hands,
             mut chats,
             gateway,
+            remote_join_message,
             components,
             secretary_dir,
             config_file,
@@ -353,7 +362,10 @@ impl Assembly {
         let simulator: Option<Arc<dyn senate_core::chat_sim::ChatSimulator>> = gateway
             .or_else(|| remote.as_ref().map(|r| r.gateway.clone()))
             .map(|g| Arc::new(g) as Arc<dyn senate_core::chat_sim::ChatSimulator>);
-        let adapter = if let Some(remote) = remote {
+        let adapter = if let Some(mut remote) = remote {
+            if let Some(render) = remote_join_message {
+                remote.gateway = remote.gateway.with_join_messages(render);
+            }
             remote.record_status_in(&config.server.data_dir);
             let mount = remote
                 .gateway
