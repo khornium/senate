@@ -295,57 +295,6 @@ fn unchanged(p: &AgentPresence, old: &AgentPresence) -> bool {
         && p.last_seen == old.last_seen
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn parser_defaults_and_constraints() -> anyhow::Result<()> {
-        for request in [
-            "senate setup --team QA --config-only --preview",
-            "senate join dev --refresh-duty --preview",
-            "senate committee response-stats dev --limit 1000 --through-seq 1329 --json",
-            "senate committee bots dev",
-            "senate senator list --offline --committee dev",
-            "senate senator cleanup --offline --older-than 24h",
-        ] {
-            Cli::try_parse_from(request.split_whitespace())?;
-        }
-        for invalid in [
-            "senate senator cleanup --apply",
-            "senate senator list --offline --all",
-            "senate committee response-stats --limit 0",
-            "senate join dev --no-duty --duty test",
-            "senate setup --local --team QA",
-            "senate senator cleanup --offline --older-than 0h",
-        ] {
-            assert!(
-                Cli::try_parse_from(invalid.split_whitespace()).is_err(),
-                "{invalid}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn cleanup_skips_pause_and_state_changes() -> anyhow::Result<()> {
-        let old: AgentPresence = serde_json::from_value(serde_json::json!({
-            "agent":"codex-abc","state":"absent","since":"2026-01-02T00:00:00Z","since_seq":1
-        }))?;
-        let now = old.since + chrono::Duration::hours(24);
-        assert!(eligible(&old, now, age("24h").map_err(anyhow::Error::msg)?));
-        assert!(!eligible(&old, now, 86401));
-        let mut current = old.clone();
-        current.paused = true;
-        assert!(!eligible(&current, now, 0));
-        current.paused = false;
-        current.state = PresenceState::Online;
-        assert!(!eligible(&current, now, 0));
-        current.state = PresenceState::Absent;
-        current.since = now;
-        assert!(!unchanged(&current, &old));
-        Ok(())
-    }
-}
 pub(super) async fn list(args: Filter, json: bool) -> anyhow::Result<()> {
     show(args.committee, args.older_than, json, false, false).await
 }
@@ -442,4 +391,56 @@ async fn show(
         bail!("{failures} 个席位移除失败，请重新查询");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parser_defaults_and_constraints() -> anyhow::Result<()> {
+        for request in [
+            "senate setup --team QA --config-only --preview",
+            "senate join dev --refresh-duty --preview",
+            "senate committee response-stats dev --limit 1000 --through-seq 1329 --json",
+            "senate committee bots dev",
+            "senate senator list --offline --committee dev",
+            "senate senator cleanup --offline --older-than 24h",
+        ] {
+            Cli::try_parse_from(request.split_whitespace())?;
+        }
+        for invalid in [
+            "senate senator cleanup --apply",
+            "senate senator list --offline --all",
+            "senate committee response-stats --limit 0",
+            "senate join dev --no-duty --duty test",
+            "senate setup --local --team QA",
+            "senate senator cleanup --offline --older-than 0h",
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid.split_whitespace()).is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_skips_pause_and_state_changes() -> anyhow::Result<()> {
+        let old: AgentPresence = serde_json::from_value(serde_json::json!({
+            "agent":"codex-abc","state":"absent","since":"2026-01-02T00:00:00Z","since_seq":1
+        }))?;
+        let now = old.since + chrono::Duration::hours(24);
+        assert!(eligible(&old, now, age("24h").map_err(anyhow::Error::msg)?));
+        assert!(!eligible(&old, now, 86401));
+        let mut current = old.clone();
+        current.paused = true;
+        assert!(!eligible(&current, now, 0));
+        current.paused = false;
+        current.state = PresenceState::Online;
+        assert!(!eligible(&current, now, 0));
+        current.state = PresenceState::Absent;
+        current.since = now;
+        assert!(!unchanged(&current, &old));
+        Ok(())
+    }
 }
