@@ -83,7 +83,7 @@ enum QuickJump {
         case .needsYou, .notResponding: 0
         case .working, .unread: 1
         case .idle: 2
-        case .paused, .stopped: 3
+        case .hibernated, .paused, .stopped: 3
         }
     }
 

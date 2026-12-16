@@ -142,7 +142,7 @@ extension SessionStatus {
         case .notResponding: Theme.danger
         case .working: Theme.success
         case .unread: Theme.primary
-        case .idle, .paused, .stopped: Theme.onSurfaceVariant
+        case .idle, .hibernated, .paused, .stopped: Theme.onSurfaceVariant
         }
     }
 
@@ -153,6 +153,7 @@ extension SessionStatus {
         case .working: String(localized: "Working")
         case .unread: String(localized: "Unread")
         case .idle: String(localized: "Idle")
+        case .hibernated: String(localized: "Hibernated")
         case .paused: String(localized: "Paused")
         case .stopped: String(localized: "Stopped")
         }
@@ -246,7 +247,7 @@ struct SessionMark: View {
             }
         }
         .frame(width: size, height: size)
-        .opacity(status == .stopped ? 0.45 : status == .paused ? 0.65 : 1)
+        .opacity(status == .stopped ? 0.45 : (status == .paused || status == .hibernated) ? 0.65 : 1)
         .overlay(alignment: .topTrailing) { badge.offset(x: 3, y: -3) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(RuntimeGlyph.label(runtime)), \(status.label)")
@@ -259,6 +260,10 @@ struct SessionMark: View {
                 .fill(status.tint)
                 .frame(width: 8, height: 8)
                 .overlay { Circle().strokeBorder(Theme.surface, lineWidth: 1.5) }
+        case .hibernated:
+            Image(systemName: "moon.circle.fill")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(Theme.onSurfaceVariant, Theme.surface)
         case .paused:
             Image(systemName: "pause.circle.fill")
                 .font(.system(size: 10, weight: .bold))

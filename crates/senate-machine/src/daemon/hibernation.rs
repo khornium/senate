@@ -49,6 +49,7 @@ struct Eligibility {
     persisted: bool,
     registered: bool,
     binding: bool,
+    bootstrapping: bool,
     launching: bool,
     replacing: bool,
     recoverable: bool,
@@ -79,6 +80,7 @@ impl Eligibility {
             && self.persisted
             && self.registered
             && self.binding
+            && !self.bootstrapping
             && !self.launching
             && !self.replacing
             && self.recoverable
@@ -97,7 +99,9 @@ impl Eligibility {
             && self.backend_alive
             && !self.closing
             && automatic.is_none_or(|timeout| {
-                self.program == Some(Program::Idle)
+                !matches!(self.program, Some(Program::Error))
+                    && (matches!(self.program, Some(Program::Idle | Program::Done))
+                        || matches!(self.hook, Some(Hook::Ready | Hook::Stopped)))
                     && !self.excluded
                     && self.childless
                     && idle_long_enough(self.last_activity, now, timeout)
@@ -124,7 +128,7 @@ impl Shared {
 
     fn agy_open(&self, sid: &str) -> Option<bool> {
         if self.scope_fixture {
-            senate_host::harness::agy::is_open(
+            agentamer::harness::agy::is_open(
                 &self.home.join("fixture-agy-profile"),
                 Runtime::Agy.native_id(sid)?,
             )
@@ -199,6 +203,18 @@ impl Shared {
             .filter(|p| p.live())
             .ok_or_else(busy)?;
         let backend = host::codex_backend::owner(&paths, id);
+        let actor_mcp = idle_process_tree(&actor, &self.host_binary, &self.home);
+        let backend_mcp = backend
+            .as_ref()
+            .map(|p| idle_process_tree(p, &self.host_binary, &self.home));
+        let hook = history.hook.and_then(|(kind, at)| {
+            let superseded = !matches!(kind, Hook::Working | Hook::Conflicting)
+                && facts
+                    .input_at
+                    .zip(facts.output_at)
+                    .is_some_and(|(typed, wrote)| typed > at && wrote >= typed);
+            (!superseded).then_some(kind)
+        });
         let last_activity = [
             facts.program.map(|(_, at)| at),
             facts.input_at,
@@ -221,6 +237,7 @@ impl Shared {
                 && s.committee() == Some(&target.committee),
             binding: host::unverified_switch(&paths, id).is_none()
                 && host::unbound_context(&paths, id).is_none(),
+            bootstrapping: self.agy_bootstrapping(s).unwrap_or(true),
             launching: self.hosts.launching(id) || host::awaiting_publication(&paths, id),
             replacing: self
                 .store
@@ -237,7 +254,7 @@ impl Shared {
             running: facts.running && owner.live() && actor.live(),
             attached: facts.attached,
             tier,
-            hook: history.hook.map(|(h, _)| h),
+            hook,
             program: facts.program.map(|(p, _)| p),
             draft: host::viewer_activity(&paths, id).is_some_and(|v| v.draft),
             unique: !self
@@ -251,7 +268,7 @@ impl Shared {
             closing: self.lifecycle_closing(),
             excluded: self.config.hibernation.exclude.contains(agent),
             childless: automatic.is_none()
-                || (actor.childless() && backend.as_ref().is_none_or(|p| p.childless())),
+                || (actor_mcp.is_some() && backend_mcp.as_ref().is_none_or(Option::is_some)),
             last_activity,
             quiet: facts.quiet_for,
         };
@@ -260,6 +277,11 @@ impl Shared {
         {
             return Err(busy());
         }
+        let mcp_children: Vec<_> = actor_mcp
+            .into_iter()
+            .flatten()
+            .chain(backend_mcp.into_iter().flatten().flatten())
+            .collect();
         let pause = self
             .store
             .paused(agent)
@@ -278,6 +300,7 @@ impl Shared {
                     || backend
                         .as_ref()
                         .is_some_and(|p| p.liveness() != Some(false))
+                    || mcp_children.iter().any(|p| p.liveness() != Some(false))
                     || (s.runtime == Runtime::Agy && self.agy_open(sid) != Some(false))
                 {
                     poll.tick().await;
@@ -323,7 +346,10 @@ impl Shared {
                 && !policy.exclude.contains(&s.agent)
                 && host::facts(&paths, &id).is_ok_and(|f| {
                     !f.attached
-                        && matches!(f.program, Some((Program::Idle, _)))
+                        && !matches!(
+                            f.program,
+                            Some((Program::Working | Program::Blocked | Program::Error, _))
+                        )
                         && f.quiet_for.is_some_and(|q| q >= timeout)
                 })
                 && let Err(error) = self
@@ -482,6 +508,154 @@ fn idle_long_enough(last: i64, now: i64, timeout: Duration) -> bool {
             .is_ok_and(|age| Duration::from_millis(age) >= timeout)
 }
 
+/// Confirm `parent` is live and owns either zero children or only childless
+/// Senate helper processes (`senate mcp`). Any foreign child, grandchild, or
+/// ambiguous snapshot returns `None`.
+fn idle_process_tree(
+    parent: &crate::kernel_process::BoundProcess,
+    host_binary: &Path,
+    home: &Path,
+) -> Option<Vec<crate::kernel_process::BoundProcess>> {
+    if parent.childless() {
+        return Some(Vec::new());
+    }
+    if !parent.live() {
+        return None;
+    }
+    let pids = direct_child_pids(parent)?;
+    if !parent.live() {
+        return None;
+    }
+    let mut helpers = Vec::with_capacity(pids.len());
+    for pid in pids {
+        if !parent.contains(pid, 2) {
+            return None;
+        }
+        let info = crate::kernel_process::inspect(pid).ok()?;
+        if info.parent_pid != parent.pid {
+            return None;
+        }
+        let child = crate::kernel_process::BoundProcess::capture(info.identity).ok()?;
+        let exe = crate::kernel_process::executable(pid).ok()?;
+        if !crate::install::live_senate_executable(host_binary, &exe, home) || !child.childless() {
+            return None;
+        }
+        helpers.push(child);
+    }
+    parent.live().then_some(helpers)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn direct_child_pids(parent: &crate::kernel_process::BoundProcess) -> Option<Vec<u32>> {
+    let pid = libc::pid_t::try_from(parent.pid).ok()?;
+    let list = |buffer: &mut [libc::pid_t]| -> Option<usize> {
+        let bytes = i32::try_from(std::mem::size_of_val(buffer)).ok()?;
+        let ptr = if buffer.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        // SAFETY: null with zero bytes queries required capacity; otherwise
+        // `ptr` is valid and writable for `bytes`. `errno` is thread-local.
+        let count = unsafe {
+            *libc::__error() = 0;
+            let n = libc::proc_listchildpids(pid, ptr, bytes);
+            if n < 0 || (n == 0 && *libc::__error() != 0) {
+                return None;
+            }
+            n as usize
+        };
+        Some(count)
+    };
+    let mut capacity = list(&mut [])? + 1;
+    loop {
+        let mut children = vec![0; capacity];
+        let n = list(&mut children)?;
+        if n < capacity {
+            return children[..n]
+                .iter()
+                .copied()
+                .filter(|&child| child != pid)
+                .map(|child| u32::try_from(child).ok())
+                .collect();
+        }
+        capacity = n.checked_mul(2)?;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn direct_child_pids(parent: &crate::kernel_process::BoundProcess) -> Option<Vec<u32>> {
+    let tasks = PathBuf::from(format!("/proc/{}/task", parent.pid));
+    let tids = || -> std::io::Result<Vec<u32>> {
+        let mut ids: Vec<u32> = std::fs::read_dir(&tasks)?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+            })
+            .collect::<std::io::Result<_>>()?;
+        if ids.is_empty() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    };
+    for _ in 0..3 {
+        let Ok(before) = tids() else {
+            return None;
+        };
+        let mut children = BTreeSet::new();
+        let mut read_all = true;
+        for &tid in &before {
+            match std::fs::read_to_string(tasks.join(tid.to_string()).join("children")) {
+                Ok(text) => {
+                    for word in text.split_ascii_whitespace() {
+                        let pid = word.parse::<u32>().ok()?;
+                        if pid != parent.pid {
+                            children.insert(pid);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    read_all = false;
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+        if read_all && tids().is_ok_and(|after| before == after) {
+            return Some(children.into_iter().collect());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn direct_child_pids(parent: &crate::kernel_process::BoundProcess) -> Option<Vec<u32>> {
+    let parent_birth = crate::kernel_process::inspect(parent.pid)
+        .ok()?
+        .identity
+        .birth;
+    let entries = agentamer::win::processes().ok()?;
+    Some(
+        entries
+            .into_iter()
+            .filter(|e| e.parent == parent.pid && e.pid != parent.pid)
+            .filter(|e| agentamer::win::alive(e.pid))
+            .filter(|e| !matches!(agentamer::win::birth(e.pid), Ok(b) if b < parent_birth))
+            .map(|e| e.pid)
+            .collect(),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn direct_child_pids(_parent: &crate::kernel_process::BoundProcess) -> Option<Vec<u32>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +670,7 @@ mod tests {
             persisted: true,
             registered: true,
             binding: true,
+            bootstrapping: false,
             launching: false,
             replacing: false,
             recoverable: true,
@@ -520,12 +695,13 @@ mod tests {
         };
         assert!(idle.allows(now, Some(TIMEOUT)));
         type Mutation = fn(&mut Eligibility);
-        let cases: [(&str, Mutation); 32] = [
+        let cases: [(&str, Mutation); 34] = [
             ("nonpersistent ACP", |e| e.runtime = Runtime::Acp),
             ("missing ID", |e| e.native_id = false),
             ("missing history", |e| e.persisted = false),
             ("unregistered", |e| e.registered = false),
             ("unverified switch", |e| e.binding = false),
+            ("agy bootstrap", |e| e.bootstrapping = true),
             ("unpublished launch", |e| e.launching = true),
             ("handoff", |e| e.replacing = true),
             ("missing worktree", |e| e.recoverable = false),
@@ -543,7 +719,11 @@ mod tests {
             ("ambiguous hook", |e| e.hook = Some(Hook::Conflicting)),
             ("working program", |e| e.program = Some(Program::Working)),
             ("blocked program", |e| e.program = Some(Program::Blocked)),
-            ("unknown program", |e| e.program = None),
+            ("error program", |e| e.program = Some(Program::Error)),
+            ("unverified idle without hook or program", |e| {
+                e.hook = None;
+                e.program = None;
+            }),
             ("unsent draft", |e| e.draft = true),
             ("another binding", |e| e.unique = false),
             ("backend gone", |e| e.backend_alive = false),
@@ -560,6 +740,15 @@ mod tests {
             let mut case = idle;
             change(&mut case);
             assert!(!case.allows(now, Some(TIMEOUT)), "accepted {reason}");
+        }
+        // Real native harnesses report idle via SessionStart/Stop hooks with no OSC 7501 program status.
+        for hook in [Hook::Ready, Hook::Stopped] {
+            let hooked = Eligibility {
+                hook: Some(hook),
+                program: None,
+                ..idle
+            };
+            assert!(hooked.allows(now, Some(TIMEOUT)));
         }
     }
 

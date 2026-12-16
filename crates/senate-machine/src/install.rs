@@ -512,6 +512,12 @@ fn managed_program(exe: &Path, home: &Path) -> bool {
 // `Path::is_absolute` also rejects drive-relative `\tools\senate.exe` / `/tools/senate.exe`.
 const WINDOWS_EXECUTABLE_EXTS: [&str; 4] = ["exe", "cmd", "bat", "com"];
 
+pub(crate) fn live_senate_executable(current: &Path, exe: &Path, home: &Path) -> bool {
+    crate::kernel_process::same_executable(current, exe)
+        || (managed_program(exe, home) && crate::host::executable(exe))
+        || equivalent(current, exe, home)
+}
+
 fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
     let path = Path::new(command);
     let missing = |candidate: &Path| {

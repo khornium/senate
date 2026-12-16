@@ -790,7 +790,7 @@ final class CoreStore {
             if remaining.count != group.sessions.count {
                 group.sessions = remaining
                 let statuses = Set(remaining.map(\.status))
-                group.status = [.needsYou, .notResponding, .working, .unread, .idle, .paused, .stopped]
+                group.status = [.needsYou, .notResponding, .working, .unread, .idle, .hibernated, .paused, .stopped]
                     .first { statuses.contains($0) }
             }
             return group

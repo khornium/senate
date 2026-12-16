@@ -857,8 +857,9 @@ extension SessionStatus {
         case .working: 2
         case .unread: 3
         case .idle: 4
-        case .paused: 5
-        case .stopped: 6
+        case .hibernated: 5
+        case .paused: 6
+        case .stopped: 7
         }
     }
 }

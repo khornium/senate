@@ -3084,13 +3084,10 @@ async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
     ipc::request::<()>(&h.socket(), &request, WAIT, WAIT)
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, async {
-        while old.iter().copied().any(pid_alive) {
-            tokio::task::yield_now().await;
-        }
+    eventually("dedicated process tree exited", WAIT, || {
+        (!old.iter().copied().any(pid_alive)).then_some(())
     })
-    .await
-    .expect("dedicated process survived release");
+    .await;
     assert!(!root.join("cx").join(terminal.host_id()).exists());
     assert!(!terminal.socket.exists());
     assert!(
@@ -3108,30 +3105,24 @@ async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
     h.config.resume_on_start = true;
     h.config.committees.clear();
     start(&mut h).await;
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if h.server
-                .state
-                .inner
-                .lock()
-                .unwrap()
-                .heartbeats
-                .iter()
-                .any(|(_, _, beat)| {
-                    beat.agent == seat.senator
-                        && beat.sessions == 0
-                        && !beat.left
-                        && !beat.paused
-                        && beat.hosted == Some(true)
-                })
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+    eventually("on-demand chair heartbeat", WAIT, || {
+        h.server
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .heartbeats
+            .iter()
+            .any(|(_, _, beat)| {
+                beat.agent == seat.senator
+                    && beat.sessions == 0
+                    && !beat.left
+                    && !beat.paused
+                    && beat.hosted == Some(true)
+            })
+            .then_some(())
     })
-    .await
-    .expect("no on-demand chair heartbeat");
+    .await;
     assert!(!h.store().session(thread).unwrap().unwrap().is_live());
     let body = "unique question for the dormant Codex seat";
     let event = h.server.append(
@@ -3143,18 +3134,14 @@ async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
         )
         .to(Address::Chair),
     );
-    tokio::time::timeout(WAIT, async {
-        while !h
-            .store()
+    eventually("message woke and delivered", WAIT, || {
+        h.store()
             .item(&seat.senator, &committee(), event.seq)
             .unwrap()
-            .is_some_and(|i| i.status == senate_bridge::state::ItemStatus::Delivered)
-        {
-            tokio::task::yield_now().await;
-        }
+            .filter(|i| i.status == senate_bridge::state::ItemStatus::Delivered)
+            .map(|_| ())
     })
-    .await
-    .expect("message did not wake and deliver");
+    .await;
     let fresh = Terminal::from_launch(&h, &seat).await;
     assert_eq!(
         h.server.state.inner.lock().unwrap().chair,
@@ -3182,13 +3169,10 @@ async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
     ipc::request::<()>(&h.socket(), &request, WAIT, WAIT)
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, async {
-        while new.iter().copied().any(pid_alive) {
-            tokio::task::yield_now().await;
-        }
+    eventually("second dedicated process tree exited", WAIT, || {
+        (!new.iter().copied().any(pid_alive)).then_some(())
     })
-    .await
-    .unwrap();
+    .await;
     let final_log = calls(new[3]);
     assert_eq!(
         final_log

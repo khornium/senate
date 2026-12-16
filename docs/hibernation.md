@@ -49,16 +49,20 @@ does not repeatedly launch a failing conversation.
 
 ## Eligibility and runtime support
 
-Automatic checks require the program's positive idle status (OSC 7501),
-elapsed quiet time since activity, a current hosted binding and no evidence
-of a working turn, conflicting hook, viewer, draft, prompt, approval, human
-escalation, replacement, queued delivery or outstanding claim. The host
-rechecks viewer, draft, program and prompt state before accepting the stop.
-The automatic child check currently requires macOS and a childless actor
-and dedicated backend. Even a persistent helper can keep a session resident.
-There is no generic native API to prove absence of remote background work.
-Explicit hibernation skips the elapsed-time and childless requirements.
-Older hosts without the idle-stop capability must be restarted first.
+Automatic checks require positive idle evidence (either terminal status
+reporting via OSC 7501 / OSC 133 completion or an uninvalidated native
+`SessionStart` / `Stop` hook), elapsed quiet time since activity, a current
+hosted binding, no active `agy` bootstrap gate, and no evidence of a working
+turn, conflicting hook, viewer, draft, prompt, approval, human escalation,
+replacement, queued delivery or outstanding claim. The host rechecks viewer,
+draft, program and prompt state before accepting the stop. On macOS, Linux
+and Windows, automatic hibernation requires the runtime actor and any
+dedicated backend to own no child processes other than childless `senate`
+helper processes (such as the session's stdio `senate mcp` server); any
+foreign or nested subprocess keeps the session resident. There is no generic
+native API to prove absence of remote vendor-side background work. Explicit
+hibernation skips the elapsed-time and child-tree requirements. Older hosts
+without the idle-stop capability must be restarted first.
 
 | Runtime | Restore contract |
 | --- | --- |
@@ -103,9 +107,8 @@ without a dedicated hibernation label. Local session rows expose an optional
 `hibernation` phase alongside the physical host state. Remote list protocol
 13 carries the phase. Older listing clients receive a paused projection.
 Older daemons can interpret the extended rows as ordinary startup pauses.
-Wake or explicitly stop those seats before downgrading. App-core supplies
-the sidebar label and status detail. Regenerate native bindings before
-shipping a native app against the new enum.
+Wake or explicitly stop those seats before downgrading. App-core and the macOS/iOS Swift views supply the `Hibernated` sidebar status
+mark, badge and localized label.
 
 ## Validation
 

@@ -532,6 +532,10 @@ struct StatusMark: View {
                 Circle().fill(onAccent ? Color.white : Theme.primary).frame(width: 8, height: 8)
             case .idle:
                 Circle().fill((onAccent ? Color.white : Theme.onSurfaceVariant).opacity(0.45)).frame(width: 7, height: 7)
+            case .hibernated:
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
             case .paused:
                 Image(systemName: "pause.fill")
                     .font(.system(size: 8, weight: .bold))
@@ -553,6 +557,7 @@ extension SessionStatus {
         case .working: L("status.working")
         case .unread: L("status.unread")
         case .idle: L("status.idle")
+        case .hibernated: L("status.hibernated")
         case .paused: L("status.paused")
         case .stopped: L("status.stopped")
         }
@@ -562,7 +567,7 @@ extension SessionStatus {
         switch self {
         case .needsYou, .notResponding: Theme.attention
         case .working, .unread: Theme.primary
-        case .idle, .paused, .stopped: Theme.onSurfaceVariant
+        case .idle, .hibernated, .paused, .stopped: Theme.onSurfaceVariant
         }
     }
 }
@@ -630,7 +635,7 @@ struct SessionMark: View {
                     .transaction { $0.animation = nil }
             }
         }
-        .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
+        .opacity(status == .stopped ? 0.4 : (status == .paused || status == .hibernated) ? 0.6 : 1)
         .frame(width: size, height: size)
         .overlay(alignment: .topTrailing) {
             badgeCutout
@@ -654,7 +659,7 @@ struct SessionMark: View {
             Circle()
                 .frame(width: 10, height: 10)
                 .frame(width: 7, height: 7)
-        case .paused:
+        case .hibernated, .paused:
             Circle()
                 .frame(width: 12, height: 12)
                 .frame(width: 9, height: 9)
@@ -667,6 +672,16 @@ struct SessionMark: View {
         switch status {
         case .needsYou, .notResponding: dot(onAccent ? .white : Theme.attention)
         case .unread: dot(onAccent ? .white : Theme.primary)
+        case .hibernated:
+            ZStack {
+                Circle()
+                    .fill(onAccent ? Color.white : Theme.onSurfaceVariant)
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 5, weight: .black))
+                    .blendMode(.destinationOut)
+            }
+            .compositingGroup()
+            .frame(width: 9, height: 9)
         case .paused:
             ZStack {
                 Circle()

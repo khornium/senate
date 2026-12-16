@@ -304,10 +304,12 @@ pub(super) async fn next_stop(
             };
             if busy
                 || prompt_on_screen(tty)
-                || tty
-                    .screen
-                    .program()
-                    .is_some_and(|p| p.state == super::evidence::Program::Working)
+                || tty.screen.program().is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        super::evidence::Program::Working | super::evidence::Program::Blocked
+                    )
+                })
             {
                 let _ = stream.write_u8(ATTENDED).await;
                 continue;

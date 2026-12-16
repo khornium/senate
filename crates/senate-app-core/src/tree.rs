@@ -137,11 +137,13 @@ pub enum SessionStatus {
     /// It said something to the person that they have not read.
     Unread,
     Idle,
+    /// Sleeping on demand: its terminal was released while the daemon
+    /// keeps following its committee.
+    Hibernated,
     /// Recorded paused: resume brings it back where it was.
     Paused,
     /// Its terminal is not running.
     Stopped,
-    Hibernated,
 }
 
 impl SessionStatus {

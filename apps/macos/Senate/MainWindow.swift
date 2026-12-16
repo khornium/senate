@@ -1052,7 +1052,7 @@ private struct ConferenceDelegateRow: View {
         switch session.status {
         case .needsYou, .notResponding: Theme.attention
         case .working, .unread: Theme.success
-        case .idle, .paused, .stopped: Theme.onSurfaceVariant
+        case .idle, .hibernated, .paused, .stopped: Theme.onSurfaceVariant
         }
     }
 

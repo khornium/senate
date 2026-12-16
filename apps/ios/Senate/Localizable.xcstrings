@@ -1494,6 +1494,16 @@
         }
       }
     },
+    "Hibernated" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已休眠"
+          }
+        }
+      }
+    },
     "Hide private committees" : {
 
     },

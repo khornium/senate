@@ -1424,6 +1424,18 @@ esac
 if [ -f "$output/report-idle" ]; then
     printf '\033]7501;idle\007'
 fi
+if [ -f "$output/spawn-mcp" ]; then
+    mkfifo "$output/mcp.in"
+    '{senate}' mcp < "$output/mcp.in" > "$output/mcp-reply" 2>/dev/null &
+    mcp_child="$!"
+    exec 9>"$output/mcp.in"
+    printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}' >&9
+    printf '%s\n' "$mcp_child" > "$output/mcp-pid.tmp" && mv "$output/mcp-pid.tmp" "$output/mcp-pid"
+fi
+if [ -f "$output/spawn-foreign-child" ]; then
+    /bin/sleep 60 </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "$output/foreign-pid.tmp" && mv "$output/foreign-pid.tmp" "$output/foreign-pid"
+fi
 {RECORD_HOSTED_ARGV}
 while :; do
     IFS= read -r line || continue
@@ -8802,7 +8814,7 @@ async fn hibernation_missing_transcript_keeps_queue_and_stop_blocks_wake() {
             if list.rows[0].hibernation == Some(ipc::Hibernation::Failed) {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -8840,7 +8852,7 @@ async fn hibernation_missing_transcript_keeps_queue_and_stop_blocks_wake() {
     assert_eq!(pending(), senate_bridge::state::ItemStatus::Pending);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[tokio::test]
 async fn hibernation_automatic_is_opt_in_and_never_requests_a_checkpoint_turn() {
     let (mut h, project) = HostedClaude::setup(false, 1).await;
@@ -8882,13 +8894,134 @@ async fn hibernation_automatic_is_opt_in_and_never_requests_a_checkpoint_turn() 
             if rows.rows[0].hibernation == Some(ipc::Hibernation::Hibernated) {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
     assert!(!fixture.h.dir.path().join("typed").exists());
     assert!(fixture.h.store().pending().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hibernation_automatic_accepts_hook_idle_with_senate_mcp_and_rejects_foreign_child() {
+    // 1. Real hook-only idle (no OSC 7501) + persistent `senate mcp` direct child auto-hibernates.
+    let (mut h, project) = HostedClaude::setup(false, 1).await;
+    h.stop().await;
+    h.config.hibernation.enabled = true;
+    h.config.hibernation.idle_timeout = "1s".into();
+    std::fs::write(h.dir.path().join("spawn-mcp"), "").unwrap();
+    start(&mut h).await;
+    let seat = HostedClaude::spawn(&h, &project, "seat-fixture", HostedModel::default()).await;
+    let terminal = call(&h, &HostedClaude::attach_request()).await;
+    let mut fixture = HostedClaude {
+        h,
+        project,
+        seat,
+        terminal,
+    };
+    let sid = fixture.seat.session_id.clone();
+    let pid = fixture.pid();
+    let mcp_pid: u32 = eventually("mcp child initialized", TIMEOUT, || {
+        let pid: u32 = std::fs::read_to_string(fixture.h.dir.path().join("mcp-pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let reply = std::fs::read_to_string(fixture.h.dir.path().join("mcp-reply")).ok()?;
+        reply.contains("\"serverInfo\"").then_some(pid)
+    })
+    .await;
+    assert!(senate_bridge::session::pid_alive(mcp_pid));
+    std::fs::write(fixture.project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    let _: ipc::HookReply = call(
+        &fixture.h,
+        &fixture.hook(
+            &sid,
+            ipc::HookEvent::SessionStart,
+            Some("startup"),
+            Some(pid),
+            &[pid],
+        ),
+    )
+    .await;
+    eventually(
+        "automatic idle release with senate mcp child",
+        TIMEOUT,
+        || {
+            (!senate_bridge::session::pid_alive(pid) && !senate_bridge::session::pid_alive(mcp_pid))
+                .then_some(())
+        },
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let rows: ipc::SessionsReply = call(&fixture.h, &Request::Sessions).await;
+            if rows.rows[0].hibernation == Some(ipc::Hibernation::Hibernated) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.h.stop().await;
+    drop(fixture);
+
+    // 2. A foreign direct child (/bin/sleep) prevents automatic hibernation.
+    let (mut h2, project2) = HostedClaude::setup(false, 1).await;
+    h2.stop().await;
+    h2.config.hibernation.enabled = true;
+    h2.config.hibernation.idle_timeout = "1s".into();
+    std::fs::write(h2.dir.path().join("spawn-foreign-child"), "").unwrap();
+    start(&mut h2).await;
+    let seat2 = HostedClaude::spawn(&h2, &project2, "seat-fixture", HostedModel::default()).await;
+    let terminal2 = call(&h2, &HostedClaude::attach_request()).await;
+    let mut fixture2 = HostedClaude {
+        h: h2,
+        project: project2,
+        seat: seat2,
+        terminal: terminal2,
+    };
+    let sid2 = fixture2.seat.session_id.clone();
+    let pid2 = fixture2.pid();
+    let foreign_pid: u32 = eventually("foreign child pid recorded", TIMEOUT, || {
+        std::fs::read_to_string(fixture2.h.dir.path().join("foreign-pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    })
+    .await;
+    std::fs::write(fixture2.project.join(format!("{sid2}.jsonl")), "{}\n").unwrap();
+    let _: ipc::HookReply = call(
+        &fixture2.h,
+        &fixture2.hook(
+            &sid2,
+            ipc::HookEvent::SessionStart,
+            Some("startup"),
+            Some(pid2),
+            &[pid2],
+        ),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+    let rows2: ipc::SessionsReply = call(&fixture2.h, &Request::Sessions).await;
+    assert_eq!(rows2.rows[0].hibernation, None);
+    assert!(senate_bridge::session::pid_alive(pid2));
+    assert!(senate_bridge::session::pid_alive(foreign_pid));
+    let _: ipc::StopReply = call(
+        &fixture2.h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: fixture2.seat.senator.clone().into(),
+            force: true,
+            cleanup_worktree: false,
+        },
+    )
+    .await;
+    fixture2.h.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8928,6 +9061,7 @@ fi"#
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -8949,6 +9083,10 @@ fi"#
         lock.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)
     ));
+    eventually("agy bootstrap stop finished", TIMEOUT, || {
+        project.join(".fixture-ended").exists().then_some(())
+    })
+    .await;
     let _: () = call(
         &h,
         &Request::Hibernate {
