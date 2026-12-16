@@ -509,7 +509,16 @@ impl Front {
         });
         let hosted_owner = pending_owner.or(self.hosted_actor(&report.session_id, report.runtime)?);
         let daemon_owned = hosted_owner.is_some();
-        if sleeping && !daemon_owned {
+        let expects_daemon_owner = report.runtime != Runtime::Codex
+            || shared
+                .store
+                .codex_backend(&report.session_id)
+                .map_err(internal)?
+                .is_some()
+            || pending_host
+                .as_ref()
+                .is_some_and(|host| crate::host::codex_backend::socket(&paths, host).exists());
+        if sleeping && expects_daemon_owner && !daemon_owned {
             return Err(no_owner());
         }
         let root = if let Some(process) = hosted_owner {
@@ -577,7 +586,8 @@ impl Front {
             }
         }
         let Some(root) = root else {
-            if privileged
+            if sleeping
+                || privileged
                 || shared
                     .store
                     .verified_native_owner(&report.session_id)

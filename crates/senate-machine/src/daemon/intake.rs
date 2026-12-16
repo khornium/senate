@@ -1970,6 +1970,117 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hibernation_waking_shared_codex_admits_configured_runtime_and_rejects_unowned()
+    -> anyhow::Result<()> {
+        use crate::ipc::{Hibernation::*, HookEvent, HookReport};
+        let home = tempfile::tempdir()?;
+        let paths = Paths::new(home.path());
+        let codex_bin = std::env::current_exe()?.canonicalize()?;
+        std::fs::write(paths.config(), format!("[codex]\nbin = {codex_bin:?}\n"))?;
+        let shared = conference_fixture(home.path());
+        let front = Front::new(
+            shared.clone(),
+            shared.relay.clone(),
+            shared.watch.clone(),
+            Arc::default(),
+        );
+        let project: CommitteeId = "project".parse()?;
+
+        let setup_waking = |sid: &str, agent_str: &str, private_codex: bool| -> anyhow::Result<_> {
+            let agent: SenatorName = agent_str.parse()?;
+            let host_id = EventId::new();
+            let dir = crate::host::directory(&paths, &host_id);
+            std::fs::create_dir_all(&dir)?;
+            let lock = std::fs::File::create(dir.join("owner"))?;
+            lock.lock()?;
+            let mut upsert = conference_session(home.path(), &agent, &project);
+            upsert.session_id = sid.into();
+            upsert.runtime = Runtime::Codex;
+            let s = shared.store.register_hosted_session(
+                &upsert,
+                &host_id,
+                &project,
+                crate::state::HostedRegistration {
+                    review_mode: None,
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex,
+                    project: Default::default(),
+                },
+            )?;
+            assert!(shared.store.begin_hibernation(&s, &host_id)?);
+            shared.store.mark_host_gone(&s.session_id, &host_id)?;
+            let p = shared.store.paused(&agent)?.unwrap();
+            assert!(shared.store.transition_sleep(&p, Some(Hibernated))?);
+            let p = shared.store.paused(&agent)?.unwrap();
+            assert!(shared.store.transition_sleep(&p, Some(Waking))?);
+            Ok((s, lock))
+        };
+
+        let report_for = |sid: &str| HookReport {
+            event: HookEvent::SessionStart,
+            session_id: sid.into(),
+            cwd: home.path().to_path_buf(),
+            git_root: None,
+            branch: None,
+            committee_file: None,
+            agent_env: None,
+            agent_file: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Codex,
+            host: None,
+            source: Some("resume".into()),
+        };
+
+        // 1. Shared Codex in `Waking`: unrelated caller without `codex` in ancestry is refused,
+        //    while the configured shared `codex` runtime binary is admitted and recorded.
+        let (shared_seat, _shared_lock) = setup_waking(
+            "11111111-1111-4111-8111-111111111111",
+            "codex-shared",
+            false,
+        )?;
+        let shared_report = report_for(&shared_seat.session_id);
+        assert!(
+            front
+                .record_hook_owner(Some(std::process::id()), &shared_report, true)
+                .is_err()
+        );
+        let mut hook_child = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+        let hook_peer = hook_child.id();
+        let res = front.record_hook_owner(Some(hook_peer), &shared_report, true);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            shared
+                .store
+                .verified_native_owner(&shared_seat.session_id)?
+                .map(|p| p.pid),
+            Some(std::process::id())
+        );
+
+        // 2. Dedicated Codex in `Waking`: an external `codex` binary not owned by the dedicated
+        //    backend is refused (`expects_daemon_owner && !daemon_owned`).
+        let (ded_seat, _ded_lock) = setup_waking(
+            "22222222-2222-4222-8222-222222222222",
+            "codex-dedicated",
+            true,
+        )?;
+        let ded_report = report_for(&ded_seat.session_id);
+        assert!(
+            front
+                .record_hook_owner(Some(hook_peer), &ded_report, true)
+                .is_err()
+        );
+        let _ = hook_child.kill();
+        let _ = hook_child.wait();
+        Ok(())
+    }
+
     fn hosted_session(
         home: &Path,
         shared: &Shared,
