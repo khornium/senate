@@ -321,6 +321,7 @@ struct SessionDetailBody: View {
 
     private var caption: String? {
         if upload.running { return upload.label }
+        if line?.hosted?.hibernated == true { return String(localized: "Hibernated · wakes on demand") }
         if line?.hosted?.paused == true { return String(localized: "Paused · a note resumes it") }
         if line?.active == false { return String(localized: "Stopped") }
         return nil
@@ -459,12 +460,12 @@ struct SessionDetailBody: View {
                         }
                     }
                     Section {
-                        if hosted.paused {
+                        if hosted.paused || hosted.hibernated {
                             lifecycle(String(localized: "Resume"), "play") { try await $0.resumeSession(label: hosted.label) }
                         } else if hosted.running {
                             lifecycle(String(localized: "Pause"), "pause") { try await $0.pauseSession(label: hosted.label) }
                         }
-                        if hosted.running || hosted.paused {
+                        if hosted.running || hosted.paused || hosted.hibernated {
                             lifecycle(String(localized: "Stop"), "stop", role: .destructive) {
                                 try await $0.stopSession(label: hosted.label)
                             }

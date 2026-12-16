@@ -348,7 +348,7 @@ final class CoreStore {
         if secretary?.state != .running || secretarySession == nil {
             secretaryStarting = true
             defer { secretaryStarting = false }
-            if let hosted = secretarySession?.hosted, hosted.paused {
+            if let hosted = secretarySession?.hosted, hosted.paused || hosted.hibernated {
                 let ok = await control("secretary") { try await $0.resumeSession(label: hosted.label) }
                 if !ok {
                     await refreshSecretary()

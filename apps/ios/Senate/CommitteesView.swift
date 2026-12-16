@@ -196,7 +196,7 @@ struct SessionContextMenu: View {
 
     var body: some View {
         if let hosted = line.hosted {
-            if hosted.paused {
+            if hosted.paused || hosted.hibernated {
                 Button(String(localized: "Resume"), systemImage: "play") {
                     Task { await store.control(line.sessionId) { try await $0.resumeSession(label: hosted.label) } }
                 }
@@ -205,7 +205,7 @@ struct SessionContextMenu: View {
                     Task { await store.control(line.sessionId) { try await $0.pauseSession(label: hosted.label) } }
                 }
             }
-            if hosted.running || hosted.paused {
+            if hosted.running || hosted.paused || hosted.hibernated {
                 Button(String(localized: "Stop"), systemImage: "stop", role: .destructive) {
                     Task { await store.control(line.sessionId) { try await $0.stopSession(label: hosted.label) } }
                 }

@@ -462,6 +462,14 @@ impl Front {
         let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
         let peer = peer.ok_or_else(no_owner)?;
         let shared = self.primary();
+        if !shared.hook_allowed_while_sleeping(&report.session_id)? {
+            return Err(no_owner());
+        }
+        let sleeping = shared
+            .store
+            .sleeping_phase(&report.session_id)
+            .map_err(internal)?
+            .is_some();
         let stored = shared.store.session(&report.session_id).map_err(internal)?;
         let (chosen, source) = if native {
             (
@@ -501,6 +509,9 @@ impl Front {
         });
         let hosted_owner = pending_owner.or(self.hosted_actor(&report.session_id, report.runtime)?);
         let daemon_owned = hosted_owner.is_some();
+        if sleeping && !daemon_owned {
+            return Err(no_owner());
+        }
         let root = if let Some(process) = hosted_owner {
             if !process.contains(peer, 64) {
                 return Err(no_owner());

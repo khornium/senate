@@ -126,6 +126,22 @@ impl Shared {
             || self.update_draining.load(Ordering::Acquire)
     }
 
+    pub(super) fn hook_allowed_while_sleeping(&self, session_id: &str) -> Result<bool, IpcError> {
+        let Some(phase) = self.store.sleeping_phase(session_id).map_err(internal)? else {
+            return Ok(true);
+        };
+        if phase != Phase::Waking {
+            return Ok(false);
+        }
+        let paths = Paths::new(&self.home);
+        Ok(self.hosts.pending_host(session_id).is_some()
+            || self
+                .store
+                .session_host(session_id)
+                .map_err(internal)?
+                .is_some_and(|id| host::running(&paths, &id).unwrap_or(false)))
+    }
+
     fn agy_open(&self, sid: &str) -> Option<bool> {
         if self.scope_fixture {
             agentamer::harness::agy::is_open(

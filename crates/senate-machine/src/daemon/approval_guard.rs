@@ -946,27 +946,30 @@ impl Front {
         peer: Option<u32>,
         report: &mut HookReport,
     ) -> Result<(), IpcError> {
+        let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
+        let all_stored = self
+            .primary()
+            .store
+            .session(&report.session_id)
+            .map_err(internal)?;
+        if all_stored
+            .as_ref()
+            .is_some_and(|session| session.runtime != report.runtime)
+            || !self
+                .primary()
+                .hook_allowed_while_sleeping(&report.session_id)?
+        {
+            return Err(no_owner());
+        }
         if report.runtime == Runtime::Agy && report.host.is_some() {
             return self.verify_agy_host_hook(peer, report).await;
         }
-        let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
         let peer = peer.ok_or_else(no_owner)?;
         // In-process clients already share the daemon's authority.
         if peer == std::process::id() {
             return Ok(());
         }
-        let stored = self
-            .primary()
-            .store
-            .session(&report.session_id)
-            .map_err(internal)?
-            .filter(|session| session.state != SessionState::Ended);
-        if stored
-            .as_ref()
-            .is_some_and(|session| session.runtime != report.runtime)
-        {
-            return Err(no_owner());
-        }
+        let stored = all_stored.filter(|session| session.state != SessionState::Ended);
         if report.runtime == Runtime::Agy
             && self
                 .primary()

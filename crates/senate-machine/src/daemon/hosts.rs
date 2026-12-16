@@ -2088,6 +2088,16 @@ impl Shared {
             }).await.map_err(|_| IpcError::new(codes::SERVER, "timed out publishing the hosted session"))??;
             // The publication is committed. Losing the host at this point
             // is a liveness failure, not grounds to undo an acknowledged alias.
+            // Clear any pause/wake fence before notifying delivery or releasing
+            // hooks waiting on publication so waking SessionStart hooks can claim.
+            if restoring {
+                if let Err(error) = self.store.clear_paused(&reply.senator) {
+                    tracing::warn!(%error, senator = %reply.senator, "clearing a restored pause");
+                }
+                if let Err(error) = self.store.clear_stopped(&reply.senator) {
+                    tracing::warn!(%error, senator = %reply.senator, "clearing a restored stop");
+                }
+            }
             // A restored agy opens at its input prompt with no seed turn and
             // no hook: the delivery check sees it idle from its terminal.
             self.work.notify_one();

@@ -721,6 +721,12 @@ impl Shared {
                 "invalid session key for this runtime",
             ));
         }
+        if !self.hook_allowed_while_sleeping(&report.session_id)? {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "此托管会话已休眠；请先通过 Senate 唤醒。",
+                "this hosted session is hibernated; wake it through Senate first",
+            )));
+        }
         let inferred = session::infer_committee(
             report.branch.as_deref(),
             report.committee_file.as_deref(),
@@ -805,6 +811,12 @@ impl Shared {
             } else {
                 (self.session_bindings.read().await, None)
             };
+        if !self.hook_allowed_while_sleeping(&report.session_id)? {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "此托管会话已休眠；请先通过 Senate 唤醒。",
+                "this hosted session is hibernated; wake it through Senate first",
+            )));
+        }
         let mut host = if native {
             self.store
                 .session_host(&report.session_id)
@@ -814,6 +826,7 @@ impl Shared {
         };
         if let Some(id) = &host
             && !crate::host::running(&Paths::new(&self.home), id).map_err(IpcError::internal)?
+            && !self.store.sleeping_host(id).map_err(internal)?
         {
             self.store
                 .clear_session_host(&report.session_id, id)

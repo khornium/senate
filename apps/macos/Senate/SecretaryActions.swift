@@ -134,7 +134,8 @@ struct SecretaryProposal: Identifiable, Equatable {
         /// Whether a session in this state can take it.
         func applies(to session: HostedSession) -> Bool {
             switch self {
-            case .stop, .forceStop: session.running
+            case .stop: session.running
+            case .forceStop: session.running || session.hibernated
             case .resume: !session.running
             }
         }
@@ -740,7 +741,9 @@ extension CoreStore {
         case let .session(session, verb):
             guard let now = state.sessions.first(where: { $0.sessionId == session.sessionId }),
                   verb.applies(to: now) else { return .stale(proposal.target) }
-            return now.running == session.running && now.paused == session.paused
+            return now.running == session.running
+                && now.paused == session.paused
+                && now.hibernated == session.hibernated
                 ? .current : .changed(.session(now, verb))
         case let .archive(threads):
             let now = threads.compactMap { thread in state.inbox.first { $0.key == thread.key } }

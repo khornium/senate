@@ -1571,11 +1571,11 @@ final class CoreStore {
         }
     }
 
-    /// The one Resume a stopped session offers: a paused one resumes at its
-    /// checkpoint, a stopped or ended one is restored.
+    /// The one Resume a stopped session offers: a paused or hibernated one
+    /// resumes/wakes via `resumeSession`, a stopped or ended one is restored.
     @discardableResult
     func resumeAny(_ session: HostedSession) async -> Bool {
-        if session.paused { return await resume(session) }
+        if session.paused || session.hibernated { return await resume(session) }
         return await restore(session)
     }
 

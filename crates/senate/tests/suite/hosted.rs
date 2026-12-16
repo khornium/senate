@@ -9117,3 +9117,79 @@ fi"#
     assert!(!argv.iter().any(|s| s.starts_with("--prompt-interactive")));
     h.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hibernation_rejects_forged_and_late_hooks_and_remains_wakeable() {
+    use senate_bridge::session::Runtime;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut fixture = HostedClaude::launch(false).await;
+    let actor_meta = fixture.terminal.parent().unwrap().join("actor");
+    let (sid, _old, _transcript) = fixture.sleep().await;
+    let h = &fixture.h;
+    // Simulate pruned host metadata (5m sweep or dedicated Codex teardown) so
+    // `hosted_actor` cannot save an unfenced hook registration.
+    let _ = std::fs::remove_file(&actor_meta);
+
+    // 1. Runtime-mismatch forged hook on an ended/hibernated session is rejected.
+    let mut forged = fixture.hook(
+        &sid,
+        ipc::HookEvent::SessionStart,
+        Some("resume"),
+        None,
+        &[],
+    );
+    if let Request::SessionHook(report) = &mut forged {
+        report.runtime = Runtime::Codex;
+    }
+    assert!(
+        ipc::request::<Option<ipc::HookReply>>(&h.socket(), &forged, TIMEOUT, TIMEOUT)
+            .await
+            .is_err()
+    );
+
+    // 2. External subprocess hook (distinct peer PID) claiming the hibernated session ID
+    //    cannot overwrite native ownership, clear `host_id`, or flip the seat live.
+    let mut child_cmd = tokio::process::Command::new(BIN);
+    senate_bridge::testenv::isolate_async(&mut child_cmd, h.dir.path());
+    child_cmd
+        .args(["hook", "session-start"])
+        .env("SENATE_HOME", h.paths.home())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut hook_child = child_cmd.spawn().unwrap();
+    let payload = serde_json::json!({
+        "session_id": sid,
+        "cwd": fixture.project,
+    })
+    .to_string();
+    let mut stdin = hook_child.stdin.take().unwrap();
+    stdin.write_all(payload.as_bytes()).await.unwrap();
+    drop(stdin);
+    let _ = tokio::time::timeout(TIMEOUT, hook_child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!h.store().session(&sid).unwrap().unwrap().is_live());
+    let listed: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(
+        listed.rows[0].hibernation,
+        Some(ipc::Hibernation::Hibernated)
+    );
+    assert!(!listed.rows[0].paused);
+
+    // 3. `Request::Resume` (used by macOS/iOS app-core `resumeSession`) wakes the seat cleanly.
+    let resumed: ipc::ResumeReply = call(
+        h,
+        &Request::Resume {
+            senator: fixture.seat.senator.clone().into(),
+        },
+    )
+    .await;
+    assert_eq!(resumed.session_id.as_deref(), Some(sid.as_str()));
+    assert!(h.store().session(&sid).unwrap().unwrap().is_live());
+    fixture.h.stop().await;
+}

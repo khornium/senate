@@ -35,6 +35,26 @@ impl Store {
             .exists([id.to_string()])?)
     }
 
+    pub(crate) fn sleeping_phase(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Hibernation>, StoreError> {
+        let phase: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT phase FROM hosted_paused WHERE sleep_session=?1 AND phase IS NOT NULL",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        phase
+            .map(|v| {
+                Hibernation::parse(&v)
+                    .ok_or_else(|| StoreError::Corrupt(format!("invalid sleep phase {v}")))
+            })
+            .transpose()
+    }
+
     pub(crate) fn begin_hibernation(
         &self,
         s: &Session,

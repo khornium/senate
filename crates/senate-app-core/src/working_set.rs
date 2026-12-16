@@ -39,10 +39,12 @@ fn working_set_at(groups: Vec<SessionGroup>, pinned: &[String], now: DateTime<Ut
         .iter()
         .map(|g| Touch {
             needs_you: g.waiting > 0 || g.status == Some(SessionStatus::NeedsYou),
-            live: g
-                .sessions
-                .iter()
-                .any(|s| !matches!(s.status, SessionStatus::Stopped | SessionStatus::Paused)),
+            live: g.sessions.iter().any(|s| {
+                !matches!(
+                    s.status,
+                    SessionStatus::Stopped | SessionStatus::Paused | SessionStatus::Hibernated
+                )
+            }),
             pinned: g.committee.as_ref().is_some_and(|c| pinned.contains(c)),
             touched: g
                 .sessions
@@ -331,6 +333,7 @@ mod tests {
             group("kappa", 0, SessionStatus::Stopped, 400),
             group("live-idle", 0, SessionStatus::Idle, 800),
             group("omega", 0, SessionStatus::Working, 900),
+            group("sleeping-old", 0, SessionStatus::Hibernated, 500),
         ];
         let set = working_set_at(groups, &["kappa".to_string()], Utc::now());
         let names = |gs: &[SessionGroup]| gs.iter().map(|g| g.title.clone()).collect::<Vec<_>>();
@@ -340,7 +343,7 @@ mod tests {
             ["kappa", "alpha", "delta", "gamma", "live-idle", "omega"],
             "pinned committees sort to the top of Focus, live Idle stays in Focus, rest keep name order"
         );
-        assert_eq!(names(&set.quiet), ["epsilon"]);
+        assert_eq!(names(&set.quiet), ["epsilon", "sleeping-old"]);
     }
 
     #[test]
