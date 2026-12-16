@@ -8,6 +8,12 @@ Search [existing issues](https://github.com/oops-rs/senate/issues) first. Includ
 
 Issues and pull requests are public. Remove tokens, pairing codes, personal paths and private conversation content. For a suspected vulnerability, request a private contact without posting technical details.
 
+## Project boundaries
+
+Can an independent application implement this integration with the existing [extension points](docs/setup.md#extensibility--custom-daemons)? For example, Senate provides a chat gateway and a way to authenticate callers. An application supplies its platform transport, identity provider, service addresses and business rules. If a public API is missing, describe the smallest capability another application could reuse.
+
+Keep standalone workflows usable without an outside account. For changes to network access or data sharing, update [Privacy & Network Endpoints](docs/privacy.md) with the destination, trigger, data sent, default behavior and user controls. Check both the unconfigured case and an explicitly configured service using a loopback fixture.
+
 ## Make a change
 
 1. Branch from the latest `main` in your fork or checkout. Keep the change focused and preserve unrelated edits.

@@ -23,4 +23,4 @@ body:
     id: constraints
     attributes:
       label: Constraints and alternatives
-      description: Mention relevant platforms, permission boundaries or behavior that should stay unchanged.
+      description: Mention relevant platforms, permission boundaries or behavior that should stay unchanged. For integrations, which existing extension points have you considered and what is missing?

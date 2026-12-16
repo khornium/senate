@@ -8,4 +8,4 @@
 
 ## Risks and compatibility
 
-<!-- Note any effects on permissions, stored data, older clients or upgrades. Mention untested paths. Omit this section if it doesn't apply. -->
+<!-- Note any effects on permissions, stored data, older clients or upgrades. Describe any new external requests, shared data or changes to standalone behavior. Mention untested paths. Omit this section if it doesn't apply. -->
