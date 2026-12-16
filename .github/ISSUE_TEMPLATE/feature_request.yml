@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest a new capability or an improvement to an existing workflow.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: English or Chinese is welcome. Use example data and leave out private details.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the current workflow, where it breaks down and any workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like?
+      description: Give an example and explain how you would verify the result.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints and alternatives
+      description: Mention relevant platforms, permission boundaries or behavior that should stay unchanged.

@@ -144,6 +144,10 @@ and delivery policies described in [Local agent hosting](docs/host-runtime.md).
 
 </details>
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for reporting bugs, proposing features, running checks and opening pull requests. Coding agents should also read [AGENTS.md](AGENTS.md).
+
 ## License
 
 Senate is open source and distributed under the [MIT License](https://opensource.org/licenses/MIT).

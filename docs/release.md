@@ -8,22 +8,10 @@ publish) is done by hand, on the owner's word, and the script does none of it.
 ## Native host dependency
 
 [Agentamer](https://github.com/oops-rs/agentamer) is released independently.
-While 0.1.0 is unpublished, Stage A development uses a command-line patch
-from the Senate workspace with a sibling `agentamer` checkout.
-
-```sh
-cargo --config 'patch.crates-io.agentamer.path="../agentamer"' check --locked --workspace --all-targets
-```
-
-Keep the patch out of the manifests and committed Cargo configuration.
-The local lock entry has no source or checksum. An offline registry rehearsal
-in a disposable copy can test the packaged crate, but its lockfile stays there.
-
-1. Publish `agentamer` 0.1.0 to crates.io from `oops-rs/agentamer`.
-2. In Senate, run `cargo update -p agentamer` without the patch.
-3. Verify the 0.1.0 entry in `Cargo.lock` has Cargo's crates.io registry source
-   and a checksum matching the published archive. Commit the updated lockfile.
-4. Run the Senate regression gates below without a patch, then release Senate.
+If Senate needs an unreleased change, publish Agentamer first. Update the
+workspace dependency and lockfile, then verify that the `agentamer` entry in
+`Cargo.lock` has a crates.io registry source and checksum. Keep local path
+overrides out of commits and run the release checks without them.
 
 ## 1. Before
 
