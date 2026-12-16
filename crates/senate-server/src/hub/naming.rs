@@ -3,6 +3,20 @@
 use super::*;
 use senate_core::{CommitteeSeatPolicy, SeatNamingContext};
 
+fn alias_owner<'a>(roster: &'a Roster, owner: &'a Name, policy: &CommitteeSeatPolicy) -> &'a str {
+    if policy
+        .default_alias_template
+        .as_deref()
+        .is_some_and(|s| s.contains('·'))
+    {
+        return senate_core::committee_seat::workspace_owner(
+            owner,
+            roster.principal(owner).and_then(|p| p.display_name()),
+        );
+    }
+    owner.as_str()
+}
+
 /// Even with a numeric suffix, codex-*, claude-*, etc. are reserved
 /// primaries. Keep runtime-first templates usable without impersonating one.
 fn numbered(base: &str, index: u32) -> Option<SenatorName> {
@@ -13,7 +27,7 @@ fn numbered(base: &str, index: u32) -> Option<SenatorName> {
     };
     let format_name = |stem: &str| {
         let end = stem.floor_char_boundary(Name::MAX_BYTES - suffix.len());
-        format!("{}{suffix}", stem[..end].trim_end_matches('-'))
+        format!("{}{suffix}", stem[..end].trim_end_matches(['-', '·']))
             .parse::<SenatorName>()
             .ok()
     };
@@ -112,7 +126,9 @@ impl ServerHub {
         let Some(base) = policy.render_default_alias(&SeatNamingContext {
             dir: beat.and_then(|b| b.dir.as_deref()),
             branch: beat.and_then(|b| b.branch.as_deref()),
-            owner: roster.owner_of(agent).map(Name::as_str),
+            owner: roster
+                .owner_of(agent)
+                .map(|owner| alias_owner(&roster, owner, &policy)),
             runtime: runtime(agent),
         }) else {
             return Ok(());
@@ -215,7 +231,7 @@ pub(super) fn name_child_seats(
         let Some(base) = policy.render_default_alias(&SeatNamingContext {
             dir: seat.dir.as_deref(),
             branch: seat.branch.as_deref(),
-            owner: Some(known.speaker.as_str()),
+            owner: Some(alias_owner(roster, known.speaker.name(), policy)),
             runtime: runtime(&seat.senator),
         }) else {
             continue;

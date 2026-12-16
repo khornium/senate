@@ -246,7 +246,10 @@ impl ChatMount {
 #[derive(Clone)]
 pub struct ChatGateway {
     inner: Arc<Inner>,
+    join_message: Option<JoinMessage>,
 }
+
+type JoinMessage = fn(&str, Option<&str>) -> String;
 
 struct Inner {
     surface: Arc<dyn ChatSurface>,
@@ -342,6 +345,7 @@ impl ChatGateway {
         let (direct_tx, direct_rx) = mpsc::channel(UNBOUND_CAPACITY);
         let platform = surface.platform().to_owned();
         Self {
+            join_message: None,
             inner: Arc::new(Inner {
                 surface,
                 platform,
@@ -365,6 +369,79 @@ impl ChatGateway {
     pub fn with_membership_policy(self, policy: MembershipPolicy) -> Self {
         *lock(&self.inner.policy) = policy;
         self
+    }
+
+    /// Opt in to one notice per newly admitted agent in each bound group.
+    #[must_use]
+    pub fn with_join_messages(mut self, render: JoinMessage) -> Self {
+        self.join_message = Some(render);
+        self
+    }
+
+    async fn announce_join(
+        &self,
+        hub: &dyn Hub,
+        committee: CommitteeId,
+        agent: senate_core::SenatorName,
+        groups: Vec<String>,
+        render: JoinMessage,
+    ) -> anyhow::Result<()> {
+        let roster = hub.roster().await?;
+        if !roster.is_agent(&agent) || roster.built_in() == Some(&agent) {
+            return Ok(());
+        }
+        // The join command may publish the duty immediately after admission.
+        for attempt in 0..=5 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let Some(seat) = hub
+                .presence(&committee)
+                .await?
+                .agents
+                .into_iter()
+                .find(|p| p.agent == agent)
+            else {
+                return Ok(());
+            };
+            let aliases = hub.aliases().await?;
+            let alias = aliases.alias_of(&committee, &agent);
+            if attempt < 5 && (seat.duty.is_none() || (agent.is_session_name() && alias.is_none()))
+            {
+                continue;
+            }
+            let body = render(alias.unwrap_or(&agent).as_str(), seat.duty.as_deref());
+            let surface = RecordingSurface {
+                inner: self.inner.clone(),
+            };
+            for group_id in groups {
+                // Keep the same platform idempotency key across transient failures.
+                let id = EventId::new().to_string();
+                for retry in 0..3 {
+                    if self.committee_of(&group_id).as_ref() != Some(&committee) {
+                        break;
+                    }
+                    let target = PostTarget::NewRoot {
+                        group_id: group_id.clone(),
+                    };
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        surface.post(target, &body, &id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => break,
+                        Ok(Err(SurfaceError::Unavailable(_))) | Err(_) if retry < 2 => {
+                            tokio::time::sleep(Duration::from_secs(1 << retry)).await;
+                        }
+                        result => {
+                            tracing::warn!(%committee, %agent, ?result, "could not post agent join");
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        Ok(())
     }
 
     pub fn platform(&self) -> &str {
@@ -501,6 +578,8 @@ impl Component for ChatGateway {
     async fn run(&self, ctx: ComponentContext) -> anyhow::Result<()> {
         // Subscribe before reading, so no binding falls between the two.
         let mut log = ctx.hub.subscribe();
+        let mut joins = self.join_message.and_then(|_| ctx.hub.subscribe_joins());
+        let mut notices = tokio::task::JoinSet::new();
         *lock(&self.inner.fresh) = Some(ctx.hub.subscribe());
         *lock(&self.inner.stop) = ctx.shutdown.clone();
         let table = BindingTable::rebuild(ctx.hub.as_ref(), &self.inner.platform).await?;
@@ -509,6 +588,36 @@ impl Component for ChatGateway {
         loop {
             let received = tokio::select! {
                 () = ctx.shutdown.cancelled() => return Ok(()),
+                result = notices.join_next(), if !notices.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        tracing::warn!(%error, "agent join task failed");
+                    }
+                    continue;
+                }
+                join = async { match &mut joins {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                } }, if notices.len() < 32 => {
+                    match join {
+                        Ok((committee, agent)) => {
+                            self.inner.drain_fresh();
+                            let groups: Vec<_> = lock(&self.inner.state).table.groups.iter()
+                                .filter(|(_, c)| **c == committee).map(|(id, _)| id.clone()).collect();
+                            if !groups.is_empty() && let Some(render) = self.join_message {
+                                let gateway = self.clone();
+                                let hub = ctx.hub.clone();
+                                notices.spawn(async move {
+                                    if let Err(error) = gateway.announce_join(hub.as_ref(), committee, agent, groups, render).await {
+                                        tracing::warn!(%error, "could not prepare agent join");
+                                    }
+                                });
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => tracing::warn!(skipped, "agent join feed lagged"),
+                        Err(broadcast::error::RecvError::Closed) => joins = None,
+                    }
+                    continue;
+                }
                 received = log.recv() => received,
             };
             match received {

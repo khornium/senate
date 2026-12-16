@@ -3,6 +3,8 @@
 use super::*;
 use crate::config::AgentDefaults;
 use anyhow::ensure;
+use senate_core::committee_seat::{WORKSPACE_ALIAS, workspace_owner};
+use senate_core::{CommitteeSeatPolicy, SeatNamingContext};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -98,12 +100,23 @@ pub(super) fn join(
                 .as_ref()
                 .or_else(|| cfg.as_ref().map(|c| &c.person))
                 .context("请先配置账号或指定 --owner")?;
-            let branch = runtime(false)?.block_on(crate::checkpoint::branch(&root));
-            let label = branch.map(|b| format!("@分支:{b}")).unwrap_or_default();
-            println!("{owner}@{dir}{label}");
             let pinned = fs::read_to_string(root.join(".senate/agent")).ok();
             if let Some(name) = alias.as_deref().or(pinned.as_deref()) {
                 println!("固定别名：{}（优先显示）", binding::parse_pin(name.trim())?);
+            } else {
+                let (branch, display) = runtime(false)?.block_on(async {
+                    let branch = crate::checkpoint::branch(&root).await;
+                    let display = match cfg.as_ref() {
+                        Some(c) if opts.owner.is_none() && c.person == *owner => {
+                            preview_display(c).await
+                        }
+                        _ => None,
+                    };
+                    (branch, display)
+                });
+                let label = preview_alias(owner, display.as_deref(), dir, branch.as_deref())
+                    .context("无法生成工作区别名，请指定 --alias")?;
+                println!("{label}");
             }
             if let Some(team) = defaults.team {
                 println!("所属团队：{team}");
@@ -119,6 +132,51 @@ pub(super) fn join(
         }
     }
     run_join(committee, opts.session, alias, duty, private, output)
+}
+
+// An offline preview still works with the handle. Never send repository hints.
+async fn preview_display(cfg: &BridgeConfig) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        person: Name,
+        person_names: senate_core::PersonNames,
+    }
+    let base = cfg.server_url.trim_end_matches('/');
+    let profile = commons::client(base)
+        .ok()?
+        .get(format!("{base}/v1/me"))
+        .timeout(std::time::Duration::from_secs(3))
+        .bearer_auth(&cfg.token)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Profile>()
+        .await
+        .ok()?;
+    if profile.person != cfg.person {
+        return None;
+    }
+    profile.person_names.get(&cfg.person).map(str::to_owned)
+}
+
+fn preview_alias(
+    owner: &Name,
+    display: Option<&str>,
+    dir: &str,
+    branch: Option<&str>,
+) -> Option<String> {
+    CommitteeSeatPolicy {
+        default_alias_template: Some(WORKSPACE_ALIAS.into()),
+        ..Default::default()
+    }
+    .render_default_alias(&SeatNamingContext {
+        owner: Some(workspace_owner(owner, display)),
+        dir: Some(dir),
+        branch,
+        runtime: None,
+    })
 }
 
 fn describe(root: &Path, dir: &str, defaults: &AgentDefaults, refresh: bool) -> Option<String> {
@@ -417,6 +475,20 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_uses_workspace_alias() -> anyhow::Result<()> {
+        let owner = Name::new("alice")?;
+        assert_eq!(
+            preview_alias(&owner, Some("李小明"), "api-test", Some("feat/API")).as_deref(),
+            Some("李小明·api-test·feat-api")
+        );
+        assert_eq!(
+            preview_alias(&owner, None, "api-test", None).as_deref(),
+            Some("alice·api-test")
+        );
+        Ok(())
+    }
 
     #[test]
     fn project_rules_precede_profile_and_preserve_manual_overrides() -> anyhow::Result<()> {

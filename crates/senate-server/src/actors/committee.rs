@@ -104,7 +104,7 @@ pub(crate) enum CommitteeMsg {
     /// Re-evaluate every lease.
     PresenceTick,
     /// Record activity and re-evaluate the lease in seat-change order.
-    Heartbeat(Heartbeat, RpcReplyPort<Result<(), LogError>>),
+    Heartbeat(Heartbeat, RpcReplyPort<Result<bool, LogError>>),
     IsUnseated(SenatorName, RpcReplyPort<bool>),
     RetiredSeats(RpcReplyPort<Vec<(SenatorName, Seq)>>),
     /// Whether the committee is archived: the seq it was archived at.
@@ -151,7 +151,7 @@ pub(crate) enum CommitteeMsg {
         change: CommitteeSeatChange,
         id: EventId,
         locale: Locale,
-        reply: RpcReplyPort<Result<CommitteeSeatInfo, LogError>>,
+        reply: RpcReplyPort<Result<(CommitteeSeatInfo, bool), LogError>>,
     },
     /// Each agent's presence, lag measured against the head.
     Presence(RpcReplyPort<(Seq, Vec<AgentPresence>)>),
@@ -189,6 +189,8 @@ pub(crate) struct CommitteeState {
     watchers: Vec<(ConnId, Option<Name>, mpsc::Sender<Arc<Event>>)>,
     leases: Leases,
     seats: CommitteeSeats,
+    /// Restored from durable heartbeats and explicit seats, independent of leases.
+    joined: BTreeSet<SenatorName>,
     chair: ChairView,
     /// Whether the committee is archived ([`CommitteeArchive`]).
     archive: ArchiveFold,
@@ -546,6 +548,7 @@ impl CommitteeState {
             .presence
             .set_unseated(&self.args.committee, &change.senator, unseated);
         if unseated {
+            self.joined.remove(&change.senator);
             if let Some(proxy) = self.proxies.remove(&change.senator)
                 && proxy
                     .cast(ProxyMsg::Retire(Arc::new(event.clone())))
@@ -556,15 +559,16 @@ impl CommitteeState {
             self.leases.unseat(&change.senator);
             self.seat_logged = self.leases.agents().next().is_some();
         } else {
+            self.joined.insert(change.senator.clone());
             self.leases.join(&change.joined_presence(event), event.seq);
             self.seat_logged = true;
         }
     }
 
-    async fn heartbeat(&mut self, heartbeat: Heartbeat) -> Result<(), LogError> {
+    async fn heartbeat(&mut self, heartbeat: Heartbeat) -> Result<bool, LogError> {
         let agent = &heartbeat.agent;
         if self.seats.is_unseated(agent) {
-            return Ok(());
+            return Ok(false);
         }
         if self.archive.archived().is_some() && !heartbeat.left {
             return Err(LogError::Invalid(self.archived_refusal()));
@@ -576,7 +580,7 @@ impl CommitteeState {
             self.args.presence.leave(&self.args.committee, agent);
             self.leases.leave(agent, Instant::now(), heartbeat.paused);
             self.check_lease(agent).await;
-            return Ok(());
+            return Ok(false);
         }
         self.args
             .presence
@@ -590,10 +594,12 @@ impl CommitteeState {
         );
         self.contact(agent).await;
         self.check_lease(agent).await;
+        let agent = agent.clone();
         self.args
             .store
             .record_heartbeat(&self.args.committee, heartbeat, senate_log::now())
-            .await
+            .await?;
+        Ok(self.joined.insert(agent))
     }
 
     fn seat_policy_snapshot(&self) -> SeatPolicySnapshot {
@@ -1033,6 +1039,11 @@ impl Actor for CommitteeActor {
         }
         tracing::debug!(committee = %args.committee, %head, "committee writer started");
         Ok(CommitteeState {
+            joined: beats
+                .into_keys()
+                .chain(active.into_iter().map(|p| p.agent))
+                .filter(|a| !seats.is_unseated(a))
+                .collect(),
             args,
             fanned: head,
             proxies: HashMap::new(),
@@ -1295,8 +1306,15 @@ impl Actor for CommitteeActor {
                     return Ok(());
                 }
                 let event = state.seat_event(&change, id, locale);
+                let fresh = change.action == CommitteeSeatAction::Join
+                    && !state.joined.contains(&change.senator);
                 match state.commit(event).await {
-                    Ok(appended) => reply_or_log(reply, state.seat_receipt(change, appended)),
+                    Ok(appended) => reply_or_log(
+                        reply,
+                        state
+                            .seat_receipt(change, appended)
+                            .map(|info| (info, fresh)),
+                    ),
                     Err(error) => {
                         reply_or_log(reply, Err(error));
                         // The store might have committed before losing its acknowledgement.

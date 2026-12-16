@@ -79,7 +79,7 @@ impl FromStr for SenatorName {
         if s.contains('/') {
             return Err(SenatorNameError::Path(s.to_string()));
         }
-        Self::new(Name::new(s)?)
+        Self::new(Name::senator_segment(s)?)
     }
 }
 
@@ -118,6 +118,23 @@ impl<'de> Deserialize<'de> for SenatorName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_alias_round_trips_without_relaxing_handles() {
+        let raw = "李小明·senate·feat-native-commons-cli";
+        let alias = raw.parse::<SenatorName>().unwrap();
+        assert!(Name::new(raw).is_err());
+        let json = serde_json::to_string(&alias).unwrap();
+        assert_eq!(serde_json::from_str::<SenatorName>(&json).unwrap(), alias);
+        for bad in ["·repo", "a·", "a··b", "a·-b", "a·b/c", "a·b c", "a·@b"] {
+            assert!(bad.parse::<SenatorName>().is_err(), "{bad}");
+        }
+        assert!(
+            format!("a·{}", "中".repeat(21))
+                .parse::<SenatorName>()
+                .is_err()
+        );
+    }
 
     #[test]
     fn a_senator_is_one_flat_name() {

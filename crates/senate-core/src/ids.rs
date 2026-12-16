@@ -147,6 +147,15 @@ validated_id!(
 );
 
 impl Name {
+    /// Only senator addresses may contain workspace alias separators.
+    /// Keep person handles, Senate names and other Name inputs unchanged.
+    pub(crate) fn senator_segment(value: &str) -> Result<Self, IdError> {
+        if value.len() <= MAX_LEN && value.contains('·') && value.split('·').all(valid_name) {
+            return Ok(Self(value.to_owned()));
+        }
+        Self::new(value)
+    }
+
     /// Maximum UTF-8 byte length of a name, including any collision suffix.
     pub const MAX_BYTES: usize = MAX_LEN;
 

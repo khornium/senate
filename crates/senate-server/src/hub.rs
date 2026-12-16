@@ -115,6 +115,7 @@ pub struct ServerHub {
     supervisor: ActorRef<SupervisorMsg>,
     registry: Arc<Registry>,
     events: broadcast::Sender<Event>,
+    joins: broadcast::Sender<(CommitteeId, SenatorName)>,
     presence: Arc<Presence>,
     seats: Arc<Seats>,
     locale: Locale,
@@ -346,6 +347,7 @@ impl ServerHub {
             supervisor,
             registry,
             events,
+            joins: broadcast::channel(1024).0,
             presence,
             seats,
             locale,
@@ -1640,14 +1642,18 @@ impl ServerHub {
         committee: &CommitteeId,
         heartbeat: Heartbeat,
     ) -> Result<(), HubError> {
-        self.ask_writer(committee, |reply| {
-            CommitteeMsg::Heartbeat(heartbeat.clone(), reply)
-        })
-        .await?
-        .map_err(log_error)?;
+        let fresh = self
+            .ask_writer(committee, |reply| {
+                CommitteeMsg::Heartbeat(heartbeat.clone(), reply)
+            })
+            .await?
+            .map_err(log_error)?;
         if !heartbeat.left {
             self.name_session(committee, &heartbeat.agent, Some(&heartbeat))
                 .await;
+            if fresh {
+                let _ = self.joins.send((committee.clone(), heartbeat.agent));
+            }
         }
         Ok(())
     }
@@ -1981,7 +1987,7 @@ impl ServerHub {
         id: EventId,
         keep_alias: bool,
     ) -> Result<CommitteeSeatInfo, HubError> {
-        let mut info = self
+        let (mut info, fresh) = self
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
                 id: id.clone(),
@@ -1992,6 +1998,9 @@ impl ServerHub {
             .map_err(log_error)?;
         if info.action == senate_core::CommitteeSeatAction::Join {
             self.name_session(committee, &info.senator, None).await;
+            if fresh && !info.duplicate {
+                let _ = self.joins.send((committee.clone(), info.senator.clone()));
+            }
         } else if !keep_alias {
             info.removed_aliases = self
                 .remove_all_aliases_on_committee(committee, &info.senator)
@@ -2238,6 +2247,10 @@ impl Hub for ServerHub {
 
     async fn get(&self, committee: &CommitteeId, seq: Seq) -> Result<Option<Event>, HubError> {
         self.store.get(committee, seq).await.map_err(log_error)
+    }
+
+    fn subscribe_joins(&self) -> Option<broadcast::Receiver<(CommitteeId, SenatorName)>> {
+        Some(self.joins.subscribe())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {

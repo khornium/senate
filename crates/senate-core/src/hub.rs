@@ -107,6 +107,11 @@ pub trait Hub: Send + Sync + 'static {
     /// its cursor.
     fn subscribe(&self) -> broadcast::Receiver<Event>;
 
+    /// Live first heartbeats and explicit admissions, excluding reconnects.
+    fn subscribe_joins(&self) -> Option<broadcast::Receiver<(CommitteeId, SenatorName)>> {
+        None
+    }
+
     /// Committees that have at least one event.
     async fn committees(&self) -> Result<Vec<CommitteeId>, HubError>;
 

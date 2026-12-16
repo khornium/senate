@@ -1,5 +1,15 @@
 //! An explicit change to one agent's seat on a committee.
 
+/// Commons uses the same template for preview, registration and display.
+pub const WORKSPACE_ALIAS: &str = "{owner}·{dir}·{branch}";
+
+/// Only display names that are valid address components can replace a handle.
+pub fn workspace_owner<'a>(owner: &'a Name, display: Option<&'a str>) -> &'a str {
+    display
+        .filter(|s| Name::new(*s).is_ok())
+        .unwrap_or(owner.as_str())
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -328,8 +338,10 @@ impl CommitteeSeatPolicy {
     pub fn render_default_alias(&self, ctx: &SeatNamingContext<'_>) -> Option<String> {
         let mut template = self.alias_template()?;
         let mut alias = String::new();
-        let mut separator = false;
+        let mut separator = None;
         'parts: while !template.is_empty() {
+            // Only template literals separate fields. A '·' in a branch is data.
+            let field_break = template.starts_with('·');
             let part = if let Some((token, value)) = [
                 ("{dir}", ctx.dir),
                 ("{branch}", ctx.branch),
@@ -348,15 +360,18 @@ impl CommitteeSeatPolicy {
             };
             for c in part.chars().map(|c| c.to_ascii_lowercase()) {
                 if !(c.is_ascii_alphanumeric() || crate::ids::uncased_letter(c)) {
-                    separator = !alias.is_empty();
+                    if !alias.is_empty() && (field_break || separator.is_none()) {
+                        separator = Some(if field_break { '·' } else { '-' });
+                    }
                     continue;
                 }
-                if alias.len() + usize::from(separator) + c.len_utf8() > Name::MAX_BYTES {
+                if alias.len() + separator.map_or(0, char::len_utf8) + c.len_utf8()
+                    > Name::MAX_BYTES
+                {
                     break 'parts;
                 }
-                if separator {
-                    alias.push('-');
-                    separator = false;
+                if let Some(sep) = separator.take() {
+                    alias.push(sep);
                 }
                 alias.push(c);
             }
@@ -603,6 +618,29 @@ mod archive_tests {
         assert!(!fold.is_private());
         assert!(fold.allows_person(&bob));
         assert_eq!(fold.changed_at(), Some(Seq(3)));
+    }
+
+    #[test]
+    fn workspace_alias_separators_come_only_from_the_template() {
+        let policy = CommitteeSeatPolicy {
+            default_alias_template: Some("{owner}·{dir}·{branch}".into()),
+            ..Default::default()
+        };
+        let mut ctx = SeatNamingContext {
+            owner: Some("李小明"),
+            dir: Some("Senate"),
+            branch: Some("feat/native-commons-cli"),
+            runtime: None,
+        };
+        assert_eq!(
+            policy.render_default_alias(&ctx).unwrap(),
+            "李小明·senate·feat-native-commons-cli"
+        );
+        ctx.dir = None;
+        ctx.branch = Some("fix/·42");
+        assert_eq!(policy.render_default_alias(&ctx).unwrap(), "李小明·fix-42");
+        ctx.branch = None;
+        assert_eq!(policy.render_default_alias(&ctx).unwrap(), "李小明");
     }
 
     #[test]
