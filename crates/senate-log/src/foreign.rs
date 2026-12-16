@@ -20,6 +20,7 @@ pub(crate) const EVENT_COLUMNS: &[&str] = &[
     "kind",
     "from_addr",
     "thread",
+    "body",
     "envelope",
 ];
 
@@ -60,6 +61,22 @@ pub(crate) fn sqlite_refusal(
             "it is at schema version {user_version}, which this Senate does not know"
         ));
     }
+    // v2 converted names in place. v4 added only an index.
+    for table in [
+        "log_meta",
+        "committee_heads",
+        "events",
+        "cursors",
+        "mirrors",
+        "heartbeats",
+    ]
+    .into_iter()
+    .chain((user_version >= 3).then_some("registry"))
+    {
+        if !tables.iter().any(|name| name == table) {
+            return Some(format!("it has no `{table}` table"));
+        }
+    }
     let Some(events) = events else {
         return Some("it has no `events` table".to_owned());
     };
@@ -93,7 +110,19 @@ mod tests {
         assert_eq!(sqlite_refusal(0, &[], None, 1), None);
         let events = senate_events();
         assert_eq!(
-            sqlite_refusal(1, &cols(&["events", "log_meta"]), Some(&events), 1),
+            sqlite_refusal(
+                1,
+                &cols(&[
+                    "events",
+                    "log_meta",
+                    "committee_heads",
+                    "cursors",
+                    "mirrors",
+                    "heartbeats"
+                ]),
+                Some(&events),
+                1
+            ),
             None
         );
     }

@@ -35,14 +35,15 @@
 //! is recognised by its rollout transcript ([`detect_runtime`]).
 //!
 //! agy runs `hook session-start|user-prompt-submit --runtime agy` as its
-//! SessionStart and PreInvocation hooks (`~/.gemini/config/hooks.json`):
+//! SessionStart and PreInvocation hooks (scoped or globally installed):
 //! camelCase input naming the root `conversationId`, and `injectSteps` for
-//! output ([`agy_output`]). It takes what is waiting for it there, before
+//! output (`agy_output`). It takes what is waiting for it there, before
 //! each model call. A Senate-hosted agy's hook also names its host
 //! ([`crate::host::HOSTED_AGY_ENV`]): agy picks its own conversation ID, and
 //! the host's launch learns it from that first hook.
 //!
-//! Hook failures exit 0 with no output. A stalled stdin read has one
+//! If daemon IPC fails, an authenticated fresh agy still terminates its
+//! seed prompt. Other hook failures exit 0 with no output. A stalled stdin read has one
 //! second, followed by up to 200 ms of best-effort diagnostics.
 //! In a companion session (`SENATE_COMPANION` set, [`crate::companion`])
 //! it does nothing at all.
@@ -50,9 +51,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentamer::harness::claude::approval_signal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::host_approval::observed_at;
 use crate::ipc::{self, ClaudeApprovalSignal, HookEvent, HookReply, HookReport, Request};
@@ -70,6 +71,7 @@ pub const ANCESTOR_DEPTH: usize = 3;
 #[serde(rename_all = "snake_case")]
 pub enum HookKind {
     SessionStart,
+    #[cfg_attr(feature = "clap", value(alias = "pre-invocation"))]
     UserPromptSubmit,
     SessionEnd,
     HostedApproval,
@@ -110,6 +112,10 @@ pub struct HookInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgyHookInput {
+    last_user_input: Option<String>,
+    invocation_num: Option<u64>,
+    initial_num_steps: Option<u64>,
+    root_conversation_id: Option<String>,
     conversation_id: String,
     cwd: Option<PathBuf>,
     transcript_path: Option<String>,
@@ -117,7 +123,25 @@ struct AgyHookInput {
     workspace_paths: Vec<PathBuf>,
 }
 
+pub(crate) const AGY_WAKE: &str = "agy-wake";
+pub(crate) const AGY_BOOTSTRAP_INPUT: &str = "agy-bootstrap-input";
+
 impl AgyHookInput {
+    fn root(&self) -> bool {
+        self.root_conversation_id
+            .as_ref()
+            .is_none_or(|id| id == &self.conversation_id)
+    }
+
+    fn bootstrap_input(&self) -> bool {
+        // SessionStart hooks can replace lastUserInput. The first model
+        // call of *every* turn is zero, so also require the armed host
+        // below. Later turns have history even if the seed Stop was lost.
+        self.root()
+            && self.invocation_num.is_none_or(|n| n == 0)
+            && self.initial_num_steps.is_none_or(|n| n <= 1)
+    }
+
     /// The input as Claude Code's. `cwd` is `None` when agy gave none:
     /// its TUI (1.5.14) sends an empty `cwd` and no `workspacePaths`, while
     /// its print mode sends both.
@@ -132,6 +156,11 @@ impl AgyHookInput {
         }
         Some(HookInput {
             session_id: Some(session::agy_session_key(&self.conversation_id)?),
+            source: (self.root()
+                && self.invocation_num.is_none_or(|n| n == 0)
+                && self.last_user_input.as_deref().map(str::trim)
+                    == Some(crate::host::control::WAKE_LINE))
+            .then(|| AGY_WAKE.to_owned()),
             cwd,
             transcript_path: self.transcript_path,
             ..HookInput::default()
@@ -305,6 +334,77 @@ pub fn output_for(kind: HookKind, context: &str) -> String {
     .to_string()
 }
 
+fn terminate_agy() -> String {
+    json!({"terminationBehavior":"terminate"}).to_string()
+}
+
+// Environment pins are necessary but cannot authenticate a caller alone.
+fn local_agy(socket: &Path, input: &AgyHookInput) -> Option<(crate::Paths, EventId)> {
+    input.root().then(|| verified_agy_host(socket))?
+}
+
+pub(crate) fn verified_agy_host(socket: &Path) -> Option<(crate::Paths, EventId)> {
+    let paths = crate::Paths::new(socket.parent()?);
+    let id = env_nonempty(crate::host::HOSTED_AGY_ENV)?.parse().ok()?;
+    let home = std::env::var_os(crate::paths::HOSTED_HOME_ENV).filter(|v| !v.is_empty())?;
+    if !crate::paths::same_home(Path::new(&home), paths.home()) {
+        return None;
+    }
+    let actor = crate::host::actor_owner(&paths, &id)?;
+    let ancestors = crate::kernel_process::ancestors(std::process::id(), ANCESTOR_DEPTH).ok()?;
+    (ancestors.iter().any(|p| p.pid == actor.pid) && actor.live()).then_some((paths, id))
+}
+
+fn active_hosted_agy_seed(socket: &Path, input: &AgyHookInput) -> bool {
+    input.bootstrap_input()
+        && local_agy(socket, input).is_some_and(|(paths, id)| {
+            session::agy_session_key(&input.conversation_id)
+                .and_then(|key| Runtime::Agy.native_id(&key).map(str::to_owned))
+                .is_some_and(|conv| crate::host::local_seed_active(&paths, &id, &conv))
+        })
+}
+
+/// The hosted seed may have to wait for the launch to publish.
+pub fn hosted_agy_seed(
+    kind: HookKind,
+    socket: &Path,
+    stdin: &str,
+    runtime: Option<Runtime>,
+) -> bool {
+    runtime == Some(Runtime::Agy)
+        && kind == HookKind::UserPromptSubmit
+        && !skip_hook(socket)
+        && serde_json::from_str::<AgyHookInput>(stdin)
+            .is_ok_and(|input| active_hosted_agy_seed(socket, &input))
+}
+
+fn record_seed(socket: &Path, stdin: &str) -> Option<String> {
+    use crate::host::SeedState;
+    let input: AgyHookInput = serde_json::from_str(stdin).ok()?;
+    if !input.bootstrap_input() {
+        return None;
+    }
+    let (paths, id) = local_agy(socket, &input)?;
+    let key = session::agy_session_key(&input.conversation_id)?;
+    let conversation = Runtime::Agy.native_id(&key)?;
+    let state =
+        crate::host::update_local_seed(&paths, &id, conversation, SeedState::Terminating).ok()?;
+    (state == SeedState::Terminating).then(terminate_agy)
+}
+
+/// Recover a verified fresh seed when IPC or the entire hook times out.
+pub fn timeout_fallback(
+    kind: HookKind,
+    socket: &Path,
+    stdin: &str,
+    runtime: Option<Runtime>,
+) -> Option<String> {
+    if kind != HookKind::UserPromptSubmit || runtime != Some(Runtime::Agy) || skip_hook(socket) {
+        return None;
+    }
+    record_seed(socket, stdin)
+}
+
 /// What an agy hook prints: `injectSteps` for agy to add to the
 /// conversation. A `systemMessage` step carries system authority there, so
 /// only the identity Senate itself constructs goes in one. Everything else
@@ -312,6 +412,20 @@ pub fn output_for(kind: HookKind, context: &str) -> String {
 /// `userMessage` step, already framed as peer input, the way agy's own
 /// `send-message` would put it.
 fn agy_output(kind: HookKind, reply: &HookReply) -> Option<String> {
+    if reply.agy_bootstrap == Some(ipc::AgyBootstrap::TerminateWake) {
+        // An empty system step lets the restored TUI settle back to idle.
+        return Some(json!({"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":""}}}],"terminationBehavior":"terminate"}).to_string());
+    }
+    if reply.agy_bootstrap == Some(ipc::AgyBootstrap::Warming) {
+        return reply.context.as_ref().map(|note| {
+            json!({"injectSteps":[{"systemMessage":{"systemMessage":note}}]}).to_string()
+        });
+    }
+    if kind == HookKind::UserPromptSubmit
+        && reply.agy_bootstrap == Some(ipc::AgyBootstrap::Terminate)
+    {
+        return Some(terminate_agy());
+    }
     let mut steps = Vec::new();
     if kind == HookKind::SessionStart
         && let Some(committee) = reply.session.committee()
@@ -336,15 +450,30 @@ async fn turn_end(
     runtime: Option<Runtime>,
     timeouts: HookTimeouts,
 ) -> Option<String> {
-    if std::env::var_os(crate::companion::ENV_COMPANION).is_some() {
+    if skip_hook(daemon_socket) {
         return None;
     }
     let session_id = if runtime == Some(Runtime::Agy) {
         let input = serde_json::from_str::<AgyHookInput>(stdin).ok()?;
-        session::agy_session_key(&input.conversation_id)?
+        if !input.root() {
+            return None;
+        }
+        let key = session::agy_session_key(&input.conversation_id)?;
+        if let Some((paths, id)) = local_agy(daemon_socket, &input)
+            && let Err(error) = crate::host::update_local_seed(
+                &paths,
+                &id,
+                Runtime::Agy.native_id(&key)?,
+                crate::host::SeedState::Stopped,
+            )
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%id, %error, "ignoring unrelated local agy Stop");
+        }
+        key
     } else {
         let raw: Value = serde_json::from_str(stdin).ok()?;
-        let input: HookInput = serde_json::from_value(raw.clone()).ok()?;
+        let input: HookInput = HookInput::deserialize(&raw).ok()?;
         let detected = runtime.unwrap_or_else(|| detect_runtime(&input));
         if is_subagent_hook(&raw, detected, input.transcript_path.as_deref()) {
             return None;
@@ -380,6 +509,17 @@ async fn turn_end(
     })
 }
 
+fn skip_hook(socket: &Path) -> bool {
+    std::env::var_os(crate::companion::ENV_COMPANION).is_some()
+        || std::env::var_os(crate::paths::HOSTED_HOME_ENV)
+            .filter(|v| !v.is_empty())
+            .is_some_and(|owner| {
+                socket
+                    .parent()
+                    .is_none_or(|home| !crate::paths::same_home(Path::new(&owner), home))
+            })
+}
+
 /// Run one hook against the daemon at `daemon_socket`. Returns the line to
 /// print on stdout, or `None` (print nothing). Never fails.
 pub async fn run(
@@ -403,6 +543,9 @@ pub async fn run_as(
     runtime: Option<Runtime>,
     timeouts: HookTimeouts,
 ) -> Option<String> {
+    if skip_hook(daemon_socket) {
+        return None;
+    }
     if kind == HookKind::Stop {
         return turn_end(daemon_socket, stdin, runtime, timeouts).await;
     }
@@ -415,9 +558,10 @@ pub async fn run_as(
         return None;
     }
     // Connect before asking git anything: a down daemon costs milliseconds.
-    let mut client = ipc::IpcClient::connect(daemon_socket, timeouts.connect)
-        .await
-        .ok()?;
+    let offline = || timeout_fallback(kind, daemon_socket, stdin, runtime);
+    let Ok(mut client) = ipc::IpcClient::connect(daemon_socket, timeouts.connect).await else {
+        return offline();
+    };
     let request = prepare(kind, daemon_socket, stdin, env, runtime, timeouts.git).await?;
     match kind {
         HookKind::SessionEnd => {
@@ -426,11 +570,17 @@ pub async fn run_as(
         }
         _ => {
             // Nothing comes back for a session Senate does not serve.
-            let reply: HookReply = client
+            let Ok(Some(reply)) = client
                 .call::<Option<HookReply>>(&request, timeouts.request)
                 .await
-                .ok()??;
+            else {
+                return offline();
+            };
             if reply.session.runtime == Runtime::Agy {
+                // The matching Stop might run while the daemon is down.
+                if reply.agy_bootstrap == Some(ipc::AgyBootstrap::Terminate) {
+                    let _ = record_seed(daemon_socket, stdin);
+                }
                 return agy_output(kind, &reply);
             }
             reply.context.map(|context| output_for(kind, &context))
@@ -449,7 +599,7 @@ pub async fn prepare(
 ) -> Option<Request> {
     // A companion session (a headless fork the daemon runs) is not an
     // interactive session: it must not register, nor take pushes.
-    if std::env::var_os(crate::companion::ENV_COMPANION).is_some() {
+    if skip_hook(daemon_socket) {
         return None;
     }
     if kind == HookKind::HostedApproval {
@@ -474,25 +624,30 @@ pub async fn prepare(
             signal,
         });
     }
-    let (input, raw_hook): (HookInput, Option<Value>) = if runtime == Some(Runtime::Agy) {
-        // Antigravity's Stop ends an invocation, not the conversation.
-        if kind == HookKind::SessionEnd {
-            return None;
-        }
-        let mut input = serde_json::from_str::<AgyHookInput>(stdin)
-            .ok()?
-            .normalize()?;
-        if input.cwd.is_none() {
-            // agy runs its hooks in the directory of hooks.json; agy itself
-            // runs where the session works.
-            input.cwd = session::ancestor_cwd(git_timeout).await;
-        }
-        (input, None)
-    } else {
-        let raw: Value = serde_json::from_str(stdin).ok()?;
-        let input: HookInput = serde_json::from_value(raw.clone()).ok()?;
-        (input, Some(raw))
-    };
+    let (input, raw_hook, fresh_agy_seed): (HookInput, Option<Value>, bool) =
+        if runtime == Some(Runtime::Agy) {
+            // Antigravity's Stop ends an invocation, not the conversation.
+            if kind == HookKind::SessionEnd {
+                return None;
+            }
+            let agy_input = serde_json::from_str::<AgyHookInput>(stdin).ok()?;
+            let fresh_seed = kind == HookKind::UserPromptSubmit
+                && active_hosted_agy_seed(daemon_socket, &agy_input);
+            let mut input = agy_input.normalize()?;
+            if fresh_seed {
+                input.source = Some(AGY_BOOTSTRAP_INPUT.to_owned());
+            }
+            if input.cwd.is_none() {
+                // agy runs its hooks in the directory of hooks.json; agy itself
+                // runs where the session works.
+                input.cwd = session::ancestor_cwd(git_timeout).await;
+            }
+            (input, None, fresh_seed)
+        } else {
+            let raw: Value = serde_json::from_str(stdin).ok()?;
+            let input: HookInput = HookInput::deserialize(&raw).ok()?;
+            (input, Some(raw), false)
+        };
     let runtime = runtime.unwrap_or_else(|| detect_runtime(&input));
     if let Some(raw) = &raw_hook
         && is_subagent_hook(raw, runtime, input.transcript_path.as_deref())
@@ -554,8 +709,16 @@ pub async fn prepare(
                 }
                 session::ancestor_pids(parent, ANCESTOR_DEPTH, git_timeout).await
             };
-            let ((facts, _), ancestor_pids) =
-                tokio::join!(session::gather_synced(&home, &cwd, git_timeout), ancestors);
+            let facts = async {
+                // Only an active fresh hosted seed skips branch context so it
+                // cannot wait behind another hook's repository lock.
+                if fresh_agy_seed {
+                    session::GitFacts::default()
+                } else {
+                    session::gather_synced(&home, &cwd, git_timeout).await.0
+                }
+            };
+            let (facts, ancestor_pids) = tokio::join!(facts, ancestors);
             Request::SessionHook(HookReport {
                 event,
                 session_id,
@@ -578,39 +741,6 @@ pub async fn prepare(
         HookKind::HostedApproval | HookKind::Stop => return None,
     };
     Some(request)
-}
-
-// Claude 2.1.327 supplies tool_name and tool_input on PermissionRequest,
-// with no tool_use_id. Its later result can be matched by the same input.
-fn approval_signal(hook: &Value) -> Option<ClaudeApprovalSignal> {
-    let event = hook.get("hook_event_name")?.as_str()?;
-    if event == "Notification" {
-        return (hook.get("notification_type")?.as_str()? == "permission_prompt")
-            .then_some(ClaudeApprovalSignal::Pending);
-    }
-    let tool = hook.get("tool_name")?.as_str()?;
-    let input = hook.get("tool_input")?;
-    let fingerprint = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(tool, input)).ok()?)
-    );
-    match event {
-        "PermissionRequest" => {
-            let command = input.get("command").and_then(Value::as_str);
-            let description = command
-                .and_then(|command| command.lines().next())
-                .map_or_else(|| tool.to_owned(), |line| format!("{tool}: {line}"));
-            Some(ClaudeApprovalSignal::Requested {
-                tool: crate::host_approval::tool_label(command.unwrap_or(tool)),
-                fingerprint,
-                confirmation_label: Some(crate::host_approval::tool_label(&description)),
-            })
-        }
-        "PostToolUse" | "PostToolUseFailure" => {
-            Some(ClaudeApprovalSignal::Finished { fingerprint })
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -781,6 +911,45 @@ mod tests {
             )
             .await
             .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_agy_single_space_prompt_still_gathers_git_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("senate");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stdin = serde_json::json!({
+            "conversationId": "11111111-2222-4333-8444-555555555555",
+            "cwd": repo,
+            "lastUserInput": " ",
+        })
+        .to_string();
+        let Some(Request::SessionHook(report)) = prepare(
+            HookKind::UserPromptSubmit,
+            &home.join("bridge.sock"),
+            &stdin,
+            &HookEnv::default(),
+            Some(Runtime::Agy),
+            Duration::from_secs(2),
+        )
+        .await
+        else {
+            panic!("expected SessionHook");
+        };
+        assert!(
+            report.git_root.is_some(),
+            "bare agy space prompt must retain git_root"
         );
     }
 }

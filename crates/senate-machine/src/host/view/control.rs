@@ -252,9 +252,16 @@ pub(super) async fn act(
         }
     };
     match action {
-        Action::Restore if s.state == State::Paused => {
-            let resumed: ipc::ResumeReply =
-                request(paths, remote, &Request::Resume { senator }).await?;
+        Action::Restore if matches!(s.state, State::Paused | State::Sleep(_)) => {
+            let operation = if matches!(s.state, State::Sleep(_)) {
+                Request::Wake {
+                    senator,
+                    attach: Some(s.key.clone()),
+                }
+            } else {
+                Request::Resume { senator }
+            };
+            let resumed: ipc::ResumeReply = request(paths, remote, &operation).await?;
             Ok(Some(
                 resumed.session_id.context("missing resumed session ID")?,
             ))

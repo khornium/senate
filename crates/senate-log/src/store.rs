@@ -171,13 +171,10 @@ pub trait LogStore: Send + Sync + 'static {
     /// order, each committee's in seq order.
     async fn bindings(&self) -> Result<Vec<Event>, LogError>;
 
-    /// Up to `limit` of the committee's events matching `query`, best first:
-    /// first the events whose body contains every term of
-    /// [`senate_core::hub::search_terms`] (as
-    /// [`senate_core::hub::matches_terms`] decides), newest first; then,
-    /// from a store with a text index, near matches by similarity. Terms are
-    /// literal text: `%` and `_` are not wildcards. A query with no terms
-    /// matches nothing.
+    /// Up to `limit` events whose bodies contain every query term as a
+    /// case-insensitive substring, newest first (descending `seq`). See
+    /// [`senate_core::hub::search_terms`] and [`senate_core::hub::matches_terms`].
+    /// `%` and `_` are literal. A query with no terms matches nothing.
     async fn search(
         &self,
         committee: &CommitteeId,
@@ -302,6 +299,17 @@ pub enum Inspection {
     },
 }
 
+fn sqlite_path(database_url: &str) -> Result<&str, LogError> {
+    database_url
+        .strip_prefix(SQLITE_PREFIX)
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            LogError::Invalid(format!(
+                "database_url must be {MEMORY_URL:?} or {SQLITE_PREFIX}<path>"
+            ))
+        })
+}
+
 /// Look at the log `database_url` names, reading only. A database that is
 /// not Senate's is refused with [`LogError::ForeignDatabase`], as opening
 /// it would be.
@@ -309,12 +317,7 @@ pub async fn inspect(database_url: &str) -> Result<Inspection, LogError> {
     if database_url == MEMORY_URL {
         return Ok(Inspection::Memory);
     }
-    if let Some(path) = database_url.strip_prefix(SQLITE_PREFIX) {
-        return SqliteStore::inspect_path(std::path::Path::new(path)).await;
-    }
-    Err(LogError::Invalid(format!(
-        "database_url must be {MEMORY_URL:?} or {SQLITE_PREFIX}<path>"
-    )))
+    SqliteStore::inspect_path(std::path::Path::new(sqlite_path(database_url)?)).await
 }
 
 /// Open the store a `database_url` names:
@@ -325,12 +328,9 @@ pub async fn connect(database_url: &str) -> Result<Arc<dyn LogStore>, LogError> 
     if database_url == MEMORY_URL {
         return Ok(Arc::new(MemoryStore::new()));
     }
-    if let Some(path) = database_url.strip_prefix(SQLITE_PREFIX) {
-        return Ok(Arc::new(SqliteStore::open(path).await?));
-    }
-    Err(LogError::Invalid(format!(
-        "database_url must be {MEMORY_URL:?} or {SQLITE_PREFIX}<path>"
-    )))
+    Ok(Arc::new(
+        SqliteStore::open(sqlite_path(database_url)?).await?,
+    ))
 }
 
 #[cfg(test)]
@@ -338,8 +338,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_postgres_url_is_refused_as_invalid() {
+    async fn invalid_database_urls_are_refused_without_echoing_secrets() {
         for url in [
+            "sqlite:",
+            "sqlite:  \t",
             "postgres://senate:secret@127.0.0.1:5432/senate",
             "postgresql://senate@db/senate",
         ] {

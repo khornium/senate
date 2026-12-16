@@ -1,0 +1,38 @@
+name: Bug report
+description: Report unexpected behavior in Senate.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Chinese is welcome. This issue is public. Omit credentials,
+        pairing codes and private messages. Keep vulnerability details private.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the commands or actions in order. For intermittent issues, describe how often it happens.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, app or CLI version, and harness version if relevant. For remote sessions, identify each machine by role.
+      placeholder: |
+        macOS, Senate version or commit, Codex version
+        Hosted session on a paired node, dedicated app-server
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted evidence
+      description: A short log excerpt, screenshot or minimal example can help. Avoid full transcripts and configuration files.

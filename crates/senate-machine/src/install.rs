@@ -1,9 +1,9 @@
-//! `senate setup install [--yes]`: wire the bridge into Claude Code.
+//! `senate setup install [--yes]`: opt in to user-wide integration for bare terminals.
 //!
 //! 1. Register the MCP server `senate` at user scope through the `claude`
 //!    CLI (`claude mcp add --scope user senate -- <abs exe> mcp`).
 //! 2. Merge four hooks into `<claude config dir>/settings.json`
-//!    (SessionStart, UserPromptSubmit, SessionEnd → `<abs exe> hook …`),
+//!    (SessionStart, UserPromptSubmit, SessionEnd, Stop → `<abs exe> hook …`),
 //!    keeping every other key and hook.
 //! 3. Set `"crossSessionInbound": "accept"` in the same file.
 //! 4. Write the `/senate` slash command to `<claude config dir>/commands/senate.md`
@@ -27,7 +27,7 @@
 //! else `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 //!
 //! `settings.json` is rewritten with its keys in their original order
-//! ([`order`]: recorded from the file and written back, at every depth; keys
+//! (`order`: recorded from the file and written back, at every depth; keys
 //! `install` adds follow them). A
 //! symlinked `settings.json` (a dotfiles checkout, say) stays a symlink: the
 //! file it points to is replaced, atomically, with the same permission mode,
@@ -47,6 +47,15 @@ use senate_core::Locale;
 use serde_json::{Map, Value, json};
 
 use crate::mcp::SERVER_NAME;
+
+/// Build private harness registrations without applying a global install.
+pub mod scoped {
+    pub use crate::host::scoped::{
+        agy_permissions, claude_session_for_home, codex_config_for_home, native_agy_ready,
+    };
+    pub use agentamer::harness::codex::{command_hash, projects_trust_override};
+    pub use agentamer::pty::Launch;
+}
 
 pub mod agy;
 pub mod codex;
@@ -184,10 +193,13 @@ pub enum Choice {
 }
 
 impl Choice {
-    /// An explicitly configured executable also identifies Codex off PATH.
+    /// A configured executable or shared server also identifies Codex off PATH.
     pub fn including_configured_codex(self, path: &Path) -> Self {
         if self == Self::Auto
-            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| cfg.bin.is_some())
+            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| {
+                cfg.bin.is_some()
+                    || cfg.hosted_app_server == crate::delivery::codex::HostedAppServer::Shared
+            })
         {
             Self::Yes
         } else {
@@ -278,7 +290,7 @@ impl InstallOptions {
         Ok(opts)
     }
 
-    fn resolve_claude(
+    pub(crate) fn resolve_claude(
         exe: PathBuf,
         claude_dir: Option<PathBuf>,
         claude_bin: Option<PathBuf>,
@@ -387,22 +399,202 @@ pub fn hook_command(exe: &str, subcommand: &str) -> String {
     format!("{} hook {subcommand}", command_word(exe))
 }
 
-/// Whether `command` runs one of our binaries: `senate`, or `senate-bridge`
-/// as an install before the rename wrote it, at any path.
-pub(crate) fn runs_senate(command: &str) -> bool {
-    // A quoted program may hold spaces (`"C:/Program Files/…"`).
-    let command = command.trim_start();
-    let program = match command.chars().next() {
-        Some(quote @ ('\'' | '"')) => command[1..].split(quote).next().unwrap_or_default(),
-        _ => command.split_whitespace().next().unwrap_or_default(),
+/// Parse the literal words emitted by command_word. No evaluation, shell
+/// operators, command substitution, redirections or unterminated quotes.
+pub(crate) fn command_words(command: &str) -> Option<Vec<String>> {
+    let mut chars = command.trim().chars().peekable();
+    let mut words = Vec::new();
+    while chars.peek().is_some() {
+        let mut word = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, ' ' | '\t') => break,
+                (None, '\\') if chars.peek() == Some(&'\'') => word.push(chars.next()?),
+                (_, '\n' | '\r' | '\0') => return None,
+                (None, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | '#') => {
+                    return None;
+                }
+                (None | Some('"'), '$' | '`') => return None,
+                _ => word.push(c),
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        words.push(word);
+        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+    }
+    Some(words)
+}
+
+pub(crate) fn equivalent(current: &Path, exe: &Path, home: &Path) -> bool {
+    if ![current, exe]
+        .iter()
+        .all(|p| p.is_absolute() && crate::host::executable(p))
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (current.metadata(), exe.metadata())
+            && (a.dev(), a.ino()) == (b.dev(), b.ino())
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if crate::paths::same_home(current, exe) {
+        return true;
+    }
+
+    fn digest(path: &Path) -> io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+        Ok(hash.finalize().into())
+    }
+    managed_program(exe, home) && matches!((digest(current), digest(exe)), (Ok(a), Ok(b)) if a == b)
+}
+
+// A global registration runs in the harness's working directory, which
+// need not be where setup or uninstall is running.
+pub(crate) fn pin_matches(pin: &Path, home: &Path) -> bool {
+    pin.is_absolute() && crate::paths::same_home(pin, home)
+}
+
+pub(crate) fn env_matches(env: &Value, home: &Path) -> bool {
+    env.get("SENATE_HOME").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|s| pin_matches(Path::new(s), home))
+    })
+}
+
+pub(crate) fn split_home<'a>(args: &'a [&'a str]) -> (Option<&'a Path>, &'a [&'a str]) {
+    match args {
+        ["--home", dir, rest @ ..] => (Some(Path::new(dir)), rest),
+        [flag, rest @ ..] if flag.starts_with("--home=") => (Some(Path::new(&flag[7..])), rest),
+        _ => (None, args),
+    }
+}
+
+// The channel and the exact Senate argv identify registrations we can
+// migrate across upgrades. Only equivalent() can suppress a scoped overlay.
+fn managed_program(exe: &Path, home: &Path) -> bool {
+    let managed = |bin: &Path| exe == bin.join("senate") || exe == bin.join("senate.exe");
+    exe.is_absolute()
+        && (managed(&home.join("bin"))
+            || dirs::home_dir().is_some_and(|root| {
+                [
+                    ".local/bin",
+                    ".senate/bin",
+                    ".cargo/bin",
+                    "Library/Application Support/dev.senate.Senate/bin",
+                ]
+                .iter()
+                .any(|bin| managed(&root.join(bin)))
+            })
+            || [
+                "/Applications/Senate.app/Contents/MacOS",
+                "/Applications/Senate.app/Contents/Helpers",
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+            ]
+            .iter()
+            .any(|bin| managed(Path::new(bin))))
+}
+
+// On Windows,
+// `Path::is_absolute` also rejects drive-relative `\tools\senate.exe` / `/tools/senate.exe`.
+const WINDOWS_EXECUTABLE_EXTS: [&str; 4] = ["exe", "cmd", "bat", "com"];
+
+pub(crate) fn live_senate_executable(current: &Path, exe: &Path, home: &Path) -> bool {
+    crate::kernel_process::same_executable(current, exe)
+        || (managed_program(exe, home) && crate::host::executable(exe))
+        || equivalent(current, exe, home)
+}
+
+fn senate_program(current: &Path, command: &str, home: &Path) -> bool {
+    let path = Path::new(command);
+    let missing = |candidate: &Path| {
+        candidate
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     };
-    // Windows paths take either separator and end in `.exe`.
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    (managed_program(path, home) && crate::host::executable(path))
+        || equivalent(current, path, home)
+        || (path.is_absolute()
+            && !(command.starts_with('\\') && !command.starts_with(r"\\"))
+            && senate_name(command)
+            && missing(path)
+            && (path.extension().is_some()
+                || WINDOWS_EXECUTABLE_EXTS
+                    .iter()
+                    .all(|ext| missing(&path.with_extension(ext)))))
+}
+
+fn runtime_flags(flags: &[&str], runtime: &str) -> bool {
+    flags == ["--runtime", runtime]
+        || flags == [format!("--runtime={runtime}")]
+        || (runtime != "claude" && flags == [format!("--{runtime}")])
+}
+
+pub(crate) fn senate_mcp(
+    entry: &Value,
+    current: &Path,
+    home: &Path,
+    runtime: &str,
+    overlay: bool,
+) -> bool {
+    let Some(args) = entry["args"]
+        .as_array()
+        .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let (pin, rest) = split_home(&args);
+    stdio_entry(entry)
+        && matches!(rest, ["mcp", flags @ ..] if flags.is_empty() || runtime_flags(flags, runtime))
+        && (overlay
+            || (pin.is_none_or(|p| pin_matches(p, home)) && env_matches(&entry["env"], home)))
+        && entry["command"]
+            .as_str()
+            .is_some_and(|cmd| senate_program(current, cmd, home))
+}
+
+fn owns_mcp(entry: &Value, current: &Path, runtime: &str) -> bool {
+    crate::Paths::from_env()
+        .is_ok_and(|paths| senate_mcp(entry, current, paths.home(), runtime, false))
+}
+
+fn local_env(entry: &Value) -> bool {
+    crate::Paths::from_env().is_ok_and(|paths| env_matches(&entry["env"], paths.home()))
+}
+
+pub(crate) fn senate_name(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
     let name = name
         .strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".EXE"))
         .unwrap_or(name);
-    name == "senate" || name == "senate-bridge"
+    matches!(name, "senate" | "senate-bridge")
+}
+
+#[cfg(test)]
+fn runs_senate(command: &str) -> bool {
+    command_words(command)
+        .and_then(|v| v.into_iter().next())
+        .is_some_and(|exe| senate_name(&exe))
+}
+
+pub(crate) fn stdio_entry(entry: &Value) -> bool {
+    entry.get("url").is_none()
+        && entry.get("serverUrl").is_none()
+        && entry.get("type").is_none_or(|v| v == "stdio")
 }
 
 /// The hook `install` writes for `runtime` (`claude`, `codex`, `agy`).
@@ -413,24 +605,32 @@ pub fn runtime_hook_command(exe: &str, subcommand: &str, runtime: &str) -> Strin
 /// A hook command an earlier install wrote for `runtime`, perhaps for
 /// another path, by the binary's old name, or with the runtime flag of an
 /// earlier release (none for Claude Code, `--codex`, `--agy`).
-pub(crate) fn is_runtime_hook(command: &str, subcommand: &str, runtime: &str) -> bool {
-    let command = command.trim_end();
-    let old = match runtime {
-        "claude" => format!("hook {subcommand}"),
-        other => format!("hook {subcommand} --{other}"),
+pub(crate) fn is_runtime_hook(
+    command: &str,
+    subcommand: &str,
+    runtime: &str,
+    current: &Path,
+) -> bool {
+    let (Some(words), Ok(paths)) = (command_words(command), crate::Paths::from_env()) else {
+        return false;
     };
-    runs_senate(command)
-        && (command.ends_with(&old)
-            || command.ends_with(&format!("hook {subcommand} --runtime {runtime}")))
-}
-
-fn is_ours(command: &str, subcommand: &str) -> bool {
-    is_runtime_hook(command, subcommand, "claude")
+    let Some((exe, args)) = words.split_first() else {
+        return false;
+    };
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (pin, rest) = split_home(&args);
+    matches!(rest, ["hook", sub, flags @ ..] if *sub == subcommand &&
+        (runtime_flags(flags, runtime) || (runtime == "claude" && flags.is_empty())))
+        && pin.is_none_or(|p| pin_matches(p, paths.home()))
+        && senate_program(current, exe, paths.home())
 }
 
 /// Merge the bridge's hooks and `crossSessionInbound` into `settings`.
 /// Returns one line per change; empty when already up to date.
 pub fn merge_settings(settings: &mut Value, exe: &str) -> Result<Vec<String>, String> {
+    if !local_env(settings) {
+        return Err("settings.json env.SENATE_HOME belongs to another instance".into());
+    }
     let obj = settings
         .as_object_mut()
         .ok_or("settings.json is not a JSON object")?;
@@ -449,6 +649,9 @@ pub fn merge_settings(settings: &mut Value, exe: &str) -> Result<Vec<String>, St
             .ok_or_else(|| format!("`hooks.{event}` in settings.json is not an array"))?;
         let mut found = false;
         for group in groups.iter_mut() {
+            if !local_env(group) {
+                continue;
+            }
             let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 continue;
             };
@@ -459,7 +662,9 @@ pub fn merge_settings(settings: &mut Value, exe: &str) -> Result<Vec<String>, St
                 let command = command.to_string();
                 if command == want {
                     found = true;
-                } else if is_ours(&command, sub) {
+                } else if local_env(hook)
+                    && is_runtime_hook(&command, sub, "claude", Path::new(exe))
+                {
                     hook["command"] = Value::String(want.clone());
                     changes.push(format!("~ hooks.{event}: {command}  →  {want}"));
                     found = true;
@@ -495,13 +700,20 @@ pub enum McpPlan {
     },
 }
 
-fn mcp_plan(opts: &InstallOptions) -> McpPlan {
+pub(crate) fn claude_mcp_matches(entry: &Value, exe: &Path) -> bool {
+    entry["command"]
+        .as_str()
+        .is_some_and(|cmd| Some(cmd) == exe.to_str())
+        && entry["args"] == json!(["mcp"])
+}
+
+fn mcp_plan(opts: &InstallOptions) -> anyhow::Result<McpPlan> {
     let Some(entry) = std::fs::read_to_string(&opts.user_config)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("mcpServers")?.get(SERVER_NAME).cloned())
     else {
-        return McpPlan::Add;
+        return Ok(McpPlan::Add);
     };
     let command = entry.get("command").and_then(Value::as_str).unwrap_or("");
     let args: Vec<&str> = entry
@@ -509,13 +721,17 @@ fn mcp_plan(opts: &InstallOptions) -> McpPlan {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if command == opts.exe_str() && args == ["mcp"] {
+    anyhow::ensure!(
+        owns_mcp(&entry, &opts.exe, "claude"),
+        "mcpServers.senate belongs to another server or instance / 同名 MCP 服务冲突"
+    );
+    Ok(if claude_mcp_matches(&entry, &opts.exe) {
         McpPlan::Present
     } else {
         McpPlan::Replace {
             current: format!("{command} {}", args.join(" ")).trim().to_string(),
         }
-    }
+    })
 }
 
 fn add_args(opts: &InstallOptions) -> Vec<String> {
@@ -1041,25 +1257,6 @@ impl InstallPlan {
     }
 }
 
-impl InstallPlan<Option<ClaudePlan>> {
-    pub async fn setup_detected(
-        &self,
-        opts: &InstallOptions,
-        config: &Path,
-        report: impl FnMut(String),
-    ) -> anyhow::Result<()> {
-        setup_clients(
-            self.harnesses(self.claude.as_ref()),
-            opts,
-            config,
-            true,
-            false,
-            report,
-        )
-        .await
-    }
-}
-
 async fn setup_clients<'a>(
     clients: impl Iterator<Item = &'a dyn HarnessSetup>,
     opts: &InstallOptions,
@@ -1091,7 +1288,75 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn global_registrations_cannot_pin_an_installer_relative_home() -> anyhow::Result<()> {
+        let home = std::env::current_dir()?;
+        let exe = std::env::current_exe()?;
+        for args in [json!(["--home", ".", "mcp"]), json!(["--home=.", "mcp"])] {
+            let entry = json!({"command":exe, "args":args});
+            assert!(!senate_mcp(&entry, &exe, &home, "claude", false));
+        }
+        assert!(!env_matches(&json!({"SENATE_HOME":"."}), &home));
+        assert!(env_matches(&json!({"SENATE_HOME":home}), &home));
+        Ok(())
+    }
+
+    #[test]
+    fn extensionless_legacy_path_must_have_no_executable_sibling() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = std::env::current_exe()?;
+        let base = dir.path().join("senate");
+        let legacy = || senate_program(&exe, base.to_str().unwrap(), dir.path());
+        assert!(legacy());
+        for ext in ["exe", "cmd", "bat", "com"] {
+            let sibling = base.with_extension(ext);
+            std::fs::write(&sibling, b"foreign")?;
+            crate::fsmode::set_mode(&sibling, 0o700)?;
+            assert!(!legacy());
+            std::fs::remove_file(sibling)?;
+        }
+        assert!(!senate_program(&exe, r"\tools\senate.exe", dir.path()));
+        #[cfg(windows)]
+        assert!(!senate_program(&exe, "/tools/senate.exe", dir.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn live_managed_upgrade_requires_senate_argv_and_is_not_equivalent() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let current = std::env::current_exe()?;
+        for (bin, managed) in [("bin", true), ("foreign", false)] {
+            let path = home
+                .join(bin)
+                .join(format!("senate{}", std::env::consts::EXE_SUFFIX));
+            std::fs::create_dir(home.join(bin))?;
+            std::fs::write(&path, b"previous build")?;
+            crate::fsmode::set_mode(&path, 0o700)?;
+            assert!(!equivalent(&current, &path, home));
+            for arg in ["mcp", "other"] {
+                let entry = json!({"command":path,"args":[arg]});
+                assert_eq!(
+                    senate_mcp(&entry, &current, home, "claude", true),
+                    managed && arg == "mcp"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quoting() {
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let spaced = format!("{root}/a b/it's/汉字/senate");
+        let plain = format!("{root}/opt/bin/senate.exe");
+        for path in [spaced.as_str(), plain.as_str()] {
+            let cmd = format!("{} hook stop --runtime claude", shell_quote(path));
+            assert_eq!(command_words(&cmd).unwrap()[0], path);
+            assert!(is_runtime_hook(&cmd, "stop", "claude", Path::new(path)));
+            for chain in [";", "&&", "||", "|", "\n"] {
+                assert!(!runs_senate(&format!("{cmd}{chain}echo unsafe")));
+            }
+        }
         assert_eq!(shell_quote("/usr/bin/x"), "/usr/bin/x");
         assert_eq!(shell_quote("/a b/x"), "'/a b/x'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
@@ -1135,6 +1400,11 @@ mod tests {
 
     #[test]
     fn merge_adds_once_and_keeps_others() {
+        let bin = if cfg!(windows) {
+            "C:/bin/senate"
+        } else {
+            "/bin/senate"
+        };
         let mut s = json!({
             "model": "opus",
             "hooks": {
@@ -1142,7 +1412,7 @@ mod tests {
                 "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]
             }
         });
-        let changes = merge_settings(&mut s, "/bin/senate").unwrap();
+        let changes = merge_settings(&mut s, bin).unwrap();
         assert_eq!(changes.len(), 5);
         assert_eq!(s["model"], "opus");
         assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
@@ -1152,57 +1422,83 @@ mod tests {
         );
         assert_eq!(
             s["hooks"]["SessionStart"][1]["hooks"][0]["command"],
-            "/bin/senate hook session-start --runtime claude"
+            format!("{bin} hook session-start --runtime claude")
         );
         assert_eq!(s["crossSessionInbound"], "accept");
-        let again = merge_settings(&mut s, "/bin/senate").unwrap();
+        let again = merge_settings(&mut s, bin).unwrap();
         assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]
     fn hooks_of_an_earlier_release_take_the_runtime_flag_in_place() {
+        let bin = if cfg!(windows) {
+            "C:/bin/senate"
+        } else {
+            "/bin/senate"
+        };
+        let x = if cfg!(windows) {
+            "C:/x/senate"
+        } else {
+            "/x/senate"
+        };
         let mut s = json!({"hooks": {"SessionStart": [{"hooks": [
-            {"type": "command", "command": "/bin/senate hook session-start"}
+            {"type": "command", "command": format!("{bin} hook session-start")}
         ]}]}});
-        let changes = merge_settings(&mut s, "/bin/senate").unwrap();
+        let changes = merge_settings(&mut s, bin).unwrap();
         assert!(
-            changes.contains(&"~ hooks.SessionStart: /bin/senate hook session-start  →  /bin/senate hook session-start --runtime claude".to_owned()),
+            changes.contains(&format!(
+                "~ hooks.SessionStart: {bin} hook session-start  →  {bin} hook session-start --runtime claude"
+            )),
             "{changes:?}"
         );
         assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
         assert!(is_runtime_hook(
-            "/x/senate hook session-end --agy",
+            &format!("{x} hook session-end --agy"),
             "session-end",
-            "agy"
+            "agy",
+            Path::new(x)
         ));
         assert!(is_runtime_hook(
-            "/x/senate hook session-end --runtime agy",
+            &format!("{x} hook session-end --runtime agy"),
             "session-end",
-            "agy"
+            "agy",
+            Path::new(x)
         ));
         assert!(!is_runtime_hook(
-            "/x/senate hook session-end --codex",
+            &format!("{x} hook session-end --codex"),
             "session-end",
-            "claude"
+            "claude",
+            Path::new(x)
         ));
         assert!(!is_runtime_hook(
-            "/x/senate hook session-end --runtime codex",
+            &format!("{x} hook session-end --runtime codex"),
             "session-end",
-            "claude"
+            "claude",
+            Path::new(x)
         ));
     }
 
     #[test]
     fn merge_updates_a_moved_binary() {
+        let old = if cfg!(windows) {
+            "C:/old/senate-bridge"
+        } else {
+            "/old/senate-bridge"
+        };
+        let new = if cfg!(windows) {
+            "C:/new/senate"
+        } else {
+            "/new/senate"
+        };
         let mut s = json!({});
-        merge_settings(&mut s, "/old/senate-bridge").unwrap();
-        let changes = merge_settings(&mut s, "/new/senate").unwrap();
+        merge_settings(&mut s, old).unwrap();
+        let changes = merge_settings(&mut s, new).unwrap();
         assert_eq!(changes.len(), 4);
         assert!(changes.iter().all(|c| c.starts_with('~')));
         assert_eq!(s["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
         assert_eq!(
             s["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
-            "/new/senate hook session-end --runtime claude"
+            format!("{new} hook session-end --runtime claude")
         );
     }
 
@@ -1223,7 +1519,11 @@ mod tests {
         std::os::unix::fs::symlink("../dotfiles/claude-settings.json", &link).unwrap();
 
         let opts = InstallOptions {
-            exe: "/opt/senate".into(),
+            exe: if cfg!(windows) {
+                "C:/opt/senate".into()
+            } else {
+                "/opt/senate".into()
+            },
             claude_dir: claude.clone(),
             config_dir_env: None,
             user_config: claude.join(".claude.json"),
@@ -1281,7 +1581,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let opts = InstallOptions {
-            exe: "/opt/senate".into(),
+            exe: if cfg!(windows) {
+                "C:/opt/senate".into()
+            } else {
+                "/opt/senate".into()
+            },
             claude_dir: claude.clone(),
             config_dir_env: None,
             user_config: claude.join(".claude.json"),

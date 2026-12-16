@@ -107,6 +107,8 @@ pub(crate) enum Answer {
 #[derive(Serialize, Deserialize)]
 struct StopRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    idle_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     prepare_interrupt: bool,
     force: bool,
     unconfirmed_audit: NewEvent,
@@ -290,6 +292,26 @@ pub(super) async fn next_stop(
                 tokio::time::timeout(INTERRUPT_LIMIT + HANDSHAKE, stream.read_u8()).await,
                 Ok(Ok(COMMIT_STOP))
             ) {
+                continue;
+            }
+        }
+        // Recheck in the host after the daemon's Codex round trip. A
+        // viewer can have attached or typed since the original preflight.
+        if request.idle_only {
+            let busy = {
+                let v = Viewer::lock(viewer);
+                v.activity.attached || v.draft.pending() || v.activity.draft
+            };
+            if busy
+                || prompt_on_screen(tty)
+                || tty.screen.program().is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        super::evidence::Program::Working | super::evidence::Program::Blocked
+                    )
+                })
+            {
+                let _ = stream.write_u8(ATTENDED).await;
                 continue;
             }
         }
@@ -801,6 +823,7 @@ pub(crate) async fn begin_stop(
     idle_only: bool,
 ) -> Result<UnixStream, IpcError> {
     let mut payload = serde_json::to_vec(&StopRequest {
+        idle_only,
         prepare_interrupt: codex.is_some(),
         force,
         unconfirmed_audit,

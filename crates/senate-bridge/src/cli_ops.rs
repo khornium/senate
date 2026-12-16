@@ -138,15 +138,24 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
         // connect, gathering git facts, and writing its brief back.
         timeouts.request = Duration::from_secs(8);
     }
-    // Reserve time to exit before the runtime's installed hook timeout,
-    // including stdin. Codex gives SessionEnd at most three seconds.
+    let seed = hook::hosted_agy_seed(kind, &paths.socket(), &stdin, runtime_override);
+    // Reserve headroom to authenticate, write stdout, and exit before the
+    // runtime's installed hook timeout (minimum 5s for agy PreInvocation,
+    // 3s for Codex SessionEnd, 10s for hosted Claude SessionStart).
     let budget = if kind == HookKind::SessionEnd {
         Duration::from_millis(2_500)
     } else if hosted_claude_start {
         Duration::from_millis(9_500)
+    } else if seed {
+        Duration::from_millis(3_500)
     } else {
-        Duration::from_secs(5)
+        Duration::from_millis(4_500)
     };
+    if seed {
+        // The first prompt can name the session and wait for publication.
+        // Give it the remaining hook budget, with one deadline for fallback.
+        timeouts.request = budget;
+    }
     let out = rt.block_on(async {
         tokio::time::timeout(
             budget.saturating_sub(began.elapsed()),
@@ -160,8 +169,7 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
             ),
         )
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|_| hook::timeout_fallback(kind, &paths.socket(), &stdin, runtime_override))
     });
     // A timed-out IPC proof can still be unwinding a blocking OS call.
     // This one-shot command must exit without waiting for it.
@@ -315,6 +323,13 @@ pub(super) fn run_mcp(
     init_logging("senate_bridge=warn");
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
+    if flag.is_none() && !agy && acp_session.is_none() && a2a_secretary.is_none() {
+        return runtime(false)?.block_on(
+            mcp::SenateMcp::flagless(paths.socket())
+                .with_locale(locale)
+                .serve_stdio(),
+        );
+    }
     let (harness, selector) = match RuntimeFlag::chosen(flag, false, agy) {
         Some(Runtime::Agy) => (Runtime::Agy, SessionSelector::default()),
         Some(Runtime::Codex) => (Runtime::Codex, SessionSelector::default()),

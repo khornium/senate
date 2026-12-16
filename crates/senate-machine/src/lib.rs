@@ -97,7 +97,7 @@ pub mod ipc;
 pub mod joinname;
 #[doc(hidden)]
 pub mod joint;
-mod kernel_process;
+use agentamer::process as kernel_process;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod linux_scope;

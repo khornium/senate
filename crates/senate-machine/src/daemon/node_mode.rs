@@ -347,28 +347,15 @@ impl NodeHandler for FrontNode {
             // A selector names a session on the control plane, not here.
             *selector = SessionSelector::default();
         }
-        if caller_is_agent {
-            match &request {
-                Request::Spawn {
-                    chair,
-                    secretary,
-                    model,
-                    ..
-                } => {
-                    if *chair || *secretary {
-                        return Err("an agent may not start a chair or a secretary here".into());
-                    }
-                    if model.acp.permission_mode.is_some()
-                        || model.acp.trust_senate_tools
-                        || !model.acp.command.is_empty()
-                    {
-                        return Err(
-                            "an agent must use a configured profile for ACP settings".into()
-                        );
-                    }
-                }
-                _ => return Err("an agent may only start a session on this machine".into()),
+        match &request {
+            Request::Spawn { remote_caller, .. } if caller_is_agent != remote_caller.is_some() => {
+                return Ok(agent_spawn_refusal());
             }
+            Request::Spawn { .. } => (),
+            _ if caller_is_agent => {
+                return Err("an agent may not dispatch requests on this machine".into());
+            }
+            _ => (),
         }
         tracing::info!(
             hub = %self.hub,
@@ -383,11 +370,20 @@ impl NodeHandler for FrontNode {
             return Err(super::update::restarting_refusal().message);
         }
         let _write = counted.then(|| self.front.update.write());
-        Ok(Box::pin(
-            approval_guard::VERIFIED_ORIGIN.scope(NODE_ORIGIN, async move {
-                Box::pin(front.dispatch_authorized(request)).await
-            }),
-        )
+        Ok(Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
+            if caller_is_agent {
+                NODE_ORIGIN
+            } else {
+                NODE_PERSON_ORIGIN
+            },
+            async move {
+                if caller_is_agent {
+                    Box::pin(front.primary().dispatch(request)).await
+                } else {
+                    Box::pin(front.dispatch_authorized(request)).await
+                }
+            },
+        ))
         .await)
     }
 
@@ -514,8 +510,19 @@ pub(super) fn not_served_for_a_node(reply: &Reply) -> bool {
     })
 }
 
+/// Protocol v7 clears the remote session selector. Dispatching that
+/// default selector would grant local person authority, even for worktrees.
+pub(super) fn agent_spawn_refusal() -> Reply {
+    Reply::err(IpcError::new(
+        codes::NOT_A_PERSON,
+        "Agent authority missing or inconsistent on the receiving machine. Upgrade both machines to carry remote agent authority.",
+    ))
+}
+
 /// The origin the log records for a control plane's act on a node.
 pub(crate) const NODE_ORIGIN: &str = "remote-node";
+/// Only the control plane's person calls can author a local person audit.
+pub(crate) const NODE_PERSON_ORIGIN: &str = "remote-node-person";
 
 impl Front {
     /// The control plane to route through: on a compute node, for a
@@ -523,7 +530,7 @@ impl Front {
     /// served here).
     pub(super) fn hub_route(&self) -> Option<&Arc<HubLink>> {
         let from_hub = approval_guard::VERIFIED_ORIGIN
-            .try_with(|origin| *origin == NODE_ORIGIN)
+            .try_with(|origin| matches!(*origin, NODE_ORIGIN | NODE_PERSON_ORIGIN))
             .unwrap_or(false);
         self.hub.as_ref().filter(|_| !from_hub)
     }
@@ -556,6 +563,9 @@ impl Front {
                 machine: Some(target),
                 ..
             } if target.as_str() != self.machines.local() => {
+                if caller_is_agent && let Err(error) = self.bind_spawn_caller(request) {
+                    return Some(Reply::err(error));
+                }
                 Some(hub.call(request, caller_is_agent).await)
             }
             Request::Timeline { session_id, .. }

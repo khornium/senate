@@ -59,6 +59,16 @@ impl Shared {
             .await?;
         let target = self.resolve_stop(senator, None, false).await?;
         auth.check_target(&target.committee, false)?;
+        let _gate = self.sleep_gates.enter(&target.senator).await;
+        if self.stop_dormant(&target)? {
+            return Ok(PauseReply {
+                senator: target.senator,
+                committee: target.committee,
+                checkpoint: None,
+                snapshot: false,
+                waited_secs: 0,
+            });
+        }
         // Paused on purpose: presence goes at once, not after the grace.
         self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(PAUSE_TIMEOUT_SECS));
@@ -84,7 +94,14 @@ impl Shared {
             .await?;
         let target = self.resolve_stop(senator, None, false).await?;
         auth.check_target(&target.committee, false)?;
-        if target.host_id != *expected_host {
+        let gate = self.sleep_gates.enter(&target.senator).await;
+        if target.ended_session.is_some()
+            || target.host_id != *expected_host
+            || self
+                .store
+                .sleeping_host(&target.host_id)
+                .map_err(internal)?
+        {
             return Err(IpcError::bad_request(
                 "The terminal host changed. List sessions again before restarting.",
             ));
@@ -117,6 +134,7 @@ impl Shared {
         } else {
             false
         };
+        drop(gate);
         let resumed = self.on_resume(&AliasName::bare(target.senator.clone()))
             .await.map_err(|error| IpcError::bad_request(format!(
                 "Paused {} but could not restart it: {}. Try senate session resume {} after correcting the error.",
@@ -341,6 +359,11 @@ impl Shared {
         let target = self.resolve_restore(senator, None).await?;
         let primary = target.session.agent.clone();
         let paused = self.store.paused(&primary).map_err(internal)?;
+        if paused.as_ref().is_some_and(|p| p.phase.is_some()) {
+            return self
+                .wake(&AliasName::bare(primary), hibernation::Trigger::Manual)
+                .await;
+        }
         let selector = SessionSelector::default();
         let reply = self
             .on_hosted_restore(&selector, &AliasName::bare(primary.clone()), model)
@@ -396,6 +419,7 @@ impl Shared {
     /// says). One whose pause has not finished by then is recorded paused
     /// all the same (its terminal ends with the daemon or is stopped later).
     pub(super) async fn pause_all_within(self: &Arc<Self>, cap: Duration) {
+        self.sleep_gates.closing.store(true, Ordering::Release);
         let deadline = Instant::now() + cap;
         let rows = match self.on_sessions(false).await {
             Ok(reply) => reply.rows,
@@ -404,7 +428,10 @@ impl Shared {
                 return;
             }
         };
-        let running: Vec<_> = rows.into_iter().filter(|r| r.is_running()).collect();
+        let running: Vec<_> = rows
+            .into_iter()
+            .filter(|r| r.is_running() && r.hibernation.is_none())
+            .collect();
         if running.is_empty() {
             return;
         }

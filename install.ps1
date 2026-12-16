@@ -40,7 +40,22 @@ function Get-SenatePath([string]$CurrentPath, [string]$Directory) {
 }
 
 function Resolve-Target {
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    $arch = $null
+    try {
+        Add-Type -AssemblyName System.Runtime.InteropServices.RuntimeInformation -ErrorAction SilentlyContinue
+        $rt = 'System.Runtime.InteropServices.RuntimeInformation' -as [type]
+        if ($rt -and $rt.GetProperty('OSArchitecture')) {
+            $arch = $rt::OSArchitecture.ToString().ToLowerInvariant()
+        }
+    } catch {
+    }
+    if (-not $arch) {
+        $raw = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+        if ($raw) {
+            $lower = $raw.ToLowerInvariant()
+            $arch = if ($lower -eq 'amd64') { 'x64' } else { $lower }
+        }
+    }
     switch ($arch) {
         'x64' { return 'x86_64-pc-windows-msvc' }
         default { throw "Unsupported Windows architecture: $arch (currently only x86_64-pc-windows-msvc is published)" }
@@ -183,7 +198,6 @@ try {
     Write-Host ""
     Write-Host "Next steps:"
     Write-Host "  senate setup init --local --person <you>"
-    Write-Host "  senate setup install --yes"
     Write-Host "  senated --machine"
 } finally {
     Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue

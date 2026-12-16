@@ -125,24 +125,50 @@ async fn pair(
         "test-client",
     ])
     .stdin(Stdio::piped())
-    .stdout(Stdio::piped());
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let mut joining = cmd.spawn().unwrap();
-    joining
+    // Drain concurrently, but never dump pairing secrets into test logs.
+    let mut stderr = joining.stderr.take().unwrap();
+    let diagnostic = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        [
+            "Manage the host service or configuration from your own terminal.",
+            "请从自己的终端管理主机服务或配置。",
+        ]
+        .into_iter()
+        .find(|message| text.contains(message))
+        .unwrap_or("unexpected connect diagnostic (redacted)")
+    });
+    let sent = joining
         .stdin
         .take()
         .unwrap()
         .write_all(format!("{code}\n").as_bytes())
-        .await
-        .unwrap();
+        .await;
     let mut output = BufReader::new(joining.stdout.take().unwrap());
     let mut line = String::new();
     tokio::time::timeout(WAIT, output.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
+    // A successful connect waits for enrollment below. EOF here means
+    // it exited before producing the comparison challenge.
+    if line.trim().is_empty() || sent.is_err() {
+        let status = tokio::time::timeout(WAIT, joining.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        panic!(
+            "remote connect exited before comparison ({status}): {}",
+            diagnostic.await.unwrap()
+        );
+    }
     let comparison = line
         .split_once("Comparison code ")
-        .unwrap()
+        .expect("remote connect did not print a comparison code")
         .1
         .split('.')
         .next()
@@ -201,12 +227,14 @@ async fn pair(
             .unwrap()
             .success()
     );
+    let status = tokio::time::timeout(WAIT, joining.wait())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        tokio::time::timeout(WAIT, joining.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
+        status.success(),
+        "remote connect failed ({status}): {}",
+        diagnostic.await.unwrap()
     );
     let devices: Vec<Device> = control(target, Control::Devices).await;
     let device = devices
@@ -565,6 +593,7 @@ async fn remote_test_child() {
     let launched: SpawnReply = request(
         &target,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -1036,6 +1065,7 @@ async fn ios_fixture_child() {
     let _: SpawnReply = request(
         &target,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),

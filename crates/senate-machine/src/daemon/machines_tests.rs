@@ -28,6 +28,15 @@ pub(in crate::daemon) async fn test_front_with(
     name: &str,
     local: Option<crate::client::LocalTransport>,
 ) -> Front {
+    test_front_configured(home, name, local, |_| {}).await
+}
+
+async fn test_front_configured(
+    home: &std::path::Path,
+    name: &str,
+    local: Option<crate::client::LocalTransport>,
+    configure: impl FnOnce(&mut Common),
+) -> Front {
     let paths = Paths::new(home);
     paths.ensure_home().unwrap();
     let mut config =
@@ -51,7 +60,7 @@ pub(in crate::daemon) async fn test_front_with(
         (timing.backoff_base, timing.backoff_max),
         watch.clone(),
     ));
-    let common = Common {
+    let mut common = Common {
         scope_fixture: false,
         local,
         owned_codex_backends: false,
@@ -68,6 +77,7 @@ pub(in crate::daemon) async fn test_front_with(
         home: paths.home().to_path_buf(),
         codex_sessions: Arc::new(Mutex::new(BTreeMap::new())),
     };
+    configure(&mut common);
     let shared = Shared::open(config, &paths.state_db(), 0, &common, true).unwrap();
     Front::new(shared, relay, watch, Arc::default())
 }
@@ -328,6 +338,7 @@ fn big_line(n: u32) -> String {
 
 fn spawn(machine: Option<&str>, session: SessionSelector) -> Request {
     Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session,
         runtime: Some(ipc::HostedRuntime::Claude),
@@ -1086,13 +1097,20 @@ async fn machines_a_spawn_on_another_machine_goes_to_it_for_a_person_and_an_allo
     );
     assert_eq!(node.calls().len(), 1);
     hub.allow_agent_spawns_on("macbook");
+    let unknown = Box::pin(
+        hub.front
+            .dispatch_authorized(spawn(Some("macbook"), agent())),
+    )
+    .await;
+    assert_eq!(unknown.error.unwrap().code, codes::NO_SESSION);
+    local_session(&hub.front, "agent-on-studio");
     let reply: serde_json::Value = hub.ask(spawn(Some("macbook"), agent())).await;
     assert_eq!(reply["on"], "macbook");
     let (forwarded, user_verified, caller_is_agent) = node.calls().pop().unwrap();
     assert!(caller_is_agent && !user_verified);
     assert!(matches!(
         forwarded,
-        Request::Spawn { session, .. } if session == SessionSelector::default()
+        Request::Spawn { session, remote_caller: Some(ipc::RemoteSpawnCaller::Session {senator, ..}), .. } if session == SessionSelector::default() && senator.as_str() == "claude"
     ));
     // Not a chair, even where allowed.
     let mut chair = spawn(Some("macbook"), agent());
@@ -1254,6 +1272,261 @@ async fn machines_a_nodes_timeline_and_terminals_reach_a_paired_device_over_mtls
 
 // ---- a daemon serving as a node ----------------------------------------
 
+/// The fake runtime owns its host directory until the daemon acknowledges
+/// publication. Descriptor 3 is the readiness pipe, kept apart from libtest.
+#[cfg(unix)]
+#[test]
+fn node_runtime_fixture() -> anyhow::Result<()> {
+    use std::io::Read;
+    let Some(dir) = std::env::var_os("SENATE_TEST_NODE_RUNTIME").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let owner = std::fs::File::create_new(dir.join("owner"))?;
+    owner.lock()?;
+    std::fs::write(dir.join("child-pid"), std::process::id().to_string())?;
+    std::fs::write("/dev/fd/3", [crate::host::READY])?;
+    let mut ack = [0];
+    std::io::stdin().read_exact(&mut ack)?;
+    assert_eq!(ack, [crate::host::PUBLISHED]);
+    std::fs::remove_file(dir.join("unpublished"))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn receiving_front(
+    dir: &tempfile::TempDir,
+) -> anyhow::Result<(Arc<Front>, Arc<Mutex<Vec<senate_core::NewEvent>>>)> {
+    use serde_json::json;
+    let binary = dir.path().join("senate");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+export SENATE_TEST_NODE_RUNTIME="$SENATE_HOME/hosts/$2"
+exec "$7" --exact daemon::machines::tests::node_runtime_fixture 3>&1 >&2
+"#,
+    )?;
+    crate::fsmode::set_mode(&binary, 0o700)?;
+    let audits = Arc::new(Mutex::new(Vec::new()));
+    let log = audits.clone();
+    let local: crate::client::LocalTransport = Arc::new(move |request| {
+        let log = log.clone();
+        Box::pin(async move {
+            let body = match (request.method().as_str(), request.url().path()) {
+                ("GET", "/v1/me") => {
+                    json!({"person":"alice","people":["alice"],"committees":["west"]})
+                }
+                ("GET", "/v1/committees/west/chair") => {
+                    json!({"committee":"west","chair":"claude-lead"})
+                }
+                ("GET", "/v1/committee-aliases") => json!({}),
+                ("PUT", path) if path.starts_with("/v1/aliases/") => json!("claude1"),
+                ("GET", "/v1/committees/west/events") => json!({"events":[],"has_more":false}),
+                ("POST", "/v1/committees/west/events") => {
+                    let event: senate_core::NewEvent =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    lock(&log).push(event.clone());
+                    json!({"event":event.into_event(Seq(1), chrono::Utc::now()), "duplicate":false})
+                }
+                _ => {
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .body(String::new())
+                        .unwrap()
+                        .into());
+                }
+            };
+            Ok(http::Response::new(body.to_string()).into())
+        })
+    });
+    let front = test_front_configured(dir.path(), "studio", Some(local), |common| {
+        common.scope_fixture = true;
+        #[cfg(target_os = "macos")]
+        {
+            common.protected_hosting = true;
+        }
+        common.host_binary = binary;
+        common.companion_config.claude_bin = std::env::current_exe().unwrap();
+    })
+    .await;
+    Ok((Arc::new(front), audits))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn front_node_publishes_a_person_launch_with_its_ready_audit() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = crate::testenv::short_tempdir()?;
+    let (front, audits) = receiving_front(&dir).await?;
+    let node = super::super::node_mode::FrontNode::new(front, "hub".into());
+    let mut request = spawn(None, SessionSelector::default());
+    if let Request::Spawn { cwd, .. } = &mut request {
+        *cwd = dir.path().to_path_buf().into();
+    }
+    let denied = node.call(request.clone(), false, true).await.unwrap();
+    assert_eq!(denied.error.unwrap().code, codes::NOT_A_PERSON);
+    assert!(lock(&audits).is_empty());
+    let reply = node.call(request, true, false).await.unwrap();
+    assert!(reply.ok, "{reply:?}");
+    let audits = lock(&audits);
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].from, Address::senior(&"alice".parse()?));
+    assert_eq!(audits[0].meta["verified_origin"], "remote-node-person");
+    assert_eq!(
+        audits[0].meta["hosted_lifecycle"],
+        json!(["started", reply.result.unwrap()["senator"]])
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_chair_is_verified_and_authors_every_event_in_both_directions() -> anyhow::Result<()>
+{
+    for up in [false, true] {
+        let dir = crate::testenv::short_tempdir()?;
+        let (front, audits) = receiving_front(&dir).await?;
+        let paths = Paths::new(dir.path());
+        let repo = dir.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let config = std::fs::read_to_string(paths.senate_toml())?;
+        std::fs::write(
+            paths.senate_toml(),
+            format!(
+                "{config}allow_agent_spawn_from = [\"studio\"]\n[worktrees]\ntrusted_repos = [{repo:?}]\n"
+            ),
+        )?;
+        let node = super::super::node_mode::FrontNode::new(front.clone(), "hub".into());
+        let call = async |request| {
+            if up {
+                front
+                    .node_up_call("laptop", request, false, true)
+                    .await
+                    .unwrap()
+            } else {
+                node.call(request, false, true).await.unwrap()
+            }
+        };
+        let request = |name: &str, target: &str, path: &std::path::Path| {
+            let mut request = spawn(None, SessionSelector::default());
+            if let Request::Spawn {
+                remote_caller,
+                committee,
+                duty,
+                prompt,
+                cwd,
+                attempt_id,
+                ..
+            } = &mut request
+            {
+                *remote_caller = Some(ipc::RemoteSpawnCaller::Session {
+                    senator: name.parse().unwrap(),
+                    committee: Some("west".parse().unwrap()),
+                    managed_acp: false,
+                });
+                *committee = target.parse().unwrap();
+                *duty = Some("Check the release candidate against the acceptance tests and report regressions.".into());
+                *prompt = Some("Run release tests".into());
+                *cwd = path.to_path_buf().into();
+                if up {
+                    *attempt_id = Some(ipc::new_spawn_attempt_id());
+                }
+            }
+            request
+        };
+        let chair = "claude-lead";
+        let valid = request(chair, "west", &repo);
+        let socket = dir.path().join("local.sock");
+        let listener = crate::local::Listener::bind(&socket)?;
+        let (_stop, shutdown) = watch::channel(false);
+        tokio::spawn(serve_ipc(front.clone(), listener, shutdown));
+        let mut stream = tokio::net::UnixStream::connect(&socket).await?;
+        stream
+            .write_all(format!("{}\n", serde_json::to_string(&valid)?).as_bytes())
+            .await?;
+        let mut line = String::new();
+        within(tokio::io::BufReader::new(stream).read_line(&mut line)).await?;
+        let refused: Reply = serde_json::from_str(&line)?;
+        assert!(refused.error.unwrap().message.contains("remote_caller"));
+        assert!(!front.dispatch_authorized(valid.clone()).await.ok);
+        assert!(!front.remote_app_call(valid.clone(), true).await.ok);
+        assert_eq!(
+            call(request(chair, "east", &repo))
+                .await
+                .error
+                .unwrap()
+                .code,
+            codes::NOT_PRESIDING
+        );
+        assert_eq!(
+            call(request("claude-worker", "west", &repo))
+                .await
+                .error
+                .unwrap()
+                .code,
+            codes::NOT_CHAIRING
+        );
+        let denied = call(request(chair, "west", dir.path()))
+            .await
+            .error
+            .unwrap();
+        assert!(denied.message.contains("trusted_repos"), "{denied:?}");
+        assert!(lock(&audits).is_empty());
+        let reply = call(valid).await;
+        assert!(reply.ok, "{reply:?}");
+        let log = lock(&audits);
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert!(
+            log.iter()
+                .all(|event| event.from == Address::senator(&chair.parse().unwrap()))
+        );
+        assert_eq!(log[0].meta["hosted_lifecycle"][0], "started");
+        assert!(log[1].meta.contains_key(senate_core::DutyPayload::META_KEY));
+        assert_eq!(log[2].kind, Kind::Request);
+        assert_eq!(log[2].body, "Run release tests");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn receivers_refuse_agent_spawns_before_local_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::start().await;
+    hub.allow_agent_spawns_on("studio");
+    let node = super::super::node_mode::FrontNode::new(
+        Arc::new(test_front(dir.path()).await),
+        "studio".into(),
+    );
+    let mut request = spawn(Some("studio"), SessionSelector::default());
+    if let Request::Spawn { prompt, cwd, .. } = &mut request {
+        *cwd = ipc::SpawnDirectory::Worktree {
+            repo: dir.path().join("untrusted"),
+            name: "probe".into(),
+            base: None,
+            branch: None,
+        };
+        *prompt = Some("Do not post this as the person".into());
+    }
+    for reply in [
+        node.call(request.clone(), false, true).await.unwrap(),
+        hub.front
+            .node_up_call("laptop", request, false, true)
+            .await
+            .unwrap(),
+    ] {
+        let error = reply.error.unwrap();
+        assert_eq!(error.code, codes::NOT_A_PERSON);
+        assert!(error.message.contains("receiving machine"));
+    }
+    assert!(node.sessions().await.sessions.is_empty());
+}
+
 #[tokio::test]
 async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_policy() {
     let dir = tempfile::tempdir().unwrap();
@@ -1276,18 +1549,7 @@ async fn machines_a_daemon_node_serves_only_what_routing_sends_within_its_own_po
             .contains("Face ID")
     );
     assert!(node.call(approve, true, false).await.is_ok());
-    // An agent may only start a plain session.
-    let mut chair = spawn(None, SessionSelector::default());
-    if let Request::Spawn { chair: c, .. } = &mut chair {
-        *c = true;
-    }
-    assert!(node.call(chair, false, true).await.is_err());
-    assert!(
-        node.call(Request::Status, false, true)
-            .await
-            .unwrap_err()
-            .contains("only start")
-    );
+    assert!(node.call(Request::Status, false, true).await.is_err());
     // A timeline stream of a session it does not have is refused.
     let (hub_end, node_end) = tokio::io::duplex(4096);
     node.stream(
@@ -1578,12 +1840,16 @@ async fn machines_a_node_routes_every_machines_requests_through_its_control_plan
     assert_eq!(reply["on"], "macbook");
     let (_, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
     assert!(verified && !caller_is_agent);
+    local_session(&laptop, "agent-on-studio");
     let refused = Box::pin(laptop.dispatch_authorized(spawn(Some("desk"), agent()))).await;
     assert_eq!(refused.error.unwrap().code, codes::NOT_A_PERSON);
     hub.allow_agent_spawns_on("desk");
     let _: serde_json::Value = ask_node(&laptop, spawn(Some("desk"), agent())).await;
-    let (_, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
+    let (forwarded, verified, caller_is_agent) = desk.calls().last().cloned().unwrap();
     assert!(!verified && caller_is_agent);
+    assert!(matches!(forwarded, Request::Spawn {
+        remote_caller: Some(ipc::RemoteSpawnCaller::Session { senator, .. }), session, ..
+    } if senator.as_str() == "claude" && session == SessionSelector::default()));
 
     // What the control plane sends is served here, never sent back.
     let from_hub = super::super::node_mode::FrontNode::new(laptop.clone(), "studio".into());
@@ -2977,6 +3243,55 @@ async fn machines_a_remote_terminals_drops_are_uploaded_and_pastes_are_not() {
     assert_eq!(std::fs::read(first).unwrap(), [7u8; 4000]);
     assert!(second.ends_with("/Logs"), "{second}");
     assert_eq!(std::fs::read(format!("{second}/a.log")).unwrap(), b"log");
+
+    // No readable local file is needed for a screenshot. A protected
+    // ordinary file takes the same path if preparation gets EACCES.
+    let protected = here.path().join("protected.png");
+    std::fs::write(&protected, b"unreadable").unwrap();
+    std::fs::set_permissions(
+        &protected,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let mut sources = vec![
+        here.path()
+            .join("NSIRD_screencaptureui_x/Screenshot one.png"),
+    ];
+    if !rustix::process::geteuid().is_root() {
+        sources.push(protected);
+    }
+    for source in sources {
+        within(dnd.feed(b"\x1b]72;t=M;text/uri-list\x07", &remote)).await;
+        let list = base64::engine::general_purpose::STANDARD.encode(format!(
+            "file://{}\r\n",
+            source.display().to_string().replace(' ', "%20")
+        ));
+        let fed = within(dnd.feed(format!("\x1b]72;t=r:x=1;{list}\x07").as_bytes(), &remote)).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:x=1:y=1\x1b\\");
+        assert!(fed.typed.is_empty());
+        let fed = within(dnd.feed(
+            b"\x1b]72;t=r:x=1:y=1:m=1;YWJj\x07\x1b]72;m=0;ZGVm\x07",
+            &remote,
+        ))
+        .await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        let typed = String::from_utf8(fed.typed).unwrap();
+        let path = std::path::Path::new(
+            typed
+                .strip_prefix(START)
+                .unwrap()
+                .strip_suffix(&format!("{END} "))
+                .unwrap()
+                .trim_matches('\''),
+        );
+        assert_eq!(path.file_name(), source.file_name());
+        assert!(
+            path.canonicalize()
+                .unwrap()
+                .starts_with(staged.canonicalize().unwrap())
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"abcdef");
+    }
 
     // A raw image (no file on disk) is staged from its bytes.
     let fed = within(dnd.feed(b"\x1b]72;t=M;image/png\x1b\\", &remote)).await;

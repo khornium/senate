@@ -162,6 +162,27 @@ if [ -n "$SENATE_HOSTED_CLAUDE" ]; then
 fi
 "#;
 
+/// Native agy still reads these two files. Leave its settings absent so
+/// the hosted grant must come from the per-session file.
+#[cfg(unix)]
+pub fn native_agy_profile(h: &Harness) {
+    let dir = h.paths.home().join("fixture-agy-profile/.gemini");
+    let plan = senate_bridge::install::agy::plan(&dir, env!("CARGO_BIN_EXE_senate")).unwrap();
+    for file in [plan.mcp, plan.hooks] {
+        std::fs::create_dir_all(file.path.parent().unwrap()).unwrap();
+        std::fs::write(file.path, file.after.to_string()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+pub fn shared_codex_profile(h: &Harness) {
+    let dir = h.paths.home().join("fixture-codex-profile");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.canonicalize().unwrap().join("config.toml");
+    let plan = senate_bridge::install::codex::plan(&path, env!("CARGO_BIN_EXE_senate")).unwrap();
+    std::fs::write(path, plan.after).unwrap();
+}
+
 /// A stand-in for agy: it records its argv, then does what agy does on its
 /// first prompt, running Senate's SessionStart hook with the conversation
 /// it picked, and records what the hook printed.
@@ -176,6 +197,7 @@ pub fn agy_fixture(dir: &std::path::Path, conversation: &str) -> PathBuf {
             r#"#!/bin/sh
 case "$1" in
     models) printf 'gemini-3.8-flash-low\tGemini Flash (low)\ngemini-3.8-flash-high\tGemini Flash (high)\n'; exit ;;
+    --help) echo '--settings --add-dir --prompt-interactive --conversation'; exit ;;
     --prompt-interactive=?*) conversation={conversation} ;;
     --conversation=?*) conversation="${{1#--conversation=}}" ;;
     *) exit 64 ;;
@@ -185,6 +207,11 @@ printf '%s\n' "$@" > "$argv.tmp" && mv "$argv.tmp" "$argv" || exit 1
 printf '{{"conversationId":"%s","cwd":"%s"}}' "$conversation" "$PWD" \
     | {BIN:?} hook session-start --runtime agy > ".fixture-hook.tmp" \
     && mv .fixture-hook.tmp .fixture-hook
+case "$1" in
+    --prompt-interactive=*)
+        printf '{{"conversationId":"%s","cwd":"%s","lastUserInput":" ","invocationNum":0}}' "$conversation" "$PWD" | {BIN:?} hook user-prompt-submit --runtime agy > .fixture-terminate
+        printf '{{"conversationId":"%s","cwd":"%s","terminationReason":"TERMINAL_CUSTOM_HOOK"}}' "$conversation" "$PWD" | {BIN:?} hook stop --runtime agy > .fixture-end.tmp && mv .fixture-end.tmp .fixture-ended ;;
+esac
 while IFS= read -r line; do
     case "$line" in
         paint) printf 'fixture TUI\n' ;;

@@ -290,6 +290,7 @@ mod tests {
             let reply = self
                 .shared
                 .dispatch(Request::Spawn {
+                    remote_caller: None,
                     attempt_id: None,
                     session,
                     runtime: Some(HostedRuntime::Claude),

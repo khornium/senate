@@ -6,15 +6,15 @@
 //!   A server here keeps its name; one inside an agy plugin would be renamed
 //!   `<plugin>_senate`.
 //! - `config/hooks.json`, agy's global hooks, under one named hook `senate`
-//!   that Senate owns whole: `SessionStart` → `hook session-start --runtime agy`
+//!   with these handlers: `SessionStart` → `hook session-start --runtime agy`
 //!   and `PreInvocation` (before each model call) → `hook user-prompt-submit
 //!   --runtime agy`, and `Stop` (the end of a turn) → `hook stop --runtime
 //!   agy`, which keeps the agent going when messages arrived during the
 //!   turn. agy has no hook for the end of a conversation.
 //! - `antigravity-cli/settings.json` gains `mcp(senate/*)` in
 //!   `permissions.allow`: Senate's own tools run unasked, the way Codex's
-//!   `default_tools_approval_mode = "approve"` does it, so a hosted agy with
-//!   nobody at its terminal does not block on its first Senate tool call.
+//!   `default_tools_approval_mode = "approve"` does it. Hosted agy receives
+//!   this grant in its own settings regardless of the installed grant.
 //!   `mcp(senate)` alone does not match a tool; `mcp(senate/*)` does.
 //!
 //! Every other key, server, hook and grant is kept, in its order; each file
@@ -109,6 +109,11 @@ pub fn merge_mcp(config: &mut Value, exe: &str) -> Result<Vec<String>, String> {
     let servers = object(servers, "`mcpServers` in mcp_config.json")?;
     let present = servers.contains_key(SERVER_NAME);
     let server = servers.entry(SERVER_NAME).or_insert_with(|| json!({}));
+    if present && !super::owns_mcp(server, Path::new(exe), "agy") {
+        return Err(
+            "mcpServers.senate belongs to another server or instance / 同名 MCP 服务冲突".into(),
+        );
+    }
     let server = object(server, "`mcpServers.senate` in mcp_config.json")?;
     let args = json!(mcp_args());
     let want = format!("{exe} {}", mcp_args().join(" "));
@@ -158,26 +163,50 @@ pub fn hook_entry(exe: &str) -> Value {
     Value::Object(hook)
 }
 
-/// The named hook `senate`, whole; other named hooks are not touched.
+/// Refresh only Senate handlers, preserving unrelated fields and commands.
 pub fn merge_hooks(hooks: &mut Value, exe: &str) -> Result<Vec<String>, String> {
     let hooks = object(hooks, "hooks.json")?;
-    let want = hook_entry(exe);
-    match hooks.get(HOOK_NAME) {
-        Some(current) if *current == want => Ok(Vec::new()),
-        current => {
-            let change = if current.is_some() { '~' } else { '+' };
-            hooks.insert(HOOK_NAME.into(), want);
-            Ok(HOOKS
-                .iter()
-                .map(|(event, sub)| {
-                    format!(
-                        "{change} {HOOK_NAME}.{event}: {}",
-                        runtime_hook_command(exe, sub, "agy")
-                    )
-                })
-                .collect())
-        }
+    let change = if hooks.contains_key(HOOK_NAME) {
+        '~'
+    } else {
+        '+'
+    };
+    let target = hooks.entry(HOOK_NAME).or_insert_with(|| json!({}));
+    if !super::local_env(target) {
+        return Err("hooks.json senate.env.SENATE_HOME belongs to another instance".into());
     }
+    let target = object(target, "senate")?;
+    let want = hook_entry(exe);
+    let mut changes = Vec::new();
+    for (event, sub) in HOOKS {
+        let handlers = target
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("invalid agy hook list")?;
+        let command = runtime_hook_command(exe, sub, "agy");
+        if let Some(handler) = handlers.iter_mut().find(|h| {
+            h["command"] == command
+                || h["command"].as_str().is_some_and(|c| {
+                    super::local_env(h) && super::is_runtime_hook(c, sub, "agy", Path::new(exe))
+                })
+        }) {
+            if handler["command"] == command {
+                continue;
+            }
+            handler["command"] = json!(command);
+            if handler.get("type").is_none() {
+                handler["type"] = json!("command");
+            }
+            if handler.get("timeout").is_none() {
+                handler["timeout"] = json!(HOOK_TIMEOUT_SECS);
+            }
+        } else {
+            handlers.push(want[event][0].clone());
+        }
+        changes.push(format!("{change} {HOOK_NAME}.{event}: {command}"));
+    }
+    Ok(changes)
 }
 
 /// `mcp(senate/*)` in `permissions.allow`.
@@ -283,7 +312,16 @@ mod tests {
 
     use super::*;
 
-    const EXE: &str = "/opt/bin/senate";
+    const EXE: &str = if cfg!(windows) {
+        "C:/opt/bin/senate"
+    } else {
+        "/opt/bin/senate"
+    };
+    const OLD_EXE: &str = if cfg!(windows) {
+        "C:/old/senate"
+    } else {
+        "/old/senate"
+    };
 
     #[test]
     fn each_file_gains_senate_once_and_keeps_the_rest() {
@@ -308,13 +346,13 @@ mod tests {
         let mut out = String::new();
         render(&dry, false, Locale::En, &mut out);
         assert!(
-            out.contains("+ mcpServers.senate: /opt/bin/senate mcp --runtime agy"),
+            out.contains(&format!("+ mcpServers.senate: {EXE} mcp --runtime agy")),
             "{out}"
         );
         assert!(
-            out.contains(
-                "+ senate.PreInvocation: /opt/bin/senate hook user-prompt-submit --runtime agy"
-            ),
+            out.contains(&format!(
+                "+ senate.PreInvocation: {EXE} hook user-prompt-submit --runtime agy"
+            )),
             "{out}"
         );
         assert!(out.contains("+ permissions.allow: mcp(senate/*)"), "{out}");
@@ -338,11 +376,11 @@ mod tests {
         assert_eq!(hooks["lint"]["PostToolUse"][0]["matcher"], "run_command");
         assert_eq!(
             hooks["senate"]["SessionStart"][0]["command"],
-            "/opt/bin/senate hook session-start --runtime agy"
+            format!("{EXE} hook session-start --runtime agy")
         );
         assert_eq!(
             hooks["senate"]["Stop"][0]["command"],
-            "/opt/bin/senate hook stop --runtime agy"
+            format!("{EXE} hook stop --runtime agy")
         );
         let text = std::fs::read_to_string(cli.join("settings.json")).unwrap();
         assert!(
@@ -364,17 +402,19 @@ mod tests {
     #[test]
     fn a_moved_binary_is_replaced_and_user_keys_stay() {
         let mut mcp = json!({"mcpServers": {"senate": {
-            "command": "/old/senate", "args": ["mcp", "--agy"], "env": {"X": "1"}
+            "command": OLD_EXE, "args": ["mcp", "--agy"], "env": {"X": "1"}
         }, "other": {"url": "https://x"}}});
         let changes = merge_mcp(&mut mcp, EXE).unwrap();
         assert_eq!(
             changes,
-            ["~ mcpServers.senate: /old/senate mcp --agy  →  /opt/bin/senate mcp --runtime agy"]
+            [format!(
+                "~ mcpServers.senate: {OLD_EXE} mcp --agy  →  {EXE} mcp --runtime agy"
+            )]
         );
         assert_eq!(mcp["mcpServers"]["senate"]["env"]["X"], "1");
         assert_eq!(mcp["mcpServers"]["other"]["url"], "https://x");
 
-        let mut hooks = json!({"senate": {"SessionStart": [{"command": "/old/senate hook session-start --agy"}]}});
+        let mut hooks = json!({"senate": {"SessionStart": [{"command": format!("{OLD_EXE} hook session-start --agy")}]}});
         let changes = merge_hooks(&mut hooks, EXE).unwrap();
         assert!(changes.iter().all(|c| c.starts_with('~')), "{changes:?}");
         assert_eq!(hooks["senate"], hook_entry(EXE));

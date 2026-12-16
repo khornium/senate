@@ -1052,7 +1052,7 @@ private struct ConferenceDelegateRow: View {
         switch session.status {
         case .needsYou, .notResponding: Theme.attention
         case .working, .unread: Theme.success
-        case .idle, .paused, .stopped: Theme.onSurfaceVariant
+        case .idle, .hibernated, .paused, .stopped: Theme.onSurfaceVariant
         }
     }
 
@@ -1090,7 +1090,7 @@ private struct SessionRow: View {
 
     var body: some View {
         let waits = session.status == .needsYou
-        let resting = session.status == .paused || session.status == .stopped
+        let resting = session.status == .paused || session.status == .stopped || session.status == .hibernated
         HStack(spacing: 7) {
             SessionMark(runtime: session.runtime, status: session.status)
             VStack(alignment: .leading, spacing: 1) {

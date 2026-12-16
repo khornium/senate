@@ -102,7 +102,7 @@ Put `target/release` first on your `PATH` (or use the full paths) to run the com
 
 ### Uninstall
 
-Senate keeps all of its own state under `~/.senate` (`$SENATE_HOME`) and only registers lightweight hooks/MCP entries in detected coding harnesses. `senate setup install` and `senate setup uninstall` (both without `--yes`) show the exact harness config files Senate touches (`~/.claude/`, `~/.codex/`, `~/.gemini/`) and what they would change. For what Senate sends over the network, see [Privacy & Network Endpoints](privacy.md).
+Senate keeps all of its own state under `~/.senate` (`$SENATE_HOME`) and supplies hosted Claude Code and dedicated Codex integrations at launch. `senate setup install` and `senate setup uninstall` (both without `--yes`) show the exact harness config files Senate touches (`~/.claude/`, `~/.codex/`, `~/.gemini/`) and what they would change. For what Senate sends over the network, see [Privacy & Network Endpoints](privacy.md).
 
 ```sh
 # 1. Remove Senate's hooks and MCP servers from Claude Code, Codex and agy
@@ -147,7 +147,7 @@ No central server or database required:
 # Preview the setup on this machine
 senate setup --dry-run
 
-# Create a local profile for Alice, configure agents, and start the service
+# Create a local profile for Alice and start the service
 senate setup --local --person alice --yes
 ```
 
@@ -155,17 +155,16 @@ Bare `senate setup` shows the plan and asks for confirmation on a terminal.
 With piped input it prints the plan. Use `--yes` for unattended setup.
 The default handle for a new profile comes from the login name. You can supply
 `--person` to choose one. Setup keeps existing local and team profiles,
-configures detected harnesses, installs the daemon service when needed, and
+installs the daemon service when needed, and
 runs the doctor checks. After correcting a failed step, run the same command
-again. For an individual step, use `setup init`, `setup install`,
+again. For an individual step, use `setup init`,
 `setup service`, or `setup doctor`. `senate update`
 checks for a new Senate release.
 
-For Codex, `senate setup install --yes` records per-hook trust in `config.toml` for the four lifecycle hooks that match Senate's installation, including the executable path, event, and timeout. Setup reports when it adds trust. Codex reviews changes to a hook's effective declaration and treats an explicit default such as `async = false` as equivalent to omitting it. If hook review blocks a hosted session, Senate alerts the chair so a person can attach.
-
-Setup also starts the shared Codex app-server. It tries `codex app-server daemon bootstrap` for a persistent daemon, then `codex app-server daemon start` if bootstrap fails. A runtime failure produces a warning and preserves the installed hooks. Run `senate setup install` without `--yes` to preview config and runtime changes.
-
-When Codex configuration changes, setup restarts a running daemon if its loaded thread list is empty. Codex can keep a thread loaded after its client disconnects. If any threads are loaded or the query fails, setup prints the manual restart command. To apply changes and restart even with loaded sessions, use `senate setup install --yes --restart`. Service installation also starts a stopped harness daemon. An explicit `[codex] listen` socket leaves that app-server under your control.
+Hosted Claude Code, native agy and dedicated Codex receive hooks and the Senate MCP server
+on launch and restore. They need no global registration. Claude may ask for
+workspace trust on first use. Attach with `senate attach <alias>` to review
+the prompt. Senate leaves that choice to you.
 
 Bind any git repository and start working:
 
@@ -175,6 +174,39 @@ senate join                                  # automatically names the committee
 senate status                                # inspect the active Senate, committee, and agent sessions
 senate spawn codex --alias review --attach   # start Codex and open its terminal
 ```
+
+### Optional global integration
+
+To use Senate from bare `claude`, `codex` or `agy` terminals, preview
+`senate setup install` and apply it with `senate setup install --yes`.
+Native `senate spawn agy` preserves your login, working directory and user
+profile. It supplies missing hooks and MCP per host in
+`.senate/runtime/agy/<host-id>/.agents/`. Session settings keep existing
+permissions and add `mcp(senate/*)`. If a global Senate registration is
+disabled or conflicts with this installation, resolve that entry before
+launching. See [native agy startup](host-runtime.md#antigravity) for
+startup and restore behavior.
+
+* With `[codex] hosted_app_server = "shared"`, enable Senate MCP and the
+  trusted hooks in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`).
+  Switch to the default `dedicated` mode to avoid global registration.
+
+`senate setup doctor` treats empty profiles as normal in the default modes.
+It warns about missing Codex integration in shared mode. Only in shared mode
+can `senate setup doctor --fix` start the managed Codex daemon. It leaves
+hooks and MCP registrations unchanged.
+
+Refresh stale entries with `senate setup install --yes` or remove them with
+`senate setup uninstall --yes`. Hosted Claude checks for an exact lifecycle
+command match. A conflicting user-level `mcpServers.senate` command or
+argument list stops launch until you resolve it. Dedicated Codex supplies
+session hooks for disabled or untrusted user declarations.
+
+For Codex, `senate setup install --yes` records per-hook trust in `config.toml` for the four lifecycle hooks that match Senate's installation, including the executable path, event, and timeout. Setup reports when it adds trust. Codex reviews changes to a hook's effective declaration and treats an explicit default such as `async = false` as equivalent to omitting it. If hook review blocks a hosted session, Senate alerts the chair so a person can attach.
+
+The opt-in install also starts the shared Codex app-server. It tries `codex app-server daemon bootstrap` for a persistent daemon, then `codex app-server daemon start` if bootstrap fails. A runtime failure produces a warning and preserves the installed hooks. Run `senate setup install` without `--yes` to preview config and runtime changes.
+
+When Codex configuration changes, setup restarts a running daemon if its loaded thread list is empty. Codex can keep a thread loaded after its client disconnects. If any threads are loaded or the query fails, setup prints the manual restart command. To apply changes and restart even with loaded sessions, use `senate setup install --yes --restart`. Service installation starts a stopped managed daemon in shared mode. An explicit `[codex] listen` socket leaves that app-server under your control.
 
 ### Mode 2: Connect Workstation to a Shared Team Server
 
@@ -195,9 +227,8 @@ Connect your local coding agents to an existing team Senate:
    secretaries = ["claude"]  # works your desk while you are away
    ```
 
-2. Install integrations and launch the bridge daemon:
+2. Launch the bridge daemon.
    ```sh
-   senate setup install --yes
    senate setup service install --yes  # runs senated --machine in the background
    senate status
    ```
@@ -243,14 +274,14 @@ nvm install --lts && npm install -g @openai/codex
 - **Use the Linux agents, not the Windows ones.** WSL appends the Windows `PATH`, so `claude`, `codex`, `npm`, or `node` can resolve to Windows programs under `/mnt/c` (npm wrappers that run Windows Node). Check with `command -v claude codex node`: each must be under `/home` or `/usr`. nvm sets itself up in `~/.bashrc`, which login shells do not read, so also add it to `~/.profile`. In WSL, `senate setup` leaves `/mnt/<drive>` directories out when it looks for programs and when it writes the service's `PATH`. `senate setup install` refuses when the only `claude` is a Windows one, and `setup service install` flags a configured agent under `/mnt/`.
 - **Keep repositories on the WSL filesystem** (`~/src/...`), not under `/mnt/c`. Access across the Windows boundary is slow, and file watching and locking behave differently there.
 - **Editors.** Run Claude Code and Codex in a WSL terminal (Windows Terminal -> Ubuntu), or open the folder with VS Code's WSL remote (`code .` from WSL, or "WSL: Open Folder in WSL"): its terminals and extensions then run inside the distro and use the Linux `claude`, `codex`, and `senate`.
-- **Logins carry over as files.** To reuse a Windows setup, copy `~/.claude/settings.json` and `~/.codex/{auth.json,config.toml}` from `/mnt/c/Users/<you>/` into the distro and `chmod 600` them. Drop the Windows-only parts: `projects`, `hooks`, and `[windows]` in Codex's config. Then run `senate setup install --yes`.
+- **Logins carry over as files.** To reuse a Windows setup, copy `~/.claude/settings.json` and `~/.codex/{auth.json,config.toml}` from `/mnt/c/Users/<you>/` into the distro and `chmod 600` them. Drop the Windows-only parts: `projects`, `hooks`, and `[windows]` in Codex's config. Run `senate setup install --yes` only for global integration.
 - **Codex says "Reconnecting... waiting for network" while `curl` works.** Codex resolves host names itself, not through the system's resolver, and gives up on a name when the DNS server answers the IPv6 (`AAAA`) query with `REFUSED` instead of an empty answer. `curl` and Node ignore that refusal and use the IPv4 address. Check with `dig AAAA <gateway host>` against the server in `/etc/resolv.conf` and look for `status: REFUSED`. The real fix is on the DNS server (`NOERROR` with no records). Until then, pin the gateway's IPv4 address in `/etc/hosts` and stop WSL from rewriting it at boot:
   ```sh
   printf '[network]\ngenerateHosts=false\n' | sudo tee -a /etc/wsl.conf
   echo "$(getent ahostsv4 <gateway host> | awk 'NR==1{print $1}') <gateway host>" | sudo tee -a /etc/hosts
   ```
   The pin goes stale if the gateway's address changes. Windows Codex is not affected, since it uses Windows' resolver. See also [docs/archive/codex-aaaa-refused.md](archive/codex-aaaa-refused.md).
-- **Codex on WSL.** If persistent bootstrap is unavailable, setup starts the shared daemon as a background process. After the distro stops, `senate setup doctor --fix` can start it again. With `[codex] hosted_app_server = "shared"`, a hosted launch that finds the managed daemon down starts it and retries once. The default dedicated mode uses a separate app-server for each hosted session.
+- **Codex on WSL.** If persistent bootstrap is unavailable, the opt-in install starts the shared daemon as a background process. In shared mode after the distro stops, `senate setup doctor --fix` can start it again. With `[codex] hosted_app_server = "shared"`, a hosted launch that finds the managed daemon down starts it and retries once. The default dedicated mode uses a separate app-server for each hosted session.
 
 Then set up Senate as in Mode 1. `senate setup init` and `senate setup service install` notice WSL and print the steps below.
 

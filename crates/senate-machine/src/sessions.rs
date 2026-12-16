@@ -3,7 +3,7 @@
 //! One listing ([`crate::ipc::SessionRow`], from the daemon's
 //! `Request::Sessions`) serves every command that names a hosted session:
 //! `senate session list` prints it, `session stop` picks from it, the picker
-//! ([`crate::host::picker`]) offers it, and `senate watch` tiles it.
+//! ([`crate::host::pick`]) offers it, and `senate watch` tiles it.
 //!
 //! # Stopping
 //!
@@ -75,7 +75,11 @@ pub fn select_for_stop_or_cleanup<'a>(
     let chosen = select(
         rows,
         selector,
-        |row| row.is_running() || (include_ended && !row.paused),
+        |row| {
+            row.is_running()
+                || (matches!(selector, StopSelector::Named(_)) && row.hibernation.is_some())
+                || (include_ended && !row.paused)
+        },
         if include_ended { "selected" } else { "running" },
     )?;
     let mut plan = StopPlan::default();
@@ -397,6 +401,9 @@ fn unicode_width_of(c: char) -> usize {
 
 /// Its state, and the prompt waiting in its terminal, if one is.
 fn state(row: &SessionRow, locale: Locale) -> String {
+    if let Some(phase) = row.hibernation {
+        return phase.label(locale).to_owned();
+    }
     if row.paused {
         return locale.pick("已暂停", "paused").to_owned();
     }
@@ -501,6 +508,7 @@ pub(crate) mod tests {
 
     pub(crate) fn row(name: &str, alias: Option<&str>, state: HostState) -> SessionRow {
         SessionRow {
+            hibernation: None,
             attention_tier: Default::default(),
             attention_since: None,
             host_health: None,

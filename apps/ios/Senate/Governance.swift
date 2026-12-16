@@ -300,6 +300,20 @@ extension ProposalSummaryView {
 
 extension ProposalDetailView {
     var revisionBadge: String { String(localized: "Rev \(revisionCount) · \(revisionShort)") }
+
+    /// Decision proposals derive `title` from the first line of `resolution`
+    /// when no separate heading was supplied. Trim that leading duplicate line
+    /// when rendering the Resolution callout below the header while keeping
+    /// single-line resolutions intact.
+    nonisolated var displayResolution: String {
+        let heading = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = resolution.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !heading.isEmpty, body.hasPrefix(heading) else { return resolution }
+        let rest = body.dropFirst(heading.count)
+        guard rest.first == "\n" || rest.first == "\r" else { return resolution }
+        let trimmed = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? resolution : trimmed
+    }
 }
 
 // MARK: Views
@@ -333,8 +347,9 @@ struct ProposalInboxRow: View {
     }
 }
 
-/// One proposal, read whole: header, resolution, a standing order's whole
-/// execution contract and prompt, the Markdown body; Approve and Reject
+/// One proposal, read whole on an editorial document surface (matching the
+/// Mac's `ProposalPage`): header, resolution callout, any action or standing
+/// order execution contract, and the Markdown rationale; Approve and Reject
 /// (with a reason) behind Face ID, naming the revision shown.
 struct ProposalReaderView: View {
     @Environment(CoreStore.self) private var store
@@ -342,6 +357,9 @@ struct ProposalReaderView: View {
     @State private var reader: ProposalReader?
     @State private var rejecting = false
     @State private var reason = ""
+    @State private var bottomInset: CGFloat = 0
+
+    private static let speakerPairCommand = "senate setup remote pair --ios --app-speaker --qr"
 
     var body: some View {
         Group {
@@ -354,8 +372,25 @@ struct ProposalReaderView: View {
                 ProgressView()
             }
         }
-        .navigationTitle(String(localized: "Proposal #\(ref.root)"))
+        .background(Theme.surface)
+        .navigationTitle("#\(ref.root)")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                if let detail = reader?.detail {
+                    HStack(spacing: 6) {
+                        Text(detail.committee)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                        Text("#\(detail.rootSeq)")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                        Chip(detail.effectKind.title, tone: .accent)
+                    }
+                } else {
+                    Text(String(localized: "Proposal #\(ref.root)")).font(.headline)
+                }
+            }
+        }
         .task(id: ref) {
             let reader = ProposalReader(store: store, committee: ref.committee, root: ref.root)
             self.reader = reader
@@ -392,129 +427,259 @@ struct ProposalReaderView: View {
 
     @ViewBuilder
     private func content(_ reader: ProposalReader, _ detail: ProposalDetailView) -> some View {
-        List {
-            if let notice = reader.staleNotice {
-                Section {
-                    Label(notice, systemImage: "arrow.triangle.2.circlepath")
-                        .foregroundStyle(Theme.attention)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.l) {
+                if let notice = reader.staleNotice {
+                    ProposalNoticeCard(text: notice, symbol: "arrow.triangle.2.circlepath",
+                                       tint: Theme.attention, fill: Theme.attentionContainer)
                 }
-            }
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
+                if let error = reader.actionError {
+                    ProposalNoticeCard(text: error, symbol: "exclamationmark.triangle.fill",
+                                       tint: Theme.danger, fill: Theme.dangerContainer)
+                }
+
+                // Header
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
                     HStack(spacing: 6) {
-                        Text("#\(detail.rootSeq)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                        Badge(text: detail.revisionBadge, tint: .secondary)
-                        Badge(text: detail.effectKind.title, tint: Theme.primary)
+                        Chip(detail.revisionBadge)
+                        Chip(detail.effectKind.title, tone: .accent)
                         if detail.state != .open {
-                            Badge(text: detail.state.title, tint: detail.state == .approved ? Theme.success : Theme.danger)
+                            Chip(detail.state.title, tone: detail.state == .approved ? .success : .danger)
                         }
                     }
-                    Text(detail.title).font(.title3.weight(.semibold))
+                    Text(detail.title)
+                        .font(Theme.Fonts.title)
+                        .foregroundStyle(Theme.onSurface)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text([String(localized: "by \(detail.authorDisplay)"), detail.committee,
                           detail.createdAt.formatted(.relative(presentation: .named))].joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
                 }
-                .padding(.vertical, 4)
-            }
-            if let action = detail.actionSpec {
-                ActionContractSection(spec: action)
-            }
-            Section(String(localized: "Resolution")) {
-                Text(detail.resolution)
-                    .textSelection(.enabled)
-                    .listRowBackground(Theme.primaryContainer.opacity(0.5))
-            }
-            if let spec = detail.orderSpec {
-                OrderContractSection(spec: spec)
-            }
-            if let agenda = detail.agendaSpec {
-                Section(String(localized: "Agenda")) {
-                    LabeledContent(agenda.title, value: agenda.active ? String(localized: "Active") : String(localized: "Closed"))
-                    if !agenda.body.isEmpty { Text(agenda.body).font(.callout) }
+
+                if let action = detail.actionSpec {
+                    ActionContractSection(spec: action)
                 }
-            }
-            if detail.originOrder != nil || !detail.matters.isEmpty {
-                Section {
-                    if let order = detail.originOrder {
-                        LabeledContent(String(localized: "Opened by order"), value: order)
+
+                // Resolution callout (accent left rule + Markdown code formatting)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: detail.effectKind.symbol)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.primary)
+                        Text(String(localized: "Resolution"))
+                            .font(Theme.Fonts.label)
+                            .foregroundStyle(Theme.primary)
+                        Spacer(minLength: 0)
+                        Button {
+                            UIPasteboard.general.string = detail.resolution
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption)
+                                .foregroundStyle(Theme.onSurfaceVariant)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "Copy"))
                     }
-                    if !detail.matters.isEmpty {
-                        LabeledContent(String(localized: "Answers"), value: detail.matters.joined(separator: ", "))
+                    MarkdownMentionText(detail.displayResolution)
+                        .font(Theme.Fonts.reading)
+                        .environment(\.mentionCommittee, detail.committee)
+                        .textSelection(.enabled)
+                }
+                .padding(Theme.Space.l)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.primaryContainer.opacity(0.32),
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(Theme.primary)
+                        .frame(width: 3.5)
+                        .padding(.vertical, 10)
+                }
+
+                if let spec = detail.orderSpec {
+                    OrderContractSection(spec: spec)
+                }
+
+                if let agenda = detail.agendaSpec {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        HStack(spacing: Theme.Space.s) {
+                            Image(systemName: "list.bullet.clipboard").foregroundStyle(Theme.primary)
+                            Text(agenda.title).font(Theme.Fonts.heading)
+                            Spacer(minLength: 0)
+                            Chip(agenda.active ? String(localized: "Active") : String(localized: "Closed"),
+                                 tone: agenda.active ? .success : .neutral)
+                        }
+                        if !agenda.body.isEmpty {
+                            MarkdownMentionText(agenda.body)
+                                .font(Theme.Fonts.reading)
+                                .environment(\.mentionCommittee, detail.committee)
+                        }
+                    }
+                    .card()
+                }
+
+                if detail.originOrder != nil || !detail.matters.isEmpty {
+                    let parts = [
+                        detail.originOrder.map { String(localized: "Opened by order \($0)") },
+                        detail.matters.isEmpty ? nil : String(localized: "Answers \(detail.matters.joined(separator: ", "))"),
+                    ].compactMap { $0 }
+                    Text(parts.joined(separator: " · "))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                }
+
+                if !detail.bodyMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        Text(String(localized: "Proposal"))
+                            .font(Theme.Fonts.label)
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                        MarkdownMentionText(detail.bodyMarkdown)
+                            .font(Theme.Fonts.reading)
+                            .environment(\.mentionCommittee, detail.committee)
+                            .textSelection(.enabled)
+                        if detail.bodyTruncated {
+                            Text(String(localized: "The rest of the body is not shown (over 128 KiB)."))
+                                .font(Theme.Fonts.meta)
+                                .foregroundStyle(Theme.onSurfaceVariant)
+                        }
                     }
                 }
-            }
-            Section(String(localized: "Proposal")) {
-                MarkdownMentionText(detail.bodyMarkdown)
-                    .environment(\.mentionCommittee, detail.committee)
-                    .textSelection(.enabled)
-                if detail.bodyTruncated {
-                    Text(String(localized: "The rest of the body is not shown (over 128 KiB)."))
-                        .font(.caption).foregroundStyle(.secondary)
+
+                if let vote = detail.vote {
+                    ProposalNoticeCard(
+                        text: vote.approved
+                            ? String(localized: "Approved by \(vote.by).")
+                            : (vote.reason.map { String(localized: "Rejected by \(vote.by): \($0)") }
+                                ?? String(localized: "Rejected by \(vote.by).")),
+                        symbol: vote.approved ? "checkmark.seal.fill" : "xmark.seal.fill",
+                        tint: vote.approved ? Theme.success : Theme.danger,
+                        fill: vote.approved ? Theme.successContainer : Theme.dangerContainer
+                    )
+                }
+
+                if let dispatch = detail.dispatchSeq, let action = detail.actionSpec {
+                    ProposalNoticeCard(
+                        text: String(localized: "Dispatched to \(action.seat) as #\(dispatch)."),
+                        symbol: "paperplane.fill",
+                        tint: Theme.success,
+                        fill: Theme.successContainer
+                    )
                 }
             }
-            if let vote = detail.vote {
-                Section {
-                    if vote.approved {
-                        Label(String(localized: "Approved by \(vote.by)."), systemImage: "checkmark.seal.fill")
-                            .foregroundStyle(Theme.success)
-                    } else {
-                        Label(vote.reason.map { String(localized: "Rejected by \(vote.by): \($0)") }
-                              ?? String(localized: "Rejected by \(vote.by)."), systemImage: "xmark.seal.fill")
-                            .foregroundStyle(Theme.danger)
-                    }
-                }
-            }
-            if let dispatch = detail.dispatchSeq, let action = detail.actionSpec {
-                Section {
-                    Label(String(localized: "Dispatched to \(action.seat) as #\(dispatch)."), systemImage: "paperplane.fill")
-                        .foregroundStyle(Theme.success)
-                }
-            }
-            if let error = reader.actionError {
-                Section { Text(error).foregroundStyle(Theme.danger) }
-            }
+            .frame(maxWidth: Theme.readingWidth, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, bottomInset + 24)
+            .frame(maxWidth: .infinity)
         }
+        .underBottomBars($bottomInset)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if detail.state == .open {
-                ComposerDock {
-                VStack(spacing: 8) {
-                    if !store.canSpeak {
-                        Text(String(localized: "Voting needs this device's Speaker grant."))
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if detail.legacy {
-                        Text(String(localized: "This proposal is in the older form: the Speaker asks people to confirm it."))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
-                        Button(role: .destructive) {
-                            reason = ""
-                            rejecting = true
-                        } label: {
-                            Text(String(localized: "Reject…")).frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                        .disabled(!reader.canVote)
-                        Button {
-                            Task { await reader.approve() }
-                        } label: {
-                            HStack {
-                                if reader.busy { ProgressView() }
-                                Text(String(localized: "Approve"))
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(!reader.canVote)
-                    }
-                }
-                .padding(14)
-                .floatingGlass(in: RoundedRectangle(cornerRadius: ComposerCard.cornerRadius, style: .continuous))
-                }
+                voteDock(reader, detail)
             }
         }
+    }
+
+    @ViewBuilder
+    private func voteDock(_ reader: ProposalReader, _ detail: ProposalDetailView) -> some View {
+        ComposerDock {
+            if !store.canSpeak {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "lock.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.attention)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(localized: "Voting needs this device's Speaker grant."))
+                            .font(Theme.Fonts.label)
+                            .foregroundStyle(Theme.onSurface)
+                        Text(String(localized: "Pair on the Mac with --app-speaker to vote with Face ID."))
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        UIPasteboard.general.string = Self.speakerPairCommand
+                    } label: {
+                        Label(String(localized: "Copy"), systemImage: "doc.on.doc")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.pill(.tonal))
+                    .accessibilityLabel(String(localized: "Copy pairing command"))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .floatingGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else if detail.legacy {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                    Text(String(localized: "This proposal is in the older form: the Speaker asks people to confirm it."))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .floatingGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            } else {
+                HStack(spacing: 10) {
+                    Text(detail.revisionBadge)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(role: .destructive) {
+                        reason = ""
+                        rejecting = true
+                    } label: {
+                        Label(String(localized: "Reject…"), systemImage: "xmark")
+                    }
+                    .buttonStyle(.pill(.danger))
+                    .disabled(!reader.canVote)
+
+                    Button {
+                        Task { await reader.approve() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if reader.busy {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "faceid")
+                            }
+                            Text(String(localized: "Approve"))
+                        }
+                    }
+                    .buttonStyle(.pill(.filled))
+                    .disabled(!reader.canVote)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .floatingGlass(in: Capsule())
+            }
+        }
+    }
+}
+
+private struct ProposalNoticeCard: View {
+    let text: String
+    let symbol: String
+    let tint: Color
+    let fill: Color
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text)
+                .font(Theme.Fonts.row)
+                .foregroundStyle(Theme.onSurface)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(Theme.Space.m)
+        .background(fill, in: RoundedRectangle(cornerRadius: Theme.Radius.code, style: .continuous))
     }
 }
 
@@ -538,14 +703,23 @@ struct OrderContractSection: View {
     let spec: OrderSpecView
 
     var body: some View {
-        Section {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            HStack(spacing: Theme.Space.s) {
+                Image(systemName: "clock.arrow.2.circlepath").foregroundStyle(Theme.attention)
+                Text(String(localized: "Standing Order Execution Contract")).font(Theme.Fonts.heading)
+                Spacer(minLength: 0)
+            }
             LabeledContent(String(localized: "Order"), value: "\(spec.title) (\(spec.name))")
+                .font(Theme.Fonts.row)
             LabeledContent(String(localized: "Scope"), value: spec.scopeLabel)
+                .font(Theme.Fonts.row)
             LabeledContent(String(localized: "Schedule"), value: spec.scheduleLine)
+                .font(Theme.Fonts.row)
             LabeledContent(String(localized: "Intake"), value: spec.intakeLine)
+                .font(Theme.Fonts.row)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(String(localized: "Prompt")).font(.subheadline.weight(.medium))
+                    Text(String(localized: "Prompt")).font(Theme.Fonts.label)
                     Spacer()
                     Button(String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.string = spec.prompt }
                         .labelStyle(.iconOnly)
@@ -559,12 +733,14 @@ struct OrderContractSection: View {
                         .padding(10)
                 }
                 .frame(maxHeight: 280)
-                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 10))
+                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-        } header: {
-            Label(String(localized: "Standing Order Execution Contract"), systemImage: "clock.arrow.2.circlepath")
         }
-        .listRowBackground(Theme.attentionContainer.opacity(0.45))
+        .padding(Theme.Space.l)
+        .background(Theme.attentionContainer.opacity(0.42),
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+            .strokeBorder(Theme.attention.opacity(0.32)))
     }
 }
 
@@ -576,19 +752,24 @@ struct ActionContractSection: View {
     let spec: ActionSpecView
 
     var body: some View {
-        Section {
-            LabeledContent(String(localized: "Action"), value: spec.action)
-                .monospaced()
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            HStack(spacing: Theme.Space.s) {
+                Image(systemName: ProposalEffectKind.action.symbol).foregroundStyle(Theme.attention)
+                Text(String(localized: "Action Contract")).font(Theme.Fonts.heading)
+                Spacer(minLength: 0)
+                Text(verbatim: spec.action).font(Theme.Fonts.code).foregroundStyle(Theme.onSurfaceVariant)
+            }
             ForEach(Array(spec.contractRows().enumerated()), id: \.offset) { _, row in
                 LabeledContent(row.label, value: row.value)
-                    .monospaced()
+                    .font(Theme.Fonts.code)
                     .textSelection(.enabled)
             }
             if spec.params.isEmpty {
                 LabeledContent(String(localized: "Params"), value: String(localized: "None"))
+                    .font(Theme.Fonts.row)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(String(localized: "Params")).font(.subheadline.weight(.medium))
+                    Text(String(localized: "Params")).font(Theme.Fonts.label)
                     ForEach(spec.params, id: \.key) { param in
                         Text(verbatim: "\(param.key): \(param.value)")
                             .font(.footnote.monospaced())
@@ -597,14 +778,17 @@ struct ActionContractSection: View {
                 }
             }
             if spec.expired() {
-                Label(String(localized: "This action has expired: the server refuses to approve or dispatch it."),
-                      systemImage: "clock.badge.exclamationmark")
-                    .foregroundStyle(Theme.danger)
+                ProposalNoticeCard(
+                    text: String(localized: "This action has expired: the server refuses to approve or dispatch it."),
+                    symbol: "clock.badge.exclamationmark",
+                    tint: Theme.danger,
+                    fill: Theme.dangerContainer
+                )
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(String(localized: "Canonical text (exactly what you approve and the seat receives)"))
-                        .font(.subheadline.weight(.medium))
+                        .font(Theme.Fonts.label)
                     Spacer()
                     Button(String(localized: "Copy Canonical Text"), systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = spec.canonical
@@ -620,13 +804,15 @@ struct ActionContractSection: View {
                         .padding(10)
                 }
                 .frame(maxHeight: 280)
-                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 10))
+                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityIdentifier("action-canonical")
             }
-        } header: {
-            Label(String(localized: "Action Contract"), systemImage: ProposalEffectKind.action.symbol)
         }
-        .listRowBackground(Theme.attentionContainer.opacity(0.45))
+        .padding(Theme.Space.l)
+        .background(Theme.attentionContainer.opacity(0.42),
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+            .strokeBorder(Theme.attention.opacity(0.32)))
     }
 }
 

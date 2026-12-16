@@ -18,7 +18,7 @@
 //!   front of the daemon;
 //! - is checked by each client: the server's process must run as the same
 //!   user, or the connection is dropped before a byte is sent;
-//! - names its client to the server ([`Stream::peer_pid`], from
+//! - names its client to the server (`Stream::peer_pid`, from
 //!   `GetNamedPipeClientProcessId`), and the server checks that the client
 //!   runs as the same user too.
 
@@ -351,13 +351,46 @@ mod windows {
             Ok(())
         }
 
+        // Construct the negative fixture independently of the owner-only API.
+        #[allow(unsafe_code)]
+        fn system_only_pipe(name: &str) -> io::Result<NamedPipeServer> {
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+            let mut attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the literal is NUL-terminated and the output pointer is writable.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    windows_sys::w!("D:P(A;;GA;;;SY)"),
+                    SDDL_REVISION_1,
+                    &mut attributes.lpSecurityDescriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: Windows copies the descriptor on creation. Free the allocation
+            // returned by the conversion on both success and failure.
+            unsafe {
+                let server = ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .create_with_security_attributes_raw(name, (&raw mut attributes).cast());
+                LocalFree(attributes.lpSecurityDescriptor);
+                server
+            }
+        }
+
         #[tokio::test]
         async fn the_pipe_admits_only_its_owner() -> io::Result<()> {
-            // A pipe whose DACL grants someone else (here SYSTEM alone)
-            // refuses this process: the DACL, not the name, decides.
             let name = pipe_name(Path::new(r"C:\senate-test\other-owner.sock"));
-            let system = win::OwnerOnly::from_sddl("D:P(A;;GA;;;SY)")?;
-            let _server = instance(&name, &system, true)?;
+            let _server = system_only_pipe(&name)?;
             let refused = ClientOptions::new().open(&name).expect_err("refused");
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
             // The person's own pipe admits them.

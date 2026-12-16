@@ -88,6 +88,7 @@ impl Terminal {
         let launch: SpawnReply = ipc::request(
             &h.socket(),
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(runtime),
@@ -402,12 +403,28 @@ async fn claude_prompt_requires_a_notification_and_the_desk_covers_an_away_chair
                 .with_file_name("approval-hooks.json")
                 .to_str()
                 .unwrap(),
+            "--mcp-config",
+            terminal
+                .socket
+                .with_file_name("claude-mcp.json")
+                .to_str()
+                .unwrap(),
             "--name=claude1",
         ]
     );
     let overlay: Value = serde_json::from_slice(&std::fs::read(&args[2]).unwrap()).unwrap();
-    assert_eq!(overlay.as_object().unwrap().len(), 1);
-    assert_eq!(overlay["hooks"].as_object().unwrap().len(), 4);
+    assert_eq!(overlay["crossSessionInbound"], "accept");
+    assert_eq!(overlay["hooks"].as_object().unwrap().len(), 8);
+    for (event, sub) in senate_bridge::install::HOOKS {
+        let groups = overlay["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(
+            groups[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(" hook {sub} --runtime claude"))
+        );
+    }
     for event in [
         "PermissionRequest",
         "Notification",
@@ -539,6 +556,7 @@ async fn a_hosted_codex_thread_is_named_after_the_senators_alias() {
             .collect::<Vec<_>>()
     };
     let spawn = |alias: Option<&str>| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Codex),
@@ -1511,6 +1529,7 @@ async fn an_agy_prompt_is_dismissed_when_the_screen_changes_without_input() {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let (mut h, project) = fixture(true, Locale::En).await;
+    common::native_agy_profile(&h);
     let program = common::agy_fixture(h.dir.path(), "3f2b8c1e-6d4a-4e7b-9c0d-1a2b3c4d5e6f");
     let script = std::fs::read_to_string(&program).unwrap();
     let (registration, _) = script.split_once("while IFS= read").unwrap();
@@ -2369,6 +2388,7 @@ async fn session_approve_is_refused_inside_a_hosted_sessions_process_tree() {
 async fn hosted_agy_whoami_uses_the_root_conversation_and_process_owner() {
     let (mut h, project) = fixture(true, Locale::En).await;
     let conversation = "3f2b8c1e-6d4a-4e7b-9c0d-1a2b3c4d5e6f";
+    common::native_agy_profile(&h);
     let program = common::agy_fixture(h.dir.path(), conversation);
     let script = std::fs::read_to_string(&program).unwrap();
     let (registration, _) = script.split_once("while IFS= read").unwrap();
@@ -2850,5 +2870,316 @@ async fn late_claude_hooks_cannot_reopen_a_finished_turn() {
     let fresh = next_notice(&h, 2).await;
     assert!(fresh.body.contains("echo fresh"), "{}", fresh.body);
     terminal.stop();
+    h.stop().await;
+}
+
+/// Run the generated hook commands under the actual hosted actor. Use
+/// the overlay's stdio server directly for an MCP handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_scoped_hooks_and_mcp_run_without_an_install() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (mut h, project) = fixture(false, Locale::En).await;
+    std::fs::write(
+        h.dir.path().join("tui"),
+        format!(
+            r#"#!/bin/sh
+set -e
+{RECORD_HOSTED_ARGV}
+export CLAUDE_PID=$$
+while IFS= read -r line; do
+    if [ "$line" = run ]; then
+        . ./events
+        touch finished
+    fi
+done
+"#
+        ),
+    )
+    .unwrap();
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Claude).await;
+    let args = hosted_fixture_argv(&terminal.socket, &project, WAIT).await;
+    let config = |flag: &str| -> Value {
+        let path = &args[args.iter().position(|a| a == flag).unwrap() + 1];
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let hooks = &config("--settings")["hooks"];
+    let mut script = String::new();
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PermissionRequest",
+        "Notification",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "Stop",
+        "SessionEnd",
+    ] {
+        let payload = json!({
+            "session_id":launch.session_id,"cwd":project,"hook_event_name":event,
+            "source":"startup","tool_name":"Read","tool_input":{},"notification_type":"permission_prompt"
+        });
+        std::fs::write(project.join(event), payload.to_string()).unwrap();
+        let command = hooks[event][0]["hooks"][0]["command"].as_str().unwrap();
+        script.push_str(&format!("( {command} ) < {event} > {event}.out\n"));
+    }
+    std::fs::write(project.join("events"), script).unwrap();
+    let mut viewer = terminal.viewer().await;
+    viewer.write_all(b"\x02\x00\x04run\r").await.unwrap();
+    eventually("all scoped hooks returned", WAIT, || {
+        project.join("finished").exists().then_some(())
+    })
+    .await;
+    let start: Value =
+        serde_json::from_slice(&std::fs::read(project.join("SessionStart.out")).unwrap()).unwrap();
+    assert_eq!(start["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        std::fs::read(project.join("PermissionRequest.out"))
+            .unwrap()
+            .is_empty()
+    );
+
+    let server = &config("--mcp-config")["mcpServers"]["senate"];
+    let mut command = tokio::process::Command::new(server["command"].as_str().unwrap());
+    testenv::isolate_async(&mut command, h.dir.path());
+    let mut child = command
+        .args(
+            server["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap()),
+        )
+        .current_dir(&project)
+        .env("HOME", h.dir.path())
+        .env("SENATE_HOME", h.paths.home())
+        .env("CLAUDE_CODE_SESSION_ID", &launch.session_id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}
+    }});
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["serverInfo"]["name"], "senate");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernation_shared_codex_refuses_work_and_reattaches_without_a_turn() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let fake = h.codex();
+    start(&mut h).await;
+    let (seat, terminal) = Terminal::spawn(&h, project, HostedRuntime::Codex).await;
+    let sleep = Request::Hibernate {
+        senator: seat.senator.clone().into(),
+    };
+    let socket = h.socket();
+    fake.busy(&seat.session_id, "active");
+    assert!(
+        ipc::request::<()>(&socket, &sleep, WAIT, WAIT)
+            .await
+            .is_err()
+    );
+    assert!(terminal.socket.exists());
+    fake.idle(&seat.session_id);
+    let viewer = terminal.viewer().await;
+    assert!(
+        ipc::request::<()>(&socket, &sleep, WAIT, WAIT)
+            .await
+            .is_err()
+    );
+    drop(viewer);
+    eventually("viewer detached", WAIT, || {
+        (terminal.activity()?["attached"] == false).then_some(())
+    })
+    .await;
+    ipc::request::<()>(&socket, &sleep, WAIT, WAIT)
+        .await
+        .unwrap();
+    assert!(!terminal.socket.exists());
+    let restored = Terminal::from_launch(&h, &seat).await;
+    assert_ne!(terminal.socket, restored.socket);
+    let calls = fake.methods();
+    assert_eq!(calls.iter().filter(|m| *m == "thread/start").count(), 1);
+    assert!(calls.iter().any(|m| m == "thread/resume"));
+    assert!(
+        !calls
+            .iter()
+            .any(|m| m == "turn/interrupt" || m == "turn/start")
+    );
+    restored.stop();
+    h.stop().await;
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernation_dedicated_codex_reclaims_tree_and_wakes_once() {
+    use senate_bridge::session::pid_alive;
+    use senate_core::{Kind, NewEvent};
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let root = h.paths.home().canonicalize().unwrap();
+    let program = root.join("fixture-dedicated-codex");
+    std::fs::write(&program, include_str!("hosted/dedicated_codex.py")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        h.paths.config(),
+        format!(
+            "[codex]\nbin={program:?}\nhosted_app_server='dedicated'\nlisten='unix://{}/unused'\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    h.server.state.inner.lock().unwrap().triaged = false;
+    start(&mut h).await;
+    let (seat, terminal) = Terminal::spawn(&h, project, HostedRuntime::Codex).await;
+    let thread = &seat.session_id;
+    let processes = |t: &Terminal| {
+        let read = |p: PathBuf| {
+            serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap()["pid"]
+                .as_u64()
+                .unwrap() as u32
+        };
+        let host = read(t.socket.with_file_name("host-process"));
+        let tui = read(t.socket.with_file_name("actor"));
+        let app = read(root.join("cx").join(t.host_id()).join("owner"));
+        let [supervisor, backend, mcp]: [u32; 3] =
+            serde_json::from_slice(&std::fs::read(root.join(format!("backend-{app}"))).unwrap())
+                .unwrap();
+        assert_eq!(app, backend);
+        let pids = [tui, host, supervisor, app, mcp];
+        assert!(pids.iter().copied().all(pid_alive));
+        pids
+    };
+    let calls = |app: u32| {
+        std::fs::read_to_string(root.join(format!("calls-{app}")))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let old = processes(&terminal);
+    assert_eq!(
+        std::fs::read_to_string(root.join(format!("tui-{}", old[0]))).unwrap(),
+        *thread
+    );
+    let request = Request::Hibernate {
+        senator: seat.senator.clone().into(),
+    };
+    ipc::request::<()>(&h.socket(), &request, WAIT, WAIT)
+        .await
+        .unwrap();
+    eventually("dedicated process tree exited", WAIT, || {
+        (!old.iter().copied().any(pid_alive)).then_some(())
+    })
+    .await;
+    assert!(!root.join("cx").join(terminal.host_id()).exists());
+    assert!(!terminal.socket.exists());
+    assert!(
+        !calls(old[3])
+            .iter()
+            .any(|c| c[0] == "turn/start" || c[0] == "turn/interrupt")
+    );
+    // Recreate the daemon with no resident terminal and an existing chair.
+    h.stop().await;
+    {
+        let mut state = h.server.state.inner.lock().unwrap();
+        state.chair = Some((seat.senator.clone(), true));
+        state.heartbeats.clear();
+    }
+    h.config.resume_on_start = true;
+    h.config.committees.clear();
+    start(&mut h).await;
+    eventually("on-demand chair heartbeat", WAIT, || {
+        h.server
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .heartbeats
+            .iter()
+            .any(|(_, _, beat)| {
+                beat.agent == seat.senator
+                    && beat.sessions == 0
+                    && !beat.left
+                    && !beat.paused
+                    && beat.hosted == Some(true)
+            })
+            .then_some(())
+    })
+    .await;
+    assert!(!h.store().session(thread).unwrap().unwrap().is_live());
+    let body = "unique question for the dormant Codex seat";
+    let event = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::senior(&h.config.person),
+            body,
+        )
+        .to(Address::Chair),
+    );
+    eventually("message woke and delivered", WAIT, || {
+        h.store()
+            .item(&seat.senator, &committee(), event.seq)
+            .unwrap()
+            .filter(|i| i.status == senate_bridge::state::ItemStatus::Delivered)
+            .map(|_| ())
+    })
+    .await;
+    let fresh = Terminal::from_launch(&h, &seat).await;
+    assert_eq!(
+        h.server.state.inner.lock().unwrap().chair,
+        Some((seat.senator.clone(), true))
+    );
+    let new = processes(&fresh);
+    assert!(new.iter().all(|pid| !old.contains(pid)));
+    assert_eq!(
+        std::fs::read_to_string(root.join(format!("tui-{}", new[0]))).unwrap(),
+        *thread
+    );
+    let log = calls(new[3]);
+    assert!(!log.iter().any(|c| c[0] == "thread/start"));
+    assert!(
+        log.iter()
+            .any(|c| c[0] == "thread/resume" && c[1] == thread.as_str())
+    );
+    let pushes: Vec<_> = log
+        .iter()
+        .filter(|c| c[0] == "turn/start" || c[0] == "turn/steer")
+        .collect();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0][1], thread.as_str());
+    assert_eq!(pushes[0][2].to_string().matches(body).count(), 1);
+    ipc::request::<()>(&h.socket(), &request, WAIT, WAIT)
+        .await
+        .unwrap();
+    eventually("second dedicated process tree exited", WAIT, || {
+        (!new.iter().copied().any(pid_alive)).then_some(())
+    })
+    .await;
+    let final_log = calls(new[3]);
+    assert_eq!(
+        final_log
+            .iter()
+            .filter(|c| c[0] == "turn/start" || c[0] == "turn/steer")
+            .count(),
+        1
+    );
     h.stop().await;
 }

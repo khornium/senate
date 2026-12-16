@@ -217,7 +217,7 @@ pub struct UplinkHealth {
     pub consecutive_failures: u32,
     /// Events here past the uplink's cursors (`uplink:child-cursor:*`)
     /// that it has not read yet: those that go up (answers, escalations,
-    /// forwards) are among them. At most [`PENDING_CAP`].
+    /// forwards) are among them. At most `PENDING_CAP`.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub pending_events: usize,
     /// When the oldest of them was written, when there are any.

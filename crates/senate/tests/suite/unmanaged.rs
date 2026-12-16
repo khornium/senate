@@ -271,6 +271,7 @@ async fn join_from_a_session_the_daemon_never_heard_says_what_to_do() {
             assert_eq!(error.code, codes::NO_SESSION, "{error}");
             assert!(
                 error.message.contains("join(committee)")
+                    && error.message.contains("senate setup install --yes")
                     && error.message.contains("send any prompt in this session"),
                 "{error}"
             );

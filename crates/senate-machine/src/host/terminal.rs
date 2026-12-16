@@ -138,7 +138,9 @@ fn report(bytes: &[u8], terminal: &mut TerminalProbe) -> Option<usize> {
             match body.and_then(|body| body.split_once(';')) {
                 Some(("10", spec)) => colors.foreground = Some(spec.to_owned()),
                 Some(("11", spec)) => colors.background = Some(spec.to_owned()),
-                Some(("72", reply)) if reply.starts_with("t=q") => terminal.osc72_dnd = true,
+                Some(("72", reply)) if reply.split([':', ';']).next() == Some("t=q") => {
+                    terminal.osc72_dnd = true
+                }
                 _ => {}
             }
             Some(2 + end)
@@ -584,6 +586,7 @@ async fn attach_socket(
         crate::testenv::confined(path),
         "terminal socket is outside the test directory"
     );
+    let (paths, host_id) = super::viewer_address(path).context(Failure("invalid_host_address"))?;
     for attempt in 0..=1u8 {
         let stream = super::open_viewer(path, true, Some(trace))
             .await
@@ -591,9 +594,10 @@ async fn attach_socket(
         let detach = drive(
             stream,
             label,
-            // A local session reads this machine's files where they are: the
-            // terminal types a dropped item's own path.
-            None,
+            super::dnd::LocalDrop {
+                daemon_socket: paths.socket(),
+                host_id: host_id.clone(),
+            },
             attempt == 0,
             // Only the first connection takes over: one that reconnects
             // after a drop never displaces whoever attached meanwhile.
@@ -611,10 +615,7 @@ async fn attach_socket(
         // Let a genuinely exiting host finish tearing down before deciding
         // whether EOF was an unexpected drop while still running.
         tokio::time::sleep(HOST_EXIT_SETTLE).await;
-        let host_alive = super::viewer_address(path)
-            .ok()
-            .and_then(|(paths, id)| super::running(&paths, &id).ok())
-            .unwrap_or(false);
+        let host_alive = super::running(&paths, &host_id).unwrap_or(false);
         match host_close_action(detach.elapsed, attempt > 0, host_alive) {
             HostCloseAction::CleanExit => return Ok(()),
             HostCloseAction::Reattach => {
@@ -650,17 +651,9 @@ pub async fn attach_remote(
                 to: super::dnd::DropTo::Paired(client.clone()),
                 session_id: session.clone(),
             };
-            drive(
-                stream,
-                label,
-                Some(drops),
-                true,
-                false,
-                tokio::io::split,
-                trace,
-            )
-            .await
-            .map(|_| ())
+            drive(stream, label, drops, true, false, tokio::io::split, trace)
+                .await
+                .map(|_| ())
         }
         Err(error) => Err(error).context(Failure("remote_stream_failed")),
     };
@@ -686,17 +679,9 @@ pub async fn attach_through_daemon(
         to: super::dnd::DropTo::Daemon(socket.to_path_buf()),
         session_id: session,
     };
-    let result = drive(
-        stream,
-        label,
-        Some(drops),
-        true,
-        false,
-        tokio::io::split,
-        trace,
-    )
-    .await
-    .map(|_| ());
+    let result = drive(stream, label, drops, true, false, tokio::io::split, trace)
+        .await
+        .map(|_| ());
     report_result(trace, &result);
     result
 }
@@ -770,7 +755,7 @@ impl TakenOverScan {
 async fn drive<S, R, W>(
     mut stream: S,
     label: &str,
-    drops: Option<super::dnd::RemoteDrop>,
+    drops: impl super::dnd::Destination,
     show_separator: bool,
     takeover: bool,
     split: impl FnOnce(S) -> (R, W),
@@ -841,15 +826,12 @@ where
         }),
     );
     probe.colors.tty = own_tty();
-    // Only a remote session needs drops uploaded; elsewhere the terminal
-    // types a dropped file's path itself.
-    let dnd_remote = drops.as_ref().filter(|_| probe.osc72_dnd);
-    if dnd_remote.is_some() {
+    if probe.osc72_dnd {
         let _ = terminal.draw(super::dnd::ACCEPT).await;
     }
     trace.event(
         "drop_protocol",
-        json!({"supported": probe.osc72_dnd, "enabled": dnd_remote.is_some()}),
+        json!({"supported": probe.osc72_dnd, "enabled": probe.osc72_dnd}),
     );
     // The terminal's title names the session while it is attached.
     let _ = terminal.draw(&super::title::set(label)).await;
@@ -905,7 +887,10 @@ where
             let n = tokio::select! {
                 n = terminal.read(&mut input) => n?,
                 () = tokio::time::sleep(super::dnd::FRAME_TIMEOUT), if dnd.in_frame() => {
-                    dnd.abandon();
+                    let cancel = dnd.abandon();
+                    if !cancel.is_empty() {
+                        terminal.draw(cancel).await?;
+                    }
                     continue;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() || dnd.holding() => {
@@ -950,16 +935,15 @@ where
                 return Ok("tty_closed");
             }
             let mut typed_drop = Vec::new();
-            let read = match dnd_remote {
-                Some(remote) => {
-                    let fed = dnd.feed(&input[..n], remote).await;
-                    if !fed.replies.is_empty() {
-                        terminal.draw(&fed.replies).await?;
-                    }
-                    typed_drop = fed.typed;
-                    fed.keys
+            let read = if probe.osc72_dnd {
+                let fed = dnd.feed(&input[..n], &drops).await;
+                if !fed.replies.is_empty() {
+                    terminal.draw(&fed.replies).await?;
                 }
-                None => input[..n].to_vec(),
+                typed_drop = fed.typed;
+                fed.keys
+            } else {
+                input[..n].to_vec()
             };
             let raw = if focus_handoff {
                 let (clean, events) = focus.feed(&read);
@@ -1054,9 +1038,6 @@ where
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
     let mut reset = reset_display(native, &probe);
-    if dnd_remote.is_some() {
-        reset.extend_from_slice(super::dnd::STOP);
-    }
     reset.extend_from_slice(super::title::RESTORE);
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
     let elapsed = started.elapsed();
@@ -1090,6 +1071,9 @@ fn reset_display(native: bool, probe: &TerminalProbe) -> Vec<u8> {
         }
     }
     reset.extend_from_slice(keyboard::RESET_MODIFY_OTHER_KEYS);
+    if probe.osc72_dnd {
+        reset.extend_from_slice(super::dnd::STOP);
+    }
     reset
 }
 
@@ -1339,6 +1323,23 @@ mod tests {
         // A future capability list still fits.
         let long = format!("\x1b]72;t=q;{}\x1b\\\x1b[?62c", "k=v:".repeat(20));
         assert!(read_colors(long.as_bytes()).0.osc72_dnd);
+    }
+
+    #[test]
+    fn detach_stops_only_negotiated_drop_reporting() {
+        for (answer, enabled) in [
+            (b"\x1b]72;t=q;\x07\x1b[?62c".as_slice(), true),
+            (b"\x1b]72;t=query\x07\x1b[?62c", false),
+            (b"\x1b[?62c", false),
+        ] {
+            let (probe, _, _) = read_colors(answer);
+            for native in [true, false] {
+                assert_eq!(
+                    reset_display(native, &probe).ends_with(super::super::dnd::STOP),
+                    enabled
+                );
+            }
+        }
     }
 
     #[test]

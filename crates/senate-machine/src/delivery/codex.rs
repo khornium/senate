@@ -77,7 +77,7 @@
 //!   `sandbox_mode = "danger-full-access"` configured, a typed turn left a
 //!   `read-only` thread as it was.
 
-pub mod ws;
+pub use agentamer::harness::codex::ws;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -85,7 +85,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use tokio::process::Child;
 
 use super::{Batch, DeliveryAdapter, DeliveryOutcome};
@@ -130,6 +132,11 @@ struct ConfigFile {
 }
 
 impl CodexConfig {
+    /// Only explicit shared mode opts into managing a shared app-server.
+    pub fn uses_shared_server(path: &Path) -> bool {
+        Self::load(path).is_ok_and(|cfg| cfg.hosted_app_server == HostedAppServer::Shared)
+    }
+
     /// The `[codex]` table of the bridge config at `path`; the defaults when
     /// the file or the table is missing.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -167,7 +174,7 @@ impl CodexConfig {
 /// the program found on `PATH`: `codex.exe`, or the Codex binary inside the
 /// npm package that `codex.cmd` starts, since `CreateProcess` runs no
 /// `.cmd`.
-fn default_program() -> PathBuf {
+pub(crate) fn default_program() -> PathBuf {
     #[cfg(windows)]
     if let Some(found) = crate::install::find_on_path("codex") {
         return native_program(found);
@@ -181,30 +188,7 @@ fn default_program() -> PathBuf {
 /// the one to start (a batch file cannot be spawned directly, and through
 /// `cmd /c` its arguments would be reparsed), and the one a running
 /// session's process is. Anything else is returned as it is.
-pub(crate) fn native_program(program: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    if program
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("codex.cmd"))
-        && let Some(dir) = program.parent()
-    {
-        let package = dir.join(r"node_modules\@openai\codex\node_modules\@openai");
-        for (platform, triple) in [
-            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
-            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
-        ] {
-            let exe = package
-                .join(platform)
-                .join("vendor")
-                .join(triple)
-                .join(r"bin\codex.exe");
-            if exe.is_file() {
-                return exe;
-            }
-        }
-    }
-    program
-}
+pub(crate) use agentamer::harness::codex::native_program;
 
 /// How the bridge reaches the app-server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,54 +268,99 @@ impl CodexError {
     pub fn is_daemon_down(&self) -> bool {
         matches!(self, Self::DaemonDown { .. })
     }
+}
+use agentamer::harness::codex::ExpectedHook;
+pub(crate) use agentamer::harness::codex::client::CodexModel;
+pub use agentamer::harness::codex::client::ThreadState;
+use agentamer::harness::codex::client::{
+    Client, HookCoverageReport, HookCoverageScope, HookCoverageState, RpcError,
+};
 
-    fn from_rpc(method: &str, thread: &str, error: &Value) -> Self {
-        let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if message.starts_with("thread not loaded") || message.starts_with("thread not found") {
-            return Self::NotLoaded(thread.to_string());
+// A changed command is evidence of drift only when we can identify the
+// handler. Never use a command prefix as positive evidence of trust.
+fn is_senate_hook_command(command: &str) -> bool {
+    // Only recognize the literal forms used by the launchers, including
+    // quoted home directories and Windows executable paths.
+    fn word(input: &str) -> Option<(String, &str)> {
+        let input = input.trim_start();
+        let mut out = String::new();
+        let mut quote = None;
+        let mut chars = input.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match quote {
+                Some(q) if q == c => quote = None,
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None if c.is_whitespace() => return Some((out, &input[i..])),
+                None if c == '\\' && chars.as_str().starts_with('\'') => out.push(chars.next()?.1),
+                _ => out.push(c),
+            }
         }
-        Self::Rpc {
-            method: method.to_string(),
-            code,
-            message,
-        }
+        (quote.is_none() && !out.is_empty()).then_some((out, ""))
     }
+    let Some((program, args)) = word(command) else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "senate" | "senate.exe" | "senate-bridge" | "senate-bridge.exe"
+    ) {
+        return false;
+    }
+    let Some((flag, rest)) = word(args) else {
+        return false;
+    };
+    let args = if flag == "--home" {
+        let Some((_, args)) = word(rest) else {
+            return false;
+        };
+        args
+    } else if flag.starts_with("--home=") {
+        rest
+    } else {
+        return flag == "hook";
+    };
+    word(args).is_some_and(|(sub, _)| sub == "hook")
 }
 
-/// `thread.status.type`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThreadState {
-    Idle,
-    Active { flags: Vec<String> },
-    NotLoaded,
-    SystemError,
-    Other(String),
+fn hook_coverage_summary_en(overall: HookCoverageState) -> Option<&'static str> {
+    use HookCoverageState::*;
+    Some(match overall {
+        Verified => return None,
+        Missing => "A required Senate hook is missing. Check the Codex hook configuration.",
+        Disabled => "A required Senate hook is disabled. Check the Codex hook settings.",
+        Untrusted => "A Senate hook changed or lacks trust. Review it in Codex before trusting it.",
+        _ => "Could not verify Senate hooks in Codex.",
+    })
 }
 
-impl ThreadState {
-    fn parse(status: &Value) -> Self {
-        match status.get("type").and_then(Value::as_str).unwrap_or("") {
-            "idle" => Self::Idle,
-            "active" => Self::Active {
-                flags: status
-                    .get("activeFlags")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+fn hook_coverage_summary_zh(overall: HookCoverageState) -> Option<&'static str> {
+    use HookCoverageState::*;
+    Some(match overall {
+        Verified => return None,
+        Missing => "缺少必要的 Senate 钩子，请检查 Codex 钩子配置。",
+        Disabled => "必要的 Senate 钩子已禁用，请检查 Codex 钩子设置。",
+        Untrusted => "Senate 钩子已变更或未受信任，请先在 Codex 中审核再决定是否信任。",
+        _ => "无法验证 Codex 中的 Senate 钩子。",
+    })
+}
+
+// Preserve the error variants exposed by the existing delivery API.
+impl From<RpcError> for CodexError {
+    fn from(error: RpcError) -> Self {
+        match error {
+            RpcError::Io(e) => Self::Io(e),
+            RpcError::Protocol(e) => Self::Protocol(e),
+            RpcError::Rpc {
+                method,
+                code,
+                message,
+            } => Self::Rpc {
+                method,
+                code,
+                message,
             },
-            "notLoaded" => Self::NotLoaded,
-            "systemError" => Self::SystemError,
-            other => Self::Other(other.to_string()),
+            RpcError::NotLoaded(thread) => Self::NotLoaded(thread),
         }
     }
 }
@@ -347,8 +376,7 @@ pub enum Pushed {
 
 /// One JSON-RPC connection to the app-server.
 pub struct AppServer {
-    ws: WebSocket,
-    next_id: u64,
+    client: Client,
     /// The proxy process, killed when the connection is dropped.
     _child: Option<Child>,
 }
@@ -423,110 +451,86 @@ impl AppServer {
                 (ws, Some(child))
             }
         };
-        let mut server = Self {
-            ws,
-            next_id: 1,
+        let client =
+            Client::initialize(ws, CLIENT_NAME, env!("CARGO_PKG_VERSION"), experimental).await?;
+        Ok(Self {
+            client,
             _child: child,
-        };
-        let mut params =
-            json!({"clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}});
-        if experimental {
-            params["capabilities"] = json!({"experimentalApi": true});
-        }
-        server.request("initialize", "", params).await?;
-        server.notify("initialized", json!({})).await?;
-        Ok(server)
+        })
     }
 
-    async fn notify(&mut self, method: &str, params: Value) -> Result<(), CodexError> {
-        let msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        self.ws.send_text(&msg.to_string()).await?;
-        Ok(())
-    }
-
-    /// One request; notifications and server requests that arrive first
-    /// are skipped. `thread` names the thread errors are about.
-    async fn request(
+    // Only a dedicated, single-session server can use workspace diagnostics
+    // when Codex cannot list hooks by thread. Preserve any thread result.
+    async fn dedicated_hook_coverage(
         &mut self,
-        method: &str,
-        thread: &str,
-        params: Value,
-    ) -> Result<Value, CodexError> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.ws.send_text(&msg.to_string()).await?;
-        loop {
-            let text = self.ws.recv_text().await?;
-            let Ok(reply) = serde_json::from_str::<Value>(&text) else {
-                return Err(CodexError::Protocol(format!(
-                    "not JSON: {}",
-                    text.chars().take(200).collect::<String>()
-                )));
-            };
-            if reply.get("method").is_some() || reply.get("id") != Some(&json!(id)) {
-                continue;
-            }
-            if let Some(error) = reply.get("error") {
-                return Err(CodexError::from_rpc(method, thread, error));
-            }
-            return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+        thread_id: &str,
+        cwd: &Path,
+        expected: &[ExpectedHook],
+    ) -> HookCoverageReport {
+        let report = self
+            .client
+            .check_hook_coverage_with_owner(
+                Some(thread_id),
+                Some(cwd),
+                expected,
+                is_senate_hook_command,
+            )
+            .await;
+        if report.scope == HookCoverageScope::Unavailable {
+            return self
+                .client
+                .check_hook_coverage_with_owner(None, Some(cwd), expected, is_senate_hook_command)
+                .await;
+        }
+        report
+    }
+
+    /// A short-lived, unsubscribed connection keeps diagnostics off the
+    /// thread's approval stream and out of the launch critical path.
+    pub(crate) async fn check_session_hooks(
+        paths: crate::Paths,
+        host_id: senate_core::EventId,
+        transport: Transport,
+        thread_id: String,
+        cwd: PathBuf,
+        locale: senate_core::Locale,
+    ) {
+        use HookCoverageState::*;
+        let probe = async {
+            let expected = crate::host::codex_backend::expected_hooks(&paths, &host_id).ok()?;
+            let mut server = Self::connect(&transport).await.ok()?;
+            Some(
+                server
+                    .dedicated_hook_coverage(&thread_id, &cwd, &expected)
+                    .await,
+            )
+        };
+        let Ok(Some(report)) = tokio::time::timeout(Duration::from_secs(3), probe).await else {
+            tracing::debug!("Codex session hook check unavailable");
+            return;
+        };
+        let Some(message) = locale.pick(
+            hook_coverage_summary_zh(report.overall),
+            hook_coverage_summary_en(report.overall),
+        ) else {
+            return;
+        };
+        match report.overall {
+            Verified => {}
+            Missing | Disabled | Untrusted => tracing::warn!(
+                scope = ?report.scope, state = ?report.overall, events = ?report.events,
+                warnings_count = report.warnings_count, "{message}"
+            ),
+            _ => tracing::debug!(scope = ?report.scope, events = ?report.events, "{message}"),
         }
     }
 
-    /// The first page suffices: a continuation also rules out a proven idle daemon.
     pub async fn has_loaded_threads(&mut self) -> Result<bool, CodexError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Page {
-            data: Vec<String>,
-            next_cursor: Option<String>,
-        }
-        let result = self
-            .request("thread/loaded/list", "", json!({"limit": 1}))
-            .await?;
-        let page: Page = serde_json::from_value(result)
-            .map_err(|e| CodexError::Protocol(format!("thread/loaded/list: {e}")))?;
-        Ok(!page.data.is_empty() || page.next_cursor.is_some())
+        self.client.has_loaded_threads().await.map_err(Into::into)
     }
 
-    /// Codex's `model/list` catalog, hidden models included.
     pub(crate) async fn models(&mut self) -> Result<Vec<CodexModel>, CodexError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Page {
-            data: Vec<Value>,
-            next_cursor: Option<String>,
-        }
-
-        let mut models = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut cursor = None;
-        loop {
-            let result = self
-                .request(
-                    "model/list",
-                    "",
-                    json!({"includeHidden": true, "cursor": cursor}),
-                )
-                .await?;
-            let page: Page = serde_json::from_value(result)
-                .map_err(|e| CodexError::Protocol(format!("model/list: {e}")))?;
-            for row in &page.data {
-                models.push(CodexModel::from_row(row).ok_or_else(|| {
-                    CodexError::Protocol(format!("model/list: a model without an id: {row}"))
-                })?);
-            }
-            let Some(next) = page.next_cursor else {
-                return Ok(models);
-            };
-            if !seen.insert(next.clone()) {
-                return Err(CodexError::Protocol(
-                    "model/list repeated its cursor".into(),
-                ));
-            }
-            cursor = Some(next);
-        }
+        self.client.models().await.map_err(Into::into)
     }
 
     /// A new thread in `cwd`, in `review`'s mode when one is set
@@ -538,33 +542,15 @@ impl AppServer {
         cwd: &Path,
         review: Option<CodexReview>,
     ) -> Result<(String, Option<String>), CodexError> {
-        let mut params = json!({"cwd": cwd});
-        if let Some(review) = review {
-            Self::review_overrides(&mut params, review);
-        }
-        let result = self.request("thread/start", "", params).await?;
-        let id = result
-            .pointer("/thread/id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| CodexError::Protocol("thread/start returned no thread ID".into()))?;
+        let (id, result) = self
+            .client
+            .start_thread(cwd, review.map(Into::into))
+            .await?;
         let warning = review
             .map(|review| Self::review_checked(&result, review))
             .transpose()?
             .flatten();
         Ok((id, warning))
-    }
-
-    /// `review` as the overrides `thread/start` and `thread/resume` take.
-    /// `thread/start` applies them. `thread/resume` applies them only to a
-    /// thread it loads: for one already loaded the app-server ignores them
-    /// (which is why a hosted terminal's own `codex resume -s … -a …` would
-    /// change nothing, and why [`Self::apply_review`] checks).
-    fn review_overrides(params: &mut Value, review: CodexReview) {
-        params["approvalPolicy"] = json!(review.approval_policy);
-        params["sandbox"] = json!(review.sandbox.mode());
-        params["approvalsReviewer"] = json!(review.approvals_reviewer);
     }
 
     /// Why the settings a thread reports (`thread/start`'s or
@@ -639,17 +625,7 @@ impl AppServer {
         if Self::review_warning(&effective, review).is_none() {
             return Ok(None);
         }
-        self.request(
-            "thread/settings/update",
-            id,
-            json!({
-                "threadId": id,
-                "approvalPolicy": review.approval_policy,
-                "approvalsReviewer": review.approvals_reviewer,
-                "sandboxPolicy": {"type": review.sandbox.policy()},
-            }),
-        )
-        .await?;
+        self.client.update_review(id, review.into()).await?;
         let effective = self.hosted_settings(id).await?;
         Self::review_checked(&effective, review)
     }
@@ -659,17 +635,14 @@ impl AppServer {
         id: &str,
         choice: &crate::ipc::HostedModel,
     ) -> Result<(), CodexError> {
-        let mut params = json!({"threadId": id});
-        if let Some(model) = &choice.model {
-            params["model"] = json!(model);
-        }
-        if let Some(effort) = &choice.effort {
-            params["effort"] = json!(effort);
-        }
-        if let Some(tier) = Self::service_tier(choice) {
-            params["serviceTier"] = json!(tier);
-        }
-        self.request("thread/settings/update", id, params).await?;
+        self.client
+            .update_model(
+                id,
+                choice.model.as_deref(),
+                choice.effort.as_deref(),
+                Self::service_tier(choice),
+            )
+            .await?;
         Ok(())
     }
 
@@ -698,11 +671,10 @@ impl AppServer {
         id: &str,
         review: Option<CodexReview>,
     ) -> Result<Value, CodexError> {
-        let mut params = json!({"threadId": id, "excludeTurns": true});
-        if let Some(review) = review {
-            Self::review_overrides(&mut params, review);
-        }
-        self.request("thread/resume", id, params).await
+        self.client
+            .resume_thread(id, review.map(Into::into))
+            .await
+            .map_err(Into::into)
     }
 
     pub(crate) fn hosted_settings_warning(
@@ -736,71 +708,26 @@ impl AppServer {
 
     pub(crate) async fn seed_hosted_thread(&mut self, id: &str) -> Result<(), CodexError> {
         // A newly created thread needs history for the TUI's resume bootstrap.
-        self.request(
-            "thread/inject_items",
-            id,
-            json!({
-                "threadId": id,
-                "items": [{
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{"type": "input_text", "text": "Senate started this session."}]
-                }]
-            }),
-        )
-        .await?;
-        Ok(())
+        self.client
+            .inject_context(id, "Senate started this session.")
+            .await
+            .map_err(Into::into)
     }
 
-    /// Give the thread the name the TUI and `codex resume` show for it.
     pub(crate) async fn name_thread(&mut self, id: &str, name: &str) -> Result<(), CodexError> {
-        self.request("thread/name/set", id, json!({"threadId": id, "name": name}))
-            .await?;
-        Ok(())
+        self.client.name_thread(id, name).await.map_err(Into::into)
     }
 
     pub(crate) async fn archive_thread(&mut self, id: &str) -> Result<(), CodexError> {
-        self.request("thread/archive", id, json!({"threadId": id}))
-            .await?;
-        Ok(())
+        self.client.archive_thread(id).await.map_err(Into::into)
     }
 
     pub async fn thread_state(&mut self, thread: &str) -> Result<ThreadState, CodexError> {
-        let r = self
-            .request("thread/read", thread, json!({"threadId": thread}))
-            .await?;
-        let status = r
-            .pointer("/thread/status")
-            .ok_or_else(|| CodexError::Protocol("thread/read: no thread.status".into()))?;
-        Ok(ThreadState::parse(status))
+        self.client.thread_state(thread).await.map_err(Into::into)
     }
 
-    /// The running turn's id, newest turn first.
     pub async fn active_turn(&mut self, thread: &str) -> Result<Option<String>, CodexError> {
-        let r = self
-            .request(
-                "thread/turns/list",
-                thread,
-                json!({"threadId": thread, "limit": 1, "itemsView": "notLoaded"}),
-            )
-            .await?;
-        let turns = r["data"]
-            .as_array()
-            .ok_or_else(|| CodexError::Protocol("thread/turns/list: missing data".into()))?;
-        let Some(turn) = turns.first() else {
-            return Ok(None);
-        };
-        match turn["status"].as_str() {
-            Some("inProgress") => turn["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(|id| Some(id.to_owned()))
-                .ok_or_else(|| CodexError::Protocol("active turn has no ID".into())),
-            Some("completed" | "interrupted" | "failed") => Ok(None),
-            _ => Err(CodexError::Protocol(
-                "thread/turns/list: unknown turn status".into(),
-            )),
-        }
+        self.client.active_turn(thread).await.map_err(Into::into)
     }
 
     /// An interrupt acknowledgement precedes completion. Check the turn again,
@@ -815,12 +742,10 @@ impl AppServer {
             };
             if interrupted.as_ref() != Some(&turn) {
                 if let Err(error) = self
-                    .request(
-                        "turn/interrupt",
-                        thread,
-                        json!({"threadId": thread, "turnId": turn}),
-                    )
+                    .client
+                    .interrupt(thread, &turn)
                     .await
+                    .map_err(CodexError::from)
                 {
                     match error {
                         CodexError::NotLoaded(_) => return Ok(()),
@@ -839,17 +764,10 @@ impl AppServer {
     }
 
     pub async fn turn_start(&mut self, thread: &str, text: &str) -> Result<String, CodexError> {
-        let r = self
-            .request(
-                "turn/start",
-                thread,
-                json!({"threadId": thread, "input": [{"type": "text", "text": text}]}),
-            )
-            .await?;
-        Ok(r.pointer("/turn/id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string())
+        self.client
+            .turn_start(thread, text)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn turn_steer(
@@ -858,21 +776,10 @@ impl AppServer {
         turn: &str,
         text: &str,
     ) -> Result<String, CodexError> {
-        let r = self
-            .request(
-                "turn/steer",
-                thread,
-                json!({
-                    "threadId": thread,
-                    "expectedTurnId": turn,
-                    "input": [{"type": "text", "text": text}],
-                }),
-            )
-            .await?;
-        Ok(r.get("turnId")
-            .and_then(Value::as_str)
-            .unwrap_or(turn)
-            .to_string())
+        self.client
+            .turn_steer(thread, turn, text)
+            .await
+            .map_err(Into::into)
     }
 
     /// Put `text` into the thread: a new turn when idle, the running turn
@@ -931,13 +838,7 @@ impl AppServer {
     /// thread, so this connection hears its events and server requests
     /// ([`crate::approvals`]).
     pub async fn subscribe(mut self, thread: &str) -> Result<Subscription, CodexError> {
-        let resumed = self
-            .request(
-                "thread/resume",
-                thread,
-                json!({"threadId": thread, "excludeTurns": true}),
-            )
-            .await?;
+        let resumed = self.client.resume_thread(thread, None).await?;
         let approvals_clear = resumed
             .pointer("/thread/status")
             .is_some_and(|status| match status.get("type").and_then(Value::as_str) {
@@ -948,7 +849,7 @@ impl AppServer {
                     .is_some_and(|flags| !flags.iter().any(|flag| flag == "waitingOnApproval")),
                 _ => false,
             });
-        let (reader, writer) = self.ws.into_split();
+        let (reader, writer) = self.client.into_split();
         Ok(Subscription {
             reader,
             writer,
@@ -1087,66 +988,122 @@ impl DeliveryAdapter for CodexAppServerAdapter {
     }
 }
 
-/// One row of Codex's `model/list`: what Senate fits a launch to. A list
-/// the row leaves out is `None`, unknown, and judged by Codex itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CodexModel {
-    pub(crate) id: String,
-    pub(crate) is_default: bool,
-    /// `supportedReasoningEfforts[].reasoningEffort`.
-    pub(crate) efforts: Option<Vec<String>>,
-    /// Service tier ids beyond standard: `serviceTiers[].id`, or an older
-    /// catalog's bare `additionalSpeedTiers`.
-    pub(crate) tiers: Option<Vec<String>>,
-}
-
-impl CodexModel {
-    pub(crate) fn from_row(row: &Value) -> Option<Self> {
-        let id = row.get("id").or_else(|| row.get("model"))?.as_str()?;
-        let strings = |list: &Value, key: Option<&str>| -> Vec<String> {
-            list.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| match key {
-                    Some(key) => item.get(key)?.as_str(),
-                    None => item.as_str(),
-                })
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let efforts = row
-            .get("supportedReasoningEfforts")
-            .filter(|list| list.as_array().is_some_and(|list| !list.is_empty()))
-            .map(|list| strings(list, Some("reasoningEffort")))
-            .filter(|efforts| !efforts.is_empty());
-        let tiers = match (row.get("serviceTiers"), row.get("additionalSpeedTiers")) {
-            (Some(modern), _) if modern.as_array().is_some_and(|l| !l.is_empty()) => {
-                Some(strings(modern, Some("id")))
-            }
-            (_, Some(older)) if older.as_array().is_some_and(|l| !l.is_empty()) => {
-                Some(strings(older, None))
-            }
-            // Listed, and empty: standard speed alone.
-            (modern, older)
-                if modern.is_some_and(Value::is_array) || older.is_some_and(Value::is_array) =>
-            {
-                Some(Vec::new())
-            }
-            _ => None,
-        };
-        Some(Self {
-            id: id.to_owned(),
-            is_default: row.get("isDefault").and_then(Value::as_bool) == Some(true),
-            efforts,
-            tiers,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dedicated_hooks_only_fall_back_when_thread_scope_is_unavailable() {
+        use agentamer::harness::codex::ExpectedHookSource;
+        use tokio::io::AsyncWriteExt;
+
+        let expected = [ExpectedHook {
+            event: "Stop".into(),
+            source: ExpectedHookSource::SessionFlags,
+            key: None,
+            expected_hash: "stop-hash".into(),
+            timeout_sec: 10,
+        }];
+        let listing = json!({"data":[{"cwd":"/work","hooks":[]}]});
+        for (thread_reply, scope) in [
+            (json!({"id":2,"result":listing}), HookCoverageScope::Thread),
+            (
+                json!({"id":2,"error":{"code":-32602}}),
+                HookCoverageScope::Workspace,
+            ),
+        ] {
+            // Preload short WebSocket replies for initialize, thread and workspace.
+            let (stream, mut peer) = tokio::io::duplex(4096);
+            peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .await
+                .unwrap();
+            for reply in [
+                json!({"id":1,"result":{}}),
+                thread_reply,
+                json!({"id":3,"result":listing}),
+            ] {
+                let bytes = serde_json::to_vec(&reply).unwrap();
+                assert!(bytes.len() < 126);
+                peer.write_all(&[0x81, bytes.len() as u8]).await.unwrap();
+                peer.write_all(&bytes).await.unwrap();
+            }
+            peer.shutdown().await.unwrap();
+            let ws = WebSocket::handshake(Box::new(stream)).await.unwrap();
+            let client = Client::initialize(ws, CLIENT_NAME, "test", false)
+                .await
+                .unwrap();
+            let mut server = AppServer {
+                client,
+                _child: None,
+            };
+            let report = server
+                .dedicated_hook_coverage("thread-1", Path::new("/work"), &expected)
+                .await;
+            assert_eq!(report.scope, scope);
+            assert_eq!(report.overall, HookCoverageState::Missing);
+        }
+    }
+
+    #[test]
+    fn recognizes_only_senate_hook_invocations() {
+        for command in [
+            "senate hook start",
+            "/opt/bin/senate-bridge hook stop",
+            "'/a b/senate' --home '/tmp/a b' hook start",
+            r#""C:\Program Files\senate.exe" hook stop"#,
+            r#""C:\x y\Senate-Bridge.EXE" --home="C:\my home" hook start"#,
+            r#"'/tmp/it'\''s/senate' --home=/tmp/dir hook"#,
+        ] {
+            assert!(is_senate_hook_command(command), "{command}");
+        }
+        for command in [
+            "echo senate hook",
+            "other --home=/tmp/senate hook",
+            "not-senate hook",
+            "senate-helper hook",
+            "senate hooks",
+            "senate --home hook",
+            "senate --home 'unfinished hook",
+            "senate --other hook",
+            "senate --home=/tmp/a status hook",
+            "senate",
+            "",
+        ] {
+            assert!(!is_senate_hook_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn hook_diagnostics_are_localized_and_silent_when_verified() {
+        use HookCoverageState::*;
+        assert_eq!(hook_coverage_summary_en(Verified), None);
+        assert_eq!(hook_coverage_summary_zh(Verified), None);
+        for (state, en, zh) in [
+            (
+                Missing,
+                "A required Senate hook is missing. Check the Codex hook configuration.",
+                "缺少必要的 Senate 钩子，请检查 Codex 钩子配置。",
+            ),
+            (
+                Disabled,
+                "A required Senate hook is disabled. Check the Codex hook settings.",
+                "必要的 Senate 钩子已禁用，请检查 Codex 钩子设置。",
+            ),
+            (
+                Untrusted,
+                "A Senate hook changed or lacks trust. Review it in Codex before trusting it.",
+                "Senate 钩子已变更或未受信任，请先在 Codex 中审核再决定是否信任。",
+            ),
+            (
+                Unknown,
+                "Could not verify Senate hooks in Codex.",
+                "无法验证 Codex 中的 Senate 钩子。",
+            ),
+        ] {
+            assert_eq!(hook_coverage_summary_en(state), Some(en));
+            assert_eq!(hook_coverage_summary_zh(state), Some(zh));
+        }
+    }
 
     /// The overrides a review mode sends, and the check of what a thread
     /// reports back, in the shapes Codex 0.172's app-server uses.
@@ -1155,7 +1112,7 @@ mod tests {
         use crate::review_mode::ReviewMode;
         let overrides = |mode: ReviewMode| {
             let mut params = json!({"cwd": "/w"});
-            AppServer::review_overrides(&mut params, mode.codex());
+            agentamer::harness::codex::client::Review::from(mode.codex()).apply(&mut params);
             params
         };
         assert_eq!(
@@ -1256,45 +1213,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_model_list_row_gives_its_efforts_and_speed_tiers() {
-        let row = json!({
-            "id": "gpt-6-sol",
-            "isDefault": true,
-            "supportedReasoningEfforts": [
-                {"reasoningEffort": "low", "description": "Fast"},
-                {"reasoningEffort": "high"}
-            ],
-            "serviceTiers": [{"id": "priority", "name": "Fast"}]
-        });
-        assert_eq!(
-            CodexModel::from_row(&row).unwrap(),
-            CodexModel {
-                id: "gpt-6-sol".into(),
-                is_default: true,
-                efforts: Some(vec!["low".into(), "high".into()]),
-                tiers: Some(vec!["priority".into()]),
-            }
-        );
-        // An older catalog's bare tier ids; an empty list is standard alone.
-        let older = json!({"id": "a", "serviceTiers": [], "additionalSpeedTiers": ["fast"]});
-        assert_eq!(
-            CodexModel::from_row(&older).unwrap().tiers,
-            Some(vec!["fast".into()])
-        );
-        let standard = json!({"id": "b", "serviceTiers": []});
-        assert_eq!(CodexModel::from_row(&standard).unwrap().tiers, Some(vec![]));
-        // Lists left out are unknown, not empty.
-        let bare = CodexModel::from_row(&json!({"id": "c"})).unwrap();
-        assert_eq!(
-            (bare.efforts, bare.tiers, bare.is_default),
-            (None, None, false)
-        );
-        assert!(CodexModel::from_row(&json!({"name": "no id"})).is_none());
-    }
-
-    /// npm's `codex.cmd` starts the platform package's `codex.exe`: that
-    /// is the program. Any other path is kept as it is.
     #[cfg(windows)]
     #[test]
     fn an_npm_codex_cmd_resolves_to_its_codex_exe() {
@@ -1354,27 +1272,5 @@ mod tests {
             CodexConfig::load(&dir.path().join("none.toml")).unwrap(),
             CodexConfig::default()
         );
-    }
-
-    #[test]
-    fn thread_states() {
-        assert_eq!(
-            ThreadState::parse(&json!({"type": "idle"})),
-            ThreadState::Idle
-        );
-        assert_eq!(
-            ThreadState::parse(&json!({"type": "active", "activeFlags": ["waitingOnApproval"]})),
-            ThreadState::Active {
-                flags: vec!["waitingOnApproval".into()]
-            }
-        );
-        assert_eq!(
-            ThreadState::parse(&json!({"type": "notLoaded"})),
-            ThreadState::NotLoaded
-        );
-        assert!(matches!(
-            CodexError::from_rpc("thread/read", "t", &json!({"code": -32600, "message": "thread not loaded: t"})),
-            CodexError::NotLoaded(t) if t == "t"
-        ));
     }
 }

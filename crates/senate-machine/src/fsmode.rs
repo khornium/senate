@@ -69,7 +69,7 @@ pub(crate) fn runnable(path: &Path, meta: &std::fs::Metadata) -> bool {
 
 /// Whether only the owner may read `meta`'s file. Windows answers no: a
 /// DACL is not checked here, so a check that needs this fails closed.
-/// [`private`] checks one.
+/// `private` checks one.
 pub fn owner_only(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0;
@@ -164,4 +164,18 @@ pub(crate) fn no_follow(options: &mut std::fs::OpenOptions) -> &mut std::fs::Ope
         options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
+}
+
+#[cfg(test)]
+#[test]
+fn runnable_requires_a_regular_file_with_native_executable_permissions() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir
+        .path()
+        .join(format!("senate{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&path, b"fixture")?;
+    set_mode(&path, 0o700)?;
+    assert!(runnable(&path, &path.metadata()?));
+    assert!(!runnable(&path, &dir.path().metadata()?));
+    Ok(())
 }

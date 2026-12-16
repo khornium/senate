@@ -177,10 +177,14 @@ impl Shared {
         let chairs: BTreeMap<_, _> = self.known_chairs().into_iter().collect();
         let mut rows = Vec::new();
         let mut known = BTreeSet::new();
-        let paused: BTreeSet<SenatorName> = self
-            .active_paused()
-            .await?
+        let pauses = self.active_paused().await?;
+        let sleeping: BTreeMap<_, _> = pauses
+            .iter()
+            .filter_map(|p| Some((p.sleep_session.clone()?, p.phase?)))
+            .collect();
+        let paused: BTreeSet<SenatorName> = pauses
             .into_iter()
+            .filter(|p| p.phase.is_none())
             .map(|p| p.agent)
             .collect();
         let mut hosted = self.store.hosted_sessions().map_err(internal)?;
@@ -264,6 +268,7 @@ impl Shared {
                 )
             };
             rows.push(SessionRow {
+                hibernation: sleeping.get(&session.session_id).copied(),
                 attention_tier,
                 attention_since,
                 host_health: host_health.map(Box::new),
@@ -562,6 +567,34 @@ impl Shared {
             guard_parts.push(notice.to_owned());
         }
         let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
+        let pauses = self.store.all_paused().map_err(internal)?;
+        let mut delivery: BTreeMap<_, _> = self
+            .standings()
+            .into_iter()
+            .map(|(session, standing)| {
+                (
+                    session,
+                    crate::ipc::SessionDelivery {
+                        activity: None,
+                        waiting: standing.waiting,
+                        waiting_since: standing.since,
+                        stuck: standing.stuck,
+                    },
+                )
+            })
+            .collect();
+        if pauses.iter().any(|p| p.phase.is_some()) {
+            let paths = Paths::new(&self.home);
+            for s in &sessions {
+                if host_status.hosted.contains_key(&s.session_id)
+                    && let Some(host) = self.store.session_host(&s.session_id).map_err(internal)?
+                    && let Ok(facts) = crate::host::facts(&paths, &host)
+                {
+                    delivery.entry(s.session_id.clone()).or_default().activity =
+                        self.session_attention(s, None, Some(&facts))?.0.activity();
+                }
+            }
+        }
         Ok(StatusReply {
             self_built: crate::app_confirmation::SELF_BUILT,
             unsafe_allow_mixed_app: crate::app_confirmation::unsafe_mixed_app(),
@@ -587,31 +620,15 @@ impl Shared {
             hosted_unbound: host_status.unbound,
             hosted_viewer_unavailable: host_status.viewer_unavailable,
             hosted_codex_unavailable: host_status.codex_unavailable,
-            delivery: self
-                .standings()
-                .into_iter()
-                .map(|(session, standing)| {
-                    (
-                        session,
-                        crate::ipc::SessionDelivery {
-                            activity: None,
-                            waiting: standing.waiting,
-                            waiting_since: standing.since,
-                            stuck: standing.stuck,
-                        },
-                    )
-                })
-                .collect(),
+            delivery,
             host_health: host_status.health,
             dropped_hooks,
             sessions,
-            paused: self
-                .store
-                .all_paused()
-                .map_err(internal)?
-                .into_iter()
-                .map(|p| p.agent)
+            hibernation: pauses
+                .iter()
+                .filter_map(|p| Some((p.sleep_session.clone()?, p.phase?)))
                 .collect(),
+            paused: pauses.into_iter().map(|p| p.agent).collect(),
             auto_resume: self.store.auto_resumes().map_err(internal)?,
             queue: self.store.counts().map_err(internal)?,
             speaker: self.speaker_seat(),
@@ -621,9 +638,8 @@ impl Shared {
         })
     }
 
-    /// Whether Senate serves the session a hook reports. The hooks are
-    /// installed for the whole machine and fire in every `claude`, `codex`
-    /// and `agy` session; Senate serves the ones it hosts and the ones on
+    /// Whether Senate serves the session a hook reports. Optional global
+    /// hooks also fire in bare terminals. Senate serves hosted sessions and those on
     /// record (an explicit `join` puts one there). Any other is served only
     /// under `[hooks] auto_register_unmanaged`.
     pub(super) fn serves_hook(&self, report: &HookReport) -> Result<bool, IpcError> {
@@ -705,6 +721,12 @@ impl Shared {
                 "invalid session key for this runtime",
             ));
         }
+        if !self.hook_allowed_while_sleeping(&report.session_id)? {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "此托管会话已休眠；请先通过 Senate 唤醒。",
+                "this hosted session is hibernated; wake it through Senate first",
+            )));
+        }
         let inferred = session::infer_committee(
             report.branch.as_deref(),
             report.committee_file.as_deref(),
@@ -783,17 +805,18 @@ impl Shared {
                 .await
                 .map_err(|_| IpcError::bad_request("the hosted launch was rolled back"))?;
         }
-        // A prompt hook is the session taking a turn: it answered whatever
-        // woke it. (A resumed agy can send SessionStart without one.)
-        if report.event == HookEvent::UserPromptSubmit {
-            self.checks.alive(&report.session_id);
-        }
         let (_binding, switched) =
             if native && matches!(report.runtime, Runtime::Claude | Runtime::Agy) {
                 self.bind_hosted_hook(&report, &mut upsert).await?
             } else {
                 (self.session_bindings.read().await, None)
             };
+        if !self.hook_allowed_while_sleeping(&report.session_id)? {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "此托管会话已休眠；请先通过 Senate 唤醒。",
+                "this hosted session is hibernated; wake it through Senate first",
+            )));
+        }
         let mut host = if native {
             self.store
                 .session_host(&report.session_id)
@@ -803,6 +826,7 @@ impl Shared {
         };
         if let Some(id) = &host
             && !crate::host::running(&Paths::new(&self.home), id).map_err(IpcError::internal)?
+            && !self.store.sleeping_host(id).map_err(internal)?
         {
             self.store
                 .clear_session_host(&report.session_id, id)
@@ -830,6 +854,21 @@ impl Shared {
                 None => {}
             }
         }
+        let bootstrap = self.agy_hook(&report, host.as_ref())?;
+        // The seed skips repository discovery. Preserve the project facts
+        // established at launch, including on a delayed or duplicate seed.
+        if bootstrap.is_some()
+            && report.source.as_deref() == Some(crate::hook::AGY_BOOTSTRAP_INPUT)
+            && let Some(existing) = &before
+        {
+            upsert.cwd = existing.cwd.clone();
+            upsert.git_root = existing.git_root.clone();
+            upsert.branch = existing.branch.clone();
+            upsert.inferred_committee = existing
+                .inferred_committee
+                .clone()
+                .zip(existing.committee_source);
+        }
         let changed_host_context = switched.is_some();
         let (session, context_event) = match switched {
             Some(session) => (session, HookEvent::SessionStart),
@@ -843,6 +882,36 @@ impl Shared {
             // before this session's pid/agent was recorded; wake follow_roles
             // so role-aware displays can refresh their view.
             self.publish(WatchEvent::Roles);
+        }
+        // Bootstrap only establishes identity. No delivery, reminders,
+        // approval settlement or business-turn observations until real input.
+        let (context_event, first_turn) = match bootstrap {
+            Some(
+                ipc::AgyBootstrap::Hold
+                | ipc::AgyBootstrap::Terminate
+                | ipc::AgyBootstrap::TerminateWake
+                | ipc::AgyBootstrap::Warming,
+            ) => {
+                let note = if bootstrap == Some(ipc::AgyBootstrap::Warming)
+                    && let Some(committee) = session.committee()
+                    && !self.hook_items(&session, committee)?.is_empty()
+                {
+                    Some(self.locale.pick("Senate 工具正在初始化，待处理消息将在下一轮送达。", "Senate tools are initializing. Queued messages will arrive next turn.").to_owned())
+                } else {
+                    None
+                };
+                return Ok(HookReply {
+                    agy_bootstrap: bootstrap,
+                    session,
+                    context: note,
+                    delivered: 0,
+                });
+            }
+            Some(ipc::AgyBootstrap::FirstTurn) => (HookEvent::SessionStart, true),
+            None => (context_event, false),
+        };
+        if report.event == HookEvent::UserPromptSubmit {
+            self.checks.alive(&report.session_id);
         }
         if before.as_ref().is_some_and(|b| b.agent != session.agent) {
             let released = self
@@ -898,6 +967,7 @@ impl Shared {
         }
         if !hand_over {
             return Ok(HookReply {
+                agy_bootstrap: None,
                 session,
                 context: None,
                 delivered: 0,
@@ -932,6 +1002,7 @@ impl Shared {
             .hook_context(
                 &session,
                 context_event,
+                first_turn,
                 brief.as_ref(),
                 chair.as_ref(),
                 reserved,
@@ -1033,6 +1104,7 @@ impl Shared {
             self.on_host_hook_processed(id, began);
         }
         Ok(HookReply {
+            agy_bootstrap: bootstrap,
             session,
             context,
             delivered,
@@ -1150,6 +1222,14 @@ impl Shared {
         let stopped_at = chrono::Utc::now().timestamp_millis();
         let turn = lock(&self.working_sessions).get(session_id).copied();
         let session = self.store.session(session_id).map_err(internal)?;
+        if let Some(session) = &session
+            && self.agy_stop(session)?
+        {
+            return Ok(ipc::WaitingReply {
+                waiting: 0,
+                unanswered: Vec::new(),
+            });
+        }
         // Asked by the Stop hook: the turn ended, so no dialog waits.
         if let Err(error) = self.on_claude_turn_end(session_id).await {
             tracing::warn!(%error, session_id, "settling hosted approvals at turn end");
@@ -1231,6 +1311,7 @@ impl Shared {
         &self,
         session: &Session,
         event: HookEvent,
+        first_turn: bool,
         brief: Option<&Brief>,
         chair: Option<&SenatorName>,
         reserved: usize,
@@ -1246,7 +1327,8 @@ impl Shared {
         };
         let sid = session.session_id.as_str();
         let agent = &session.agent;
-        let hosted_start = event == HookEvent::SessionStart
+        let hosted_start = !first_turn
+            && event == HookEvent::SessionStart
             && self.store.session_host(sid).map_err(internal)?.is_some();
         let items = if hosted_start {
             Vec::new()
@@ -1399,81 +1481,85 @@ impl Shared {
         host_id: Option<&EventId>,
     ) -> Result<serde_json::Value, IpcError> {
         let began = Instant::now();
-        lock(&self.unmanaged_hooks).forget(session_id);
-        // A child that never published must not touch a prior session row.
-        if self.hosts.unpublished(session_id) {
+        let _binding = self.session_bindings.write().await;
+        // The wire ID is only a hint. Even a fallback must still belong
+        // to this host, never a replacement that restored the same session.
+        let current = match host_id {
+            Some(id) => self.store.session_for_host(id).map_err(internal)?,
+            None => None,
+        };
+        let session_id = current.as_deref().unwrap_or(session_id);
+        let registered = self.store.session_host(session_id).map_err(internal)?;
+        if self.hosts.unpublished(session_id)
+            || host_id.is_some_and(|id| registered.as_ref() != Some(id))
+        {
             return Ok(serde_json::json!({}));
         }
-        let _binding = self.session_bindings.write().await;
-        let current = match host_id {
-            Some(id) => match self.store.session_for_host(id).map_err(internal)? {
-                Some(current) => current,
-                None => return Ok(serde_json::json!({})),
-            },
-            None => session_id.to_string(),
-        };
-        let session_id = current.as_str();
-        if Runtime::Acp.native_id(session_id).is_some() {
-            // Its process answered nothing more once it ended.
-            self.relay.drop_session(session_id);
-        }
         let paths = Paths::new(&self.home);
-        let registered = self.store.session_host(session_id).map_err(internal)?;
         if let Some(id) = host_id
-            && registered.as_ref() == Some(id)
             && crate::host::shares_codex_thread(&paths, id)
+            && !self.store.sleeping_host(id).map_err(internal)?
         {
             self.store
                 .clear_session_host(session_id, id)
                 .map_err(internal)?;
+            self.publish(WatchEvent::Sessions);
             return Ok(serde_json::json!({}));
         }
-        match (host_id, registered.as_ref()) {
-            (Some(expected), actual) if Some(expected) != actual => {
-                return Ok(serde_json::json!({}));
-            }
-            (None, Some(id)) if crate::host::running(&paths, id).map_err(IpcError::internal)? => {
-                crate::host::clear_shared_codex_thread(&paths, id).map_err(IpcError::internal)?;
-                self.on_host_hook_processed(id, began);
-                return Ok(serde_json::json!({}));
-            }
-            _ => {}
+        if host_id.is_none()
+            && let Some(id) = &registered
+            && crate::host::running(&paths, id).map_err(IpcError::internal)?
+        {
+            crate::host::clear_shared_codex_thread(&paths, id).map_err(IpcError::internal)?;
+            self.on_host_hook_processed(id, began);
+            self.publish(WatchEvent::Sessions);
+            return Ok(serde_json::json!({}));
+        }
+        // set_session_state releases interrupted deliveries even on a
+        // no-op UPDATE. Skip it entirely for a duplicate end.
+        let Some(session) = self.store.session(session_id).map_err(internal)? else {
+            // An unregistered session can still have a hook cached for join.
+            lock(&self.unmanaged_hooks).forget(session_id);
+            return Ok(serde_json::json!({}));
+        };
+        if session.state == SessionState::Ended
+            || (host_id.is_some() && !session.is_live())
+            || !self
+                .store
+                .set_session_state(session_id, SessionState::Ended)
+                .map_err(internal)?
+        {
+            return Ok(serde_json::json!({}));
+        }
+        lock(&self.unmanaged_hooks).forget(session_id);
+        if Runtime::Acp.native_id(session_id).is_some() {
+            self.relay.drop_session(session_id);
         }
         self.no_longer_working(session_id);
-        let before = self.store.session(session_id).map_err(internal)?;
-        // A genuine end leaves presence at once. Not agy's: it ends and
-        // reopens its conversation on a reconnect, which the grace covers.
-        if let Some(session) = &before
-            && session.runtime != Runtime::Agy
+        // agy ends and reopens its conversation on a reconnect. Give
+        // it the grace period unless the person explicitly stopped it.
+        if session.runtime != Runtime::Agy
             && let Some(committee) = session.committee()
         {
             self.depart_explicitly((session.agent.clone(), committee.clone()));
         }
-        if self
-            .store
-            .set_session_state(session_id, SessionState::Ended)
-            .map_err(internal)?
+        self.publish(WatchEvent::Sessions);
+        self.close_terminals_of(session_id);
+        if let Err(error) = self.remember_history_name(&session) {
+            tracing::warn!(%error, "recording the ended session's display name");
+        }
+        self.committees_changed.notify_one();
+        self.work.notify_one();
+        // The hook waits for this reply. The checkpoint does not keep it.
+        if session.committee().is_some()
+            && (registered.is_none() || session.joined_committee.is_some())
         {
-            // What the session opened for itself goes with it.
-            self.close_terminals_of(session_id);
-            if let Some(session) = &before
-                && let Err(error) = self.remember_history_name(session)
-            {
-                tracing::warn!(%error, "recording the ended session's display name");
-            }
-            self.committees_changed.notify_one();
-            self.work.notify_one();
-            // The hook waits for this reply; the checkpoint does not keep it.
-            if let Some(session) = before.filter(|s| {
-                s.committee().is_some() && (registered.is_none() || s.joined_committee.is_some())
-            }) {
-                let shared = self.clone();
-                tokio::spawn(async move {
-                    shared
-                        .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
-                        .await;
-                });
-            }
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared
+                    .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
+                    .await;
+            });
         }
         Ok(serde_json::json!({}))
     }

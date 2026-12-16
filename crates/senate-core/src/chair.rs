@@ -5,7 +5,7 @@
 //! every reader agrees ([`ChairFold`]):
 //!
 //! 1. the last chair set explicitly: a `note` the server writes from
-//!    `committee` carrying [`meta::CHAIR`](crate::meta::CHAIR) =
+//!    `committee` carrying [`meta::CHAIR`] =
 //!    [`ChairPayload`] (`senate chair <senator>`, or the Speaker's office);
 //! 2. else the first agent to take a seat on the committee: its first
 //!    contact (a stream, a heartbeat, a cursor), which the server writes

@@ -75,7 +75,7 @@
 //!
 //! # Testing
 //!
-//! The `testing` feature adds [`testing::FakeChat`], a chat platform in
+//! The `testing` feature adds `testing::FakeChat`, a chat platform in
 //! memory that records everything the Speaker does on it and lets a test
 //! speak as anyone in any group.
 

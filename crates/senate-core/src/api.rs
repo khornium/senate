@@ -243,7 +243,7 @@ pub fn threads_path(committee: &CommitteeId) -> String {
 }
 
 /// `GET .../batch-context`: what a bridge re-checks a batch dispatch
-/// against just before it delivers it ([`BatchContext`]).
+/// against just before it delivers it ([`crate::BatchContext`]).
 pub fn batch_context_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/batch-context")
 }
@@ -776,7 +776,8 @@ pub struct SearchQuery {
     pub limit: Option<usize>,
 }
 
-/// Best match first; see [`Hub::search`](crate::Hub::search) for the order.
+/// Each query term matches a case-insensitive substring of the body.
+/// [`Hub::search`](crate::Hub::search) returns newest first (descending `seq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResults {
     pub events: Vec<Event>,

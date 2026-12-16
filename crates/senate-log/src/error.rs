@@ -9,6 +9,9 @@ pub enum LogError {
     /// A stored row no longer decodes into the current contract.
     #[error("corrupt row: {0}")]
     Corrupt(String),
+    /// Opening or inspecting a database file failed.
+    #[error("database file: {0}")]
+    Io(#[from] std::io::Error),
     /// The embedded SQLite store failed.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),

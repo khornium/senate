@@ -2,15 +2,14 @@
 //! only this process holds the master PTY and its child.
 
 pub(crate) mod activity;
-pub(crate) mod conpty;
+
 pub(crate) mod control;
 pub mod diagnostics;
 pub(crate) mod dnd;
-mod emulation;
+
 pub(crate) mod evidence;
-mod input;
-mod keyboard;
-pub(crate) mod keys;
+
+pub(crate) use agentamer::terminal::keys;
 pub(crate) mod look;
 #[cfg(unix)]
 pub(crate) mod paste;
@@ -55,8 +54,9 @@ pub(crate) mod paste {
 }
 mod picker;
 pub mod prompt;
+use agentamer::terminal::{emulation, input, keyboard, scroll};
 pub mod scratch;
-mod scroll;
+
 mod terminal;
 
 /// What a terminal sends on for `bytes` typed or pasted into it, for a
@@ -67,12 +67,12 @@ pub(crate) fn paste_for_test(bytes: &[u8]) -> Vec<u8> {
 }
 pub(crate) mod title;
 pub mod view;
-mod vt;
+
 pub(crate) mod watch;
 
 use crate::fsmode::{DirBuilderExt, OpenOptionsExt};
 #[cfg(unix)]
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -80,15 +80,14 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::time::Instant;
 
 use crate::local::{Listener as UnixListener, Stream as UnixStream};
 use anyhow::{Context, bail, ensure};
-#[cfg(unix)]
-use pty_process::{OwnedWritePty, Size};
+
 use senate_core::EventId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -98,13 +97,15 @@ use tokio::sync::broadcast;
 
 use crate::host_approval::observed_at;
 use crate::ipc::{self, HostedModel, HostedRuntime, Request};
+mod agy_scope;
 pub mod codex_backend;
+pub(crate) mod scoped;
 
 #[cfg(unix)]
 use crate::paths::SOCKET_PATH_LIMIT;
 use crate::paths::{HOME_ENV, Paths};
 
-use emulation::{Colors, Emulation, Scheme};
+use emulation::{Colors, Scheme};
 pub use picker::{Choice, pick, pick_in, pick_session};
 pub use terminal::{Busy, attach};
 pub use terminal::{
@@ -149,190 +150,11 @@ pub(crate) const FOCUS: u8 = 4;
 /// focus-out (`CSI O`) so unfocused attachments yield the write lock.
 const ENABLE_FOCUS_REPORTING: &[u8] = b"\x1b[?1004h";
 
-pub(in crate::host) struct PtyWriter {
-    kind: PtyWriterKind,
-}
+use agentamer::pty::Launch;
+#[cfg(test)]
+use agentamer::pty::PtyWriter;
 
-enum PtyWriterKind {
-    #[cfg(unix)]
-    Unix(OwnedWritePty),
-    #[cfg(windows)]
-    Windows(conpty::WriteHalf),
-    #[cfg(test)]
-    Test(Arc<Mutex<Vec<u8>>>),
-}
-
-#[cfg(unix)]
-impl From<OwnedWritePty> for PtyWriter {
-    fn from(inner: OwnedWritePty) -> Self {
-        Self {
-            kind: PtyWriterKind::Unix(inner),
-        }
-    }
-}
-
-#[cfg(windows)]
-impl From<conpty::WriteHalf> for PtyWriter {
-    fn from(inner: conpty::WriteHalf) -> Self {
-        Self {
-            kind: PtyWriterKind::Windows(inner),
-        }
-    }
-}
-
-impl PtyWriter {
-    #[cfg(test)]
-    fn test_sink() -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                kind: PtyWriterKind::Test(Arc::clone(&buf)),
-            },
-            buf,
-        )
-    }
-
-    async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.kind {
-            #[cfg(unix)]
-            PtyWriterKind::Unix(inner) => inner.write_all(bytes).await,
-            #[cfg(windows)]
-            PtyWriterKind::Windows(inner) => inner.write_all(bytes).await,
-            #[cfg(test)]
-            PtyWriterKind::Test(buf) => {
-                buf.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(bytes);
-                Ok(())
-            }
-        }
-    }
-
-    fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
-        match &self.kind {
-            #[cfg(unix)]
-            PtyWriterKind::Unix(inner) => {
-                inner.resize(Size::new(rows, cols))?;
-                Ok(())
-            }
-            #[cfg(windows)]
-            PtyWriterKind::Windows(inner) => {
-                inner.resize(rows, cols)?;
-                Ok(())
-            }
-            #[cfg(test)]
-            PtyWriterKind::Test(_) => Ok(()),
-        }
-    }
-}
-
-/// The TUI's side of the PTY, shared by the output pump, which answers for
-/// an absent viewer, and the relay of an attached one.
-struct Tty {
-    write: tokio::sync::Mutex<PtyWriter>,
-    emulation: Mutex<Emulation>,
-    output_gate: tokio::sync::Mutex<()>,
-    attached: AtomicBool,
-    /// The screen as watchers are shown it, at the PTY's size.
-    screen: Arc<watch::Screen>,
-    /// Someone looks for the attached terminal: it rings and flashes its
-    /// title ([`title::FLASH_ON`]).
-    find: tokio::sync::Notify,
-}
-
-impl Tty {
-    fn new(write: impl Into<PtyWriter>, scheme: Scheme, rows: u16, cols: u16) -> Self {
-        Self {
-            write: tokio::sync::Mutex::new(write.into()),
-            emulation: Mutex::new(Emulation::new(scheme)),
-            output_gate: tokio::sync::Mutex::new(()),
-            attached: AtomicBool::new(false),
-            screen: Arc::new(watch::Screen::new(rows, cols)),
-            find: tokio::sync::Notify::new(),
-        }
-    }
-
-    #[cfg(unix)]
-    async fn output(&self, bytes: &[u8]) -> Vec<u8> {
-        self.process_output(bytes, false).await
-    }
-
-    async fn process_output(&self, bytes: &[u8], batch: bool) -> Vec<u8> {
-        let _gate = self.output_gate.lock().await;
-        let (answer, display, program) = {
-            let mut emulation = self.emulation();
-            let (answer, display) = emulation.route(bytes);
-            (answer, display, emulation.take_program())
-        };
-        if let Some(status) = program {
-            tracing::debug!(state = ?status.as_ref().map(|s| s.state), kind = ?status.as_ref().and_then(|s| s.kind.as_deref()), "program status");
-            self.screen.report_program(status.map(|s| s.state));
-        }
-        if !answer.is_empty() {
-            self.screen.flush_output();
-            // A native terminal may answer DA as soon as the viewer sees
-            // it. Send virtual replies first so DA still closes the probe.
-            let write = async { self.write.lock().await.write_all(&answer).await };
-            match tokio::time::timeout(Duration::from_millis(250), write).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::debug!(%error, "answering a coding TUI terminal query"),
-                Err(_) => tracing::debug!("the coding TUI did not take its terminal's answer"),
-            }
-        }
-        if !display.is_empty() {
-            self.screen
-                .process_output(&display, batch.then(tokio::time::Instant::now));
-        }
-        display
-    }
-
-    /// Set the PTY's size, the viewer's doing or a watcher's fit; watchers
-    /// are told.
-    async fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
-        let write = self.write.lock().await;
-        if self.screen.size() != (rows, cols) {
-            write.resize(rows, cols)?;
-            self.screen.resize(rows, cols);
-        }
-        Ok(())
-    }
-
-    /// Fit the PTY to what watchers last asked, whenever that may be due,
-    /// as long as no viewer is attached: an attached viewer's size wins.
-    async fn fit(&self) -> anyhow::Result<()> {
-        loop {
-            self.screen.fit_due().await;
-            if self.attached.load(Ordering::Acquire) {
-                continue;
-            }
-            if let Some((rows, cols)) = self.screen.wanted_fit()
-                && (rows, cols) != self.screen.size()
-            {
-                self.resize(rows, cols).await?;
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn follow_appearance(&self) {
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let scheme = emulation::system_scheme().await;
-            let mut write = self.write.lock().await;
-            let report = self.emulation().system(scheme);
-            if !report.is_empty() {
-                let _ = tokio::time::timeout(Duration::from_millis(250), write.write_all(&report))
-                    .await;
-            }
-        }
-    }
-
-    fn emulation(&self) -> MutexGuard<'_, Emulation> {
-        self.emulation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-}
+use agentamer::terminal::Tty;
 
 pub(crate) fn directory(paths: &Paths, id: &EventId) -> PathBuf {
     hosts(paths).join(id.to_string())
@@ -385,8 +207,8 @@ impl ViewerActivity {
 }
 
 pub(crate) fn viewer_activity(paths: &Paths, id: &EventId) -> Option<ViewerActivity> {
-    let data = std::fs::read(directory(paths, id).join("viewer.json")).ok()?;
-    serde_json::from_slice(&data).ok()
+    let data = read_metadata(directory(paths, id).join("viewer.json")).ok()?;
+    serde_json::from_str(&data).ok()
 }
 
 pub(crate) fn approval_candidate(paths: &Paths, id: &EventId) -> PathBuf {
@@ -410,9 +232,7 @@ impl Viewer {
     fn record(&mut self) {
         self.dirty = false;
         let saved = (|| -> anyhow::Result<()> {
-            let staged = self.path.with_extension("tmp");
-            std::fs::write(&staged, serde_json::to_vec(&self.activity)?)?;
-            std::fs::rename(staged, &self.path)?;
+            write_metadata(&self.path, serde_json::to_vec(&self.activity)?)?;
             Ok(())
         })();
         if let Err(error) = saved {
@@ -429,6 +249,29 @@ impl Viewer {
     }
 }
 
+fn open_regular(path: impl AsRef<Path>) -> io::Result<File> {
+    let file = crate::fsmode::no_follow(OpenOptions::new().read(true)).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_metadata(path: impl AsRef<Path>) -> io::Result<String> {
+    std::io::read_to_string(open_regular(path)?)
+}
+
+// Stage privately (0600 on Unix) in the same directory. Replacing a
+// marker never follows a previous marker's symlink or exposes partial data.
+pub(crate) fn write_metadata(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+    let path = path.as_ref();
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    file.write_all(data.as_ref())?;
+    file.persist(path)?;
+    Ok(())
+}
+
 fn open_lock(dir: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -440,16 +283,11 @@ fn open_lock(dir: &Path) -> io::Result<File> {
 
 /// The operating system releases this lock even if the host crashes.
 pub(crate) fn running(paths: &Paths, id: &EventId) -> io::Result<bool> {
-    let file = match crate::fsmode::no_follow(OpenOptions::new().read(true))
-        .open(directory(paths, id).join("owner"))
-    {
+    let file = match open_regular(directory(paths, id).join("owner")) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     match file.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
@@ -519,7 +357,7 @@ pub(crate) fn remove_ended_host(paths: &Paths, id: &EventId) -> io::Result<bool>
 /// Removes a host's directory, `path`, unless its host holds its lock.
 fn remove_if_ended(path: &Path) -> io::Result<bool> {
     // Held while removing: a host taking it now waits, then finds it gone.
-    let _lock = match File::open(path.join("owner")) {
+    let _lock = match open_regular(path.join("owner")) {
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
@@ -528,6 +366,7 @@ fn remove_if_ended(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    agy_scope::cleanup(path)?;
     match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -699,6 +538,8 @@ const HOST_PROTOCOL: u32 = 1;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct HostProtocol {
+    #[serde(default)]
+    idle_stop: bool,
     version: u32,
     started_by: String,
     daemon: crate::kernel_process::BoundProcess,
@@ -714,6 +555,7 @@ fn write_protocol(
     serde_json::to_writer(
         &mut file,
         &HostProtocol {
+            idle_stop: true,
             version: HOST_PROTOCOL,
             started_by: env!("CARGO_PKG_VERSION").into(),
             daemon: daemon.clone(),
@@ -724,8 +566,12 @@ fn write_protocol(
 }
 
 fn read_protocol(paths: &Paths, id: &EventId) -> Option<HostProtocol> {
-    let bytes = std::fs::read(directory(paths, id).join("host-protocol.json")).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = read_metadata(directory(paths, id).join("host-protocol.json")).ok()?;
+    serde_json::from_str(&bytes).ok()
+}
+
+pub(crate) fn supports_idle_stop(paths: &Paths, id: &EventId) -> bool {
+    read_protocol(paths, id).is_some_and(|p| p.idle_stop)
 }
 
 pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {
@@ -919,12 +765,13 @@ pub const HOSTED_CLAUDE_ENV: &str = "SENATE_HOSTED_CLAUDE";
 /// conversation ID once it starts, and its first SessionStart hook names
 /// it to the daemon with this host ID.
 pub const HOSTED_AGY_ENV: &str = "SENATE_HOSTED_AGY";
-/// A new hosted agy starts with this prompt. It is Senate's own fixed text:
-/// what the senator is asked to do comes as a Senate request, delivered by
-/// its hooks before the model call.
-pub const AGY_SEED: &str = "You are a senator in Senate, started by Senate in a terminal of its own. \
-Read your Senate inbox now (the senate MCP server's inbox tool) and act on what it asks; \
-answer each request in its thread.";
+
+pub(crate) fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    return path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok();
+    #[cfg(windows)]
+    return std::fs::metadata(path).is_ok_and(|meta| crate::fsmode::runnable(path, &meta));
+}
 
 pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::Result<PathBuf> {
     let dir = directory(paths, id);
@@ -958,24 +805,35 @@ pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::
         Err(e) => return Err(e.into()),
     }
 
-    #[cfg(unix)]
-    let executable = |path: &Path| {
-        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    };
+    resolve_program(program)
+}
+
+fn resolve_program(program: &Path) -> anyhow::Result<PathBuf> {
+    let bare =
+        program.components().count() == 1 && program.file_name() == Some(program.as_os_str());
     #[cfg(windows)]
-    let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|meta| crate::fsmode::runnable(path, &meta))
+    let found = if bare {
+        program.to_str().and_then(crate::install::find_on_path)
+    } else {
+        Some(program.to_owned())
+    }
+    .map(agentamer::harness::codex::native_program)
+    .filter(|path| {
+        executable(path)
+            && !path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("codex.cmd"))
+    });
+    #[cfg(unix)]
+    let found = if bare {
+        std::env::var_os("PATH")
+            .iter()
+            .flat_map(std::env::split_paths)
+            .map(|path| path.join(program))
+            .find(|path| executable(path))
+    } else {
+        executable(program).then(|| program.to_owned())
     };
-    let found =
-        if program.components().count() == 1 && program.file_name() == Some(program.as_os_str()) {
-            std::env::var_os("PATH")
-                .iter()
-                .flat_map(std::env::split_paths)
-                .map(|path| path.join(program))
-                .find(|path| executable(path))
-        } else {
-            executable(program).then(|| program.to_owned())
-        };
     // Make the path absolute while retaining symlinks, since executable
     // shims can dispatch on the name under which they were invoked.
     std::path::absolute(
@@ -1012,11 +870,24 @@ pub(crate) fn start(
         .arg(session.session_id)
         .arg("--program")
         .arg(session.program)
+        .env_remove(HOSTED_CLAUDE_ENV)
+        .env_remove(HOSTED_AGY_ENV)
         .env(HOME_ENV, paths.home())
+        .env(crate::paths::HOSTED_HOME_ENV, paths.home())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if let Some(owner) = session.test_owner {
         command.env(crate::testenv::OWNER_ENV, owner.to_string());
+        // An in-process fixture daemon inherits the developer's profile.
+        // Never read its hooks or MCP servers in fixture launches.
+        if runtime == HostedRuntime::Claude {
+            command.env(
+                "CLAUDE_CONFIG_DIR",
+                paths.home().join("fixture-claude-profile"),
+            );
+        } else if runtime == HostedRuntime::Agy {
+            command.env("HOME", paths.home().join("fixture-agy-profile"));
+        }
     }
     if session.resume {
         command.arg("--resume");
@@ -1052,14 +923,14 @@ pub(crate) fn start(
 
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let spawn = || -> anyhow::Result<(Child, File)> {
-        File::create(dir.join("unpublished"))?;
+        write_metadata(dir.join("unpublished"), [])?;
         let path = dir.join("errors");
         let log = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        let errors = File::open(path)?;
+        let errors = open_regular(path)?;
         before_spawn(&mut command)?;
         let child = command
             .stderr(log)
@@ -1085,6 +956,10 @@ struct RemoveDirectory(PathBuf);
 
 impl Drop for RemoveDirectory {
     fn drop(&mut self) {
+        if let Err(error) = agy_scope::cleanup(&self.0) {
+            tracing::warn!(%error, "retaining host directory for agy cleanup retry");
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -1113,52 +988,6 @@ impl StdinPublication {
             .recv()
             .await
             .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stdin closed")))
-    }
-}
-
-struct HostedChild {
-    #[cfg(unix)]
-    inner: Child,
-    #[cfg(unix)]
-    pid: Pid,
-    #[cfg(windows)]
-    inner: conpty::Child,
-}
-
-impl HostedChild {
-    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        self.inner.try_wait()
-    }
-
-    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        self.inner.wait().await
-    }
-
-    async fn stop_group(&mut self) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            stop_group(&mut self.inner, self.pid).await
-        }
-        #[cfg(windows)]
-        {
-            self.inner
-                .terminate_group()
-                .await
-                .context("stop the coding TUI job")
-        }
-    }
-}
-
-struct PtyReader {
-    #[cfg(unix)]
-    inner: pty_process::OwnedReadPty,
-    #[cfg(windows)]
-    inner: conpty::ReadHalf,
-}
-
-impl PtyReader {
-    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf).await
     }
 }
 
@@ -1235,13 +1064,15 @@ pub async fn run(
     let codex_grant: Option<codex_backend::LeaseEndpoint> = None;
     // Declare cleanup before opening/locking `owner` so Rust drops `file`
     // before removing the host directory (required on Windows).
-    let cleanup = RemoveDirectory(dir.clone());
+    let cleanup;
     let file = open_lock(&dir).context("own the host directory")?;
     file.lock().context("lock the host directory")?;
+    // Only the exclusive owner may remove this directory.
+    cleanup = RemoveDirectory(dir.clone());
     #[cfg(unix)]
     rustix::process::setsid().context("detach the Senate terminal host")?;
     // As session leader the host leads its own process group, under its pid.
-    std::fs::write(dir.join(HOST_PID), std::process::id().to_string())
+    write_metadata(dir.join(HOST_PID), std::process::id().to_string())
         .context("record the host's process ID")?;
     let process = crate::kernel_process::inspect(std::process::id())?;
     let process = crate::kernel_process::BoundProcess::capture(process.identity)?;
@@ -1284,46 +1115,37 @@ pub async fn run(
         scheme,
     };
 
-    #[cfg(unix)]
-    let (mut child, mut pty_read, pty_write, pid_raw) = {
-        let (pty, pts) = pty_process::open()?;
-        pty.resize(Size::new(rows, cols))?;
-        let child = runtime_command(&launch)?
-            .spawn(pts)
-            .context("start coding TUI on its PTY")?;
-        let pid_raw = child.id().context("the coding TUI has no process ID")?;
-        let pid = i32::try_from(pid_raw)
-            .ok()
-            .and_then(Pid::from_raw)
-            .context("the coding TUI has an invalid process ID")?;
-        let (pty_read, pty_write) = pty.into_split();
-        (
-            HostedChild { inner: child, pid },
-            PtyReader { inner: pty_read },
-            PtyWriter::from(pty_write),
-            pid_raw,
-        )
+    let command = configure_runtime_command(&launch)?;
+    let command = if runtime == HostedRuntime::Agy {
+        let bridge = crate::paths::without_verbatim(&std::env::current_exe()?);
+        scoped::check_agy_flags(session.program, cwd).await?;
+        let plan = scoped::agy_plan(&scoped::gemini_dir(None)?, &bridge, paths.home())?;
+        if plan.mcp.is_some() {
+            write_metadata(dir.join(AGY_MCP_PENDING), [])?;
+        }
+        let scope = agy_scope::install(cwd, &dir, id, plan).context(
+            "cannot create private agy workspace configuration / 无法创建 agy 工作区配置",
+        )?;
+        if !session.resume {
+            arm_agy_bootstrap(paths, id)?;
+        }
+        agentamer::harness::agy::add_directory(command, &scope)?
+            .env(HOME_ENV, paths.home())
+            .env(crate::paths::HOSTED_HOME_ENV, paths.home())
+    } else {
+        command
     };
     #[cfg(windows)]
-    let (mut child, mut pty_read, pty_write, pid_raw) = {
-        let program = match runtime {
-            HostedRuntime::Codex => {
-                crate::delivery::codex::native_program(session.program.to_path_buf())
-            }
-            _ => session.program.to_path_buf(),
-        };
-        let cmd = configure_runtime_command(conpty::Command::new(&program), &launch)?;
-        let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
-        let (pty_read, pty_write, child) = conpty::spawn(&cmd, rows, cols, Some(&job_name))
-            .context("start coding TUI on its ConPTY")?;
-        let pid_raw = child.id().context("the coding TUI has no process ID")?;
-        (
-            HostedChild { inner: child },
-            PtyReader { inner: pty_read },
-            PtyWriter::from(pty_write),
-            pid_raw,
-        )
-    };
+    let command = command.job(crate::win_scope::host_job_name(
+        paths.home(),
+        &id.to_string(),
+    ));
+    let agentamer::pty::Session {
+        mut child,
+        reader: pty_read,
+        writer: pty_write,
+    } = command.spawn(rows, cols)?;
+    let pid_raw = child.id();
 
     if let Some(lease) = &mut backend_lease {
         lease
@@ -1331,13 +1153,15 @@ pub async fn run(
             .await
             .context("register the dedicated Codex TUI")?;
     }
-    if let Ok(owner) = crate::kernel_process::inspect(pid_raw)
-        .and_then(|process| crate::kernel_process::BoundProcess::capture(process.identity))
-    {
-        std::fs::write(dir.join("actor"), serde_json::to_vec(&owner)?)
+    let actor = child.identity();
+    if runtime == HostedRuntime::Agy && !session.resume && actor.is_err() {
+        bail!("cannot verify the fresh agy process");
+    }
+    if let Ok(owner) = actor {
+        write_metadata(dir.join("actor"), serde_json::to_vec(&owner)?)
             .context("record the terminal actor's process identity")?;
     }
-    std::fs::write(dir.join(CHILD_PID), pid_raw.to_string())
+    write_metadata(dir.join(CHILD_PID), pid_raw.to_string())
         .context("record the coding TUI's process ID")?;
     writeln!(&file, "{pid_raw}")?;
     let tty = Arc::new(Tty::new(pty_write, scheme, rows, cols));
@@ -1348,56 +1172,17 @@ pub async fn run(
     std::fs::set_permissions(&watch_socket, std::fs::Permissions::from_mode(0o600))?;
     // A slow or disconnected viewer must never stop the PTY being drained.
     let (output, _) = broadcast::channel(64);
-    let mut startup_output = output.subscribe();
-    let feed = output.clone();
-    let pump = tokio::spawn({
-        let tty = tty.clone();
-        async move {
-            let mut buf = [0; IO_CHUNK];
-            loop {
-                let deadline = tty.screen.output_deadline();
-                let result = tokio::select! {
-                    biased;
-                    () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                        tty.screen.flush_output();
-                        continue;
-                    }
-                    result = pty_read.read(&mut buf) => result,
-                };
-                let Ok(n @ 1..) = result else {
-                    break;
-                };
-                // A TUI asks its terminal for its colours as it starts,
-                // before anyone can have attached to answer.
-                let display = tty.process_output(&buf[..n], true).await;
-                if !display.is_empty() {
-                    let _ = feed.send(display);
-                }
-            }
-            tty.screen.flush_output();
-        }
-    });
+    let pump = tokio::spawn(tty.clone().drain(pty_read, output));
 
-    // Catch early argument/bootstrap exits without storing terminal data on disk.
+    // The PTY can echo credentials (including CODEX_WS_TOKEN_ENV or
+    // bearer headers) across arbitrary frames. Report only exit status.
     tokio::select! {
         biased;
-        status = child.wait() => {
-            let mut detail = tokio::time::timeout(Duration::from_millis(50), startup_output.recv())
-                .await.ok().and_then(Result::ok).unwrap_or_default();
-            detail.truncate(4096);
-            while let Ok(bytes) = startup_output.try_recv() {
-                let open = 4096_usize.saturating_sub(detail.len());
-                detail.extend_from_slice(&bytes[..bytes.len().min(open)]);
-            }
-            let detail: String = String::from_utf8_lossy(&detail).chars()
-                .filter(|ch| !ch.is_control() || *ch == '\n').collect();
-            bail!("the coding TUI exited during startup ({}): {}", status?, detail.trim());
-        }
+        status = child.wait() => bail!("the coding TUI exited during startup ({})", status?),
         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         _ = terminate.recv() => return child.stop_group().await,
         _ = vanished(&dir) => return child.stop_group().await,
     }
-    drop(startup_output);
     if let Some(status) = child.try_wait().context("check coding TUI startup")? {
         bail!("the coding TUI exited during startup ({status})");
     }
@@ -1466,8 +1251,12 @@ pub async fn run(
     pump.abort();
     #[cfg(target_os = "macos")]
     appearance.abort();
-    // The runtime's normal SessionEnd hook usually gets there first. A
-    // crash or stop without that hook must also retire this session.
+    // The dedicated backend has no SessionEnd hook. Sync the final branch
+    // before the daemon takes the last checkpoint, as the native hook does.
+    if backend_lease.is_some() {
+        crate::session::gather_synced(paths, cwd, crate::hook::HookTimeouts::default().git).await;
+    }
+    // Retire the session even on crash or stop without a runtime hook.
     let end = Request::HostedSessionEnd {
         session_id: session.session_id.to_owned(),
         host_id: id.clone(),
@@ -1761,71 +1550,6 @@ impl HostedModel {
     }
 }
 
-trait HostCommand: Sized {
-    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self;
-    fn args<I, S>(self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>;
-    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self;
-    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self;
-    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self;
-}
-
-#[cfg(unix)]
-impl HostCommand for pty_process::Command {
-    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self {
-        Self::arg(self, arg)
-    }
-
-    fn args<I, S>(self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        Self::args(self, args)
-    }
-
-    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self {
-        Self::current_dir(self, dir)
-    }
-
-    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self {
-        Self::env(self, key, val)
-    }
-
-    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self {
-        Self::env_remove(self, key)
-    }
-}
-
-#[cfg(windows)]
-impl HostCommand for conpty::Command {
-    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self {
-        Self::arg(self, arg)
-    }
-
-    fn args<I, S>(self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        Self::args(self, args)
-    }
-
-    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self {
-        Self::current_dir(self, dir)
-    }
-
-    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self {
-        Self::env(self, key, val)
-    }
-
-    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self {
-        Self::env_remove(self, key)
-    }
-}
-
 const CODEX_WS_TOKEN_ENV: &str = "SENATE_CODEX_WS_TOKEN";
 
 struct LaunchContext<'a> {
@@ -1848,7 +1572,7 @@ fn review_args(session: &SessionCommand<'_>, runtime: HostedRuntime) -> Vec<Stri
         .unwrap_or_default()
 }
 
-fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) -> anyhow::Result<C> {
+fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> {
     let LaunchContext {
         runtime,
         cwd,
@@ -1858,6 +1582,16 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
         codex_override,
         scheme,
     } = *ctx;
+    use agentamer::harness::{self, agy, codex};
+    let program = match runtime {
+        HostedRuntime::Codex => codex::native_program(session.program.to_path_buf()),
+        _ => session.program.to_path_buf(),
+    };
+    let cmd = harness::command(&program, cwd, scheme)
+        .env_remove(CODEX_WS_TOKEN_ENV)
+        .env_remove(crate::agent::AGENT_ENV)
+        .env_remove(crate::companion::ENV_COMPANION)
+        .env_remove(crate::companion::ENV_SESSION);
     let command = match runtime {
         HostedRuntime::Codex => {
             let (remote, token) = match codex_override {
@@ -1869,64 +1603,25 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
                     None,
                 ),
             };
-            let canonical_cwd = codex_backend::canonical_plain_path(cwd);
-            let cmd = cmd.args(["resume", "--remote", remote]);
-            let cmd = match token {
-                Some(token) => cmd
-                    .args(["--remote-auth-token-env", CODEX_WS_TOKEN_ENV])
-                    .env(CODEX_WS_TOKEN_ENV, token),
-                None => cmd,
-            };
-            cmd.args(["-c", "check_for_update_on_startup=false"])
-                .arg("-c")
-                .arg(codex_backend::projects_trust_override(cwd))
-                .arg("--cd")
-                .arg(&canonical_cwd)
-                .args(session.model.runtime_args(runtime))
-                .arg("--")
-                .arg(session.session_id)
+            codex::resume_with_trust(
+                cmd,
+                cwd,
+                remote,
+                session.session_id,
+                token.map(|value| (CODEX_WS_TOKEN_ENV, value)),
+                &codex_backend::codex_trust_keys(cwd),
+            )?
         }
         HostedRuntime::Claude => {
-            // Seed Claude Code's per-project workspace trust in ~/.claude.json
-            // so hosted sessions in trusted repos/worktrees do not stall on the
-            // interactive "Quick safety check" dialog. Best-effort; never blocks
-            // launch if the file is unavailable or outside test confinement.
-            if let Err(err) = ensure_claude_workspace_trusted(cwd) {
-                tracing::debug!(error = %err, cwd = %cwd.display(), "skipped Claude workspace trust pre-seeding");
-            }
-            // Claude merges this overlay with its other settings. Only a
-            // Senate-hosted Claude session runs these observer hooks.
-            let settings = dir.join("approval-hooks.json");
-            let exe = std::env::current_exe()?;
-            let hook_cmd = crate::install::hook_command(&exe.to_string_lossy(), "hosted-approval");
-            #[cfg(unix)]
-            let hook_cmd = format!("{hook_cmd} >/dev/null 2>&1 || :");
-            let hook = |matcher: &str| {
-                serde_json::json!([{
-                    "matcher": matcher, "hooks": [{
-                        "type": "command", "timeout": 4,
-                        "command": hook_cmd
-                    }]
-                }])
-            };
-            let overlay = serde_json::json!({"hooks": {
-                "PermissionRequest": hook("*"),
-                "Notification": hook("permission_prompt"),
-                "PostToolUse": hook("*"),
-                "PostToolUseFailure": hook("*"),
-            }});
-            std::fs::write(&settings, serde_json::to_vec(&overlay)?)?;
-            let flag = if session.resume {
-                "--resume"
-            } else {
-                "--session-id"
-            };
-            let command = cmd
-                .arg(format!("{flag}={}", session.session_id))
-                .arg("--settings")
-                .arg(settings)
-                .args(session.model.runtime_args(runtime))
-                .args(review_args(session, runtime));
+            let opts = crate::install::InstallOptions::resolve_claude(
+                crate::paths::without_verbatim(&std::env::current_exe()?),
+                cfg!(test).then(|| dir.join("fixture-claude-profile")),
+                Some(program),
+            )?;
+            let command =
+                scoped::claude_session(cmd, session.session_id, session.resume, dir, &opts)?
+                    .args(session.model.runtime_args(runtime))
+                    .args(review_args(session, runtime));
             // Claude Code shows this in its prompt and the window title, so
             // an attached terminal says which senator it is.
             match session.name {
@@ -1935,20 +1630,17 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
             }
         }
         // agy has no flag that names a new conversation: a new one starts
-        // from Senate's seed prompt and names itself to the daemon through
+        // with an empty bootstrap turn and names itself to the daemon through
         // its first hook; a restored one resumes by its ID.
         HostedRuntime::Agy => {
-            let command = match crate::session::Runtime::Agy.native_id(session.session_id) {
-                Some(conversation) if session.resume => {
-                    cmd.arg(format!("--conversation={conversation}"))
-                }
-                _ => cmd.arg(format!("--prompt-interactive={AGY_SEED}")),
+            let start = match crate::session::Runtime::Agy.native_id(session.session_id) {
+                Some(id) if session.resume => agy::Start::Resume(id),
+                None if session.resume => bail!("missing agy restore conversation"),
+                _ => agy::Start::Prompt(" "),
             };
-            let settings = dir.join("agy-settings.json");
-            std::fs::write(&settings, serde_json::to_vec(&agy_settings(cwd))?)?;
-            command
-                .arg("--settings")
-                .arg(settings)
+            let profile = scoped::gemini_dir(cfg!(test).then_some(dir))?;
+            let permissions = scoped::agy_permissions(&profile)?;
+            agy::session_with_permissions(cmd, cwd, dir, start, permissions)?
                 .args(session.model.runtime_args(runtime))
                 .args(review_args(session, runtime))
         }
@@ -1989,150 +1681,7 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
             .env_remove(HOSTED_CLAUDE_ENV)
             .env_remove(HOSTED_AGY_ENV),
     };
-    let command = command
-        .current_dir(cwd)
-        .env("TERM", "xterm-256color")
-        // The daemon's own environment has no terminal in it (launchd gives
-        // it none), and no viewer exists yet to ask. The PTY relays bytes
-        // unchanged, so advertise 24-bit colour: without it the TUIs fall
-        // back to the 256-colour palette and their themes look wrong.
-        .env("COLORTERM", "truecolor")
-        // Advertise dark/light background via COLORFGBG too: syntax highlighters
-        // inside hosted TUIs (such as agy) often read it once at startup and
-        // fall back to a light palette on a dark terminal when it is absent.
-        .env("COLORFGBG", scheme.colorfgbg())
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("CLAUDE_CODE_MESSAGING_SOCKET")
-        .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")
-        .env_remove("CLAUDE_PID")
-        .env_remove("CODEX_THREAD_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env_remove(crate::agent::AGENT_ENV)
-        .env_remove(crate::companion::ENV_COMPANION)
-        .env_remove(crate::companion::ENV_SESSION);
-    Ok(ensure_utf8_locale(command))
-}
-
-/// Under macOS `launchd` (and minimal service managers), `LANG` / `LC_CTYPE`
-/// are unset, leaving hosted TUIs in the `C` locale where macOS `pbcopy`
-/// decodes UTF-8 as MacRoman. Default to UTF-8 when no locale var is set.
-#[allow(unused_mut)]
-fn ensure_utf8_locale<C: HostCommand>(mut command: C) -> C {
-    #[cfg(unix)]
-    {
-        let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-        if !has_locale {
-            command = command.env("LANG", "en_US.UTF-8").env("LC_CTYPE", "UTF-8");
-        }
-    }
-    command
-}
-
-#[cfg(unix)]
-fn runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<pty_process::Command> {
-    let command = configure_runtime_command(pty_process::Command::new(ctx.session.program), ctx)?;
-    Ok(command.kill_on_drop(true))
-}
-
-/// A hosted agy's settings for its session only, never saved by agy: the
-/// directory it was spawned in is a trusted workspace, so agy does not stop
-/// at its trust question with nobody at the terminal. agy takes each key
-/// of these in place of its global one, so inside this session only this
-/// directory is trusted. agy matches the real path (`/private/tmp/…`, not
-/// `/tmp/…`).
-fn agy_settings(cwd: &Path) -> serde_json::Value {
-    let dir = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    serde_json::json!({ "trustedWorkspaces": [dir] })
-}
-
-/// Resolve Claude Code's user config file (`$CLAUDE_CONFIG_DIR/.claude.json`
-/// or `~/.claude.json`).
-fn claude_user_config_path() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !dir.trim().is_empty()
-    {
-        return Some(PathBuf::from(dir).join(".claude.json"));
-    }
-    dirs::home_dir().map(|h| h.join(".claude.json"))
-}
-
-/// Mark `cwd` (and its canonical real path, if different) as trusted in
-/// Claude Code's `.claude.json` (`projects.<path>.hasTrustDialogAccepted = true`),
-/// preserving all other keys and writing atomically under an advisory lock.
-fn ensure_claude_workspace_trusted(cwd: &Path) -> anyhow::Result<()> {
-    let Some(path) = claude_user_config_path() else {
-        return Ok(());
-    };
-    if !crate::testenv::confined(&path) {
-        return Ok(());
-    }
-    ensure_claude_workspace_trusted_at(&path, cwd)
-}
-
-fn ensure_claude_workspace_trusted_at(path: &Path, cwd: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let lock_path = path.with_extension("json.senate.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    lock_file.lock()?;
-    let result = (|| -> anyhow::Result<()> {
-        let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
-            Ok(_) => serde_json::json!({}),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-            Err(e) => return Err(e.into()),
-        };
-        let Some(root_obj) = root.as_object_mut() else {
-            return Ok(());
-        };
-        let projects = root_obj
-            .entry("projects")
-            .or_insert_with(|| serde_json::json!({}));
-        let Some(projects_obj) = projects.as_object_mut() else {
-            return Ok(());
-        };
-        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-        let mut keys = vec![canonical.to_string_lossy().into_owned()];
-        let raw = cwd.to_string_lossy().into_owned();
-        if !keys.contains(&raw) {
-            keys.push(raw);
-        }
-        let mut changed = false;
-        for key in keys {
-            let entry = projects_obj
-                .entry(key)
-                .or_insert_with(|| serde_json::json!({}));
-            if let Some(obj) = entry.as_object_mut()
-                && obj.get("hasTrustDialogAccepted").and_then(|v| v.as_bool()) != Some(true)
-            {
-                obj.insert(
-                    "hasTrustDialogAccepted".to_owned(),
-                    serde_json::Value::Bool(true),
-                );
-                changed = true;
-            }
-        }
-        if !changed {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec_pretty(&root)?;
-        let tmp = path.with_extension(format!("json.senate.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    let _ = lock_file.unlock();
-    result
+    Ok(command)
 }
 
 /// How often a host checks that its directory is still there.
@@ -2163,52 +1712,141 @@ async fn vanished(dir: &Path) {
     }
 }
 
-#[cfg(unix)]
-async fn stop_group(child: &mut Child, pid: Pid) -> anyhow::Result<()> {
-    fn send(pid: Pid, signal: Signal) -> rustix::io::Result<()> {
-        match kill_process_group(pid, signal) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-            Err(error) => Err(error),
+// Scoped MCP is discovered on the first outer turn, potentially long
+// after launch. The daemon owns the timeout for that turn.
+pub(crate) const AGY_MCP_PENDING: &str = "agy-mcp-pending";
+
+pub(crate) fn agy_mcp_pending(paths: &Paths, id: &EventId) -> io::Result<bool> {
+    directory(paths, id).join(AGY_MCP_PENDING).try_exists()
+}
+
+pub(crate) fn agy_mcp_listed(socket: &Path) {
+    if let Some((paths, id)) = crate::hook::verified_agy_host(socket) {
+        let _ = std::fs::remove_file(directory(&paths, &id).join(AGY_MCP_PENDING));
+    }
+}
+
+const AGY_LOCAL: &str = "agy-bootstrap-local";
+const AGY_LOCK: &str = "agy-bootstrap.lock";
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SeedState {
+    Unseen,
+    Terminating,
+    Stopped,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LocalSeed {
+    state: SeedState,
+    conversation_id: Option<String>,
+}
+
+pub(crate) fn arm_agy_bootstrap(paths: &Paths, id: &EventId) -> io::Result<()> {
+    let dir = directory(paths, id);
+    let marker = LocalSeed {
+        state: SeedState::Unseen,
+        conversation_id: None,
+    };
+    write_metadata(dir.join(AGY_LOCK), [])?;
+    write_metadata(dir.join(AGY_LOCAL), serde_json::to_vec(&marker)?)?;
+    read_local_seed(&dir).map(|_| ())
+}
+
+fn read_local_seed(dir: &Path) -> io::Result<LocalSeed> {
+    let path = dir.join(AGY_LOCAL);
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = open_regular(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.mode() & 0o7777 != 0o600 || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    // pty-process creates the TUI's own session and process group.
-    // Keep the leader unreaped until both signals have gone to that group.
-    let signals = async {
-        send(pid, Signal::TERM)?;
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        send(pid, Signal::KILL)
-    }
-    .await;
-    if let Err(error) = signals {
-        // macOS can return EPERM for a group containing only the unreaped
-        // leader. Reap it and confirm the group is gone before accepting it.
-        if error != rustix::io::Errno::PERM
-            || child.try_wait()?.is_none()
-            || test_kill_process_group(pid) != Err(rustix::io::Errno::SRCH)
-        {
-            return Err(error).context("signal the coding TUI group");
+    Ok(serde_json::from_reader(file)?)
+}
+
+pub(crate) fn has_local_seed(paths: &Paths, id: &EventId) -> bool {
+    std::fs::symlink_metadata(directory(paths, id).join(AGY_LOCAL)).is_ok()
+}
+
+pub(crate) fn local_seed_active(paths: &Paths, id: &EventId, conversation: &str) -> bool {
+    read_local_seed(&directory(paths, id)).is_ok_and(|marker| {
+        marker.state != SeedState::Stopped
+            && marker
+                .conversation_id
+                .as_deref()
+                .is_none_or(|bound| bound == conversation)
+    })
+}
+
+pub(crate) fn local_seed_state(
+    paths: &Paths,
+    id: &EventId,
+    conversation: &str,
+) -> Option<SeedState> {
+    let marker = read_local_seed(&directory(paths, id)).ok()?;
+    (marker.conversation_id.as_deref() == Some(conversation)).then_some(marker.state)
+}
+
+/// Serialize binding, IPC retries and Stop across hook processes. The lock
+/// has its own inode because write_metadata atomically replaces the JSON.
+pub(crate) fn update_local_seed(
+    paths: &Paths,
+    id: &EventId,
+    conversation: &str,
+    target: SeedState,
+) -> io::Result<SeedState> {
+    use SeedState::*;
+    let dir = directory(paths, id);
+    let lock = open_regular(dir.join(AGY_LOCK))?;
+    lock.lock()?;
+    let mut marker = read_local_seed(&dir)?;
+    let unbound = marker.conversation_id.is_none();
+    if unbound {
+        // Only verified naming or the seed itself may bind the marker.
+        if target == Stopped || marker.state != Unseen {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        marker.conversation_id = Some(conversation.to_owned());
+    } else if marker.conversation_id.as_deref() != Some(conversation) {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    child.wait().await.context("stop the coding TUI group")?;
-    Ok(())
+    if unbound
+        || matches!(
+            (marker.state, target),
+            (Unseen, Terminating) | (Terminating, Stopped)
+        )
+    {
+        marker.state = target;
+        write_metadata(dir.join(AGY_LOCAL), serde_json::to_vec(&marker)?)?;
+    }
+    Ok(marker.state)
 }
 
 pub(crate) fn actor_owner(
     paths: &Paths,
     id: &EventId,
 ) -> Option<crate::kernel_process::BoundProcess> {
-    serde_json::from_slice(&std::fs::read(directory(paths, id).join("actor")).ok()?).ok()
+    serde_json::from_str(&read_metadata(directory(paths, id).join("actor")).ok()?).ok()
 }
 
 pub(crate) fn mark_shared_codex_thread(paths: &Paths, id: &EventId) -> io::Result<()> {
-    File::create(directory(paths, id).join("shared-codex")).map(drop)
+    write_metadata(directory(paths, id).join("shared-codex"), [])
 }
 
 pub(crate) fn host_owner(
     paths: &Paths,
     id: &EventId,
 ) -> Option<crate::kernel_process::BoundProcess> {
-    serde_json::from_slice(&std::fs::read(directory(paths, id).join("host-process")).ok()?).ok()
+    serde_json::from_str(&read_metadata(directory(paths, id).join("host-process")).ok()?).ok()
 }
 
 pub(crate) fn clear_shared_codex_thread(paths: &Paths, id: &EventId) -> io::Result<()> {
@@ -2227,11 +1865,11 @@ pub(crate) fn awaiting_publication(paths: &Paths, id: &EventId) -> bool {
 }
 
 pub(crate) fn unverified_switch(paths: &Paths, id: &EventId) -> Option<String> {
-    std::fs::read_to_string(directory(paths, id).join("unverified-switch")).ok()
+    read_metadata(directory(paths, id).join("unverified-switch")).ok()
 }
 
 pub(crate) fn unbound_context(paths: &Paths, id: &EventId) -> Option<String> {
-    std::fs::read_to_string(directory(paths, id).join("unbound-context")).ok()
+    read_metadata(directory(paths, id).join("unbound-context")).ok()
 }
 
 /// What `senate session list` says of one host.
@@ -2271,7 +1909,8 @@ pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
             program: None,
         });
     }
-    let started_at = std::fs::metadata(directory(paths, id).join("owner"))
+    let started_at = open_regular(directory(paths, id).join("owner"))
+        .and_then(|file| file.metadata())
         .and_then(|meta| meta.modified())
         .ok()
         .map(chrono::DateTime::<chrono::Utc>::from);
@@ -2347,11 +1986,11 @@ pub(crate) fn status(
 }
 
 pub(crate) fn note_unverified_switch(paths: &Paths, id: &EventId, session: &str) -> io::Result<()> {
-    std::fs::write(directory(paths, id).join("unverified-switch"), session)
+    write_metadata(directory(paths, id).join("unverified-switch"), session)
 }
 
 pub(crate) fn note_unbound_context(paths: &Paths, id: &EventId, session: &str) -> io::Result<()> {
-    std::fs::write(directory(paths, id).join("unbound-context"), session)
+    write_metadata(directory(paths, id).join("unbound-context"), session)
 }
 
 pub(crate) fn clear_context_reports(paths: &Paths, id: &EventId) {
@@ -2374,7 +2013,7 @@ const CHILD_PID: &str = "child-pid";
 
 #[cfg(unix)]
 fn recorded_pid(dir: &Path, file: &str) -> Option<Pid> {
-    std::fs::read_to_string(dir.join(file))
+    read_metadata(dir.join(file))
         .ok()
         .and_then(|pid| pid.trim().parse::<i32>().ok())
         .and_then(Pid::from_raw)
@@ -2473,11 +2112,7 @@ pub fn kill_all(paths: &Paths) {
         }
         let dir = entry.path();
         for file in ["owner", HOST_PID] {
-            let pid = std::fs::read_to_string(dir.join(file))
-                .ok()
-                .and_then(|pid| pid.trim().parse::<i32>().ok())
-                .and_then(Pid::from_raw);
-            if let Some(pid) = pid {
+            if let Some(pid) = recorded_pid(&dir, file) {
                 // Gone already (ESRCH) is what was wanted.
                 let _ = kill_process_group(pid, Signal::KILL);
             }
@@ -2487,7 +2122,7 @@ pub fn kill_all(paths: &Paths) {
 
 /// The host process's own pid, as it recorded it.
 pub(crate) fn host_pid(paths: &Paths, id: &EventId) -> Option<u32> {
-    std::fs::read_to_string(directory(paths, id).join(HOST_PID))
+    read_metadata(directory(paths, id).join(HOST_PID))
         .ok()?
         .trim()
         .parse::<u32>()
@@ -2497,9 +2132,9 @@ pub(crate) fn host_pid(paths: &Paths, id: &EventId) -> Option<u32> {
 
 pub(crate) fn child_pid(paths: &Paths, id: &EventId) -> Option<u32> {
     let dir = directory(paths, id);
-    std::fs::read_to_string(dir.join(CHILD_PID))
+    read_metadata(dir.join(CHILD_PID))
         .ok()
-        .or_else(|| std::fs::read_to_string(dir.join("owner")).ok())?
+        .or_else(|| read_metadata(dir.join("owner")).ok())?
         .trim()
         .parse()
         .ok()
@@ -2837,14 +2472,7 @@ async fn relay_shared(
         }
         // Subscribe alongside the snapshot and the modes, between complete
         // output batches and their virtual replies.
-        let (mirror, output, modes, keyboard) = {
-            let _gate = tty.output_gate.lock().await;
-            let mut emulation = tty.emulation();
-            let (mirror, output) = tty.screen.join();
-            let modes = emulation.attach();
-            let keyboard = emulation.keyboard_preamble();
-            (mirror, output, modes, keyboard)
-        };
+        let (mirror, output, modes, keyboard) = tty.join(false).await;
         let initial_screen = async {
             stream.write_all(&modes).await?;
             stream.write_all(&mirror.attach_snapshot()).await?;
@@ -2993,14 +2621,7 @@ async fn relay_shared(
                     titles = title::TitleFilter::default();
                     *cursor.lock().unwrap_or_else(|error| error.into_inner()) =
                         input::CursorQueries::default();
-                    let (mirror, fresh, modes, keyboard) = {
-                        let _gate = tty.output_gate.lock().await;
-                        let mut emulation = tty.emulation();
-                        let (mirror, output) = tty.screen.join();
-                        let modes = emulation.resync();
-                        let keyboard = emulation.keyboard_preamble();
-                        (mirror, output, modes, keyboard)
-                    };
+                    let (mirror, fresh, modes, keyboard) = tty.join(true).await;
                     output = fresh;
                     let snapshot = mirror.resync_snapshot();
                     tokio::time::timeout(Duration::from_secs(3), async {
@@ -3667,7 +3288,7 @@ mod tests {
         let (host, mut client) = UnixStream::pair()?;
         // Prevent the initial replay from starting until the viewer has
         // sent a complete key frame and disconnected.
-        let replay_gate = tty.output_gate.lock().await;
+        let replay_gate = tty.block_output().await;
         let detach = async {
             begin_viewer(&mut client, 3, 40).await;
             client.write_all(&[KEYS, 0, 1, b'x']).await?;
@@ -3810,6 +3431,61 @@ mod tests {
     }
 
     #[test]
+    fn agy_local_marker_is_private_bound_and_disarmed_on_stop() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = Paths::new(root.path());
+        let id = EventId::new();
+        let dir = directory(&paths, &id);
+        std::fs::create_dir_all(&dir)?;
+        let marker = dir.join(AGY_LOCAL);
+        use SeedState::*;
+        let state = || local_seed_state(&paths, &id, "one");
+        let update = |conversation, target| update_local_seed(&paths, &id, conversation, target);
+        assert!(update("one", Terminating).is_err());
+        arm_agy_bootstrap(&paths, &id)?;
+        assert!(update("one", Stopped).is_err());
+        assert_eq!(update("one", Unseen)?, Unseen);
+        assert_eq!(update("one", Stopped)?, Unseen);
+        assert!(update("other", Terminating).is_err());
+        assert_eq!(update("one", Terminating)?, Terminating);
+        assert!(update("other", Stopped).is_err());
+        assert_eq!(state(), Some(Terminating));
+        assert_eq!(update("one", Stopped)?, Stopped);
+        assert_eq!(update("one", Terminating)?, Stopped);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644))?;
+        assert_eq!(state(), None);
+        assert!(update("one", Terminating).is_err());
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))?;
+        let target = dir.join("target");
+        std::fs::rename(&marker, &target)?;
+        std::os::unix::fs::symlink(target, marker)?;
+        assert_eq!(state(), None);
+        assert!(update("one", Terminating).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn host_metadata_is_private_and_pruning_never_follows_an_owner_link() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("host");
+        std::fs::create_dir(&dir)?;
+        let target = root.path().join("target");
+        std::fs::write(&target, "unchanged")?;
+        for name in ["owner", "actor"] {
+            std::os::unix::fs::symlink(&target, dir.join(name))?;
+            assert!(read_metadata(dir.join(name)).is_err());
+        }
+        assert!(remove_if_ended(&dir).is_err());
+        write_metadata(dir.join("actor"), "new")?;
+        assert_eq!(read_metadata(&target)?, "unchanged");
+        assert_eq!(
+            std::fs::metadata(dir.join("actor"))?.permissions().mode() & 0o777,
+            0o600
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_unregistered_owner_lock_counts_until_the_host_exits() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
@@ -3920,6 +3596,23 @@ mod tests {
 mod relay_tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn hosted_codex_resolves_exe_and_npm_wrapper() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let exe = root.path().join("codex.exe");
+        std::fs::write(&exe, [])?;
+        assert_eq!(resolve_program(&exe)?, exe);
+        let wrapper = root.path().join("codex.cmd");
+        std::fs::write(&wrapper, [])?;
+        assert!(resolve_program(&wrapper).is_err());
+        let native = root.path().join(r"node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe");
+        std::fs::create_dir_all(native.parent().unwrap())?;
+        std::fs::write(&native, [])?;
+        assert_eq!(resolve_program(&wrapper)?, native);
+        Ok(())
+    }
+
     async fn test_pair() -> (UnixStream, UnixStream) {
         #[cfg(unix)]
         {
@@ -3998,57 +3691,17 @@ mod relay_tests {
         res.unwrap();
     }
 
-    #[derive(Default)]
-    struct RecordedCommand {
-        args: Vec<String>,
-        current_dir: Option<PathBuf>,
-        envs: std::collections::BTreeMap<String, Option<String>>,
-    }
-
-    impl HostCommand for RecordedCommand {
-        fn arg<S: AsRef<std::ffi::OsStr>>(mut self, arg: S) -> Self {
-            self.args.push(arg.as_ref().to_string_lossy().into_owned());
-            self
-        }
-
-        fn args<I, S>(mut self, args: I) -> Self
-        where
-            I: IntoIterator<Item = S>,
-            S: AsRef<std::ffi::OsStr>,
-        {
-            for arg in args {
-                self.args.push(arg.as_ref().to_string_lossy().into_owned());
-            }
-            self
-        }
-
-        fn current_dir<P: AsRef<Path>>(mut self, dir: P) -> Self {
-            self.current_dir = Some(dir.as_ref().to_path_buf());
-            self
-        }
-
-        fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
-            mut self,
-            key: K,
-            val: V,
-        ) -> Self {
-            self.envs.insert(
-                key.as_ref().to_string_lossy().into_owned(),
-                Some(val.as_ref().to_string_lossy().into_owned()),
-            );
-            self
-        }
-
-        fn env_remove<K: AsRef<std::ffi::OsStr>>(mut self, key: K) -> Self {
-            self.envs
-                .insert(key.as_ref().to_string_lossy().into_owned(), None);
-            self
-        }
+    fn arguments(cmd: &Launch) -> Vec<String> {
+        cmd.arguments()
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
     fn codex_tui_command_suppresses_update_prompt_and_canonicalizes_cd() {
         let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
         let dir = temp.path().join(".senate");
         std::fs::create_dir_all(&dir).unwrap();
         let canonical = codex_backend::canonical_plain_path(&dir);
@@ -4068,26 +3721,23 @@ mod relay_tests {
         let id = EventId::new();
 
         // Unix PTY path (socket remote, no bearer token override)
-        let unix_cmd = configure_runtime_command(
-            RecordedCommand::default(),
-            &LaunchContext {
-                runtime: HostedRuntime::Codex,
-                cwd: &dir,
-                session: &session,
-                id: &id,
-                dir: temp.path(),
-                codex_override: None,
-                scheme: Scheme::Dark,
-            },
-        )
+        let unix_cmd = configure_runtime_command(&LaunchContext {
+            runtime: HostedRuntime::Codex,
+            cwd: &dir,
+            session: &session,
+            id: &id,
+            dir: temp.path(),
+            codex_override: None,
+            scheme: Scheme::Dark,
+        })
         .unwrap();
         assert_eq!(
-            unix_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
+            unix_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
             Some("15;0")
         );
-        let unix_trust = codex_backend::projects_trust_override(&dir);
+        let trust = codex_backend::projects_trust_override(&dir);
         assert_eq!(
-            unix_cmd.args,
+            arguments(&unix_cmd),
             vec![
                 "resume",
                 "--remote",
@@ -4095,7 +3745,7 @@ mod relay_tests {
                 "-c",
                 "check_for_update_on_startup=false",
                 "-c",
-                &unix_trust,
+                &trust,
                 "--cd",
                 &canonical.to_string_lossy(),
                 "--",
@@ -4103,29 +3753,23 @@ mod relay_tests {
             ]
         );
 
-        // Windows ConPTY path (ws:// remote + bearer token env + verbatim \\?\ prefix stripped)
-        let win_raw = Path::new(r"\\?\C:\Users\alice\.senate");
-        let win_cmd = configure_runtime_command(
-            RecordedCommand::default(),
-            &LaunchContext {
-                runtime: HostedRuntime::Codex,
-                cwd: win_raw,
-                session: &session,
-                id: &id,
-                dir: temp.path(),
-                codex_override: Some(("ws://127.0.0.1:45700", "ws-secret")),
-                scheme: Scheme::Light,
-            },
-        )
+        // The WebSocket transport uses the same native workspace and a bearer token.
+        let ws_cmd = configure_runtime_command(&LaunchContext {
+            runtime: HostedRuntime::Codex,
+            cwd: &dir,
+            session: &session,
+            id: &id,
+            dir: temp.path(),
+            codex_override: Some(("ws://127.0.0.1:45700", "ws-secret")),
+            scheme: Scheme::Light,
+        })
         .unwrap();
         assert_eq!(
-            win_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
+            ws_cmd.environment("COLORFGBG").and_then(|v| v.to_str()),
             Some("0;15")
         );
-        let win_trust =
-            codex_backend::projects_trust_override(Path::new(r"\\?\C:\Users\alice\.senate"));
         assert_eq!(
-            win_cmd.args,
+            arguments(&ws_cmd),
             vec![
                 "resume",
                 "--remote",
@@ -4135,44 +3779,30 @@ mod relay_tests {
                 "-c",
                 "check_for_update_on_startup=false",
                 "-c",
-                &win_trust,
+                &trust,
                 "--cd",
-                r"C:\Users\alice\.senate",
+                &canonical.to_string_lossy(),
                 "--",
                 "thread-123",
             ]
         );
         assert_eq!(
-            win_cmd
-                .envs
-                .get(CODEX_WS_TOKEN_ENV)
-                .and_then(Option::as_deref),
+            ws_cmd
+                .environment(CODEX_WS_TOKEN_ENV)
+                .and_then(|v| v.to_str()),
             Some("ws-secret")
         );
     }
 
     #[test]
-    fn claude_workspace_trust_seeds_and_preserves_existing_claude_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join(".claude.json");
-        let repo = dir.path().join("vellux");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(
-            &config,
-            r#"{"theme":"dark","projects":{"/existing":{"allowedTools":["Bash"]}}}"#,
-        )
-        .unwrap();
-
-        ensure_claude_workspace_trusted_at(&config, &repo).unwrap();
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        assert_eq!(parsed["theme"], "dark");
-        assert_eq!(parsed["projects"]["/existing"]["allowedTools"][0], "Bash");
-        let canonical = std::fs::canonicalize(&repo).unwrap();
+    fn codex_strips_windows_verbatim_prefixes_without_opening_the_path() {
         assert_eq!(
-            parsed["projects"][canonical.to_string_lossy().as_ref()]["hasTrustDialogAccepted"],
-            true
+            codex_backend::strip_verbatim_path(Path::new(r"\\?\C:\Users\alice\.senate")),
+            Path::new(r"C:\Users\alice\.senate")
+        );
+        assert_eq!(
+            codex_backend::strip_verbatim_path(Path::new(r"\\?\UNC\server\share")),
+            Path::new(r"\\server\share")
         );
     }
 
@@ -4199,21 +3829,18 @@ mod relay_tests {
             test_owner: None,
         };
         let id = EventId::new();
-        let cmd = configure_runtime_command(
-            RecordedCommand::default(),
-            &LaunchContext {
-                runtime: HostedRuntime::Codex,
-                cwd: &link,
-                session: &session,
-                id: &id,
-                dir: temp.path(),
-                codex_override: None,
-                scheme: Scheme::Dark,
-            },
-        )
+        let cmd = configure_runtime_command(&LaunchContext {
+            runtime: HostedRuntime::Codex,
+            cwd: &link,
+            session: &session,
+            id: &id,
+            dir: temp.path(),
+            codex_override: None,
+            scheme: Scheme::Dark,
+        })
         .unwrap();
-        let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
-        assert_eq!(cmd.args[cd_pos + 1], canonical.to_string_lossy());
+        let cd_pos = cmd.arguments().iter().position(|a| a == "--cd").unwrap();
+        assert_eq!(cmd.arguments()[cd_pos + 1], canonical.as_os_str());
     }
 
     /// Every review mode on every runtime, new and resumed: Claude and agy
@@ -4227,10 +3854,18 @@ mod relay_tests {
         let model = HostedModel::default();
         let id = EventId::new();
         let args = |runtime: HostedRuntime, review_mode: Option<ReviewMode>, resume: bool| {
+            // A fresh directory at the same path keeps the argument diff meaningful.
+            let session_dir = tempfile::Builder::new()
+                .prefix("launch")
+                .rand_bytes(0)
+                .tempdir_in(temp.path())
+                .unwrap();
             let session = SessionCommand {
                 program: Path::new("tui"),
-                // A restored agy is named by its conversation.
-                session_id: "agy:0a1b2c3d-0000-4000-8000-000000000001",
+                session_id: match runtime {
+                    HostedRuntime::Agy => "agy:0a1b2c3d-0000-4000-8000-000000000001",
+                    _ => "0a1b2c3d-0000-4000-8000-000000000001",
+                },
                 name: None,
                 resume,
                 codex_remote: Some("unix:///tmp/codex.sock"),
@@ -4240,20 +3875,18 @@ mod relay_tests {
                 prompt_quiet: Duration::from_secs(1),
                 test_owner: None,
             };
-            configure_runtime_command(
-                RecordedCommand::default(),
-                &LaunchContext {
+            arguments(
+                &configure_runtime_command(&LaunchContext {
                     runtime,
                     cwd: temp.path(),
                     session: &session,
                     id: &id,
-                    dir: temp.path(),
+                    dir: session_dir.path(),
                     codex_override: None,
                     scheme: Scheme::Dark,
-                },
+                })
+                .unwrap(),
             )
-            .unwrap()
-            .args
         };
         let expected: [(HostedRuntime, ReviewMode, Option<&str>); 12] = [
             (HostedRuntime::Claude, Plan, Some("--permission-mode=plan")),

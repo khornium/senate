@@ -809,6 +809,7 @@ async fn only_the_chair_reads_a_senators_screen_and_no_agent_types_into_one() {
     let _: SpawnReply = ipc::request(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),

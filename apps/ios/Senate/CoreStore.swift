@@ -152,9 +152,17 @@ final class CoreStore {
 
     // MARK: Connection
 
-    /// Show `machine`: a core of its own, connecting at once.
+    /// Show `machine`: a core of its own, connecting at once. Re-pairing the
+    /// same Mac (`hostPin` unchanged) issues a new device ID, certificate or
+    /// grant scopes and must reconnect immediately; non-credential metadata
+    /// updates (`name`, `lanAt`) refresh in place.
     func connect(_ machine: Machine) {
-        guard machine.id != self.machine?.id || core == nil else { return }
+        if let current = self.machine, core != nil,
+           current.id == machine.id, current.deviceId == machine.deviceId,
+           current.scopes == machine.scopes, current.cert == machine.cert, current.key == machine.key {
+            self.machine = machine
+            return
+        }
         disconnect()
         self.machine = machine
         do {
@@ -340,7 +348,7 @@ final class CoreStore {
         if secretary?.state != .running || secretarySession == nil {
             secretaryStarting = true
             defer { secretaryStarting = false }
-            if let hosted = secretarySession?.hosted, hosted.paused {
+            if let hosted = secretarySession?.hosted, hosted.paused || hosted.hibernated {
                 let ok = await control("secretary") { try await $0.resumeSession(label: hosted.label) }
                 if !ok {
                     await refreshSecretary()

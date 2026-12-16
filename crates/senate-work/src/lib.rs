@@ -18,8 +18,8 @@
 //!   asked what next.
 //! - [`Forge`]: opens the PR. [`GhForge`] uses `gh`; [`NoForge`] delivers the
 //!   branch alone.
-//! - [`testing`] (feature `testing`): [`testing::FakeRunner`] and
-//!   [`testing::FakeForge`].
+//! - `testing` (feature `testing`): `testing::FakeRunner` and
+//!   `testing::FakeForge`.
 //!
 //! Text this crate writes for people (step labels, summaries, next steps,
 //! the PR) is in the order's [`Locale`](senate_core::Locale). Commit

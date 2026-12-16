@@ -578,6 +578,7 @@ impl AppCore {
             });
         }
         let request = Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime,

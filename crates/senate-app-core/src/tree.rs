@@ -137,6 +137,9 @@ pub enum SessionStatus {
     /// It said something to the person that they have not read.
     Unread,
     Idle,
+    /// Sleeping on demand: its terminal was released while the daemon
+    /// keeps following its committee.
+    Hibernated,
     /// Recorded paused: resume brings it back where it was.
     Paused,
     /// Its terminal is not running.
@@ -151,6 +154,7 @@ impl SessionStatus {
             Self::Working => locale.pick("工作中", "working"),
             Self::Unread => locale.pick("有未读", "unread"),
             Self::Idle => locale.pick("空闲", "idle"),
+            Self::Hibernated => locale.pick("已休眠", "hibernated"),
             Self::Paused => locale.pick("已暂停", "paused"),
             Self::Stopped => locale.pick("已停止", "stopped"),
         }
@@ -453,7 +457,11 @@ fn hosted_line(
         r.paused,
         running,
     );
-    let st = attention_status(r.attention_tier, st);
+    let st = if r.hibernation.is_some() {
+        SessionStatus::Hibernated
+    } else {
+        attention_status(r.attention_tier, st)
+    };
     let hosted = HostedSession::of(r, daemon);
     SessionLine {
         attention_tier: Some(r.attention_tier),
@@ -469,7 +477,10 @@ fn hosted_line(
         branch: r.branch.clone(),
         title: r.title.clone(),
         status: st,
-        status_label: status_label(st, &r.delivery, locale),
+        status_label: r.hibernation.map_or_else(
+            || status_label(st, &r.delivery, locale),
+            |p| p.label(locale).to_owned(),
+        ),
         working,
         unread,
         last_activity: time(r.last_activity),

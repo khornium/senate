@@ -442,7 +442,8 @@ impl Front {
             signing_team,
             cwd: kernel_process::cwd(pid).ok(),
             hosted,
-            started_at: kernel_process::started_at(pid),
+            started_at: kernel_process::started_at(pid)
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)),
         };
         Ok(store
             .pending_native_process(session_id)
@@ -461,6 +462,14 @@ impl Front {
         let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
         let peer = peer.ok_or_else(no_owner)?;
         let shared = self.primary();
+        if !shared.hook_allowed_while_sleeping(&report.session_id)? {
+            return Err(no_owner());
+        }
+        let sleeping = shared
+            .store
+            .sleeping_phase(&report.session_id)
+            .map_err(internal)?
+            .is_some();
         let stored = shared.store.session(&report.session_id).map_err(internal)?;
         let (chosen, source) = if native {
             (
@@ -500,6 +509,18 @@ impl Front {
         });
         let hosted_owner = pending_owner.or(self.hosted_actor(&report.session_id, report.runtime)?);
         let daemon_owned = hosted_owner.is_some();
+        let expects_daemon_owner = report.runtime != Runtime::Codex
+            || shared
+                .store
+                .codex_backend(&report.session_id)
+                .map_err(internal)?
+                .is_some()
+            || pending_host
+                .as_ref()
+                .is_some_and(|host| crate::host::codex_backend::socket(&paths, host).exists());
+        if sleeping && expects_daemon_owner && !daemon_owned {
+            return Err(no_owner());
+        }
         let root = if let Some(process) = hosted_owner {
             if !process.contains(peer, 64) {
                 return Err(no_owner());
@@ -565,7 +586,8 @@ impl Front {
             }
         }
         let Some(root) = root else {
-            if privileged
+            if sleeping
+                || privileged
                 || shared
                     .store
                     .verified_native_owner(&report.session_id)
@@ -613,6 +635,17 @@ impl Front {
     /// ([`machines`]): a `spawn` naming another machine, a session this
     /// machine does not have; and every node's sessions in `sessions`.
     pub(super) async fn dispatch_authorized(self: &Arc<Self>, mut request: Request) -> Reply {
+        if matches!(
+            request,
+            Request::Spawn {
+                remote_caller: Some(_),
+                ..
+            }
+        ) {
+            return Reply::err(IpcError::bad_request(
+                "remote_caller is reserved for node links",
+            ));
+        }
         if let Some(reply) = Box::pin(self.route_to_hub(&mut request)).await {
             return reply;
         }
@@ -1113,6 +1146,11 @@ impl Front {
         let Some(mut reply) = target.on_hook(report, native).await? else {
             return Ok(None);
         };
+        let event = match reply.agy_bootstrap {
+            Some(ipc::AgyBootstrap::FirstTurn) => HookEvent::SessionStart,
+            Some(_) => return Ok(Some(reply)),
+            None => event,
+        };
         if codex {
             target.reconcile_approvals();
         }
@@ -1362,6 +1400,8 @@ macro_rules! request_selector {
             | Request::AuthorizeNativeAuthority { .. }
             | Request::RebindHost { .. }
             | Request::Replace { .. }
+            | Request::Hibernate { .. }
+            | Request::Wake { .. }
             | Request::Pause { .. }
             | Request::Resume { .. }
             | Request::Sessions

@@ -391,7 +391,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Restore { .. }
         | Request::Stop { .. }
         | Request::Replace { .. }
-        | Request::Pause { .. }
+        | Request::Hibernate { .. } | Request::Wake { .. } | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::RestartHost { .. }
         | Request::Attach { .. }
@@ -1036,6 +1036,7 @@ mod tests {
             (
                 "Spawn",
                 Request::Spawn {
+                    remote_caller: None,
                     attempt_id: None,
                     session: selector.clone(),
                     runtime: None,

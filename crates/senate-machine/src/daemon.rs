@@ -171,6 +171,7 @@ use crate::stream::{self, CommitteeWorker};
 mod a2a_secretaries;
 mod acp_approvals;
 mod activity;
+mod agy_bootstrap;
 pub mod approval_guard;
 mod auto_resume;
 mod batch;
@@ -186,6 +187,7 @@ mod dispatch;
 mod execution_auth;
 mod front;
 mod governance;
+mod hibernation;
 mod host_policy;
 mod hosted_approvals;
 mod hosts;
@@ -723,6 +725,7 @@ pub(crate) struct Shared {
     resyncs: watch::Sender<u64>,
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
+    sleep_gates: hibernation::Gates,
     hosts: hosts::Launches,
     worktree_lifecycle: RwLock<()>,
     spawn_aliases: tokio::sync::Mutex<()>,
@@ -900,7 +903,7 @@ impl DaemonHandle {
     }
 
     /// What says whether the Speaker run beside this daemon is idle, for
-    /// the restart onto an installed update ([`update`]).
+    /// the restart onto an installed update (`update`).
     pub fn set_idle_probe(&self, probe: IdleProbe) {
         self.front.update.set_speaker_probe(probe);
     }
@@ -931,6 +934,9 @@ impl DaemonHandle {
 
     /// Stop every task, report final cursors, remove the socket.
     pub async fn shutdown(self) {
+        for shared in self.front.senates().iter() {
+            shared.sleep_gates.closing.store(true, Ordering::Release);
+        }
         // An error means every receiver is already gone, which is the goal.
         let _ = self.shutdown.send(true);
         self.front.relay().stop_all();
@@ -1125,7 +1131,7 @@ pub async fn start_in_process_fixture(
     .await
 }
 
-/// A compute node's control plane ([`node_mode`]): the paired machine
+/// A compute node's control plane (`node_mode`): the paired machine
 /// `hub` names here, reached through `client`.
 pub struct NodeOptions {
     pub hub: Name,
@@ -1386,6 +1392,7 @@ async fn start_bridge(
     };
     let shared = Shared::open(config, &paths.state_db(), 0, &common, in_process)?;
     verify_person(&shared).await?;
+    shared.recover_hibernation()?;
     let recovering = shared.store.begin_delivery_recovery()?;
     let remote = match crate::remote::Service::open(&paths).await {
         Ok(remote) => remote,
@@ -1655,6 +1662,7 @@ impl Shared {
             generation: RwLock::new(0),
             resyncs,
             session_bindings: RwLock::new(()),
+            sleep_gates: Default::default(),
             hosts: hosts::Launches::default(),
             worktree_lifecycle: RwLock::new(()),
             spawn_aliases: tokio::sync::Mutex::new(()),
@@ -2335,6 +2343,11 @@ impl Shared {
         } else {
             self.checked_live_sessions()?
         };
+        for p in self.store.all_paused()? {
+            if p.phase.is_some() {
+                set.insert((p.agent, p.committee));
+            }
+        }
         for s in sessions {
             if let Some(f) = s.committee() {
                 set.insert((s.agent.clone(), f.clone()));
@@ -2589,7 +2602,9 @@ impl Shared {
             }
             if let Some(id) = self.store.session_host(&s.session_id)? {
                 if !crate::host::running(&paths, &id)? {
-                    if crate::host::shares_codex_thread(&paths, &id) {
+                    if crate::host::shares_codex_thread(&paths, &id)
+                        && !self.store.sleeping_host(&id)?
+                    {
                         self.store.clear_session_host(&s.session_id, &id)?;
                     } else {
                         if self.store.mark_host_gone(&s.session_id, &id)? {
@@ -2725,6 +2740,21 @@ impl Front {
         device_verified: bool,
     ) -> anyhow::Result<local::Stream> {
         let shared = self.primary();
+        // Only a paired device with both writable attach and Speaker
+        // authority that verified the person can request a cold launch here.
+        if attach
+            && device_verified
+            && let Some(seat) = shared.store.session(session)?
+            && shared
+                .store
+                .paused(&seat.agent)?
+                .is_some_and(|p| p.sleep_session.as_deref() == Some(session))
+        {
+            let name = AliasName::bare(seat.agent);
+            on_heap(|| shared.wake(&name, hibernation::Trigger::Attach(session)))
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        }
         // The input is a native session ID. Resolve the host exclusively
         // through this daemon's local session table.
         let id = shared
@@ -2962,7 +2992,14 @@ async fn sweeper(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                if let Err(error) = shared.reconcile_orphaned_codex_hosts().await {
+                    tracing::warn!(%error, "checking dedicated Codex terminals");
+                }
+                if let Err(error)=shared.recover_hibernation(){
+                    tracing::warn!(%error,"recovering interrupted hibernation");
+                }
                 shared.sweep_once();
+                shared.auto_hibernate().await;
                 shared.reconcile_approvals();
                 shared.publish_status();
             }

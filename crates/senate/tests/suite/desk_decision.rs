@@ -324,6 +324,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             senator: senator.clone(),
         },
         Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: person.clone(),
             runtime: Some(ipc::HostedRuntime::Claude),
@@ -339,6 +340,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             machine: None,
         },
         Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: hosted_session,
             runtime: Some(ipc::HostedRuntime::Claude),

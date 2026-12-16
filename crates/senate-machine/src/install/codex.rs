@@ -17,8 +17,8 @@
 //! and the same for UserPromptSubmit, SessionEnd and Stop. The file is edited with
 //! `toml_edit`, so every other table, key and comment stays as it was; keys
 //! the user added to `[mcp_servers.senate]` are kept. Senate's own tools are
-//! approved up front: a hosted Codex has nobody at its terminal to answer
-//! an approval prompt, and would block on its first Senate tool call. The
+//! approved up front. Dedicated hosted sessions pass their own server and
+//! approval mode to the app-server at startup. The
 //! hosted TUI cannot set this for itself: `codex resume --remote` does not
 //! pass `mcp_servers.*` overrides on to the app-server, where the tools
 //! run. Codex runs a hook only once it is trusted in `/hooks`; `install`
@@ -28,7 +28,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use senate_core::Locale;
@@ -53,9 +52,21 @@ enum Seen {
 
 /// Look through one group's `hooks` list for ours; point a stale one at
 /// `want`.
-fn scan_group(group_hooks: Option<&mut Item>, sub: &str, want: &str, previous_exe: &str) -> Seen {
+fn scan_group(
+    group_hooks: Option<&mut Item>,
+    original: &serde_json::Value,
+    sub: &str,
+    want: &str,
+    previous_exe: &str,
+) -> Seen {
+    if !super::local_env(original) {
+        return Seen::Absent;
+    }
     let mut seen = Seen::Absent;
-    let mut check = |command: Option<&str>| -> Option<String> {
+    let mut check = |index: usize, command: Option<&str>| -> Option<String> {
+        if !super::local_env(&original["hooks"][index]) {
+            return None;
+        }
         let command = command?;
         if command == want {
             seen = Seen::Present;
@@ -71,16 +82,16 @@ fn scan_group(group_hooks: Option<&mut Item>, sub: &str, want: &str, previous_ex
     };
     match group_hooks {
         Some(Item::ArrayOfTables(list)) => {
-            for hook in list.iter_mut() {
-                if let Some(new) = check(hook.get("command").and_then(Item::as_str)) {
+            for (index, hook) in list.iter_mut().enumerate() {
+                if let Some(new) = check(index, hook.get("command").and_then(Item::as_str)) {
                     hook["command"] = value(new);
                 }
             }
         }
         Some(Item::Value(Value::Array(list))) => {
-            for hook in list.iter_mut() {
+            for (index, hook) in list.iter_mut().enumerate() {
                 if let Value::InlineTable(hook) = hook
-                    && let Some(new) = check(hook.get("command").and_then(Value::as_str))
+                    && let Some(new) = check(index, hook.get("command").and_then(Value::as_str))
                 {
                     hook.insert("command", Value::from(new));
                 }
@@ -95,7 +106,7 @@ fn scan_group(group_hooks: Option<&mut Item>, sub: &str, want: &str, previous_ex
 /// `hook session-end` needs about one.
 const SESSION_END_TIMEOUT_SECS: u64 = 3;
 
-fn timeout_for(event: &str) -> i64 {
+pub(crate) fn timeout_for(event: &str) -> i64 {
     let secs = if event == "SessionEnd" {
         SESSION_END_TIMEOUT_SECS
     } else {
@@ -112,10 +123,32 @@ fn hook_table(want: &str, event: &str) -> Table {
     hook
 }
 
+pub(super) fn user_config(doc: &DocumentMut) -> Result<serde_json::Value, String> {
+    toml::from_str(&doc.to_string()).map_err(|_| "Invalid Codex config.toml".into())
+}
+
+pub(super) fn local_hook_env(user: &serde_json::Value) -> bool {
+    super::local_env(user)
+        && crate::Paths::from_env().is_ok_and(|paths| {
+            super::env_matches(&user["shell_environment_policy"]["set"], paths.home())
+        })
+}
+
 /// Merge the `senate` MCP server and the four hooks into `doc`. One line
 /// per change; empty when already up to date.
 pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
     let mut changes = Vec::new();
+    let user = user_config(doc)?;
+    if !local_hook_env(&user) {
+        return Err("Codex SENATE_HOME belongs to another instance".into());
+    }
+    if let Some(server) = user["mcp_servers"].get(SERVER_NAME)
+        && !super::owns_mcp(server, Path::new(exe), "codex")
+    {
+        return Err(
+            "mcp_servers.senate belongs to another server or instance / 同名 MCP 服务冲突".into(),
+        );
+    }
     let root = doc.as_table_mut();
 
     // [mcp_servers.senate]
@@ -152,11 +185,7 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
         server.insert("command", value(exe));
         server.insert("args", value(Array::from_iter(want_args)));
         changes.push(if present {
-            format!(
-                "~ mcp_servers.{SERVER_NAME}: {} {}  →  {want}",
-                command.as_deref().unwrap_or_default(),
-                args.unwrap_or_default().join(" ")
-            )
+            format!("~ mcp_servers.{SERVER_NAME}: command and args → {want}")
         } else {
             format!("+ mcp_servers.{SERVER_NAME}: {want}")
         });
@@ -168,20 +197,12 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
     if approval.as_deref() != Some(APPROVE) {
         server.insert(APPROVAL_KEY, value(APPROVE));
         changes.push(match approval {
-            Some(was) => format!("~ mcp_servers.{SERVER_NAME}.{APPROVAL_KEY}: {was}  →  {APPROVE}"),
+            Some(_) => format!("~ mcp_servers.{SERVER_NAME}.{APPROVAL_KEY} → {APPROVE}"),
             None => format!("+ mcp_servers.{SERVER_NAME}.{APPROVAL_KEY} = \"{APPROVE}\""),
         });
     }
 
-    let previous_exe = command
-        .as_deref()
-        .filter(|path| {
-            matches!(
-                Path::new(path).file_name().and_then(|name| name.to_str()),
-                Some("senate" | "senate-bridge")
-            )
-        })
-        .unwrap_or(exe);
+    let previous_exe = command.as_deref().unwrap_or(exe);
     // [[hooks.<Event>]]
     let hooks = root
         .entry("hooks")
@@ -208,18 +229,30 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
                 hooks.insert(event, Item::ArrayOfTables(ArrayOfTables::new()));
             }
             Some(Item::ArrayOfTables(groups)) => {
-                for group in groups.iter_mut() {
-                    let seen = scan_group(group.get_mut("hooks"), sub, &want, previous_exe);
+                for (index, group) in groups.iter_mut().enumerate() {
+                    let seen = scan_group(
+                        group.get_mut("hooks"),
+                        &user["hooks"][event][index],
+                        sub,
+                        &want,
+                        previous_exe,
+                    );
                     note(seen, &mut changes);
                 }
             }
             Some(Item::Value(Value::Array(groups))) => {
-                for group in groups.iter_mut() {
+                for (index, group) in groups.iter_mut().enumerate() {
                     let Value::InlineTable(group) = group else {
                         continue;
                     };
                     let mut list = group.get("hooks").cloned().map(Item::Value);
-                    let seen = scan_group(list.as_mut(), sub, &want, previous_exe);
+                    let seen = scan_group(
+                        list.as_mut(),
+                        &user["hooks"][event][index],
+                        sub,
+                        &want,
+                        previous_exe,
+                    );
                     if let Seen::Moved(_) = &seen
                         && let Some(Item::Value(v)) = list
                     {
@@ -260,7 +293,8 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
 /// Codex hashes sorted compact JSON of its normalized handler, including
 /// the default async=false. Local command hooks have no plugin content hash.
 fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::Result<Vec<String>> {
-    let parsed: toml::Value = toml::from_str(&doc.to_string())?;
+    let parsed: toml::Value = toml::from_str(&doc.to_string())
+        .map_err(|_| anyhow::anyhow!("Invalid hooks in {}", path.display()))?;
     let hooks = doc["hooks"].as_table_mut().expect("merge created hooks");
     let mut changes = Vec::new();
     for (event, sub) in HOOKS {
@@ -272,20 +306,17 @@ fn trust_exact_hooks(doc: &mut DocumentMut, exe: &str, path: &Path) -> anyhow::R
         // Compare the complete group, including all handler fields, before
         // using Codex's normalized identity. Both inline and table arrays
         // deserialize to the same group.
-        let groups: Vec<serde_json::Value> = parsed["hooks"][event].clone().try_into()?;
-        for (index, group) in groups
+        let groups: Vec<serde_json::Value> = parsed["hooks"][event]
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid hooks.{event} in {}", path.display()))?;
+        for (index, _) in groups
             .iter()
             .enumerate()
             .filter(|(_, group)| *group == &expected)
         {
-            let mut identity = group.clone();
-            identity["hooks"][0]["async"] = false.into();
-            identity["event_name"] = label.clone().into();
-            identity.sort_all_objects();
-            let hash = format!(
-                "sha256:{:x}",
-                Sha256::digest(serde_json::to_vec(&identity)?)
-            );
+            let hash =
+                agentamer::harness::codex::command_hash(&label, &command, timeout_for(event));
             let key = format!("{}:{label}:{index}:0", path.display());
             let states = hooks
                 .entry("state")
@@ -355,8 +386,8 @@ pub fn plan(path: &Path, exe: &str) -> anyhow::Result<CodexPlan> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut doc: DocumentMut = text.parse().with_context(|| {
-        format!(
+    let mut doc: DocumentMut = text.parse().map_err(|_| {
+        anyhow::anyhow!(
             "{} is not valid TOML; fix it first (nothing was changed)",
             path.display()
         )
@@ -439,7 +470,26 @@ pub fn render(plan: &CodexPlan, exe: &str, applied: bool, locale: Locale, out: &
 mod tests {
     use super::*;
 
-    const EXE: &str = "/opt/bin/senate";
+    const EXE: &str = if cfg!(windows) {
+        "C:/opt/bin/senate"
+    } else {
+        "/opt/bin/senate"
+    };
+    const OLD_EXE: &str = if cfg!(windows) {
+        "C:/old/senate"
+    } else {
+        "/old/senate"
+    };
+    const OLD_BRIDGE: &str = if cfg!(windows) {
+        "C:/old/senate-bridge"
+    } else {
+        "/old/senate-bridge"
+    };
+    const NEW_EXE: &str = if cfg!(windows) {
+        "C:/new/senate"
+    } else {
+        "/new/senate"
+    };
 
     #[test]
     fn trust_changes_are_reported_once_and_only_when_applied() {
@@ -470,7 +520,14 @@ mod tests {
             format!("hooks = [{{ {} }}]", handler.replace("10", "11")),
             format!(
                 "hooks = [{{ {} }}]",
-                handler.replace("/opt/bin", "/foreign")
+                handler.replace(
+                    EXE,
+                    if cfg!(windows) {
+                        "C:/foreign/senate"
+                    } else {
+                        "/foreign/senate"
+                    }
+                )
             ),
             format!(
                 "hooks = [{{ {} }}]",
@@ -513,7 +570,7 @@ mod tests {
         assert_eq!(states[&new_key], states[&key]);
         assert_eq!(
             parsed["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(),
-            Some("/opt/bin/senate hook stop --runtime codex extra")
+            Some(format!("{EXE} hook stop --runtime codex extra").as_str())
         );
     }
 
@@ -540,9 +597,16 @@ enabled = false
         let states = &parsed["hooks"]["state"];
         assert_eq!(states[&old]["trusted_hash"].as_str(), Some("keep"));
         assert_eq!(states[&key]["enabled"].as_bool(), Some(false));
+        let expected_hash =
+            agentamer::harness::codex::command_hash("stop", &hook_command(EXE, "stop"), 10);
+        #[cfg(not(windows))]
+        assert_eq!(
+            expected_hash,
+            "sha256:b274be346cf8a365201b3cc41fa6c7a555aa8df778d70863895749eb72118b4f"
+        );
         assert_eq!(
             states[&key]["trusted_hash"].as_str(),
-            Some("sha256:b274be346cf8a365201b3cc41fa6c7a555aa8df778d70863895749eb72118b4f")
+            Some(expected_hash.as_str())
         );
     }
 
@@ -600,7 +664,7 @@ trusted_hash = "sha256:abc"
         assert_eq!(start[0]["hooks"][0]["command"].as_str(), Some("echo hi"));
         assert_eq!(
             start[1]["hooks"][0]["command"].as_str(),
-            Some("/opt/bin/senate hook session-start --runtime codex")
+            Some(format!("{EXE} hook session-start --runtime codex").as_str())
         );
         assert_eq!(start[1]["hooks"][0]["timeout"].as_integer(), Some(10));
         for event in ["UserPromptSubmit", "SessionEnd", "Stop"] {
@@ -620,9 +684,9 @@ trusted_hash = "sha256:abc"
     #[test]
     fn a_moved_binary_is_updated_in_place_and_user_keys_stay() {
         let mut doc = DocumentMut::new();
-        merge(&mut doc, "/old/senate-bridge").unwrap();
+        merge(&mut doc, OLD_BRIDGE).unwrap();
         doc["mcp_servers"]["senate"]["default_tools_approval_mode"] = value("approve");
-        let changes = merge(&mut doc, "/new/senate").unwrap();
+        let changes = merge(&mut doc, NEW_EXE).unwrap();
         assert_eq!(changes.len(), 5, "{changes:?}");
         assert!(changes.iter().all(|c| c.starts_with('~')), "{changes:?}");
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
@@ -633,7 +697,7 @@ trusted_hash = "sha256:abc"
         assert_eq!(parsed["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
         assert_eq!(
             parsed["hooks"]["SessionEnd"][0]["hooks"][0]["command"].as_str(),
-            Some("/new/senate hook session-end --runtime codex")
+            Some(format!("{NEW_EXE} hook session-end --runtime codex").as_str())
         );
     }
 
@@ -641,15 +705,17 @@ trusted_hash = "sha256:abc"
     fn senate_tools_are_approved_once_and_a_dry_run_shows_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let original = "[mcp_servers.senate]\ncommand = \"/opt/bin/senate\"\nargs = [\"mcp\", \"--runtime\", \"codex\"]\n\
-                        default_tools_approval_mode = \"prompt\"\nstartup_timeout_sec = 20\n";
-        std::fs::write(&path, original).unwrap();
+        let original = format!(
+            "[mcp_servers.senate]\ncommand = \"{EXE}\"\nargs = [\"mcp\", \"--runtime\", \"codex\"]\n\
+             default_tools_approval_mode = \"prompt\"\nstartup_timeout_sec = 20\n"
+        );
+        std::fs::write(&path, &original).unwrap();
         // The dry run names the change and writes nothing.
         let dry = plan(&path, EXE).unwrap();
         // The hooks are new here too; the server's command was already ours.
         assert_eq!(
             dry.changes[0],
-            "~ mcp_servers.senate.default_tools_approval_mode: prompt  →  approve"
+            "~ mcp_servers.senate.default_tools_approval_mode → approve"
         );
         assert!(
             dry.changes[1..].iter().all(|c| c.starts_with("+ hooks.")),
@@ -659,7 +725,7 @@ trusted_hash = "sha256:abc"
         let mut out = String::new();
         render(&dry, EXE, false, Locale::En, &mut out);
         assert!(
-            out.contains("~ mcp_servers.senate.default_tools_approval_mode: prompt  →  approve"),
+            out.contains("~ mcp_servers.senate.default_tools_approval_mode → approve"),
             "{out}"
         );
         assert!(
@@ -682,10 +748,12 @@ trusted_hash = "sha256:abc"
 
     #[test]
     fn inline_hook_arrays_are_understood() {
-        let mut doc: DocumentMut = "mcp_servers.senate.command = \"/old/senate\"\nhooks.SessionStart = [{ hooks = [{ type = \"command\", \
-             command = \"/old/senate hook session-start --codex\" }] }]\n"
-            .parse()
-            .unwrap();
+        let mut doc: DocumentMut = format!(
+            "mcp_servers.senate.command = \"{OLD_EXE}\"\nmcp_servers.senate.args = [\"mcp\"]\nhooks.SessionStart = [{{ hooks = [{{ type = \"command\", \
+             command = \"{OLD_EXE} hook session-start --codex\" }}] }}]\n"
+        )
+        .parse()
+        .unwrap();
         let changes = merge(&mut doc, EXE).unwrap();
         assert!(
             changes
@@ -696,22 +764,23 @@ trusted_hash = "sha256:abc"
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(
             parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str(),
-            Some("/opt/bin/senate hook session-start --runtime codex")
+            Some(format!("{EXE} hook session-start --runtime codex").as_str())
         );
         assert!(merge(&mut doc, EXE).unwrap().is_empty());
     }
 
     #[test]
     fn legacy_mcp_args_are_migrated_to_explicit_codex_runtime() {
-        let mut doc: DocumentMut =
-            "[mcp_servers.senate]\ncommand = \"/opt/bin/senate\"\nargs = [\"mcp\"]\n\
+        let mut doc: DocumentMut = format!(
+            "[mcp_servers.senate]\ncommand = \"{EXE}\"\nargs = [\"mcp\"]\n\
              default_tools_approval_mode = \"approve\"\nstartup_timeout_sec = 20\n"
-                .parse()
-                .unwrap();
+        )
+        .parse()
+        .unwrap();
         let changes = merge(&mut doc, EXE).unwrap();
         assert_eq!(
             changes[0],
-            "~ mcp_servers.senate: /opt/bin/senate mcp  →  /opt/bin/senate mcp --runtime codex"
+            format!("~ mcp_servers.senate: command and args → {EXE} mcp --runtime codex")
         );
         let parsed: toml::Value = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(
@@ -722,6 +791,20 @@ trusted_hash = "sha256:abc"
             parsed["mcp_servers"]["senate"]["startup_timeout_sec"].as_integer(),
             Some(20)
         );
+    }
+
+    #[test]
+    fn configuration_errors_never_echo_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for text in [
+            "secret = [private-token",
+            "[mcp_servers.senate]\ncommand='senate'\nargs=['private-token']",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = plan(&path, EXE).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-token"));
+        }
     }
 
     #[test]

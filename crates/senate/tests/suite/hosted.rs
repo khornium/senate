@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const BIN: &str = env!("CARGO_BIN_EXE_senate");
 const TIMEOUT: Duration = Duration::from_secs(5);
+const CLAUDE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// Kills every host under a home, and its TUI, when dropped: for a test
 /// that starts `session-host` itself rather than through a [`Harness`].
@@ -448,6 +449,7 @@ done
     start(&mut h).await;
 
     let spawn = |alias| Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -463,6 +465,24 @@ done
         machine: None,
     };
     let request = spawn(Some(path("fixture")));
+    let profile = h.paths.home().join("fixture-claude-profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let user = profile.join(".claude.json");
+    std::fs::write(
+        &user,
+        r#"{"mcpServers":{"senate":{"command":"/usr/bin/foreign-mcp","args":["serve"]}}}"#,
+    )
+    .unwrap();
+    let foreign = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        foreign.contains("mcpServers.senate") && foreign.contains("another server"),
+        "{foreign}"
+    );
+    assert!(h.store().all_sessions().unwrap().is_empty());
+    std::fs::remove_file(user).unwrap();
     let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
         .await
         .unwrap_err();
@@ -559,6 +579,22 @@ done
     let socket: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&socket, &project, TIMEOUT).await;
     assert_eq!(args[0], format!("--session-id={}", launched.session_id));
+    let check_overlays = |args: &[String]| {
+        let read = |flag: &str| {
+            let path = &args[args.iter().position(|arg| arg == flag).unwrap() + 1];
+            let file = std::fs::metadata(path).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let settings = read("--settings");
+        assert_eq!(settings["crossSessionInbound"], "accept");
+        assert_eq!(settings["hooks"].as_object().unwrap().len(), 8);
+        let mcp = read("--mcp-config");
+        assert_eq!(mcp["mcpServers"]["senate"]["args"][0], "--home");
+        assert_eq!(mcp["mcpServers"]["senate"]["args"][2], "mcp");
+    };
+    check_overlays(&args);
+    let first = socket.clone();
     // The TUI is told the senator's alias as its own session name.
     assert!(args.contains(&"--name=fixture".to_owned()), "{args:?}");
     attach(&h, launched.senator.as_str(), b"\x1b[93;5u").await;
@@ -566,6 +602,7 @@ done
 
     h.stop().await;
     assert!(socket.exists());
+    check_overlays(&args);
     // Give the conflict attempt a slot beside the surviving host.
     h.config.hosted_session_limit = Some(2);
     start(&mut h).await;
@@ -647,6 +684,9 @@ done
     let socket: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&socket, &project, TIMEOUT).await;
     assert_eq!(args[0], format!("--resume={}", restored.session_id));
+    assert_ne!(first.parent(), socket.parent());
+    assert!(!first.with_file_name("claude-mcp.json").exists());
+    check_overlays(&args);
     // Restored by its primary name, it is still named by its alias.
     assert!(args.contains(&"--name=fixture".to_owned()), "{args:?}");
     attach(&h, restored.senator.as_str(), b"q\r").await;
@@ -680,9 +720,13 @@ async fn host_ready_without_publication_closes_its_tui_group() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, root.path());
+    let home = tempfile::tempdir_in(root.path()).unwrap();
+    let profile = tempfile::tempdir_in(root.path()).unwrap();
+    cmd.env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", profile.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(program)
         .env("SENATE_HOME", paths.home())
         // A daemon started by launchd has no terminal in its environment.
@@ -716,6 +760,10 @@ async fn host_ready_without_publication_closes_its_tui_group() {
         "xterm-256color truecolor\n"
     );
 
+    assert!(directory.join("approval-hooks.json").is_file());
+    assert!(directory.join("claude-mcp.json").is_file());
+    assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 0);
+    assert!(!home.path().join(".claude.json").exists());
     drop(child.stdin.take()); // The starting daemon stopped before publishing.
     let exit = tokio::time::timeout(TIMEOUT, child.wait())
         .await
@@ -759,7 +807,7 @@ async fn a_host_started_for_a_test_ends_with_the_tests_process() {
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(program)
         .env("SENATE_HOME", paths.home())
         .env(testenv::OWNER_ENV, owner.id().to_string())
@@ -838,7 +886,7 @@ sleep 300
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(program)
         .env("SENATE_HOME", paths.home())
         .stdin(Stdio::piped())
@@ -945,7 +993,7 @@ async fn restore_refuses_a_reachable_claude_and_keeps_the_servers_backlog() {
     )
     .unwrap();
 
-    let senator = agent::session_name(Runtime::Claude, "restore-fixture");
+    let senator = agent::session_name(Runtime::Claude, CLAUDE_ID);
     let committee = committee();
     let socket = h.dir.path().join("manual.sock");
     let manual = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -953,7 +1001,7 @@ async fn restore_refuses_a_reachable_claude_and_keeps_the_servers_backlog() {
         let store = Store::open(&h.paths.state_db()).unwrap();
         store
             .upsert_session(&SessionUpsert {
-                session_id: "restore-fixture".into(),
+                session_id: CLAUDE_ID.into(),
                 cwd: project,
                 git_root: None,
                 branch: None,
@@ -969,7 +1017,7 @@ async fn restore_refuses_a_reachable_claude_and_keeps_the_servers_backlog() {
             })
             .unwrap();
         store
-            .set_session_state("restore-fixture", senate_bridge::SessionState::Ended)
+            .set_session_state(CLAUDE_ID, senate_bridge::SessionState::Ended)
             .unwrap();
     }
     let sender = Address::senior(&h.config.person);
@@ -1055,17 +1103,43 @@ async fn a_tui_that_exits_immediately_never_reports_ready() {
     use std::process::Stdio;
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let id = senate_core::EventId::new();
-    std::fs::create_dir_all(root.path().join("hosts").join(id.to_string())).unwrap();
+    let dir = root.path().join("hosts").join(id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = root.path().join("tui");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+printf 'Authorization: Bea'
+printf 'rer hidden-credential\ntoken=another-secret\n'
+exit 2
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, root.path());
     cmd.args(["session-host", &id.to_string(), "claude"])
         .arg(root.path())
-        .args(["native-id", "--program", "/bin/sh"])
+        .args([CLAUDE_ID, "--program"])
+        .arg(&program)
         .env("SENATE_HOME", root.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // A duplicate invocation must leave the first host's files intact.
+    let owner = std::fs::File::create_new(dir.join("owner")).unwrap();
+    owner.lock().unwrap();
+    let duplicate = tokio::time::timeout(TIMEOUT, cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("own the host directory"));
+    assert!(dir.join("owner").exists());
+    drop(owner);
+    std::fs::remove_file(dir.join("owner")).unwrap();
+
     let output = tokio::time::timeout(TIMEOUT, cmd.output())
         .await
         .unwrap()
@@ -1073,6 +1147,8 @@ async fn a_tui_that_exits_immediately_never_reports_ready() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!error.contains("hidden-credential") && !error.contains("another-secret"));
+    assert!(!dir.exists());
     assert!(
         error.contains("exited during startup") && error.contains("exit status:"),
         "{error}"
@@ -1296,6 +1372,18 @@ impl HostedClaude {
     }
 
     async fn launch_with(companion: bool, limit: usize, model: HostedModel) -> Self {
+        let (h, project) = Self::setup(companion, limit).await;
+        let seat = Self::spawn(&h, &project, "seat-fixture", model).await;
+        let terminal = call(&h, &Self::attach_request()).await;
+        Self {
+            h,
+            seat,
+            project,
+            terminal,
+        }
+    }
+
+    async fn setup(companion: bool, limit: usize) -> (Harness, PathBuf) {
         let mut h = Harness::new().await;
         h.config.hosted_session_limit = Some(limit);
         // As installed: only the hosted seat's own hooks are served.
@@ -1333,6 +1421,21 @@ case "$1" in
     --session-id=*) ;;
     *) exit 1 ;;
 esac
+if [ -f "$output/report-idle" ]; then
+    printf '\033]7501;idle\007'
+fi
+if [ -f "$output/spawn-mcp" ]; then
+    mkfifo "$output/mcp.in"
+    '{senate}' mcp < "$output/mcp.in" > "$output/mcp-reply" 2>/dev/null &
+    mcp_child="$!"
+    exec 9>"$output/mcp.in"
+    printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}' >&9
+    printf '%s\n' "$mcp_child" > "$output/mcp-pid.tmp" && mv "$output/mcp-pid.tmp" "$output/mcp-pid"
+fi
+if [ -f "$output/spawn-foreign-child" ]; then
+    /bin/sleep 60 </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "$output/foreign-pid.tmp" && mv "$output/foreign-pid.tmp" "$output/foreign-pid"
+fi
 {RECORD_HOSTED_ARGV}
 while :; do
     IFS= read -r line || continue
@@ -1361,17 +1464,26 @@ done
         .unwrap();
         h.server.state.inner.lock().unwrap().triaged = false;
         start(&mut h).await;
-        let seat = call(
-            &h,
+        (h, project)
+    }
+    async fn spawn(
+        h: &Harness,
+        project: &std::path::Path,
+        alias: &str,
+        model: HostedModel,
+    ) -> SpawnReply {
+        call(
+            h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(HostedRuntime::Claude),
                 profile: None,
                 committee: committee(),
-                alias: Some(path("seat-fixture")),
+                alias: Some(path(alias)),
                 duty: None,
-                cwd: project.clone().into(),
+                cwd: project.to_path_buf().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -1379,14 +1491,39 @@ done
                 machine: None,
             },
         )
-        .await;
-        let terminal = call(&h, &Self::attach_request()).await;
-        Self {
+        .await
+    }
+    async fn sleep(&self) -> (String, u32, PathBuf) {
+        use senate_bridge::ipc::{Hibernation, HookEvent, HookReply, SessionsReply};
+        let h = &self.h;
+        let sid = self.seat.session_id.clone();
+        let transcript = self.project.join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let old = self.pid();
+        let started = self.hook(
+            &sid,
+            HookEvent::SessionStart,
+            Some("startup"),
+            Some(old),
+            &[old],
+        );
+        let _: HookReply = call(h, &started).await;
+        let senator = path("seat-fixture");
+        let _: () = call(
             h,
-            seat,
-            project,
-            terminal,
-        }
+            &Request::Hibernate {
+                senator: senator.clone().into(),
+            },
+        )
+        .await;
+        assert!(!self.terminal.exists());
+        assert!(!senate_bridge::session::pid_alive(old));
+        let list: SessionsReply = call(h, &Request::Sessions).await;
+        assert_eq!(list.rows[0].hibernation, Some(Hibernation::Hibernated));
+        assert!(!list.rows[0].paused);
+        assert!(list.rows[0].is_active());
+        assert!(!h.dir.path().join("typed").exists());
+        (sid, old, transcript)
     }
 
     fn attach_request() -> Request {
@@ -1505,6 +1642,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
     let refused = ipc::request::<SpawnReply>(
         &fixture.h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -1643,6 +1781,7 @@ async fn stop_cli_protects_an_attending_viewer_and_releases_the_slot() {
     let mut fixture = HostedClaude::launch_with_limit(false, 1).await;
     let h = &fixture.h;
     let spare = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -2165,7 +2304,7 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
         .set_session_state(&spawned.session_id, SessionState::Stale)
         .unwrap();
     let resumed = fixture.hook(
-        "resumed",
+        CLAUDE_ID,
         HookEvent::SessionStart,
         Some("resume"),
         Some(pid),
@@ -2183,7 +2322,7 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     );
 
     fixture.end_terminal().await;
-    wait_for_session_end(h, "resumed").await;
+    wait_for_session_end(h, CLAUDE_ID).await;
 
     let sessions: SessionsReply = call(h, &Request::Sessions).await;
     assert_eq!(
@@ -2192,10 +2331,10 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
             .iter()
             .find(|r| r.primary == *primary)
             .map(|r| r.session_id.as_str()),
-        Some("resumed")
+        Some(CLAUDE_ID)
     );
     assert_eq!(
-        h.store().session("resumed").unwrap().unwrap().agent,
+        h.store().session(CLAUDE_ID).unwrap().unwrap().agent,
         *primary
     );
 
@@ -2217,9 +2356,9 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     .await;
     assert_eq!(
         args.lines().take(4).collect::<Vec<_>>(),
-        ["-p", "--resume", "resumed", "--fork-session"]
+        ["-p", "--resume", CLAUDE_ID, "--fork-session"]
     );
-    std::fs::write(fixture.project.join("resumed.jsonl"), "{}\n").unwrap();
+    std::fs::write(fixture.project.join(format!("{CLAUDE_ID}.jsonl")), "{}\n").unwrap();
 
     let restored: SpawnReply = call(
         h,
@@ -2231,10 +2370,10 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     )
     .await;
     assert_eq!(restored.senator, *primary);
-    assert_eq!(restored.session_id, "resumed");
+    assert_eq!(restored.session_id, CLAUDE_ID);
     fixture.terminal = call(&fixture.h, &HostedClaude::attach_request()).await;
     let args = hosted_fixture_argv(&fixture.terminal, &fixture.project, TIMEOUT).await;
-    assert_eq!(args[0], "--resume=resumed");
+    assert_eq!(args[0], format!("--resume={CLAUDE_ID}"));
     fixture.end_terminal().await;
     fixture.h.stop().await;
 }
@@ -2774,6 +2913,7 @@ async fn one_hosted_session() -> (Harness, PathBuf) {
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -2942,12 +3082,16 @@ async fn watched_session() -> (Harness, String, PathBuf) {
 /// `limit` hosted sessions: the harness, the project, and the file the
 /// fixture records typed lines in.
 async fn fixture_daemon(limit: usize) -> (Harness, PathBuf, PathBuf) {
+    fixture_daemon_in(limit, std::path::Path::new("/tmp")).await
+}
+
+async fn fixture_daemon_in(limit: usize, root: &std::path::Path) -> (Harness, PathBuf, PathBuf) {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(limit);
     // Fixture TUIs never write a checkpoint: a graceful stop takes the
     // zero-token snapshot at once instead of waiting for one.
     h.config.auto_checkpoint = false;
-    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.dir = tempfile::tempdir_in(root).unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("watched", None);
@@ -2987,27 +3131,7 @@ async fn fixture_daemon(limit: usize) -> (Harness, PathBuf, PathBuf) {
 /// One such session for each of `aliases`.
 async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
     let (h, project, typed) = fixture_daemon(aliases.len()).await;
-    for alias in aliases {
-        let _: SpawnReply = call(
-            &h,
-            &Request::Spawn {
-                attempt_id: None,
-                session: Default::default(),
-                runtime: Some(HostedRuntime::Claude),
-                profile: None,
-                committee: committee(),
-                alias: Some(path(alias)),
-                duty: None,
-                cwd: project.clone().into(),
-                chair: false,
-                secretary: false,
-                prompt: None,
-                model: Default::default(),
-                machine: None,
-            },
-        )
-        .await;
-    }
+    spawn_watched(&h, &project, aliases).await;
     // Every fixture has painted, so its WINCH trap is set: a fit from here
     // on is answered with a repaint.
     eventually("every session's watch socket", TIMEOUT, || {
@@ -3021,6 +3145,158 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
             .await;
     }
     (h, typed)
+}
+
+async fn spawn_watched(h: &Harness, project: &std::path::Path, aliases: &[&str]) {
+    for alias in aliases {
+        let _: SpawnReply = call(
+            h,
+            &Request::Spawn {
+                remote_caller: None,
+                attempt_id: None,
+                session: Default::default(),
+                runtime: Some(HostedRuntime::Claude),
+                profile: None,
+                committee: committee(),
+                alias: Some(path(alias)),
+                duty: None,
+                cwd: project.to_path_buf().into(),
+                chair: false,
+                secretary: false,
+                prompt: None,
+                model: Default::default(),
+                machine: None,
+            },
+        )
+        .await;
+    }
+}
+
+const DROP_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\x00terminal-only data";
+const DROP_NAME: &str = "Screenshot 2026-12-16 at 3.26.32 AM.png";
+
+/// Run attach as the in-process daemon's test operator. A CLI child of
+/// that daemon would rightly be refused a person-only SessionDrop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "driven through a PTY by local_osc72_screenshot_drop_is_readable_by_the_hosted_session"]
+async fn osc72_attach_fixture() {
+    let root = PathBuf::from(std::env::var_os(testenv::CONFINE_ENV).unwrap());
+    let (h, project, typed) = fixture_daemon_in(1, &root).await;
+    let received = project.join(".received");
+    // Extract the single quoted path from the bracketed paste without
+    // evaluating any input as a shell command.
+    std::fs::write(
+        h.dir.path().join("fixture-claude"),
+        format!(
+            r#"#!/bin/sh
+{RECORD_HOSTED_ARGV}
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> {typed:?}
+    file=$(printf '%s' "$line" | cut -d"'" -f2)
+    cat "$file" > {received:?}
+done
+"#
+        ),
+    )
+    .unwrap();
+    spawn_watched(&h, &project, &["shot"]).await;
+    let sessions: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let drops = h
+        .paths
+        .home()
+        .join("drops")
+        .join(&sessions.rows[0].session_id);
+    senate_bridge::host::attach(&sessions.rows[0].tty, &h.paths, "shot")
+        .await
+        .unwrap();
+    eventually(
+        "the hosted process to read the staged screenshot",
+        TIMEOUT,
+        || (std::fs::read(&received).ok()?.as_slice() == DROP_IMAGE).then_some(()),
+    )
+    .await;
+    let line = std::fs::read_to_string(typed).unwrap();
+    let path = line
+        .strip_prefix("\x1b[200~'")
+        .unwrap()
+        .strip_suffix("'\x1b[201~ \n")
+        .unwrap();
+    let path = std::fs::canonicalize(path).unwrap();
+    assert_eq!(path.file_name().unwrap(), DROP_NAME);
+    assert!(path.starts_with(drops.canonicalize().unwrap()));
+}
+
+/// Only the simulated terminal has the screenshot bytes. Neither the
+/// attach client nor the hosted TUI can open the original URI.
+#[tokio::test]
+async fn local_osc72_screenshot_drop_is_readable_by_the_hosted_session() {
+    use base64::Engine as _;
+
+    let root = testenv::short_tempdir().unwrap();
+    let source = root
+        .path()
+        .join("TemporaryItems/NSIRD_screencaptureui_example")
+        .join(DROP_NAME);
+    assert!(!source.exists());
+    let list = format!(
+        "file://{}\r\n",
+        source.display().to_string().replace(' ', "%20")
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(list);
+    let png = base64::engine::general_purpose::STANDARD.encode(DROP_IMAGE);
+    let (first, last) = png.split_at(8);
+
+    let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+    testenv::isolate_async(&mut cmd, root.path());
+    cmd.args([
+        "--exact",
+        "hosted::osc72_attach_fixture",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("HOME", root.path())
+    .env("TMPDIR", root.path())
+    .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(24, 80)).unwrap();
+    let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    let (mut output, mut input) = pty.into_split();
+    tokio::time::timeout(common::WAIT + TIMEOUT, async {
+        wait_terminal_output(&mut output, b"\x1b[c").await;
+        input
+            .write_all(b"\x1b]72;t=q;\x1b\\\x1b[?62;22c")
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=a;text/uri-list image/png\x1b\\").await;
+        input
+            .write_all(b"\x1b]72;t=M;text/uri-list\x1b\\")
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=r:x=1\x1b\\").await;
+        input
+            .write_all(format!("\x1b]72;t=r:x=1;{encoded}\x1b\\").as_bytes())
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=r:x=1:y=1\x1b\\").await;
+        input
+            .write_all(
+                format!("\x1b]72;t=r:x=1:y=1:m=1;{first}\x1b\\\x1b]72;m=0;{last}\x1b\\").as_bytes(),
+            )
+            .await
+            .unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=r:o=1\x1b\\").await;
+        input.write_all(b"\r\x1d").await.unwrap();
+        wait_terminal_output(&mut output, b"\x1b]72;t=A\x1b\\").await;
+        let mut log = Vec::new();
+        let _ = output.read_to_end(&mut log).await;
+        assert!(
+            child.wait().await.unwrap().success(),
+            "{}",
+            String::from_utf8_lossy(&log)
+        );
+    })
+    .await
+    .expect("OSC 72 drop and detach");
 }
 
 /// A screenshot dragged from its thumbnail lives in a temporary folder the
@@ -4124,6 +4400,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
     let reply: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -4190,6 +4467,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
 
 fn tracked_spawn(project: PathBuf, prompt: Option<&str>) -> Request {
     Request::Spawn {
+        remote_caller: None,
         attempt_id: Some(uuid::Uuid::now_v7().to_string()),
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -4628,6 +4906,7 @@ note = "Use for review."
     .unwrap();
     h.config = senate_bridge::BridgeConfig::load(&h.paths.config()).unwrap();
     h.config.committees.push(committee());
+    common::native_agy_profile(&h);
     start(&mut h).await;
 
     let committee = committee();
@@ -4699,6 +4978,7 @@ async fn joining_a_new_committee_opens_it_so_a_spawn_works() {
     let (h, project, _typed) = fixture_daemon(1).await;
     let fresh = senate_core::CommitteeId::new("fresh-work").unwrap();
     let spawn = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -4791,7 +5071,7 @@ async fn sessions_lists_stops_by_name_and_prunes_an_orphan() {
     testenv::isolate_async(&mut cmd, h.dir.path());
     cmd.args(["session-host", &orphan.to_string(), "claude"])
         .arg(h.dir.path())
-        .args(["orphan-native", "--program"])
+        .args([CLAUDE_ID, "--program"])
         .arg(h.dir.path().join("fixture-claude"))
         .env("SENATE_HOME", h.paths.home())
         .stdin(std::process::Stdio::piped())
@@ -5120,7 +5400,7 @@ fn agy_trusts_only(args: &[String], project: &std::path::Path) {
     let real = std::fs::canonicalize(project).unwrap();
     assert_eq!(
         settings,
-        serde_json::json!({ "trustedWorkspaces": [real] }),
+        serde_json::json!({ "trustedWorkspaces": [real], "permissions":{"allow":["mcp(senate/*)"]} }),
         "{args:?}"
     );
 }
@@ -5153,6 +5433,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     let refused = ipc::request::<SpawnReply>(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5179,25 +5460,23 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         "{refused}"
     );
 
-    let seat: SpawnReply = call(
-        &h,
-        &Request::Spawn {
-            attempt_id: None,
-            session: Default::default(),
-            runtime: Some(HostedRuntime::Agy),
-            profile: None,
-            committee: committee(),
-            alias: Some(path("triage")),
-            duty: None,
-            cwd: project.clone().into(),
-            chair: false,
-            secretary: false,
-            prompt: None,
-            model: HostedModel::new(Some("flash".into()), Some("high".into()), None),
-            machine: None,
-        },
-    )
-    .await;
+    let request = Request::Spawn {
+        remote_caller: None,
+        attempt_id: None,
+        session: Default::default(),
+        runtime: Some(HostedRuntime::Agy),
+        profile: None,
+        committee: committee(),
+        alias: Some(path("triage")),
+        duty: None,
+        cwd: project.clone().into(),
+        chair: false,
+        secretary: false,
+        prompt: None,
+        model: HostedModel::new(Some("flash".into()), Some("high".into()), None),
+        machine: None,
+    };
+    let seat: SpawnReply = call(&h, &request).await;
     let key = Runtime::Agy.session_key(conversation);
     assert_eq!(seat.session_id, key);
     assert_eq!(seat.senator.as_str(), format!("agy-{conversation}"));
@@ -5209,10 +5488,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     };
     let terminal: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&terminal, &project, TIMEOUT).await;
-    assert!(
-        args[0].starts_with("--prompt-interactive=You are a senator in Senate"),
-        "{args:?}"
-    );
+    assert!(args[0] == "--prompt-interactive= ", "{args:?}");
     assert!(
         args.contains(&"--model=gemini-3.8-flash-high".to_owned()),
         "{args:?}"
@@ -5223,7 +5499,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     );
     agy_trusts_only(&args, &project);
     // The hook waited for the launch to publish, then answered as agy
-    // takes it: Senate's identity line, then the orientation.
+    // takes it: the identity alone. Orientation waits for the real turn.
     let hook = eventually("the fixture's hook output", TIMEOUT, || {
         std::fs::read_to_string(project.join(".fixture-hook")).ok()
     })
@@ -5236,12 +5512,29 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         identity,
         format!("[senate] {} · [senator::agy-{conversation}]", committee())
     );
-    assert!(
-        hook["injectSteps"][1]["userMessage"]
-            .as_str()
+    assert_eq!(hook["injectSteps"].as_array().unwrap().len(), 1);
+    let scope = PathBuf::from(&args[args.iter().position(|a| a == "--add-dir").unwrap() + 1]);
+    assert!(scope.starts_with(project.canonicalize().unwrap().join(".senate/runtime/agy")));
+    for name in ["hooks.json", "mcp_config.json"] {
+        let data = std::fs::read_to_string(scope.join(".agents").join(name)).unwrap();
+        assert!(
+            data.contains("--home") && data.contains(h.paths.home().to_str().unwrap()),
+            "{data}"
+        );
+    }
+    eventually("terminate and stop bootstrap", TIMEOUT, || {
+        project.join(".fixture-ended").exists().then_some(())
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(project.join(".fixture-terminate"))
             .unwrap()
-            .contains("This session is joined"),
-        "{hook}"
+            .trim(),
+        r#"{"terminationBehavior":"terminate"}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".fixture-ended")).unwrap(),
+        ""
     );
 
     let _: StopReply = call(
@@ -5254,6 +5547,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         },
     )
     .await;
+    assert!(!scope.exists());
     let restored: SpawnReply = call(
         &h,
         &Request::Restore {
@@ -5284,9 +5578,10 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("agy-silent", None);
+    let scope_parent = project.join(".senate/runtime");
     // agy without Senate's hooks: it runs, but no hook names it.
     let fixture = h.dir.path().join("silent-agy");
-    std::fs::write(&fixture, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+    std::fs::write(&fixture, "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '--settings --add-dir --prompt-interactive --conversation'; exit; fi\nwhile IFS= read -r line; do :; done\n").unwrap();
     std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         h.paths.config(),
@@ -5294,10 +5589,12 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     )
     .unwrap();
     h.config.committees.push(committee());
+    common::native_agy_profile(&h);
     start(&mut h).await;
     let error = ipc::request::<SpawnReply>(
         &h.socket(),
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5318,7 +5615,9 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
     .await
     .unwrap_err();
     assert!(
-        error.to_string().contains("senate setup install"),
+        error
+            .to_string()
+            .contains("no verified agy conversation ID"),
         "{error}"
     );
     assert!(h.store().all_sessions().unwrap().is_empty());
@@ -5329,6 +5628,7 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
             .then_some(())
     })
     .await;
+    assert!(!scope_parent.exists());
     h.stop().await;
 }
 
@@ -5348,10 +5648,13 @@ fn agy_turn_fixture(dir: &std::path::Path, conversation: &str) -> PathBuf {
         format!(
             r#"#!/bin/sh
 case "$1" in
+    --help) echo '--settings --add-dir --prompt-interactive --conversation'; exit ;;
     --prompt-interactive=?*) conversation={conversation} ;;
     --conversation=?*) conversation="${{1#--conversation=}}" ;;
     *) exit 64 ;;
 esac
+# This fixture has no MCP process. Simulate completed discovery.
+rm -f "$SENATE_HOME/hosts/$SENATE_HOSTED_AGY/agy-mcp-pending"
 input() {{ printf '{{"conversationId":"%s","cwd":"%s"}}' "$conversation" "$PWD"; }}
 stop() {{ input | {BIN:?} hook stop --runtime agy; }}
 turn() {{
@@ -5373,7 +5676,11 @@ case "$1" in
 esac
 input | {BIN:?} hook session-start --runtime agy > /dev/null
 case "$1" in
-    --prompt-interactive=*) stop > /dev/null; printf 'stop\n' >> .fixture-stops ;;
+    --prompt-interactive=*)
+        while [ -e .hold-pre ]; do sleep 0.02; done
+        printf '{{"conversationId":"%s","cwd":"%s","lastUserInput":" ","invocationNum":0}}' "$conversation" "$PWD" | {BIN:?} hook user-prompt-submit --runtime agy > .fixture-bootstrap
+        while [ -e .hold-stop ]; do sleep 0.02; done
+        stop > .bootstrap-stop; printf 'stop\n' >> .fixture-stops ;;
 esac
 while IFS= read -r line; do
     case "$line" in
@@ -5424,10 +5731,12 @@ async fn hosted_agy_for_switch() -> (Harness, SpawnReply, PathBuf) {
     )
     .unwrap();
     h.config.committees.push(committee());
+    common::native_agy_profile(&h);
     start(&mut h).await;
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5531,6 +5840,30 @@ async fn hosted_agy_session_start_moves_the_conversation_and_can_resume_the_prev
     .await;
     assert!(guarded.contains("process tree"));
     assert!(guarded.contains(seat.senator.as_str()));
+    // An ordinary turn on the switched conversation must clear Working on Stop
+    // so the next queued message wakes the terminal promptly.
+    attach(&h, "switcher", b"after-switch\r\x1d").await;
+    eventually("switched turn stopped", TIMEOUT, || {
+        (std::fs::read_to_string(project.join(".fixture-stops"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            >= 2)
+            .then_some(())
+    })
+    .await;
+    note_to(&h, &seat, "note after conversation switch");
+    eventually(
+        "wake delivered after conversation switch Stop",
+        Duration::from_secs(10),
+        || {
+            std::fs::read_to_string(project.join(".fixture-prompts"))
+                .unwrap_or_default()
+                .contains("note after conversation switch")
+                .then_some(())
+        },
+    )
+    .await;
     attach(&h, "switcher", b"resume-context\r\x1d").await;
     eventually("the old conversation was resumed", TIMEOUT, || {
         h.store()
@@ -5700,14 +6033,22 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
 const CHECKED: Duration = Duration::from_secs(25);
 
 /// A hosted stand-in agy (`agy_turn_fixture`) on a daemon of its own, its
-/// seed turn over: the harness, its seat and its directory.
+/// bootstrap over: the harness, its seat and its directory.
 async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
+    start_agy_turns(alias, false).await
+}
+async fn start_agy_turns(alias: &str, hold: bool) -> (Harness, SpawnReply, PathBuf) {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(1);
     h.dir = tempfile::tempdir_in("/tmp").unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("agy-idle", None);
+    if hold {
+        for file in [".hold-pre", ".hold-stop"] {
+            std::fs::write(project.join(file), "").unwrap();
+        }
+    }
     let conversation = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
     let fixture = agy_turn_fixture(h.dir.path(), conversation);
     std::fs::write(
@@ -5716,10 +6057,12 @@ async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
     )
     .unwrap();
     h.config.committees.push(committee());
+    common::native_agy_profile(&h);
     start(&mut h).await;
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Agy),
@@ -5736,7 +6079,10 @@ async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
         },
     )
     .await;
-    eventually("the seed turn ended", TIMEOUT, || {
+    if hold {
+        return (h, seat, project);
+    }
+    eventually("the bootstrap ended", TIMEOUT, || {
         std::fs::read_to_string(project.join(".fixture-stops"))
             .is_ok_and(|stops| !stops.is_empty())
             .then_some(())
@@ -5865,7 +6211,8 @@ async fn an_idle_hosted_agy_is_woken_a_bounded_number_of_times_and_never_over_a_
     .await;
     let through = eventually("the senders are told it got through", CHECKED, || {
         let notes = h.delivery_notes("through");
-        (notes.len() == 2).then_some(notes)
+        (notes.len() == 2 && h.reach_of(agent, second.seq.0)? == ("injected", false))
+            .then_some(notes)
     })
     .await;
     assert_eq!(through[0].thread, Some(second.seq));
@@ -6083,7 +6430,8 @@ async fn a_hosted_claude_is_typed_into_only_when_its_transcript_never_shows_a_pu
     // Its transcript shows it at last: its sender is told it was read.
     record(&again);
     let through = eventually("the sender is told it was read", CHECKED, || {
-        h.delivery_notes("through").into_iter().next()
+        let note = h.delivery_notes("through").into_iter().next()?;
+        (h.reach_of(&agent, second.seq.0)? == ("seen", false)).then_some(note)
     })
     .await;
     assert!(
@@ -6299,6 +6647,7 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
     let cwd = h.workdir("shared", None);
     start(&mut h).await;
     let request = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Codex),
@@ -6313,6 +6662,17 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
         model: Default::default(),
         machine: None,
     };
+    let missing = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("senate setup install --yes") && missing.contains("dedicated"),
+        "{missing}"
+    );
+    assert!(!fake.methods().iter().any(|m| m == "thread/start"));
+    assert!(!h.dir.path().join("actions").exists());
+    common::shared_codex_profile(&h);
     let fail = h.dir.path().join("fail-start");
     std::fs::write(&fail, "").unwrap();
     let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
@@ -6360,10 +6720,12 @@ async fn a_hosted_codex_threads_hooks_are_served_without_the_unmanaged_opt_in() 
     .unwrap();
     h.config.committees.push(committee());
     let cwd = h.workdir("codex-default", None);
+    common::shared_codex_profile(&h);
     start(&mut h).await;
     let seat: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Codex),
@@ -6433,6 +6795,7 @@ async fn a_codex_spawn_without_an_app_server_says_the_daemon_is_not_running() {
     let project = h.workdir("codex-down", None);
     start(&mut h).await;
     let request = Request::Spawn {
+        remote_caller: None,
         attempt_id: None,
         session: Default::default(),
         runtime: Some(HostedRuntime::Codex),
@@ -6474,6 +6837,7 @@ async fn replace_hands_the_seat_to_a_fresh_session_and_resumes_after_a_failure()
     let old: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -6633,6 +6997,7 @@ async fn replace_stops_the_unconnected_session_and_preserves_the_old_seat() {
     let old: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -6758,6 +7123,7 @@ async fn replace_refuses_an_unknown_seat_and_hands_nothing_over_when_the_spawn_f
     let old: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -6810,9 +7176,13 @@ async fn restart_upgrades_an_outdated_host_without_changing_its_seat() {
         .iter()
         .find(|row| row.primary == fixture.seat.senator)
         .unwrap();
-    for marker in ["host-process", "host-protocol.json"] {
-        std::fs::remove_file(fixture.terminal.with_file_name(marker)).unwrap();
-    }
+    // Simulate an outdated protocol while retaining the live process
+    // identity required to authenticate the host's final IPC request.
+    let protocol = fixture.terminal.with_file_name("host-protocol.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&protocol).unwrap()).unwrap();
+    record["version"] = serde_json::json!(0);
+    std::fs::write(protocol, serde_json::to_vec(&record).unwrap()).unwrap();
     let (ok, dry) = senate(h, &["session", "restart", "--all-outdated", "--dry-run"]).await;
     assert!(ok && dry.contains("would request a checkpoint"), "{dry}");
     assert!(fixture.terminal.exists(), "dry run left the terminal live");
@@ -7103,6 +7473,7 @@ async fn pause_waits_for_the_checkpoint_and_resume_points_at_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
     let (mut h, project, _) = fixture_daemon(3).await;
+    common::native_agy_profile(&h);
     let agy = agy_fixture(h.dir.path(), "3f2b8c1e-6d4a-4e7b-9c0d-1a2b3c4d5e6f");
     let config = h.paths.config();
     let claude_config = std::fs::read_to_string(&config).unwrap();
@@ -7115,6 +7486,7 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
         let _: SpawnReply = call(
             &h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(runtime),
@@ -7350,6 +7722,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
         let _: SpawnReply = call(
             &h,
             &Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: Default::default(),
                 runtime: Some(HostedRuntime::Claude),
@@ -7479,6 +7852,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
 async fn a_taken_alias_is_refused_before_anything_starts() {
     let (mut h, project) = watched_sessions(&["rev"]).await;
     let spawn = |attempt_id: Option<String>| Request::Spawn {
+        remote_caller: None,
         attempt_id,
         session: Default::default(),
         runtime: Some(HostedRuntime::Claude),
@@ -7676,6 +8050,7 @@ async fn the_attached_terminal_keeps_the_sessions_title_and_rings_when_sought() 
     let _: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -7766,6 +8141,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
     let hosted: SpawnReply = call(
         &h,
         &Request::Spawn {
+            remote_caller: None,
             attempt_id: None,
             session: Default::default(),
             runtime: Some(HostedRuntime::Claude),
@@ -8091,4 +8467,729 @@ async fn managed_worktree_cli_stop_and_cleanup() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(!base_dir.join("dirty").exists() && !base_dir.join("ahead").exists());
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_bootstrap_preserves_the_queue_across_restart_and_ends_without_continuation() {
+    use senate_bridge::{ipc::AttentionTier, state::ItemStatus};
+    let (mut h, seat, project) = start_agy_turns("pending", true).await;
+    let note = note_to(&h, &seat, "during registration");
+    let queued = |h: &Harness, seq: u64| {
+        h.item_of(seat.senator.as_str(), seq)
+            .is_some_and(|i| i.status == ItemStatus::Queued)
+    };
+    eventually("queued before PreInvocation", TIMEOUT, || {
+        queued(&h, note.seq.0).then_some(())
+    })
+    .await;
+    std::fs::remove_file(project.join(".hold-pre")).unwrap();
+    eventually("terminated without a handoff", TIMEOUT, || {
+        let text = std::fs::read_to_string(project.join(".fixture-bootstrap")).ok()?;
+        (text.trim() == r#"{"terminationBehavior":"terminate"}"#).then_some(())
+    })
+    .await;
+    assert!(queued(&h, note.seq.0));
+    h.stop().await;
+    start(&mut h).await;
+    let other = note_to(&h, &seat, "during termination");
+    eventually("queued before Stop", TIMEOUT, || {
+        queued(&h, other.seq.0).then_some(())
+    })
+    .await;
+    assert!(!project.join(".fixture-typed").exists());
+    std::fs::remove_file(project.join(".hold-stop")).unwrap();
+    eventually("bootstrap Stop", TIMEOUT, || {
+        project.join(".fixture-stops").exists().then_some(())
+    })
+    .await;
+    assert!(
+        std::fs::read(project.join(".bootstrap-stop"))
+            .unwrap()
+            .is_empty()
+    );
+    let list: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let row = list
+        .rows
+        .iter()
+        .find(|r| r.session_id == seat.session_id)
+        .unwrap();
+    assert_ne!(row.attention_tier, AttentionTier::DoneUnread);
+    let text = eventually("first real turn", CHECKED, || {
+        let text = std::fs::read_to_string(project.join(".fixture-prompts")).ok()?;
+        (!text.trim().is_empty()).then_some(text)
+    })
+    .await;
+    for body in [
+        "during registration",
+        "during termination",
+        "This session is joined",
+    ] {
+        assert_eq!(text.matches(body).count(), 1, "{text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.join(".fixture-typed")).unwrap(),
+        "[senate] new messages\n"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn hibernation_releases_terminal_and_wakes_for_a_routed_question() {
+    use senate_bridge::ipc::{HookEvent, HookReply};
+    use senate_core::{Address, Kind, NewEvent};
+    let mut fixture = HostedClaude::launch(false).await;
+    let repo = fixture.project.clone();
+    git(&repo, &["init", "-q", "-b", "feat/dirty"]);
+    let file = repo.join("source.txt");
+    std::fs::write(&file, "original").unwrap();
+    git(&repo, &["add", "source.txt"]);
+    git(&repo, &["commit", "-qm", "fixture"]);
+    let tip = repo.join(".git/refs/heads/feat/dirty");
+    let before = std::fs::read(&tip).unwrap();
+    std::fs::write(&file, "uncommitted").unwrap();
+    let preserve = || {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "uncommitted");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/HEAD"))
+                .unwrap()
+                .trim(),
+            "ref: refs/heads/feat/dirty"
+        );
+        assert_eq!(std::fs::read(&tip).unwrap(), before);
+        git(
+            &repo,
+            &["diff", "--cached", "--exit-code", "--", "source.txt"],
+        );
+    };
+    let (sid, old, transcript) = fixture.sleep().await;
+    preserve();
+    let h = &fixture.h;
+    let first_message = std::time::Instant::now();
+    let body = "please inspect this after sleep";
+    h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::senior(&h.config.person),
+            body,
+        )
+        .to(Address::senator(&fixture.seat.senator)),
+    );
+    eventually("same conversation launched", TIMEOUT, || {
+        h.store().session(&sid).unwrap().filter(|s| s.is_live())
+    })
+    .await;
+    fixture.terminal = call(h, &HostedClaude::attach_request()).await;
+    let pid = fixture.pid();
+    assert_ne!(old, pid);
+    let inbox = common::FakeInbox::bind(h.dir.path().join("fresh.sock"));
+    let mut resume = fixture.hook(
+        &sid,
+        HookEvent::SessionStart,
+        Some("resume"),
+        Some(pid),
+        &[pid],
+    );
+    let Request::SessionHook(r) = &mut resume else {
+        unreachable!()
+    };
+    r.socket = Some(inbox.path.clone());
+    let _: HookReply = call(h, &resume).await;
+    eventually("question pushed", TIMEOUT, || {
+        inbox.messages().into_iter().find(|m| m.contains(body))
+    })
+    .await;
+    println!("first_message_ms={}", first_message.elapsed().as_millis());
+    assert_eq!(inbox.messages().len(), 1);
+    preserve();
+    assert_eq!(std::fs::read_to_string(transcript).unwrap(), "{}\n");
+}
+
+/// Always exercise one complete release and resume. Opt into the large
+/// matrix and Darwin accounting explicitly on an isolated test host.
+#[tokio::test]
+async fn hibernation_resource_matrix() {
+    use std::time::Instant;
+    let measure =
+        cfg!(target_os = "macos") && std::env::var_os("SENATE_HIBERNATION_BENCH").is_some();
+    let counts: &[usize] = if measure { &[0, 1, 5, 20, 30] } else { &[1] };
+    for &count in counts {
+        let (mut h, project) = HostedClaude::setup(false, count).await;
+        let sample = |stage: &str| {
+            if measure {
+                let home = h.paths.home();
+                let mut pids = vec![std::process::id().to_string()];
+                for dir in std::fs::read_dir(home.join("hosts"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if !dir.path().join("host-process").exists() {
+                        continue;
+                    }
+                    for file in ["host-process", "actor"] {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(dir.path().join(file)).unwrap())
+                                .unwrap();
+                        pids.push(v["pid"].as_u64().unwrap().to_string());
+                    }
+                }
+                let sqlite: u64 = std::fs::read_dir(home)
+                    .unwrap()
+                    .flatten()
+                    .filter(|f| f.file_name().to_string_lossy().starts_with("state.db"))
+                    .map(|f| f.metadata().unwrap().len())
+                    .sum();
+                let output = std::process::Command::new(
+                    std::env::var_os("SENATE_HIBERNATION_BENCH").unwrap(),
+                )
+                .args(&pids)
+                .output()
+                .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                println!(
+                    "sample {count} {stage} sqlite={sqlite} processes={} {}",
+                    pids.len(),
+                    String::from_utf8_lossy(&output.stdout).trim()
+                );
+            }
+        };
+        let mut seats = vec![];
+        for i in 0..count {
+            let seat =
+                HostedClaude::spawn(&h, &project, &format!("bench-{i}"), HostedModel::default())
+                    .await;
+            let tty: PathBuf = call(
+                &h,
+                &Request::Attach {
+                    senator: seat.senator.clone().into(),
+                },
+            )
+            .await;
+            let pid: u32 = std::fs::read_to_string(tty.with_file_name("owner"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let transcript = project.join(format!("{}.jsonl", seat.session_id));
+            std::fs::write(&transcript, "{}\n").unwrap();
+            let report = serde_json::from_value(serde_json::json!({
+                "event":"session_start","runtime":"claude","session_id":seat.session_id,"cwd":project,
+                "source":"startup","claude_pid":pid,"ancestor_pids":[pid],"transcript_path":transcript,
+            })).unwrap();
+            let _: ipc::HookReply = call(&h, &Request::SessionHook(report)).await;
+            seats.push((seat, pid));
+        }
+        sample("resident");
+        for (seat, pid) in &seats {
+            let _: () = call(
+                &h,
+                &Request::Hibernate {
+                    senator: seat.senator.clone().into(),
+                },
+            )
+            .await;
+            assert!(!senate_bridge::session::pid_alive(*pid));
+        }
+        sample("hibernated");
+        let start = Instant::now();
+        let latencies = futures::future::join_all(seats.iter().map(|(seat, _)| async {
+            let reply: ipc::ResumeReply = ipc::request(
+                &h.socket(),
+                &Request::Wake {
+                    senator: seat.senator.clone().into(),
+                    attach: None,
+                },
+                TIMEOUT,
+                senate_bridge::host::REQUEST_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.session_id.as_ref(), Some(&seat.session_id));
+            assert!(reply.note.is_none());
+            start.elapsed().as_millis()
+        }))
+        .await;
+        println!("wake_ms {count} {latencies:?}");
+        sample("restored");
+        assert!(!h.dir.path().join("typed").exists());
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn hibernation_survives_restart_and_coalesces_attach_resume_and_mail() {
+    use senate_core::{Address, Kind, NewEvent};
+    let mut fixture = HostedClaude::launch_with_limit(false, 1).await;
+    let (sid, _, _) = fixture.sleep().await;
+    let h = &mut fixture.h;
+    h.stop().await;
+    start(h).await;
+    let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(list.rows[0].hibernation, Some(ipc::Hibernation::Hibernated));
+    let initial = h.store().session(&sid).unwrap().unwrap().incarnation;
+    let h = &fixture.h;
+    let gate = tokio::sync::Barrier::new(104);
+    let senator = fixture.seat.senator.clone();
+    let calls = (0..104).map(|n| {
+        let senator = senator.clone();
+        let barrier = &gate;
+        async move {
+            barrier.wait().await;
+            if n < 100 {
+                h.server.append(
+                    NewEvent::new(
+                        committee(),
+                        Kind::Question,
+                        Address::senior(&h.config.person),
+                        format!("concurrent {n}"),
+                    )
+                    .to(Address::senator(&senator)),
+                );
+            } else if n < 103 {
+                let _: PathBuf = call(
+                    h,
+                    &Request::Attach {
+                        senator: senator.into(),
+                    },
+                )
+                .await;
+            } else {
+                let _: ipc::ResumeReply = call(
+                    h,
+                    &Request::Resume {
+                        senator: senator.into(),
+                    },
+                )
+                .await;
+            }
+        }
+    });
+    futures::future::join_all(calls).await;
+    let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(list.rows.len(), 1);
+    assert!(list.rows[0].is_running());
+    assert!(list.orphans.is_empty());
+    assert_eq!(
+        h.store().session(&sid).unwrap().unwrap().incarnation,
+        initial + 1
+    );
+    assert_eq!(
+        std::fs::read_dir(&fixture.project)
+            .unwrap()
+            .flatten()
+            .filter(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".fixture-argv-"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn hibernation_missing_transcript_keeps_queue_and_stop_blocks_wake() {
+    use senate_core::{Address, Kind, NewEvent};
+    let fixture = HostedClaude::launch(false).await;
+    let (sid, _, transcript) = fixture.sleep().await;
+    let h = &fixture.h;
+    let agent = &fixture.seat.senator;
+    std::fs::remove_file(transcript).unwrap();
+    let event = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::senior(&h.config.person),
+            "pending",
+        )
+        .to(Address::senator(agent)),
+    );
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let list: ipc::SessionsReply = call(h, &Request::Sessions).await;
+            if list.rows[0].hibernation == Some(ipc::Hibernation::Failed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = || {
+        h.store()
+            .item(agent, &committee(), event.seq)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    assert_eq!(pending(), senate_bridge::state::ItemStatus::Pending);
+    let _: ipc::StopReply = call(
+        h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: agent.clone().into(),
+            force: true,
+            cleanup_worktree: false,
+        },
+    )
+    .await;
+    let reply = ipc::request::<ipc::ResumeReply>(
+        &h.socket(),
+        &Request::Wake {
+            senator: agent.clone().into(),
+            attach: None,
+        },
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await;
+    assert!(reply.is_err());
+    assert!(!h.store().session(&sid).unwrap().unwrap().is_live());
+    assert_eq!(pending(), senate_bridge::state::ItemStatus::Pending);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hibernation_automatic_is_opt_in_and_never_requests_a_checkpoint_turn() {
+    let (mut h, project) = HostedClaude::setup(false, 1).await;
+    h.stop().await;
+    h.config.hibernation.enabled = true;
+    h.config.hibernation.idle_timeout = "1s".into();
+    h.config.auto_checkpoint = true;
+    std::fs::write(h.dir.path().join("report-idle"), "").unwrap();
+    start(&mut h).await;
+    let seat = HostedClaude::spawn(&h, &project, "seat-fixture", HostedModel::default()).await;
+    let terminal = call(&h, &HostedClaude::attach_request()).await;
+    let fixture = HostedClaude {
+        h,
+        project,
+        seat,
+        terminal,
+    };
+    let sid = &fixture.seat.session_id;
+    let pid = fixture.pid();
+    std::fs::write(fixture.project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    let _: ipc::HookReply = call(
+        &fixture.h,
+        &fixture.hook(
+            sid,
+            ipc::HookEvent::SessionStart,
+            Some("startup"),
+            Some(pid),
+            &[pid],
+        ),
+    )
+    .await;
+    eventually("automatic idle release", TIMEOUT, || {
+        (!senate_bridge::session::pid_alive(pid)).then_some(())
+    })
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let rows: ipc::SessionsReply = call(&fixture.h, &Request::Sessions).await;
+            if rows.rows[0].hibernation == Some(ipc::Hibernation::Hibernated) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!fixture.h.dir.path().join("typed").exists());
+    assert!(fixture.h.store().pending().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hibernation_automatic_accepts_hook_idle_with_senate_mcp_and_rejects_foreign_child() {
+    // 1. Real hook-only idle (no OSC 7501) + persistent `senate mcp` direct child auto-hibernates.
+    let (mut h, project) = HostedClaude::setup(false, 1).await;
+    h.stop().await;
+    h.config.hibernation.enabled = true;
+    h.config.hibernation.idle_timeout = "1s".into();
+    std::fs::write(h.dir.path().join("spawn-mcp"), "").unwrap();
+    start(&mut h).await;
+    let seat = HostedClaude::spawn(&h, &project, "seat-fixture", HostedModel::default()).await;
+    let terminal = call(&h, &HostedClaude::attach_request()).await;
+    let mut fixture = HostedClaude {
+        h,
+        project,
+        seat,
+        terminal,
+    };
+    let sid = fixture.seat.session_id.clone();
+    let pid = fixture.pid();
+    let mcp_pid: u32 = eventually("mcp child initialized", TIMEOUT, || {
+        let pid: u32 = std::fs::read_to_string(fixture.h.dir.path().join("mcp-pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let reply = std::fs::read_to_string(fixture.h.dir.path().join("mcp-reply")).ok()?;
+        reply.contains("\"serverInfo\"").then_some(pid)
+    })
+    .await;
+    assert!(senate_bridge::session::pid_alive(mcp_pid));
+    std::fs::write(fixture.project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    let _: ipc::HookReply = call(
+        &fixture.h,
+        &fixture.hook(
+            &sid,
+            ipc::HookEvent::SessionStart,
+            Some("startup"),
+            Some(pid),
+            &[pid],
+        ),
+    )
+    .await;
+    eventually(
+        "automatic idle release with senate mcp child",
+        TIMEOUT,
+        || {
+            (!senate_bridge::session::pid_alive(pid) && !senate_bridge::session::pid_alive(mcp_pid))
+                .then_some(())
+        },
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let rows: ipc::SessionsReply = call(&fixture.h, &Request::Sessions).await;
+            if rows.rows[0].hibernation == Some(ipc::Hibernation::Hibernated) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.h.stop().await;
+    drop(fixture);
+
+    // 2. A foreign direct child (/bin/sleep) prevents automatic hibernation.
+    let (mut h2, project2) = HostedClaude::setup(false, 1).await;
+    h2.stop().await;
+    h2.config.hibernation.enabled = true;
+    h2.config.hibernation.idle_timeout = "1s".into();
+    std::fs::write(h2.dir.path().join("spawn-foreign-child"), "").unwrap();
+    start(&mut h2).await;
+    let seat2 = HostedClaude::spawn(&h2, &project2, "seat-fixture", HostedModel::default()).await;
+    let terminal2 = call(&h2, &HostedClaude::attach_request()).await;
+    let mut fixture2 = HostedClaude {
+        h: h2,
+        project: project2,
+        seat: seat2,
+        terminal: terminal2,
+    };
+    let sid2 = fixture2.seat.session_id.clone();
+    let pid2 = fixture2.pid();
+    let foreign_pid: u32 = eventually("foreign child pid recorded", TIMEOUT, || {
+        std::fs::read_to_string(fixture2.h.dir.path().join("foreign-pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    })
+    .await;
+    std::fs::write(fixture2.project.join(format!("{sid2}.jsonl")), "{}\n").unwrap();
+    let _: ipc::HookReply = call(
+        &fixture2.h,
+        &fixture2.hook(
+            &sid2,
+            ipc::HookEvent::SessionStart,
+            Some("startup"),
+            Some(pid2),
+            &[pid2],
+        ),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+    let rows2: ipc::SessionsReply = call(&fixture2.h, &Request::Sessions).await;
+    assert_eq!(rows2.rows[0].hibernation, None);
+    assert!(senate_bridge::session::pid_alive(pid2));
+    assert!(senate_bridge::session::pid_alive(foreign_pid));
+    let _: ipc::StopReply = call(
+        &fixture2.h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: fixture2.seat.senator.clone().into(),
+            force: true,
+            cleanup_worktree: false,
+        },
+    )
+    .await;
+    fixture2.h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernation_agy_releases_presence_and_resumes_without_seed() {
+    let mut h = Harness::new().await;
+    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
+    h.paths.ensure_home().unwrap();
+    let project = h.workdir("agy-sleep", None);
+    let conversation = "8f3bfd5c-8289-4ae3-a477-afaee15f2bad";
+    let program = agy_fixture(h.dir.path(), conversation);
+    let presence = h
+        .paths
+        .home()
+        .join("fixture-agy-profile/.gemini/antigravity-cli/presence");
+    std::fs::create_dir_all(&presence).unwrap();
+    let file = presence.join(format!("{conversation}.lock"));
+    let script = std::fs::read_to_string(&program).unwrap().replacen(
+        "#!/bin/sh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" != models ] && [ -z "$FIXTURE_LOCK" ]; then
+    exec python3 -I -c 'import os,fcntl,sys
+f=open(sys.argv[1],"a")
+fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+os.set_inheritable(f.fileno(),True)
+os.environ["FIXTURE_LOCK"]="1"
+os.execv(sys.argv[2],sys.argv[2:])' {file:?} "$0" "$@"
+fi"#
+        ),
+        1,
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::write(h.paths.config(), format!("[agy]\nbin = {program:?}\n")).unwrap();
+    common::native_agy_profile(&h);
+    start(&mut h).await;
+    let seat: SpawnReply = call(
+        &h,
+        &Request::Spawn {
+            remote_caller: None,
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Agy),
+            profile: None,
+            committee: committee(),
+            alias: None,
+            duty: None,
+            cwd: project.clone().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+            machine: None,
+        },
+    )
+    .await;
+    let lock = std::fs::File::open(&file).unwrap();
+    assert!(matches!(
+        lock.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    eventually("agy bootstrap stop finished", TIMEOUT, || {
+        project.join(".fixture-ended").exists().then_some(())
+    })
+    .await;
+    let _: () = call(
+        &h,
+        &Request::Hibernate {
+            senator: seat.senator.clone().into(),
+        },
+    )
+    .await;
+    lock.try_lock_shared().unwrap();
+    drop(lock);
+    let reply: ipc::ResumeReply = call(
+        &h,
+        &Request::Wake {
+            senator: seat.senator.clone().into(),
+            attach: None,
+        },
+    )
+    .await;
+    assert_eq!(reply.session_id.as_ref(), Some(&seat.session_id));
+    let tty: PathBuf = call(
+        &h,
+        &Request::Attach {
+            senator: seat.senator.into(),
+        },
+    )
+    .await;
+    let argv = hosted_fixture_argv(&tty, &project, TIMEOUT).await;
+    assert_eq!(argv[0], format!("--conversation={conversation}"));
+    assert!(!argv.iter().any(|s| s.starts_with("--prompt-interactive")));
+    h.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hibernation_rejects_forged_and_late_hooks_and_remains_wakeable() {
+    use senate_bridge::session::Runtime;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut fixture = HostedClaude::launch(false).await;
+    let actor_meta = fixture.terminal.parent().unwrap().join("actor");
+    let (sid, _old, _transcript) = fixture.sleep().await;
+    let h = &fixture.h;
+    // Simulate pruned host metadata (5m sweep or dedicated Codex teardown) so
+    // `hosted_actor` cannot save an unfenced hook registration.
+    let _ = std::fs::remove_file(&actor_meta);
+
+    // 1. Runtime-mismatch forged hook on an ended/hibernated session is rejected.
+    let mut forged = fixture.hook(
+        &sid,
+        ipc::HookEvent::SessionStart,
+        Some("resume"),
+        None,
+        &[],
+    );
+    if let Request::SessionHook(report) = &mut forged {
+        report.runtime = Runtime::Codex;
+    }
+    assert!(
+        ipc::request::<Option<ipc::HookReply>>(&h.socket(), &forged, TIMEOUT, TIMEOUT)
+            .await
+            .is_err()
+    );
+
+    // 2. External subprocess hook (distinct peer PID) claiming the hibernated session ID
+    //    cannot overwrite native ownership, clear `host_id`, or flip the seat live.
+    let mut child_cmd = tokio::process::Command::new(BIN);
+    senate_bridge::testenv::isolate_async(&mut child_cmd, h.dir.path());
+    child_cmd
+        .args(["hook", "session-start"])
+        .env("SENATE_HOME", h.paths.home())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut hook_child = child_cmd.spawn().unwrap();
+    let payload = serde_json::json!({
+        "session_id": sid,
+        "cwd": fixture.project,
+    })
+    .to_string();
+    let mut stdin = hook_child.stdin.take().unwrap();
+    stdin.write_all(payload.as_bytes()).await.unwrap();
+    drop(stdin);
+    let _ = tokio::time::timeout(TIMEOUT, hook_child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!h.store().session(&sid).unwrap().unwrap().is_live());
+    let listed: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(
+        listed.rows[0].hibernation,
+        Some(ipc::Hibernation::Hibernated)
+    );
+    assert!(!listed.rows[0].paused);
+
+    // 3. `Request::Resume` (used by macOS/iOS app-core `resumeSession`) wakes the seat cleanly.
+    let resumed: ipc::ResumeReply = call(
+        h,
+        &Request::Resume {
+            senator: fixture.seat.senator.clone().into(),
+        },
+    )
+    .await;
+    assert_eq!(resumed.session_id.as_deref(), Some(sid.as_str()));
+    assert!(h.store().session(&sid).unwrap().unwrap().is_live());
+    fixture.h.stop().await;
 }

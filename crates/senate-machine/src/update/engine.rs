@@ -842,7 +842,7 @@ fn prior_daemon_cdhash(home: &Path) -> Option<String> {
 /// failed something.
 async fn refresh_hooks(home: &Path, locale: Locale) -> Option<String> {
     let config = crate::paths::Paths::new(home).config();
-    if !config.is_file() {
+    if !crate::delivery::codex::CodexConfig::uses_shared_server(&config) {
         return None;
     }
     crate::install::runtime::HarnessRuntime::Codex { home: None }
@@ -1123,6 +1123,22 @@ pub fn swap_staged_app(home: &Path, installed: &Path, staged: &Path) -> anyhow::
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[tokio::test]
+    async fn dedicated_install_update_skips_shared_codex() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::new(root.path());
+        std::fs::write(
+            paths.config(),
+            "[codex]\nhosted_app_server='dedicated'\nbin='/missing/codex'",
+        )
+        .unwrap();
+        assert!(
+            super::refresh_hooks(root.path(), senate_core::Locale::En)
+                .await
+                .is_none()
+        );
+    }
+
     use super::*;
     use sha2::{Digest as _, Sha256};
 
@@ -1394,6 +1410,14 @@ mod tests {
         support: PathBuf,
     }
 
+    impl Install {
+        /// Where `cli` resolves: `support` behind the Unix symlinks, or `cli`
+        /// itself on Windows where the test fixture writes plain files.
+        fn cli_target(&self) -> &Path {
+            if cfg!(unix) { &self.support } else { &self.cli }
+        }
+    }
+
     fn install() -> Install {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
@@ -1412,7 +1436,8 @@ mod tests {
             #[cfg(not(unix))]
             std::fs::write(cli.join(bin), format!("old app {bin}")).unwrap();
         }
-        std::fs::write(support.join(APP_MANAGED_MARKER), "0.37.2\n").unwrap();
+        let target = if cfg!(unix) { &support } else { &cli };
+        std::fs::write(target.join(APP_MANAGED_MARKER), "0.37.2\n").unwrap();
         Install {
             _root: root,
             home,
@@ -1461,7 +1486,7 @@ mod tests {
                 read(&install.home.join("bin").join(bin)),
                 format!("new {bin}")
             );
-            assert_eq!(read(&install.support.join(bin)), format!("new {bin}"));
+            assert_eq!(read(&install.cli_target().join(bin)), format!("new {bin}"));
             #[cfg(unix)]
             assert!(
                 std::fs::symlink_metadata(install.cli.join(bin))
@@ -1471,7 +1496,10 @@ mod tests {
                 "the link is kept"
             );
         }
-        assert_eq!(read(&install.support.join(APP_MANAGED_MARKER)), "0.38.0\n");
+        assert_eq!(
+            read(&install.cli_target().join(APP_MANAGED_MARKER)),
+            "0.38.0\n"
+        );
         // The old programs are kept, and the record says what is pending.
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert!(
@@ -1500,7 +1528,10 @@ mod tests {
                 read(&install.home.join("bin").join(bin)),
                 format!("old {bin}")
             );
-            assert_eq!(read(&install.support.join(bin)), format!("old app {bin}"));
+            assert_eq!(
+                read(&install.cli_target().join(bin)),
+                format!("old app {bin}")
+            );
         }
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert!(matches!(record.phase, UpdatePhase::Failed { .. }));
@@ -1586,7 +1617,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(read(&install.home.join("bin/senated")), "old senated");
-        assert_eq!(read(&install.support.join("senate")), "old app senate");
+        assert_eq!(read(&install.cli_target().join("senate")), "old app senate");
         let record = UpdateStateRecord::load(&install.home).unwrap();
         assert!(
             matches!(record.phase, UpdatePhase::Failed { ref version, .. } if version == "0.38.0")

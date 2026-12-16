@@ -1,14 +1,15 @@
-//! Drag and drop into `senate attach` to another machine, through the
-//! terminal's own drop protocol (OSC 72, from Kitty and Ghostty).
+//! Drag and drop into `senate attach` through the terminal's OSC 72 protocol.
 //!
-//! The session runs where this machine's files are not, so a file or folder
-//! dropped onto the terminal is uploaded to the session's drops there and
-//! its staged path is typed. A paste (⌘V) is never read for paths: only a
-//! drop, which the terminal reports as a drop, is uploaded.
+//! Local sessions can use ordinary paths directly. System drags like macOS
+//! screenshot thumbnails may only be readable by the receiving terminal,
+//! and only while the drop is open. Never interpret a paste as a drop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::ipc::{self, IpcClient, Request, SessionsReply};
+use crate::transfer::{MAX_SESSION_DROP_BYTES, Prepared};
+use anyhow::Context as _;
 use base64::Engine as _;
 
 /// The start of every frame of the protocol.
@@ -28,6 +29,46 @@ const ACCEPTED: [&str; 2] = ["text/uri-list", "image/png"];
 pub(crate) const ACCEPT: &[u8] = b"\x1b]72;t=a;text/uri-list image/png\x1b\\";
 /// Tell the terminal drops are no longer wanted.
 pub(crate) const STOP: &[u8] = b"\x1b]72;t=A\x1b\\";
+const CANCEL: &[u8] = b"\x1b]72;t=r:o=0\x1b\\";
+
+pub(crate) trait Destination {
+    /// The path to paste for an ordinary item. None asks the terminal to
+    /// read the file instead, using its own access to the dropped URI.
+    async fn ordinary_path(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        Ok(Some(
+            path.to_str().context("non-UTF-8 drop path")?.to_owned(),
+        ))
+    }
+
+    async fn upload_bytes(&self, name: String, data: &[u8]) -> anyhow::Result<String>;
+}
+
+pub(crate) struct LocalDrop {
+    pub(crate) daemon_socket: PathBuf,
+    pub(crate) host_id: senate_core::EventId,
+}
+
+impl Destination for LocalDrop {
+    async fn upload_bytes(&self, name: String, data: &[u8]) -> anyhow::Result<String> {
+        // A host can switch native conversations while we stay attached.
+        let sessions: SessionsReply = ipc::request(
+            &self.daemon_socket,
+            &Request::Sessions,
+            DAEMON_CONNECT,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let session = sessions
+            .rows
+            .into_iter()
+            .find(|row| row.host_id == self.host_id)
+            .context("the attached host has no current session")?;
+        Ok(IpcClient::connect(&self.daemon_socket, DAEMON_CONNECT)
+            .await?
+            .session_drop(session.session_id, name, data)
+            .await?)
+    }
+}
 
 /// The session on another machine a drop is uploaded to.
 #[derive(Clone)]
@@ -49,24 +90,31 @@ pub(crate) enum DropTo {
 /// How long the daemon's socket may take to answer a connection.
 const DAEMON_CONNECT: Duration = Duration::from_secs(2);
 
-impl RemoteDrop {
-    /// Upload the file or folder `prepared`: its staged path there.
-    async fn upload(&self, prepared: crate::transfer::Prepared) -> anyhow::Result<String> {
-        match &self.to {
+impl Destination for RemoteDrop {
+    async fn ordinary_path(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        let path = path.to_owned();
+        let prepared =
+            tokio::task::spawn_blocking(move || Prepared::from_path(&path, |_| {})).await?;
+        let prepared = match prepared {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            other => other?,
+        };
+        let staged = match &self.to {
             DropTo::Paired(client) => {
                 client
                     .session_drop_stream(self.session_id.clone(), prepared, true, |_, _| {})
-                    .await
+                    .await?
             }
             DropTo::Daemon(socket) => {
                 let head = prepared.head(self.session_id.clone());
                 let mut body = tokio::fs::File::from_std(prepared.body);
-                Ok(crate::ipc::IpcClient::connect(socket, DAEMON_CONNECT)
+                IpcClient::connect(socket, DAEMON_CONNECT)
                     .await?
                     .session_upload(head, &mut body, |_| {})
-                    .await?)
+                    .await?
             }
-        }
+        };
+        Ok(Some(staged))
     }
 
     /// Upload `data` as `name`: its staged path there.
@@ -77,7 +125,7 @@ impl RemoteDrop {
                     .session_drop_bytes(self.session_id.clone(), name, data, true, |_, _| {})
                     .await
             }
-            DropTo::Daemon(socket) => Ok(crate::ipc::IpcClient::connect(socket, DAEMON_CONNECT)
+            DropTo::Daemon(socket) => Ok(IpcClient::connect(socket, DAEMON_CONNECT)
                 .await?
                 .session_drop(self.session_id.clone(), name, data)
                 .await?),
@@ -158,8 +206,7 @@ pub(crate) struct Dnd {
     chunked: Option<Frame>,
     /// The MIME types the drag over the window offers.
     hover: Vec<String>,
-    /// The drop whose data was asked for: its 1-based index and MIME type.
-    pending: Option<(i64, &'static str)>,
+    pending: Option<Pending>,
 }
 
 impl Dnd {
@@ -169,9 +216,9 @@ impl Dnd {
         matches!(self.scan, Scan::Plain) && !self.held.is_empty()
     }
 
-    /// Inside a frame: give it up with [`Self::abandon`] if it stalls.
+    /// Waiting for a frame or another chunk: give it up with [`Self::abandon`] if it stalls.
     pub(crate) fn in_frame(&self) -> bool {
-        !matches!(self.scan, Scan::Plain)
+        !matches!(self.scan, Scan::Plain) || self.chunked.is_some() || self.pending.is_some()
     }
 
     /// The held bytes, as the keys they turned out to be.
@@ -184,31 +231,38 @@ impl Dnd {
     }
 
     /// Drop a frame that stopped arriving, never passing its bytes on.
-    pub(crate) fn abandon(&mut self) {
+    pub(crate) fn abandon(&mut self) -> &'static [u8] {
         self.scan = Scan::Plain;
         self.held.clear();
-        self.chunked = None;
+        self.cancel()
     }
 
-    /// Split `bytes` into keys and frames, answer the frames, and upload a
-    /// finished drop to `remote`.
-    pub(crate) async fn feed(&mut self, bytes: &[u8], remote: &RemoteDrop) -> Fed {
+    // split() may already be holding the start of the next frame.
+    fn cancel(&mut self) -> &'static [u8] {
+        self.chunked = None;
+        if self.pending.take().is_some() {
+            CANCEL
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) async fn feed(&mut self, bytes: &[u8], target: &impl Destination) -> Fed {
         let mut fed = Fed::default();
         for frame in self.split(bytes, &mut fed.keys) {
-            let Some(message) = self.assemble(frame) else {
+            let Some(frame) = frame else {
+                fed.replies.extend_from_slice(self.cancel());
                 continue;
             };
-            if let Some((mime, data)) = self.answer(&message, &mut fed.replies) {
-                let (done, typed) = deliver(mime, &data, remote).await;
-                fed.replies.extend_from_slice(done);
-                fed.typed.extend_from_slice(&typed);
+            if let Some(message) = self.assemble(frame, &mut fed.replies) {
+                self.answer(message, target, &mut fed).await;
             }
         }
         fed
     }
 
-    /// The frames in `bytes`, everything else appended to `keys`.
-    fn split(&mut self, bytes: &[u8], keys: &mut Vec<u8>) -> Vec<Frame> {
+    /// None marks an oversized frame so we never stage a truncated file.
+    fn split(&mut self, bytes: &[u8], keys: &mut Vec<u8>) -> Vec<Option<Frame>> {
         let mut data = std::mem::take(&mut self.held);
         data.extend_from_slice(bytes);
         let mut frames = Vec::new();
@@ -255,7 +309,9 @@ impl Dnd {
                     at += skip;
                     if end.is_some() {
                         if let Scan::Frame(body) = std::mem::take(scan) {
-                            frames.push(Frame::parse(&body));
+                            frames.push(Some(Frame::parse(&body)));
+                        } else {
+                            frames.push(None);
                         }
                     } else if skip < rest.len() {
                         // Keep the lone ESC for the next read.
@@ -269,16 +325,41 @@ impl Dnd {
     }
 
     /// A whole message once its last chunk is in.
-    fn assemble(&mut self, frame: Frame) -> Option<Frame> {
-        if matches!(frame.kind(), "q" | "Q") && self.chunked.is_none() {
-            return Some(frame);
+    fn assemble(&mut self, frame: Frame, replies: &mut Vec<u8>) -> Option<Frame> {
+        // A read error can interrupt a file after several complete chunks.
+        // Never append its text (or a different file's data) to that file.
+        if matches!(frame.kind(), "r" | "R")
+            && !self.pending.as_ref().is_some_and(|p| p.matches(&frame))
+        {
+            return None;
         }
-        let more = frame.more();
+        if matches!(frame.kind(), "M" | "R")
+            && self
+                .chunked
+                .as_ref()
+                .is_some_and(|first| first.kind() != frame.kind())
+        {
+            self.chunked = None;
+        }
+        // Kitty sends each 3072-byte file read as a separate m=0
+        // message. After a full block wait for the next block or empty
+        // EOF. Other terminals can send one message split with m=1.
+        let file_stream = match &self.chunked {
+            Some(first) => !first.more(),
+            None => frame.kind() == "r" && frame.get("y").is_some() && frame.payload.len() == 4096,
+        };
+        let more = frame.more() || (file_stream && !frame.payload.is_empty());
         let message = match self.chunked.take() {
             Some(mut first) => {
+                // Continuations may carry only m (and an optional client id).
+                for key in ["t", "x", "y", "X", "Y"] {
+                    if frame.get(key).is_some() && frame.get(key) != first.get(key) {
+                        replies.extend_from_slice(self.cancel());
+                        return None;
+                    }
+                }
                 if first.payload.len() + frame.payload.len() > MAX_TRANSFER {
-                    // Too much: throw the whole transfer away.
-                    self.pending = None;
+                    replies.extend_from_slice(self.cancel());
                     return None;
                 }
                 first.payload.extend_from_slice(&frame.payload);
@@ -294,73 +375,207 @@ impl Dnd {
         }
     }
 
-    /// Answer `message` into `replies`; a finished drop's MIME type and
-    /// decoded data, to upload before the drop is reported done.
-    fn answer(
-        &mut self,
-        message: &Frame,
-        replies: &mut Vec<u8>,
-    ) -> Option<(&'static str, Vec<u8>)> {
+    async fn answer(&mut self, message: Frame, target: &impl Destination, fed: &mut Fed) {
         match message.kind() {
             "m" => {
                 if message.int("x") == Some(-1) || message.int("y") == Some(-1) {
-                    // The drag left the window.
                     self.hover.clear();
-                    return None;
+                    return;
                 }
                 if !message.payload.is_empty() {
                     self.hover = mimes(&message.payload);
                 }
                 match preferred(&self.hover) {
-                    Some((_, mime)) => reply(replies, &format!("t=m:o=1;{mime}")),
-                    None => reply(replies, "t=m:o=0"),
+                    Some((_, mime)) => reply(&mut fed.replies, &format!("t=m:o=1;{mime}")),
+                    None => reply(&mut fed.replies, "t=m:o=0"),
                 }
-                None
             }
             "M" => {
                 self.hover.clear();
-                match preferred(&mimes(&message.payload)) {
-                    Some((index, mime)) => {
-                        let index = index as i64 + 1;
-                        self.pending = Some((index, mime));
-                        reply(replies, &format!("t=r:x={index}"));
-                    }
-                    None => {
-                        self.pending = None;
-                        reply(replies, "t=r:o=0");
-                    }
-                }
-                None
+                self.pending = Pending::start(&mimes(&message.payload), &mut fed.replies);
             }
-            "R" => {
-                self.pending = None;
-                None
-            }
-            "r" => {
-                let (index, mime) = self.pending?;
-                if message.int("x") != Some(index) || message.get("y").is_some() {
-                    return None;
-                }
-                self.pending = None;
-                // Padding is optional: decode without it.
-                let encoded: Vec<u8> = message
-                    .payload
-                    .iter()
-                    .copied()
-                    .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
-                    .collect();
-                let data = base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded);
-                match data {
-                    Ok(data) if !data.is_empty() => Some((mime, data)),
-                    _ => {
-                        reply(replies, "t=r:o=0");
-                        None
+            "R" | "r" => {
+                if let Some(mut pending) = self.pending.take() {
+                    if pending.receive(message, target, fed).await {
+                        self.pending = Some(pending);
+                    } else {
+                        pending.finish(fed);
                     }
                 }
             }
-            _ => None,
+            _ => {}
         }
     }
+}
+
+// Request one item at a time. This preserves URI order even when some
+// items need a round trip and others can be pasted immediately.
+struct Pending {
+    x: i64,
+    reading: Reading,
+    png: Option<i64>,
+    remaining: std::vec::IntoIter<(i64, PathBuf)>,
+    paths: Vec<String>,
+}
+
+enum Reading {
+    Uris,
+    File { y: i64, name: String },
+    Png { name: String },
+}
+
+fn png_name() -> String {
+    format!("drop-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S"))
+}
+
+impl Pending {
+    fn start(offered: &[String], replies: &mut Vec<u8>) -> Option<Self> {
+        let Some((index, mime)) = preferred(offered) else {
+            replies.extend_from_slice(CANCEL);
+            return None;
+        };
+        let x = index as i64 + 1;
+        reply(replies, &format!("t=r:x={x}"));
+        let reading = if mime == "text/uri-list" {
+            Reading::Uris
+        } else {
+            Reading::Png { name: png_name() }
+        };
+        Some(Self {
+            x,
+            reading,
+            png: offered
+                .iter()
+                .position(|m| m == "image/png")
+                .map(|i| i as i64 + 1),
+            remaining: Default::default(),
+            paths: Vec::new(),
+        })
+    }
+
+    fn matches(&self, frame: &Frame) -> bool {
+        frame.int("x") == Some(self.x)
+            && frame.get("Y").is_none()
+            && match self.reading {
+                Reading::File { y, .. } => frame.int("y") == Some(y),
+                _ => frame.get("y").is_none(),
+            }
+    }
+
+    /// True while waiting on another terminal response.
+    async fn receive(&mut self, message: Frame, target: &impl Destination, fed: &mut Fed) -> bool {
+        let failed = message.kind() == "R" || message.payload.is_empty();
+        match &self.reading {
+            Reading::Uris => {
+                let (count, files) = if failed {
+                    (0, Vec::new())
+                } else {
+                    let Some(data) = decode(message.payload) else {
+                        return false;
+                    };
+                    file_paths(&data)
+                };
+                if count > 1 {
+                    // A single PNG cannot identify one of several entries.
+                    self.png = None;
+                } else if files.is_empty() {
+                    return self.request_png(png_name(), fed);
+                }
+                self.remaining = files.into_iter();
+            }
+            Reading::File { .. } if message.get("X").is_some_and(|kind| kind != "0") => {
+                // X=1 carries a symlink target. Other nonzero values
+                // are directory handles, never file content.
+                if let Some(handle) = message.int("X")
+                    && handle != 1
+                {
+                    reply(&mut fed.replies, &format!("t=r:Y={handle}"));
+                }
+            }
+            Reading::File { name, .. } if failed && self.png.is_some() => {
+                return self.request_png(name.clone(), fed);
+            }
+            Reading::File { name, .. } | Reading::Png { name } => {
+                if !failed
+                    && let Some(data) = decode(message.payload)
+                    && data.len() as u64 <= MAX_SESSION_DROP_BYTES
+                {
+                    match target.upload_bytes(name.clone(), &data).await {
+                        Ok(path) => self.paths.push(path),
+                        Err(error) => tracing::debug!(%error, "a dropped file did not upload"),
+                    }
+                }
+            }
+        }
+        self.advance(target, fed).await
+    }
+
+    // Some terminals still honor a MIME request after t=R.
+    fn request_png(&mut self, name: String, fed: &mut Fed) -> bool {
+        let Some(x) = self.png.take() else {
+            return false;
+        };
+        self.x = x;
+        self.reading = Reading::Png { name };
+        reply(&mut fed.replies, &format!("t=r:x={x}"));
+        true
+    }
+
+    async fn advance(&mut self, target: &impl Destination, fed: &mut Fed) -> bool {
+        for (y, path) in self.remaining.by_ref() {
+            // Do not stat the file first. The terminal may be the only
+            // process that can see a promised file or screenshot.
+            if !is_ephemeral_system_drop(&path).await {
+                match target.ordinary_path(&path).await {
+                    Ok(Some(path)) => {
+                        self.paths.push(path);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "a dropped path could not be used");
+                        continue;
+                    }
+                }
+            }
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|name| crate::transfer::valid_name(name))
+            else {
+                continue;
+            };
+            self.reading = Reading::File {
+                y,
+                name: name.to_owned(),
+            };
+            reply(&mut fed.replies, &format!("t=r:x={}:y={y}", self.x));
+            return true;
+        }
+        false
+    }
+
+    fn finish(self, fed: &mut Fed) {
+        if self.paths.is_empty() {
+            fed.replies.extend_from_slice(CANCEL);
+            return;
+        }
+        reply(&mut fed.replies, "t=r:o=1");
+        let quoted: Vec<_> = self.paths.iter().map(|path| shell_quote(path)).collect();
+        fed.typed
+            .extend_from_slice(format!("\x1b[200~{}\x1b[201~ ", quoted.join(" ")).as_bytes());
+    }
+}
+
+fn decode(mut payload: Vec<u8>) -> Option<Vec<u8>> {
+    payload.retain(|b| !b.is_ascii_whitespace());
+    while payload.last() == Some(&b'=') {
+        payload.pop();
+    }
+    let data = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(payload)
+        .ok()?;
+    (!data.is_empty()).then_some(data)
 }
 
 fn reply(replies: &mut Vec<u8>, body: &str) {
@@ -386,54 +601,40 @@ fn preferred(offered: &[String]) -> Option<(usize, &'static str)> {
     })
 }
 
-/// Upload a finished drop: the completion code for the terminal and the
-/// paste of the staged paths.
-async fn deliver(mime: &str, data: &[u8], remote: &RemoteDrop) -> (&'static [u8], Vec<u8>) {
-    let mut staged = Vec::new();
-    if mime == "text/uri-list" {
-        // A promised file (macOS) exists only while the drop is open: every
-        // upload ends before the drop is reported done.
-        for path in file_paths(data) {
-            let prepared = tokio::task::spawn_blocking(move || {
-                crate::transfer::Prepared::from_path(&path, |_| {})
-            })
-            .await;
-            let Ok(Ok(prepared)) = prepared else {
-                continue;
-            };
-            match remote.upload(prepared).await {
-                Ok(path) => staged.push(path),
-                Err(error) => {
-                    tracing::debug!(error = %format!("{error:#}"), "a dropped item did not upload");
-                }
-            }
-        }
-    } else if data.len() as u64 <= crate::transfer::MAX_SESSION_DROP_BYTES {
-        let name = format!("drop-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        match remote.upload_bytes(name, data).await {
-            Ok(path) => staged.push(path),
-            Err(error) => {
-                tracing::debug!(error = %format!("{error:#}"), "a dropped image did not upload");
-            }
-        }
+/// Match Senate.app's Attachments.isEphemeralSystemDrop, including aliases.
+async fn is_ephemeral_system_drop(path: &Path) -> bool {
+    fn lent(path: &Path) -> bool {
+        path.components().any(|part| {
+            let part = part.as_os_str().as_encoded_bytes();
+            part.eq_ignore_ascii_case(b"temporaryitems")
+                || part
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"nsird_"))
+        })
     }
-    if staged.is_empty() {
-        return (b"\x1b]72;t=r:o=0\x1b\\", Vec::new());
-    }
-    let quoted: Vec<String> = staged.iter().map(|path| shell_quote(path)).collect();
-    let typed = format!("\x1b[200~{}\x1b[201~ ", quoted.join(" "));
-    (b"\x1b]72;t=r:o=1\x1b\\", typed.into_bytes())
+    lent(path)
+        || tokio::fs::canonicalize(path)
+            .await
+            .is_ok_and(|resolved| lent(&resolved))
 }
 
-/// The existing local files and folders an RFC 2483 URI list names.
-fn file_paths(list: &[u8]) -> Vec<PathBuf> {
-    String::from_utf8_lossy(list)
-        .lines()
-        .map(|line| line.trim_end_matches('\r').trim())
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(file_path)
-        .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file() || meta.is_dir()))
-        .collect()
+/// Count all URI entries before filtering. OSC 72 indexes include non-file
+/// URIs, but exclude comments and blank lines.
+fn file_paths(list: &[u8]) -> (usize, Vec<(i64, PathBuf)>) {
+    let mut count = 0;
+    let mut files = Vec::new();
+    for line in String::from_utf8_lossy(list).lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        count += 1;
+        if let Some(path) = file_path(line)
+            && !path.to_string_lossy().chars().any(char::is_control)
+        {
+            files.push((count as i64, path));
+        }
+    }
+    (count, files)
 }
 
 /// The path of a `file://` URI on this machine.
@@ -501,7 +702,7 @@ mod tests {
         let mut keys = Vec::new();
         let mut frames = Vec::new();
         for read in reads {
-            frames.extend(dnd.split(read, &mut keys));
+            frames.extend(dnd.split(read, &mut keys).into_iter().flatten());
         }
         (keys, frames)
     }
@@ -554,76 +755,290 @@ mod tests {
         assert_eq!(keys, b"typed");
     }
 
-    fn answers(dnd: &mut Dnd, frames: &[&[u8]]) -> (Vec<u8>, Option<(&'static str, Vec<u8>)>) {
-        let mut replies = Vec::new();
-        let mut done = None;
-        for frame in frames {
-            let mut keys = Vec::new();
-            for frame in dnd.split(frame, &mut keys) {
-                if let Some(message) = dnd.assemble(frame) {
-                    done = dnd.answer(&message, &mut replies).or(done);
-                }
-            }
-            assert!(keys.is_empty());
-        }
-        (replies, done)
+    #[derive(Default)]
+    struct Local {
+        uploads: std::cell::RefCell<Vec<(String, Vec<u8>)>>,
     }
 
-    #[test]
-    fn hover_drop_and_chunked_data_are_answered_by_the_protocol() {
+    impl Destination for Local {
+        async fn upload_bytes(&self, name: String, data: &[u8]) -> anyhow::Result<String> {
+            self.uploads
+                .borrow_mut()
+                .push((name.clone(), data.to_vec()));
+            Ok(format!("/drops/session/{name}"))
+        }
+    }
+
+    fn data(meta: &str, payload: &[u8]) -> Vec<u8> {
+        let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(payload);
+        format!("\x1b]72;t=r:{meta};{encoded}\x1b\\").into_bytes()
+    }
+
+    #[tokio::test]
+    async fn hover_drop_and_chunked_data_are_answered_by_the_protocol() {
         let mut dnd = Dnd::default();
-        let (replies, _) = answers(
-            &mut dnd,
-            &[b"\x1b]72;t=m:x=3:y=4;text/plain image/png text/uri-list\x1b\\"],
-        );
-        assert_eq!(replies, b"\x1b]72;t=m:o=1;text/uri-list\x1b\\");
-        // A later move without a list keeps the first one's.
-        let (replies, _) = answers(&mut dnd, &[b"\x1b]72;t=m:x=5:y=4\x1b\\"]);
-        assert_eq!(replies, b"\x1b]72;t=m:o=1;text/uri-list\x1b\\");
-        let (replies, _) = answers(&mut dnd, &[b"\x1b]72;t=m:x=-1:y=-1\x1b\\"]);
-        assert!(replies.is_empty());
-        let (replies, _) = answers(&mut dnd, &[b"\x1b]72;t=m:x=1:y=1;text/plain\x1b\\"]);
-        assert_eq!(replies, b"\x1b]72;t=m:o=0\x1b\\");
+        let local = Local::default();
+        for (frame, reply) in [
+            (
+                "t=m:x=3:y=4;text/plain image/png text/uri-list",
+                "t=m:o=1;text/uri-list",
+            ),
+            ("t=m:x=5:y=4", "t=m:o=1;text/uri-list"),
+            ("t=m:x=-1:y=-1", ""),
+            ("t=m:x=1:y=1;text/plain", "t=m:o=0"),
+            ("t=M;text/plain", "t=r:o=0"),
+            ("t=M:x=1:y=1;text/plain image/png", "t=r:x=2"),
+        ] {
+            let fed = dnd
+                .feed(format!("\x1b]72;{frame}\x1b\\").as_bytes(), &local)
+                .await;
+            let expected = if reply.is_empty() {
+                String::new()
+            } else {
+                format!("\x1b]72;{reply}\x1b\\")
+            };
+            assert_eq!(fed.replies, expected.as_bytes());
+            assert!(fed.keys.is_empty() && fed.typed.is_empty());
+        }
+        let fed = dnd.feed(b"\x1b]72;t=r:x=2:m=1;iVBO\x1b\\\x1b]72;m=1;RyBkYXRh\x1b\\\x1b]72;t=r:x=2:m=0;\x1b\\", &local).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        let uploads = local.uploads.borrow();
+        assert_eq!(uploads[0].1, b"\x89PNG data");
+        assert!(uploads[0].0.ends_with(".png"));
+    }
 
-        let (replies, _) = answers(
-            &mut dnd,
-            &[b"\x1b]72;t=M:x=1:y=1;text/plain image/png\x1b\\"],
-        );
-        assert_eq!(replies, b"\x1b]72;t=r:x=2\x1b\\");
-        let encoded = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG data");
-        let (head, tail) = encoded.split_at(4);
-        // Data chunks, then an empty last chunk.
-        let first = format!("\x1b]72;t=r:x=2:m=1;{head}\x1b\\");
-        let second = format!("\x1b]72;m=1;{tail}\x1b\\");
-        let (replies, done) = answers(
-            &mut dnd,
-            &[
-                first.as_bytes(),
-                second.as_bytes(),
-                b"\x1b]72;t=r:x=2:m=0;\x1b\\",
-            ],
-        );
-        assert!(replies.is_empty());
-        assert_eq!(done, Some(("image/png", b"\x89PNG data".to_vec())));
+    const SHOT: &str = "file:///var/folders/bs/x/T/TemporaryItems/NSIRD_screencaptureui_f8O8ix/Screenshot%202026-12-16%20at%203.26.32%20AM.png";
+    const NAME: &str = "Screenshot 2026-12-16 at 3.26.32 AM.png";
 
-        // One chunk with the data, unpadded; a stray empty end is ignored.
-        let (replies, _) = answers(&mut dnd, &[b"\x1b]72;t=M;text/uri-list\x1b\\"]);
-        assert_eq!(replies, b"\x1b]72;t=r:x=1\x1b\\");
-        let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(b"file:///tmp/a\r\n");
-        let frame = format!("\x1b]72;t=r:x=1;{encoded}\x1b\\");
-        let (_, done) = answers(&mut dnd, &[frame.as_bytes(), b"\x1b]72;t=r:x=1;\x1b\\"]);
-        assert_eq!(done, Some(("text/uri-list", b"file:///tmp/a\r\n".to_vec())));
+    #[tokio::test]
+    async fn only_system_drop_components_are_ephemeral() {
+        assert!(is_ephemeral_system_drop(&file_path(SHOT).unwrap()).await);
+        for path in [
+            "/private/var/folders/T/tEMPoraryITEMS/shot",
+            "/tmp/NsIrD_test/shot",
+        ] {
+            assert!(is_ephemeral_system_drop(Path::new(path)).await);
+        }
+        for path in [
+            "/tmp/foo.png",
+            "/work/TemporaryItems2/x",
+            "/work/fooNSIRD_y",
+            "/work/src/main.rs",
+        ] {
+            assert!(!is_ephemeral_system_drop(Path::new(path)).await);
+        }
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("private/var/folders/T/TemporaryItems");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join(NAME), b"x").unwrap();
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(real, &alias).unwrap();
+            assert!(is_ephemeral_system_drop(&alias.join(NAME)).await);
+        }
+    }
 
-        // An error ends the drop: later data is not taken.
-        answers(&mut dnd, &[b"\x1b]72;t=M;text/uri-list\x1b\\"]);
-        let (_, done) = answers(
-            &mut dnd,
-            &[b"\x1b]72;t=R:x=1;EPERM\x1b\\", frame.as_bytes()],
+    async fn offer(dnd: &mut Dnd, target: &impl Destination, uris: &str) -> Fed {
+        let fed = dnd
+            .feed(b"\x1b]72;t=M;text/uri-list image/png\x1b\\", target)
+            .await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:x=1\x1b\\");
+        dnd.feed(&data("x=1", uris.as_bytes()), target).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_local_file_and_folder_use_original_paths_without_upload() {
+        let local = LocalDrop {
+            daemon_socket: PathBuf::new(),
+            host_id: senate_core::EventId::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("it's here");
+        std::fs::write(&file, b"x").unwrap();
+        let list = format!(
+            "file://{}/it%27s%20here\r\nfile://{}",
+            dir.path().display(),
+            dir.path().display()
         );
-        assert_eq!(done, None);
+        let fed = offer(&mut Dnd::default(), &local, &list).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        assert_eq!(
+            fed.typed,
+            format!(
+                "\x1b[200~{} {}\x1b[201~ ",
+                shell_quote(file.to_str().unwrap()),
+                shell_quote(dir.path().to_str().unwrap())
+            )
+            .as_bytes()
+        );
+    }
 
-        let (replies, _) = answers(&mut dnd, &[b"\x1b]72;t=M;text/plain\x1b\\"]);
-        assert_eq!(replies, b"\x1b]72;t=r:o=0\x1b\\");
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_local_drop_preserves_order_and_original_uri_indexes() {
+        let local = Local::default();
+        let mut dnd = Dnd::default();
+        let uris =
+            format!("# comment\nfile:///tmp/a%20b\n\nhttps://example.org/\n{SHOT}\nfile:///tmp/c");
+        let fed = offer(&mut dnd, &local, &uris).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:x=1:y=3\x1b\\");
+        assert!(fed.typed.is_empty());
+        // Stray end of the list and data for another y must not finish the file.
+        assert_eq!(
+            dnd.feed(b"\x1b]72;t=r:x=1;\x07\x1b]72;t=r:x=1:y=2;YWJj\x07", &local)
+                .await,
+            Fed::default()
+        );
+        assert_eq!(
+            dnd.feed(&data("x=1:y=3:m=1", b"abc"), &local).await,
+            Fed::default()
+        );
+        let fed = dnd.feed(&data("x=1:y=3:m=0", b"def"), &local).await;
+        assert_eq!(
+            *local.uploads.borrow(),
+            [(NAME.to_owned(), b"abcdef".to_vec())]
+        );
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        assert_eq!(
+            fed.typed,
+            format!("\x1b[200~'/tmp/a b' '/drops/session/{NAME}' /tmp/c\x1b[201~ ").as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn kitty_full_file_blocks_wait_for_eof() {
+        let local = Local::default();
+        let mut dnd = Dnd::default();
+        assert_eq!(
+            offer(&mut dnd, &local, SHOT).await.replies,
+            b"\x1b]72;t=r:x=1:y=1\x1b\\"
+        );
+        for byte in [1, 2] {
+            assert_eq!(
+                dnd.feed(&data("x=1:y=1:m=0", &[byte; 3072]), &local).await,
+                Fed::default()
+            );
+        }
+        assert_eq!(
+            dnd.feed(&data("x=1:y=1:m=0", b"last"), &local).await,
+            Fed::default()
+        );
+        let fed = dnd.feed(b"\x1b]72;t=r:x=1:y=1\x1b\\", &local).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        assert_eq!(
+            local.uploads.borrow()[0].1,
+            [&[1; 3072][..], &[2; 3072], b"last"].concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_single_file_can_fall_back_to_png_on_error_or_empty_response() {
+        let local = Local::default();
+        let mut dnd = Dnd::default();
+        for error in [
+            b"\x1b]72;t=R:x=1:y=1;EPERM\x07".as_slice(),
+            b"\x1b]72;t=r:x=1:y=1;\x07",
+        ] {
+            offer(&mut dnd, &local, SHOT).await;
+            assert_eq!(
+                dnd.feed(error, &local).await.replies,
+                b"\x1b]72;t=r:x=2\x1b\\"
+            );
+            let fed = dnd.feed(&data("x=2", b"png"), &local).await;
+            assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+            assert_eq!(
+                fed.typed,
+                format!("\x1b[200~'/drops/session/{NAME}'\x1b[201~ ").as_bytes()
+            );
+        }
+        assert_eq!(local.uploads.borrow().len(), 2);
+        offer(&mut dnd, &local, &format!("{SHOT}\n{SHOT}")).await;
+        assert_eq!(
+            dnd.feed(b"\x1b]72;t=R:x=1:y=1;EIO\x07", &local)
+                .await
+                .replies,
+            b"\x1b]72;t=r:x=1:y=2\x1b\\"
+        );
+        assert_eq!(
+            dnd.feed(b"\x1b]72;t=R:x=1:y=2;EIO\x07", &local)
+                .await
+                .replies,
+            CANCEL
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunked_read_never_stages_partial_data() {
+        let local = Local::default();
+        let mut dnd = Dnd::default();
+        offer(&mut dnd, &local, SHOT).await;
+        dnd.feed(&data("x=1:y=1:m=1", b"abc"), &local).await;
+        let fed = dnd.feed(b"\x1b]72;t=R:x=1:y=1;EIO\x07", &local).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:x=2\x1b\\");
+        dnd.feed(&data("x=2", b"png"), &local).await;
+        assert_eq!(
+            *local.uploads.borrow(),
+            [(NAME.to_owned(), b"png".to_vec())]
+        );
+
+        offer(&mut dnd, &local, SHOT).await;
+        dnd.feed(&data("x=1:y=1:m=1", b"abc"), &local).await;
+        let fed = dnd.feed(&data("x=1:y=1", &[0; MAX_FRAME]), &local).await;
+        assert_eq!(fed.replies, CANCEL);
+        assert!(fed.keys.is_empty() && fed.typed.is_empty());
+        assert_eq!(local.uploads.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_uri_list_can_still_offer_a_raw_image() {
+        let local = Local::default();
+        let mut dnd = Dnd::default();
+        assert_eq!(
+            offer(&mut dnd, &local, "").await.replies,
+            b"\x1b]72;t=r:x=2\x1b\\"
+        );
+        let fed = dnd.feed(&data("x=2", b"png"), &local).await;
+        assert_eq!(fed.replies, b"\x1b]72;t=r:o=1\x1b\\");
+        assert!(local.uploads.borrow()[0].0.ends_with(".png"));
+    }
+
+    #[tokio::test]
+    async fn refuse_directory_symlink_stalled_and_failed_reads() {
+        let local = Local::default();
+        let mut dnd = Dnd::default();
+        for (extra, expected) in [
+            ("X=1", CANCEL),
+            ("X=42", b"\x1b]72;t=r:Y=42\x1b\\\x1b]72;t=r:o=0\x1b\\"),
+        ] {
+            offer(&mut dnd, &local, SHOT).await;
+            let fed = dnd
+                .feed(&data(&format!("x=1:y=1:{extra}"), b"other"), &local)
+                .await;
+            assert_eq!(fed.replies, expected);
+            assert!(fed.typed.is_empty());
+        }
+        offer(&mut dnd, &local, SHOT).await;
+        assert!(dnd.in_frame());
+        dnd.feed(&data("x=1:y=1:m=1", b"abc"), &local).await;
+        assert!(dnd.in_frame());
+        assert_eq!(dnd.abandon(), CANCEL);
+        assert!(!dnd.in_frame());
+        assert_eq!(
+            dnd.feed(&data("x=1:y=1", b"late"), &local).await,
+            Fed::default()
+        );
+        dnd.feed(b"\x1b]72;t=M;text/uri-list\x07", &local).await;
+        assert_eq!(
+            dnd.feed(b"\x1b]72;t=R:x=1;EIO\x07", &local).await.replies,
+            CANCEL
+        );
+        assert_eq!(
+            dnd.feed(&data("x=1", SHOT.as_bytes()), &local).await,
+            Fed::default()
+        );
+        assert!(local.uploads.borrow().is_empty());
     }
 
     #[test]
@@ -643,13 +1058,13 @@ mod tests {
             format!("file://{host}{encoded}")
         };
         let list = format!(
-            "# a comment\r\n{}\r\n\r\n{}\nfile://elsewhere/etc/hosts\nhttps://example.com/x\nfile:///no/such/senate/file\n",
+            "# a comment\r\n{}\r\n\r\n{}\nfile://elsewhere/etc/hosts\nhttps://example.com/x\nfile:///tmp/a%1B%5B201~\n",
             file_uri("", &file),
             file_uri("localhost", dir.path())
         );
         assert_eq!(
             file_paths(list.as_bytes()),
-            vec![file, dir.path().to_path_buf()]
+            (5, vec![(1, file), (2, dir.path().to_path_buf())])
         );
     }
 

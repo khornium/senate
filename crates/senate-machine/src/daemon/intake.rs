@@ -1247,10 +1247,27 @@ impl Shared {
             Some(session) => workspace_hints(&session.cwd).await,
             None => (None, None),
         };
+        let on_demand = sessions.is_empty()
+            && self.config.hibernation.wake_on_message
+            && self.store.paused(agent).ok().flatten().is_some_and(|p| {
+                &p.committee == committee
+                    && matches!(
+                        p.phase,
+                        Some(
+                            crate::ipc::Hibernation::Hibernated
+                                | crate::ipc::Hibernation::Waking
+                                | crate::ipc::Hibernation::Hibernating
+                        )
+                    )
+            });
         let beat = Heartbeat {
             dir,
             branch,
-            hosted: self.hosted(&sessions),
+            hosted: if on_demand {
+                Some(true)
+            } else {
+                self.hosted(&sessions)
+            },
             paused: false,
             agent: agent.clone(),
             sessions: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
@@ -1733,6 +1750,337 @@ mod tests {
 
     /// A hosted Claude session of `agent` on `project`, its host, and the
     /// host's owner lock (held while it runs).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_codex_terminal_loses_its_backend() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let temp = crate::testenv::short_tempdir()?;
+        let home = temp.path();
+        let paths = Paths::new(home);
+        let shared = conference_fixture(home);
+        let id = EventId::new();
+        let dir = crate::host::directory(&paths, &id);
+        std::fs::create_dir_all(&dir)?;
+        let owner = std::fs::File::create(dir.join("owner"))?;
+        owner.lock()?;
+        let control = tokio::net::UnixListener::bind(dir.join("ctl"))?;
+        let project = "project".parse()?;
+        let mut row = conference_session(home, &"codex-123".parse()?, &project);
+        row.runtime = Runtime::Codex;
+        let session = shared.store.register_hosted_session(
+            &row,
+            &id,
+            &project,
+            crate::state::HostedRegistration {
+                review_mode: None,
+                cursor: None,
+                model: &Default::default(),
+                private_codex: true,
+                project: Default::default(),
+            },
+        )?;
+        let rpc = crate::host::codex_backend::socket(&paths, &id);
+        std::fs::create_dir_all(rpc.parent().unwrap())?;
+        let backend = tokio::net::UnixListener::bind(&rpc)?;
+        shared.reconcile_orphaned_codex_hosts().await?;
+        drop(backend);
+        std::fs::remove_file(rpc)?;
+        // The old terminal missed EOF. Even pruning leaves its row live.
+        shared.prune_stopped_codex_backends()?;
+        assert!(
+            shared
+                .store
+                .session(&session.session_id)?
+                .unwrap()
+                .is_live()
+        );
+        let terminal = async {
+            let (mut stream, _) = control.accept().await.unwrap();
+            let mut request = String::new();
+            tokio::io::BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            assert!(request.contains("unconfirmed_audit"));
+            drop(owner);
+            stream.write_all(&[1, 1]).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(shared.reconcile_orphaned_codex_hosts(), terminal);
+            result
+        })
+        .await??;
+        assert!(
+            !shared
+                .store
+                .session(&session.session_id)?
+                .unwrap()
+                .is_live()
+        );
+        assert!(shared.store.codex_backend(&session.session_id)?.is_none());
+        assert!(shared.store.paused(&session.agent)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hibernation_crash_boundaries_reopen_the_database() -> anyhow::Result<()> {
+        use crate::{ipc::Hibernation::*, state::ItemStatus};
+        let home = tempfile::tempdir()?;
+        let agent = "claude-sleep".parse()?;
+        let project = "project".parse()?;
+        let reopen = || -> anyhow::Result<_> {
+            let next = conference_fixture(home.path());
+            next.recover_hibernation()?;
+            Ok(next)
+        };
+        // 1. No intent. The original owner remains authoritative.
+        let shared = reopen()?;
+        let (s, id, owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        drop(shared);
+        let shared = reopen()?;
+        assert_eq!(
+            shared.checked_live_sessions()?.as_slice(),
+            std::slice::from_ref(&s)
+        );
+        assert!(shared.store.paused(&agent)?.is_none());
+        // 2. Intent committed but the stop never reached the host.
+        assert!(shared.store.begin_hibernation(&s, &id)?);
+        drop(shared);
+        let shared = reopen()?;
+        assert!(shared.store.paused(&agent)?.is_none());
+        // 3. Owner exited without an end hook or final phase write.
+        assert!(shared.store.begin_hibernation(&s, &id)?);
+        drop(owner);
+        drop(shared);
+        let shared = reopen()?;
+        let p = shared.store.paused(&agent)?.unwrap();
+        assert_eq!(p.phase, Some(Hibernated));
+        assert!(shared.checked_live_sessions()?.is_empty());
+        // 4. A durable question arrives while the whole committee sleeps.
+        let event = NewEvent::new(project.clone(), Kind::Question, Address::Speaker, "wake")
+            .to(Address::senator(&agent))
+            .into_event(Seq(5), chrono::Utc::now());
+        shared.store.enqueue(&agent, &event)?;
+        drop(shared);
+        let shared = reopen()?;
+        assert_eq!(shared.store.paused(&agent)?.as_ref(), Some(&p));
+        assert!(
+            shared
+                .desired_seats()?
+                .contains(&(agent.clone(), project.clone()))
+        );
+        // 5. Claim written, no host launched.
+        assert!(shared.store.transition_sleep(&p, Some(Waking))?);
+        drop(shared);
+        let shared = reopen()?;
+        assert_eq!(shared.store.paused(&agent)?.as_ref(), Some(&p));
+        // 6. A provisional binding may still have an owner after daemon death.
+        assert!(shared.store.transition_sleep(&p, Some(Waking))?);
+        let (_, provisional, lock) = hosted_session(home.path(), &shared, &agent, &project)?;
+        let marker =
+            crate::host::directory(&Paths::new(home.path()), &provisional).join("unpublished");
+        std::fs::write(&marker, [])?;
+        drop(shared);
+        let shared = reopen()?;
+        assert!(shared.checked_live_sessions()?.is_empty());
+        assert_eq!(shared.store.paused(&agent)?.unwrap().phase, Some(Waking));
+        assert!(!shared.store.transition_sleep(&p, Some(Waking))?);
+        drop(lock);
+        shared.recover_hibernation()?;
+        let retry = shared.store.paused(&agent)?.unwrap();
+        assert_eq!(retry.phase, Some(Hibernated));
+        assert!(shared.store.transition_sleep(&retry, Some(Waking))?);
+        // 7. Publication succeeded. Adopt that host, preserve pending work.
+        let (fresh, _, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        drop(shared);
+        let shared = reopen()?;
+        assert!(shared.store.paused(&agent)?.is_none());
+        assert_eq!(
+            shared.checked_live_sessions()?.as_slice(),
+            std::slice::from_ref(&fresh)
+        );
+        let key = (agent.clone(), project.clone(), event.seq);
+        let keys = std::slice::from_ref(&key);
+        assert_eq!(shared.store.pending()?[0].key(), key);
+        assert_eq!(
+            shared
+                .store
+                .claim_inflight(keys, &fresh.session_id, fresh.incarnation)?,
+            keys
+        );
+        // 8. Transport injected the item before the daemon committed the ack.
+        drop(shared);
+        let shared = reopen()?;
+        let store = &shared.store;
+        assert_eq!(
+            store.begin_delivery_recovery()?,
+            [(agent.clone(), project.clone())]
+        );
+        assert!(store.pending()?.is_empty());
+        assert_eq!(
+            store.recovering_for(&agent, &project)?[0].status,
+            ItemStatus::Inflight
+        );
+        store.confirm_interrupted(&BTreeSet::from([key.clone()]))?;
+        store.resume_deliveries(&agent, &project)?;
+        assert_eq!(
+            store.item(&agent, &project, event.seq)?.unwrap().status,
+            ItemStatus::Delivered
+        );
+        assert!(
+            store
+                .claim_inflight(keys, &fresh.session_id, fresh.incarnation)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hibernation_refuses_each_kind_of_waiting_delivery() -> anyhow::Result<()> {
+        use crate::state::ItemStatus::*;
+        for kind in [Pending, Queued, Inflight] {
+            let home = tempfile::tempdir()?;
+            let shared = conference_fixture(home.path());
+            let agent = "claude-sleep".parse()?;
+            let project = "project".parse()?;
+            let (s, id, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+            let event = NewEvent::new(project.clone(), Kind::Question, Address::Speaker, "work")
+                .to(Address::senator(&agent))
+                .into_event(Seq(7), chrono::Utc::now());
+            let store = &shared.store;
+            let keys = [(agent.clone(), project.clone(), event.seq)];
+            store.enqueue(&agent, &event)?;
+            match kind {
+                Queued => {
+                    store.hold_pending_for_hooks(&keys, &s.session_id, s.incarnation)?;
+                }
+                Inflight => {
+                    store.claim_inflight(&keys, &s.session_id, s.incarnation)?;
+                }
+                _ => {}
+            }
+            assert_eq!(
+                store.item(&agent, &project, event.seq)?.unwrap().status,
+                kind
+            );
+            assert!(!store.begin_hibernation(&s, &id)?);
+            store.mark_read(&keys, &s.session_id, s.incarnation)?;
+            assert!(store.begin_hibernation(&s, &id)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hibernation_waking_shared_codex_admits_configured_runtime_and_rejects_unowned()
+    -> anyhow::Result<()> {
+        use crate::ipc::{Hibernation::*, HookEvent, HookReport};
+        let home = tempfile::tempdir()?;
+        let paths = Paths::new(home.path());
+        let codex_bin = std::env::current_exe()?.canonicalize()?;
+        std::fs::write(paths.config(), format!("[codex]\nbin = {codex_bin:?}\n"))?;
+        let shared = conference_fixture(home.path());
+        let front = Front::new(
+            shared.clone(),
+            shared.relay.clone(),
+            shared.watch.clone(),
+            Arc::default(),
+        );
+        let project: CommitteeId = "project".parse()?;
+
+        let setup_waking = |sid: &str, agent_str: &str, private_codex: bool| -> anyhow::Result<_> {
+            let agent: SenatorName = agent_str.parse()?;
+            let host_id = EventId::new();
+            let dir = crate::host::directory(&paths, &host_id);
+            std::fs::create_dir_all(&dir)?;
+            let lock = std::fs::File::create(dir.join("owner"))?;
+            lock.lock()?;
+            let mut upsert = conference_session(home.path(), &agent, &project);
+            upsert.session_id = sid.into();
+            upsert.runtime = Runtime::Codex;
+            let s = shared.store.register_hosted_session(
+                &upsert,
+                &host_id,
+                &project,
+                crate::state::HostedRegistration {
+                    review_mode: None,
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex,
+                    project: Default::default(),
+                },
+            )?;
+            assert!(shared.store.begin_hibernation(&s, &host_id)?);
+            shared.store.mark_host_gone(&s.session_id, &host_id)?;
+            let p = shared.store.paused(&agent)?.unwrap();
+            assert!(shared.store.transition_sleep(&p, Some(Hibernated))?);
+            let p = shared.store.paused(&agent)?.unwrap();
+            assert!(shared.store.transition_sleep(&p, Some(Waking))?);
+            Ok((s, lock))
+        };
+
+        let report_for = |sid: &str| HookReport {
+            event: HookEvent::SessionStart,
+            session_id: sid.into(),
+            cwd: home.path().to_path_buf(),
+            git_root: None,
+            branch: None,
+            committee_file: None,
+            agent_env: None,
+            agent_file: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Codex,
+            host: None,
+            source: Some("resume".into()),
+        };
+
+        // 1. Shared Codex in `Waking`: unrelated caller without `codex` in ancestry is refused,
+        //    while the configured shared `codex` runtime binary is admitted and recorded.
+        let (shared_seat, _shared_lock) = setup_waking(
+            "11111111-1111-4111-8111-111111111111",
+            "codex-shared",
+            false,
+        )?;
+        let shared_report = report_for(&shared_seat.session_id);
+        assert!(
+            front
+                .record_hook_owner(Some(std::process::id()), &shared_report, true)
+                .is_err()
+        );
+        let mut hook_child = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+        let hook_peer = hook_child.id();
+        let res = front.record_hook_owner(Some(hook_peer), &shared_report, true);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            shared
+                .store
+                .verified_native_owner(&shared_seat.session_id)?
+                .map(|p| p.pid),
+            Some(std::process::id())
+        );
+
+        // 2. Dedicated Codex in `Waking`: an external `codex` binary not owned by the dedicated
+        //    backend is refused (`expects_daemon_owner && !daemon_owned`).
+        let (ded_seat, _ded_lock) = setup_waking(
+            "22222222-2222-4222-8222-222222222222",
+            "codex-dedicated",
+            true,
+        )?;
+        let ded_report = report_for(&ded_seat.session_id);
+        assert!(
+            front
+                .record_hook_owner(Some(hook_peer), &ded_report, true)
+                .is_err()
+        );
+        let _ = hook_child.kill();
+        let _ = hook_child.wait();
+        Ok(())
+    }
+
     fn hosted_session(
         home: &Path,
         shared: &Shared,

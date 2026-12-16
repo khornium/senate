@@ -1042,6 +1042,7 @@ mod tests {
 
     fn status(streams: &[(&str, &str)]) -> StatusReply {
         StatusReply {
+            hibernation: Default::default(),
             self_built: false,
             unsafe_allow_mixed_app: false,
             managed_senators: vec![],

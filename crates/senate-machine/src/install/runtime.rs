@@ -112,7 +112,13 @@ async fn ensure_codex(
     apply: bool,
     l: Locale,
 ) -> Result<Option<String>, String> {
+    if !apply {
+        return Ok(None);
+    }
     let config = CodexConfig::load(config)?;
+    if config.hosted_app_server != crate::delivery::codex::HostedAppServer::Shared {
+        return Ok(None);
+    }
     let Transport::Proxy { program } = config.transport()? else {
         return Ok(None);
     };
@@ -145,32 +151,36 @@ async fn ensure_codex(
         DaemonAction::None => return Ok(None),
         DaemonAction::Defer => l.pick(
             format!("警告：有 Codex 会话仍在使用共享 app-server。结束会话后运行 `{RESTART}`。"),
-            format!("Warning: Codex has loaded sessions. After they close, run `{RESTART}`.")
+            format!("Warning: Codex has loaded sessions. After they close, run `{RESTART}`."),
         ),
-        DaemonAction::Bootstrap if !apply => l.pick(
-            "将运行 codex app-server daemon bootstrap，失败时改用 codex app-server daemon start。",
-            "Would run codex app-server daemon bootstrap, falling back to codex app-server daemon start."
-        ).into(),
         DaemonAction::Bootstrap => {
             if let Err(bootstrap) = daemon_command(&program, home, "bootstrap").await {
                 // Both verbs inherit the same Windows token and job restrictions.
                 if let Some(hint) = windows_launch_hint(&bootstrap, l) {
                     return Err(format!("{bootstrap}\n{hint}"));
                 }
-                daemon_command(&program, home, "start").await.map_err(|start| {
-                    let hint = windows_launch_hint(&start, l).unwrap_or_default();
-                    format!("{bootstrap}\n{start}\n{hint}").trim_end().to_owned()
-                })?;
+                daemon_command(&program, home, "start")
+                    .await
+                    .map_err(|start| {
+                        let hint = windows_launch_hint(&start, l).unwrap_or_default();
+                        format!("{bootstrap}\n{start}\n{hint}")
+                            .trim_end()
+                            .to_owned()
+                    })?;
             }
-            l.pick("Codex 共享 app-server 已启动。", "Started the shared Codex app-server.").into()
+            l.pick(
+                "Codex 共享 app-server 已启动。",
+                "Started the shared Codex app-server.",
+            )
+            .into()
         }
-        DaemonAction::Restart if !apply => l.pick(
-            format!("将运行 `{RESTART}`。"),
-            format!("Would run `{RESTART}`."),
-        ),
         DaemonAction::Restart => {
             daemon_command(&program, home, "restart").await?;
-            l.pick("Codex 共享 app-server 已重启。", "Restarted the shared Codex app-server.").into()
+            l.pick(
+                "Codex 共享 app-server 已重启。",
+                "Restarted the shared Codex app-server.",
+            )
+            .into()
         }
     };
     Ok(Some(message))

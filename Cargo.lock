@@ -23,6 +23,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agentamer"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be7aef9b8e11a59cfa72743b33c1b68bb5f666d062606b0354d4310659638b97"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pty-process",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "unicode-width",
+ "vt100",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2601,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "senate"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2641,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "senate-a2a"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2664,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "senate-acp"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2676,7 +2698,7 @@ dependencies = [
 
 [[package]]
 name = "senate-app-core"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2704,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "senate-bridge"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2746,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "senate-core"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2761,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "senate-e2e"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2784,8 +2806,9 @@ dependencies = [
 
 [[package]]
 name = "senate-ipc"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "async-trait",
  "dirs",
@@ -2806,10 +2829,11 @@ dependencies = [
 
 [[package]]
 name = "senate-log"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "libc",
  "rusqlite",
  "senate-core",
  "serde",
@@ -2822,8 +2846,9 @@ dependencies = [
 
 [[package]]
 name = "senate-machine"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "async-trait",
  "axum",
@@ -2885,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "senate-markdown"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "comrak",
  "senate-core",
@@ -2896,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2923,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-client"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2939,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-protocol"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -2949,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "senate-remote-admin"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2966,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "senate-scene"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "hex",
  "rustix",
@@ -2979,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "senate-server"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3012,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "senate-speaker"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "basis",
@@ -3034,14 +3059,14 @@ dependencies = [
 
 [[package]]
 name = "senate-uniffi-bindgen"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "senate-work"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "async-trait",
  "senate-core",
@@ -3056,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "senated"
-version = "0.37.2"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "async-trait",

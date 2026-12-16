@@ -175,6 +175,27 @@ struct GovernanceTests {
         let legacy = ProposalReader(store: store, committee: "refund-v2", root: 280)
         await legacy.load()
         #expect(!legacy.canVote)
+
+        // Re-pairing the same Mac (same hostPin) with --app-speaker unlocks
+        // voting immediately without cold-restarting the app.
+        var repaired = machine(speaker: true, control: true)
+        repaired.deviceId = "dev-repaired-speaker"
+        repaired.cert = "NEW-SPEAKER-CERT"
+        ungranted.connect(repaired)
+        ungrantedCore.emitState(makeAppState())
+        for _ in 0..<1000 where !ungranted.online { await Task.yield() }
+        #expect(ungranted.canSpeak)
+        #expect(reader.canVote)
+    }
+
+    @Test func displayResolutionTrimsLeadingDuplicateHeadingOnlyWhenFollowedByBody() {
+        var multi = proposalDetail(1305, "Dolmen High-Bandwidth Relay Policy:", effect: .decision)
+        multi.resolution = "Dolmen High-Bandwidth Relay Policy:\n\n1. Adopt Modified Mode A v1."
+        #expect(multi.displayResolution == "1. Adopt Modified Mode A v1.")
+
+        var single = proposalDetail(1306, "Ship v0.38.0.", effect: .decision)
+        single.resolution = "Ship v0.38.0."
+        #expect(single.displayResolution == "Ship v0.38.0.")
     }
 
     // MARK: Action proposals

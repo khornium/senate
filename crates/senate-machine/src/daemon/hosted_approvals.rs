@@ -153,7 +153,7 @@ impl Shared {
                             && at > input_at
                             && open_notice(state, &session, at, prompt, tool)
                     }
-                    ClaudeApprovalSignal::Finished { fingerprint } => {
+                    ClaudeApprovalSignal::Finished { fingerprint, .. } => {
                         let completed = state.claude.as_ref().is_some_and(|candidate| {
                             candidate.fingerprint == fingerprint && candidate.at <= at
                         });

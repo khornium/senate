@@ -108,7 +108,9 @@ pub(super) fn watch_tiles(
     let mut tiles: Vec<_> = rows
         .into_iter()
         .map(|row| {
-            let state = if row.paused {
+            let state = if let Some(phase) = row.hibernation {
+                State::Sleep(phase)
+            } else if row.paused {
                 State::Paused
             } else if !row.is_running() {
                 State::Stopped
@@ -992,7 +994,7 @@ async fn attach_where_hosted(
     )?;
     let senator = AliasName::bare(info.primary);
     let locale = BridgeConfig::locale_at(&paths.config());
-    let action = if info.paused {
+    let action = if info.paused && info.hibernation.is_none() {
         locale.pick(
             format!("正在恢复暂停的 {label}…"),
             format!("Resuming {label}…"),
@@ -1004,7 +1006,23 @@ async fn attach_where_hosted(
         )
     };
     eprintln!("{action}");
-    let native = if info.paused {
+    let sleeping = info.hibernation.is_some();
+    let native = if sleeping {
+        let reply: ipc::ResumeReply = ipc::request(
+            &paths.socket(),
+            &Request::Wake {
+                senator,
+                attach: Some(info.session_id),
+            },
+            Duration::from_secs(1),
+            REPLACE_TIMEOUT,
+        )
+        .await?;
+        reply.session_id.context(locale.pick(
+            "守护进程未返回唤醒后的会话 ID。",
+            "The daemon did not return the restored session ID.",
+        ))?
+    } else if info.paused {
         let reply: ipc::ResumeReply = ipc::request(
             &paths.socket(),
             &Request::Resume { senator },
@@ -1033,6 +1051,9 @@ async fn attach_where_hosted(
         reply.session_id
     };
     std::io::stdout().flush()?;
+    if sleeping {
+        eprintln!("{}", locale.pick("已连接。", "Connected."));
+    }
     attach_launched(paths, native, &label).await
 }
 

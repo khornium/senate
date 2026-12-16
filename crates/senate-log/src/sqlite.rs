@@ -24,9 +24,9 @@
 //! `PRAGMA user_version` counts the migrations applied; opening a file runs
 //! the ones after it, in one transaction each.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::{fs, io, path::Path};
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
@@ -66,6 +66,147 @@ pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+// SQLite derives Unix sidecar permissions from the database. Reserve
+// the name privately before SQLite writes anything, including backups.
+fn reserve(path: &Path) -> std::io::Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.write(true).create_new(true).open(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// SQLite owns process-wide POSIX locks on the database and shared memory.
+// Even closing an unrelated descriptor for either inode loses those locks.
+// Inspect and tighten by path only, including when another store is live.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn validate_owner(meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SQLite file has a different owner",
+        ));
+    }
+    Ok(())
+}
+
+fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular SQLite file",
+        ));
+    }
+    #[cfg(unix)]
+    validate_owner(&meta)?;
+    Ok(meta)
+}
+
+struct SqliteFile {
+    path: std::path::PathBuf,
+    before: Option<fs::Metadata>,
+}
+
+fn check_files(path: &Path) -> io::Result<Vec<SqliteFile>> {
+    let mut files = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let path = std::path::PathBuf::from(name);
+        let before = match checked_metadata(&path) {
+            Ok(meta) => Some(meta),
+            Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        files.push(SqliteFile { path, before });
+    }
+    Ok(files)
+}
+
+impl SqliteFile {
+    fn tighten(self) -> io::Result<()> {
+        let meta = match checked_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(e) if self.before.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |m: &fs::Metadata| (m.dev(), m.ino());
+            if self
+                .before
+                .as_ref()
+                .is_some_and(|before| identity(before) != identity(&meta))
+            {
+                return Err(io::Error::other("SQLite file replaced during open"));
+            }
+            if meta.mode() & 0o077 != 0 {
+                chmod_private(&self.path)?;
+                let after = checked_metadata(&self.path)?;
+                if identity(&after) != identity(&meta) || after.mode() & 0o777 != 0o600 {
+                    return Err(io::Error::other(
+                        "SQLite file changed during permission repair",
+                    ));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn chmod_private(path: &Path) -> io::Result<()> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: name is a live, NUL-terminated path throughout the call.
+        let result = unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                0o600,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+}
+
 impl SqliteStore {
     /// Open (creating it when missing) the database at `path` and apply the
     /// embedded migrations. `":memory:"` gives a private in-memory database.
@@ -79,10 +220,26 @@ impl SqliteStore {
         let path = path.as_ref().to_path_buf();
         let file = (path.as_os_str() != ":memory:").then(|| path.clone());
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection, LogError> {
-            let mut conn = Connection::open(path)?;
+            let (mut conn, files) = if let Some(file) = &file {
+                reserve(file)?;
+                let files = check_files(file)?;
+                // Open exactly the reserved path, without URI interpretation
+                // or permission to recreate a file removed in the meantime.
+                let conn = Connection::open_with_flags(
+                    file,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                (conn, files)
+            } else {
+                (Connection::open_in_memory()?, Vec::new())
+            };
             conn.busy_timeout(Duration::from_secs(5))?;
             // Before anything is written, not even the journal mode.
             refuse_foreign(&conn)?;
+            for file in files {
+                file.tighten()?;
+            }
             // Journal mode answers with a row, so it is read, not executed.
             let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -98,9 +255,10 @@ impl SqliteStore {
 
     /// What the file at `path` is, reading only ([`crate::inspect`]).
     pub(crate) async fn inspect_path(path: &Path) -> Result<crate::Inspection, LogError> {
-        if !path.exists() {
-            return Ok(crate::Inspection::Missing);
-        }
+        match check_files(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(crate::Inspection::Missing),
+            result => result?,
+        };
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<crate::Inspection, LogError> {
             let conn = Connection::open_with_flags(
@@ -324,7 +482,7 @@ fn backup(conn: &Connection, file: &Path) -> Result<std::path::PathBuf, LogError
     let base = format!("{}.{PRE_FLAT_NAMES}", file.display());
     let mut target = std::path::PathBuf::from(&base);
     let mut n = 1;
-    while target.exists() {
+    while !reserve(&target)? {
         target = std::path::PathBuf::from(format!("{base}.{n}"));
         n += 1;
     }
@@ -893,5 +1051,149 @@ impl LogStore for SqliteStore {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod file_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn rejects_redirected_database_and_sidecars() -> Result<(), LogError> {
+        for name in ["log", "log-wal", "log-shm"] {
+            let dir = tempfile::tempdir()?;
+            let target = dir.path().join("outside");
+            fs::write(&target, b"untouched")?;
+            let path = dir.path().join("log");
+            if name != "log" {
+                reserve(&path)?;
+            }
+            symlink(&target, dir.path().join(name))?;
+            assert!(matches!(
+                SqliteStore::open(&path).await,
+                Err(LogError::Io(_))
+            ));
+            assert!(matches!(
+                SqliteStore::inspect_path(&path).await,
+                Err(LogError::Io(_))
+            ));
+            assert_eq!(fs::read(&target)?, b"untouched");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_inode_is_rejected_before_chmod() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        reserve(&path)?;
+        let files = check_files(&path)?;
+        fs::rename(&path, dir.path().join("original"))?;
+        reserve(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(files.into_iter().try_for_each(SqliteFile::tighten).is_err());
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
+    // F_GETLK omits the caller's own locks. Probe in a process that
+    // owns no SQLite handles, without taking or releasing any locks.
+    #[test]
+    #[allow(unsafe_code)]
+    fn reader_lock_probe() -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let Some(dir) = std::env::var_os("SENATE_TEST_READER_LOCKS") else {
+            return Ok(());
+        };
+        for name in ["log", "log-shm"] {
+            let file = fs::File::open(Path::new(&dir).join(name))?;
+            // SAFETY: zero is valid for flock's integer fields. Start and
+            // length zero query the entire inode, including bytes past EOF.
+            let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+            lock.l_type = libc::F_WRLCK as _;
+            lock.l_whence = libc::SEEK_SET as _;
+            // SAFETY: the descriptor is live and F_GETLK writes one flock.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let reader: libc::c_short = libc::F_RDLCK as _;
+            assert_eq!(lock.l_type, reader, "{name}");
+            // SAFETY: getppid has no preconditions.
+            assert_eq!(lock.l_pid, unsafe { libc::getppid() }, "{name}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tightening_a_legacy_wal_keeps_the_process_reader_locks() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let store = SqliteStore::open(&path).await?;
+        store
+            .run(|conn| {
+                conn.execute_batch("BEGIN; SELECT * FROM log_meta;")?;
+                Ok(())
+            })
+            .await?;
+        let probe = || -> io::Result<()> {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "sqlite::file_tests::reader_lock_probe"])
+                .env("SENATE_TEST_READER_LOCKS", dir.path())
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            Ok(())
+        };
+        for name in ["log", "log-wal", "log-shm"] {
+            fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o644))?;
+        }
+        probe()?;
+        let _second = SqliteStore::open(&path).await?;
+        for name in ["log", "log-wal", "log-shm"] {
+            assert_eq!(
+                fs::metadata(dir.path().join(name))?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        probe()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tightens_only_recognized_logs_and_their_sidecars() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let mode = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        let legacy = |p: &Path| fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+        let other = dir.path().join("foreign");
+        Connection::open(&other)?.execute_batch("CREATE TABLE other (id INTEGER)")?;
+        legacy(&other)?;
+        assert!(matches!(
+            SqliteStore::open(&other).await,
+            Err(LogError::ForeignDatabase(_))
+        ));
+        assert_eq!(mode(&other)?, 0o644);
+
+        drop(SqliteStore::open(&path).await?);
+        legacy(&path)?;
+        let _store = SqliteStore::open(&path).await?;
+        let files = [
+            &path,
+            &dir.path().join("log-wal"),
+            &dir.path().join("log-shm"),
+        ];
+        for file in files {
+            assert_eq!(mode(file)?, 0o600);
+            legacy(file)?;
+        }
+        let _second = SqliteStore::open(&path).await?;
+        for file in files {
+            assert_eq!(mode(file)?, 0o600);
+        }
+        Ok(())
     }
 }

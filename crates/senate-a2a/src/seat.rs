@@ -2,7 +2,7 @@
 //!
 //! # What it answers
 //!
-//! Only what is put to it ([`A2aSenator::is_for_me`]):
+//! Only what is put to it (`A2aSenator::is_for_me`):
 //!
 //! - a root `question` or `request` with its senator in `to`;
 //! - in a thread it owns (its root was such a question or request), a

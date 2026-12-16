@@ -231,8 +231,8 @@ impl Link {
             | Request::Take { .. }
             | Request::Task { .. }
             | Request::Stop { .. }
+            | Request::Hibernate { .. }
             | Request::Restore { .. }
-            | Request::Resume { .. }
             | Request::Say { .. }
             | Request::Conference(
                 ipc::ConferenceRequest::Convene { .. }
@@ -253,7 +253,10 @@ impl Link {
             Request::UpdateApply { .. } => UPDATE_TIMEOUT,
             // It waits for the agent's checkpoint (30 s by default) and snapshot.
             Request::Pause { .. } => PAUSE_TIMEOUT,
-            Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
+            Request::EnsureSecretary
+            | Request::Spawn { .. }
+            | Request::Resume { .. }
+            | Request::Wake { .. } => SPAWN_TIMEOUT,
             _ => READ_TIMEOUT,
         };
         // A request that waits on purpose (for the person, a checkpoint, a
@@ -1241,7 +1244,7 @@ impl<S: Sink> Driver<S> {
     }
 
     /// Read `aliases` once every few minutes unless forced.
-    /// last read is older than [`ALIASES_EVERY`]. A failure keeps the old
+    /// last read is older than `ALIASES_EVERY`. A failure keeps the old
     /// names (an id is still a correct way to show a seat).
     pub async fn refresh_aliases(&self, force: bool) {
         {

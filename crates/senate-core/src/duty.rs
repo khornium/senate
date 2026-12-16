@@ -2,7 +2,7 @@
 //!
 //! A duty is a short description of a seat's job ("reviews the server
 //! crate", "owns the macOS app"), set by a `note` carrying
-//! [`meta::DUTY`](crate::meta::DUTY) = [`DutyPayload`]. The committee's log
+//! [`meta::DUTY`] = [`DutyPayload`]. The committee's log
 //! is the source of truth: the latest such note per seat wins, and an empty
 //! duty clears it ([`DutyFold`]).
 //!

@@ -96,11 +96,11 @@ impl Shared {
                     .iter()
                     .filter(|s| s.agent == senator && s.committee() == Some(&committee))
                     .max_by_key(|s| (s.is_live(), s.last_seen));
-                let state = if paused
+                let state = if let Some(p) = paused
                     .iter()
-                    .any(|p| p.agent == senator && p.committee == committee)
+                    .find(|p| p.agent == senator && p.committee == committee)
                 {
-                    "paused"
+                    p.phase.map_or("paused", crate::ipc::Hibernation::as_str)
                 } else if let Some(session) = session.filter(|s| s.is_live()) {
                     if self.session_working(session) {
                         "working"
@@ -193,7 +193,13 @@ impl Shared {
                     .max_by_key(|s| (s.is_live(), s.last_seen))
                     .filter(|s| s.is_live());
                 let state = if is_paused {
-                    Some("paused")
+                    Some(
+                        paused
+                            .iter()
+                            .find(|p| p.agent == *senator && p.committee == committee)
+                            .and_then(|p| p.phase)
+                            .map_or("paused", crate::ipc::Hibernation::as_str),
+                    )
                 } else {
                     live.map(|s| {
                         if self.session_working(s) {

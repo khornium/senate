@@ -6,8 +6,8 @@ use clap::Args;
 use senate_core::Name;
 
 use super::{
-    BridgeConfig, Output, Paths, ServiceCmd, cli_help, detected_install_options, init, install,
-    on_a_terminal, run_doctor, run_service, runtime, service, service_spec,
+    BridgeConfig, Output, Paths, ServiceCmd, cli_help, init, on_a_terminal, run_doctor,
+    run_service, service, service_spec,
 };
 
 #[derive(Args)]
@@ -56,16 +56,6 @@ pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
     let missing = !config.try_exists()?;
     let interactive = !options.dry_run && !options.yes && on_a_terminal();
     let exe = std::env::current_exe()?.canonicalize()?;
-    let opts = detected_install_options(&crate::paths::without_verbatim(&exe), &paths, locale)?;
-    let plan = install::detected_plan(&opts)?;
-    let clients: Vec<_> = [
-        (plan.claude.is_some(), "Claude Code"),
-        (plan.codex.is_some(), "Codex"),
-        (plan.agy.is_some(), "agy"),
-    ]
-    .into_iter()
-    .filter_map(|(found, name)| found.then_some(name))
-    .collect();
     let ask_person = missing && interactive && options.person.is_none();
     let mut person = options.person.or_else(|| {
         std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" })
@@ -111,16 +101,10 @@ pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
             )
         );
     }
-    if !clients.is_empty() {
-        let names = clients.join(", ");
-        println!(
-            "{}",
-            locale.pick(
-                format!("配置客户端：{names}"),
-                format!("Configure harnesses: {names}")
-            )
-        );
-    }
+    println!("{}", locale.pick(
+        "托管的 Claude Code、原生 agy 和专用 Codex 使用会话配置。裸终端可用 senate setup install 选择全局集成。",
+        "Hosted Claude Code, native agy and dedicated Codex use session settings. For bare terminals, preview optional global integration with senate setup install."
+    ));
     println!(
         "{}",
         locale.pick(
@@ -176,7 +160,6 @@ pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
             },
         )?;
     }
-    runtime(false)?.block_on(plan.setup_detected(&opts, &config, |line| println!("{line}")))?;
     let service = service::plan_install(&spec, &senated);
     if !service.unchanged
         || !service.copies.iter().all(|copy| copy.is_current())

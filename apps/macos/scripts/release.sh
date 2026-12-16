@@ -144,7 +144,7 @@ xcodebuild -project Senate.xcodeproj -scheme Senate -configuration Release \
   -skipPackagePluginValidation -skipMacroValidation archive ARCHS=arm64 \
   CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" ${team_flags[@]+"${team_flags[@]}"} \
   SENATE_BUNDLED_SCENES_STAGE="$scenes_stage" \
-  OTHER_CODE_SIGN_FLAGS="$helper_timestamp" | grep -E "(^(\*\*|error|warning: [^S])|: error: )" || true
+  OTHER_CODE_SIGN_FLAGS="$helper_timestamp" | awk '/^(\*\*|error|warning: [^S])|: error: /'
 [[ -d "$archive/Products/Applications/Senate.app" ]] || die "the archive has no Senate.app"
 ditto "$archive/Products/Applications/Senate.app" "$out/Senate.app"
 app="$out/Senate.app"

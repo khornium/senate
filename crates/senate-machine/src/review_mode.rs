@@ -39,7 +39,7 @@
 //! Unset, nothing is passed and each runtime keeps its own default.
 //!
 //! Hosted Codex is told on its app-server thread, not on its terminal's
-//! command line ([`CodexReview`]): the daemon creates and loads the thread
+//! command line (`CodexReview`): the daemon creates and loads the thread
 //! before the terminal resumes it, the app-server ignores the overrides of
 //! a `thread/resume` for a thread already loaded (so `codex resume -s … -a
 //! …` would change nothing), and the terminal then follows the thread's
@@ -168,31 +168,7 @@ impl std::str::FromStr for ReviewMode {
     }
 }
 
-/// Codex's sandbox, by the two names its app-server uses for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CodexSandbox {
-    ReadOnly,
-    WorkspaceWrite,
-}
-
-impl CodexSandbox {
-    /// `sandbox` of `thread/start` and `thread/resume`.
-    pub(crate) fn mode(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-        }
-    }
-
-    /// `sandbox.type` of a thread's reported settings, and
-    /// `sandboxPolicy.type` of `thread/settings/update`.
-    pub(crate) fn policy(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "readOnly",
-            Self::WorkspaceWrite => "workspaceWrite",
-        }
-    }
-}
+use agentamer::harness::codex::client::CodexSandbox;
 
 /// A review mode as Codex's app-server takes it. The approval policy is
 /// `untrusted` (ask before every edit and every command that is not a
@@ -204,6 +180,16 @@ pub(crate) struct CodexReview {
     pub(crate) approval_policy: &'static str,
     pub(crate) sandbox: CodexSandbox,
     pub(crate) approvals_reviewer: &'static str,
+}
+
+impl From<CodexReview> for agentamer::harness::codex::client::Review {
+    fn from(review: CodexReview) -> Self {
+        Self {
+            approval_policy: review.approval_policy,
+            sandbox: review.sandbox,
+            approvals_reviewer: review.approvals_reviewer,
+        }
+    }
 }
 
 /// `[review_mode]` in `senate.toml`: the person's defaults for hosted

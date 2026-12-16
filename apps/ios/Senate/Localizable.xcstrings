@@ -1494,6 +1494,26 @@
         }
       }
     },
+    "Hibernated" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已休眠"
+          }
+        }
+      }
+    },
+    "Hibernated · wakes on demand" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已休眠 · 按需自动唤醒"
+          }
+        }
+      }
+    },
     "Hide private committees" : {
 
     },

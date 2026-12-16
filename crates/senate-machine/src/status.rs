@@ -75,6 +75,7 @@ pub fn working_verb(seed: &str, step: u64, locale: Locale) -> &'static str {
 /// Everything `status` prints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusView {
+    pub hibernation: std::collections::BTreeMap<String, crate::ipc::Hibernation>,
     pub managed_senators: Vec<senate_core::managed::Status>,
     pub aliases: Option<senate_core::alias::KnownAliases>,
     /// The daemon's pid, when it answered.
@@ -171,6 +172,7 @@ impl StatusView {
             server_url: Some(reply.server_url),
             committees: reply.committees,
             sessions: reply.sessions,
+            hibernation: reply.hibernation,
             paused: reply.paused,
             auto_resume: reply.auto_resume,
             hosted: reply.hosted,
@@ -336,6 +338,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         server_url: config.as_ref().map(|c| c.server_url.clone()),
         committees: Vec::new(),
         sessions: Vec::new(),
+        hibernation: Default::default(),
         paused: Default::default(),
         auto_resume: Default::default(),
         hosted: Default::default(),
@@ -358,6 +361,15 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
     }
     let store = Store::open_read_only(&paths.state_db())?;
     view.sessions = store.sessions()?;
+    // Read-only status may open a database predating the sleep columns.
+    if let Ok(pauses) = store.all_paused() {
+        for p in pauses {
+            view.paused.insert(p.agent);
+            if let (Some(id), Some(phase)) = (p.sleep_session, p.phase) {
+                view.hibernation.insert(id, phase);
+            }
+        }
+    }
     view.managed_worktrees = store.managed_worktrees()?;
     view.auto_resume = store.auto_resumes()?;
     let host_status = crate::host::status(paths, &store, &view.sessions)?;
@@ -460,7 +472,10 @@ fn session_committee(session: &Session, locale: Locale) -> String {
 /// How messages reach the session, then what waits for it unseen, if
 /// anything does: `at hooks · 2 waiting 6m, not getting through`.
 fn session_push(view: &StatusView, session: &Session, locale: Locale) -> String {
-    let route = push_route(session, locale);
+    let route = view.hibernation.get(&session.session_id).map_or_else(
+        || push_route(session, locale),
+        |p| p.label(locale).to_owned(),
+    );
     let Some(delivery) = view
         .delivery
         .get(&session.session_id)
@@ -1087,13 +1102,40 @@ fn render_senate(
         let _ = writeln!(out, "  {advisory}");
     }
     let _ = writeln!(out, "\n{}", l.pick("会话", "sessions"));
+    if !view.hibernation.is_empty() {
+        let mut totals = std::collections::BTreeMap::new();
+        for s in &view.sessions {
+            let state = if let Some(phase) = view.hibernation.get(&s.session_id) {
+                phase.label(l)
+            } else if view.paused.contains(&s.agent) {
+                l.pick("已暂停", "paused")
+            } else if !s.is_live() {
+                l.pick("已停止", "stopped")
+            } else if view
+                .delivery
+                .get(&s.session_id)
+                .is_some_and(|d| d.activity == Some(crate::ipc::SessionActivity::Idle))
+            {
+                l.pick("空闲", "idle")
+            } else {
+                l.pick("运行中", "running")
+            };
+            *totals.entry(state).or_insert(0usize) += 1;
+        }
+        let summary = totals
+            .into_iter()
+            .map(|(k, v)| format!("{v} {k}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let _ = writeln!(out, "  {summary}");
+    }
     if view.sessions.is_empty() {
         let _ = writeln!(
             out,
             "  {}",
             l.pick(
-                "没有登记的会话（会话由钩子上报；见 `senate setup install`）",
-                "none registered (hooks report sessions; see `senate setup install`)"
+                "没有登记的会话（启动托管会话见 `senate spawn --help`）",
+                "none registered (see `senate spawn --help` to host a session)"
             )
         );
     } else {
@@ -1116,7 +1158,9 @@ fn render_senate(
                         },
                         s.agent_source
                     ),
-                    if s.state == SessionState::Ended && view.paused.contains(&s.agent) {
+                    if let Some(phase) = view.hibernation.get(&s.session_id) {
+                        phase.label(l).to_owned()
+                    } else if s.state == SessionState::Ended && view.paused.contains(&s.agent) {
                         l.pick("已暂停", "paused").to_string()
                     } else {
                         s.state.as_str().to_string()
@@ -1202,6 +1246,7 @@ mod tests {
             server_url: Some("http://x".into()),
             committees: vec![row("claude", 1), row("codex", 0)],
             sessions: Vec::new(),
+            hibernation: Default::default(),
             paused: Default::default(),
             auto_resume: Default::default(),
             hosted: Default::default(),

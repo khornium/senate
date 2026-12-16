@@ -69,7 +69,10 @@ pub(super) fn check_person_author(is_person: bool) -> Result<(), IpcError> {
             .try_with(|origin| {
                 !matches!(
                     *origin,
-                    "app" | "person-terminal" | super::remote_app::REMOTE_APP
+                    "app"
+                        | "person-terminal"
+                        | super::remote_app::REMOTE_APP
+                        | super::node_mode::NODE_PERSON_ORIGIN
                 )
             })
             .unwrap_or(false)
@@ -211,6 +214,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::OpenViewer { .. }
         | Request::SessionTerminal { .. }
         | Request::Replace { .. }
+        | Request::Hibernate { .. }
+        | Request::Wake { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::RestartHost { .. }
@@ -557,6 +562,8 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::Stop { .. }
         | Request::Restore { .. }
         | Request::Replace { .. }
+        | Request::Hibernate { .. }
+        | Request::Wake { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::RestartHost { .. }
@@ -808,6 +815,8 @@ pub(crate) fn operator_only(request: &Request) -> bool {
                 senate_core::trigger::Admin::Run { .. } | senate_core::trigger::Admin::Send { .. },
         }
         | Request::Replace { .. }
+        | Request::Hibernate { .. }
+        | Request::Wake { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::PruneHosts
@@ -937,27 +946,30 @@ impl Front {
         peer: Option<u32>,
         report: &mut HookReport,
     ) -> Result<(), IpcError> {
+        let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
+        let all_stored = self
+            .primary()
+            .store
+            .session(&report.session_id)
+            .map_err(internal)?;
+        if all_stored
+            .as_ref()
+            .is_some_and(|session| session.runtime != report.runtime)
+            || !self
+                .primary()
+                .hook_allowed_while_sleeping(&report.session_id)?
+        {
+            return Err(no_owner());
+        }
         if report.runtime == Runtime::Agy && report.host.is_some() {
             return self.verify_agy_host_hook(peer, report).await;
         }
-        let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
         let peer = peer.ok_or_else(no_owner)?;
         // In-process clients already share the daemon's authority.
         if peer == std::process::id() {
             return Ok(());
         }
-        let stored = self
-            .primary()
-            .store
-            .session(&report.session_id)
-            .map_err(internal)?
-            .filter(|session| session.state != SessionState::Ended);
-        if stored
-            .as_ref()
-            .is_some_and(|session| session.runtime != report.runtime)
-        {
-            return Err(no_owner());
-        }
+        let stored = all_stored.filter(|session| session.state != SessionState::Ended);
         if report.runtime == Runtime::Agy
             && self
                 .primary()
@@ -2025,13 +2037,18 @@ mod tests {
             "person-terminal",
             "app",
             "remote-app",
+            "remote-node",
+            "remote-node-person",
         ] {
             VERIFIED_ORIGIN
                 .scope(origin, async {
                     assert!(check_person_author(false).is_ok());
                     assert_eq!(
                         check_person_author(true).is_ok(),
-                        matches!(origin, "person-terminal" | "app" | "remote-app")
+                        matches!(
+                            origin,
+                            "person-terminal" | "app" | "remote-app" | "remote-node-person"
+                        )
                     );
                 })
                 .await;
@@ -2090,6 +2107,7 @@ mod tests {
         };
         let host_actions = |session: &SessionSelector| {
             let spawn = |chair: bool| Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: session.clone(),
                 runtime: Some(ipc::HostedRuntime::Claude),
@@ -2594,6 +2612,7 @@ mod tests {
                 senator: senator.clone(),
             },
             Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: person.clone(),
                 runtime: Some(ipc::HostedRuntime::Claude),
@@ -2609,6 +2628,7 @@ mod tests {
                 machine: None,
             },
             Request::Spawn {
+                remote_caller: None,
                 attempt_id: None,
                 session: hosted_session.clone(),
                 runtime: Some(ipc::HostedRuntime::Claude),

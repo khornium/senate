@@ -1,15 +1,20 @@
-use crate::fsmode::DirBuilderExt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use crate::fsmode::{DirBuilderExt, OpenOptionsExt, no_follow};
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use agentamer::harness::codex::ExpectedHook;
+pub(crate) use agentamer::harness::codex::strip_verbatim_path;
 use anyhow::{Context, Result, ensure};
 use senate_core::EventId;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::ChildStdin;
+use tokio::process::Command;
 
 use crate::Paths;
 use crate::delivery::codex::Transport;
@@ -73,94 +78,23 @@ fn directory(paths: &Paths, id: &EventId) -> PathBuf {
     paths.home().join("cx").join(id.to_string())
 }
 
-fn background_command(program: &Path) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
+#[cfg(not(target_os = "linux"))]
+use agentamer::harness::codex::background_command;
+#[cfg(test)]
+pub(crate) use agentamer::harness::codex::canonical_plain_path;
+pub use agentamer::harness::codex::{codex_trust_keys, projects_trust_override};
 
-/// Strip Windows verbatim prefixes (`\\?\C:\...` -> `C:\...`,
-/// `\\?\UNC\server\share\...` -> `\\server\share\...`) cross-platform.
-pub(crate) fn strip_verbatim_path(path: &Path) -> PathBuf {
-    let plain = crate::paths::without_verbatim(path);
-    let text = plain.to_string_lossy();
-    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        plain
-    }
-}
-
-/// Canonicalize `path` and strip any Windows verbatim `\\?\` prefix, falling
-/// back to raw `path` (also stripped of `\\?\`) if canonicalization fails.
-pub(crate) fn canonical_plain_path(path: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_verbatim_path(&resolved)
-}
-
-fn push_unique(keys: &mut Vec<String>, candidate: PathBuf) {
-    let text = candidate.to_string_lossy().into_owned();
-    if !text.is_empty() && !keys.iter().any(|existing| existing == &text) {
-        keys.push(text);
-    }
-}
-
-/// Deduplicated workspace keys to mark trusted in Codex's `-c projects={...}`
-/// override: canonical cwd, raw cwd (if different), and canonical git repo root
-/// (if different).
-pub fn codex_trust_keys(cwd: &Path) -> Vec<String> {
-    let canonical_cwd = canonical_plain_path(cwd);
-    let mut keys = Vec::with_capacity(3);
-    push_unique(&mut keys, canonical_cwd.clone());
-    push_unique(&mut keys, cwd.to_path_buf());
-    if let Some(git_root) = canonical_cwd
-        .ancestors()
-        .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
-    {
-        push_unique(&mut keys, canonical_plain_path(git_root));
-    }
-    keys
-}
-
-/// Build a single TOML inline-table `-c` override (`projects={...}`) for
-/// `codex app-server`. Using one inline-table flag avoids Codex's naive `.`
-/// key splitting (which breaks paths containing `.senate`) and avoids
-/// overwriting earlier `-c projects=...` flags.
-pub fn projects_trust_override(cwd: &Path) -> String {
-    let entries: Vec<String> = codex_trust_keys(cwd)
-        .into_iter()
-        .map(|key| {
-            let escaped = toml::Value::String(key).to_string();
-            format!(r#"{escaped}={{trust_level="trusted"}}"#)
-        })
-        .collect();
-    format!("projects={{{}}}", entries.join(","))
-}
-
-fn app_server_args(digest: &str, cwd: &Path) -> Vec<String> {
-    vec![
-        "app-server".to_owned(),
-        "--listen".to_owned(),
-        "ws://127.0.0.1:0".to_owned(),
-        "--ws-auth".to_owned(),
-        "capability-token".to_owned(),
-        "--ws-token-sha256".to_owned(),
-        digest.to_owned(),
-        "-c".to_owned(),
-        projects_trust_override(cwd),
-    ]
+// The supervisor and its app-server must agree on the instance even
+// when a global hook is neutral or a different instance launched us.
+fn bind_backend_home(cmd: &mut Command, paths: &Paths) {
+    cmd.env(crate::paths::HOME_ENV, paths.home())
+        .env(crate::paths::HOSTED_HOME_ENV, paths.home());
 }
 
 impl Unpublished {
     pub(crate) async fn start(
         config: &crate::BridgeConfig,
+        fixture: bool,
         paths: &Paths,
         id: &EventId,
         bridge: &Path,
@@ -183,12 +117,17 @@ impl Unpublished {
         #[cfg(not(target_os = "linux"))]
         let mut launcher = background_command(bridge);
         config.remove_webhook_secrets(&mut launcher);
+        bind_backend_home(&mut launcher, paths);
+        if fixture {
+            launcher
+                .env("CODEX_HOME", paths.home().join("fixture-codex-profile"))
+                .env("HOME", paths.home());
+        }
         let mut child = launcher
             .arg("session-codex-backend")
             .arg(id.to_string())
             .arg(program)
             .arg(cwd)
-            .env(crate::paths::HOME_ENV, paths.home())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -222,8 +161,54 @@ impl Unpublished {
     }
 }
 
+fn ensure_backend_parent(parent: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let meta = parent.symlink_metadata()?;
+    #[cfg(windows)]
+    ensure!(
+        !crate::safe_path::is_link(&meta),
+        "Codex backend parent cannot be a reparse point"
+    );
+    ensure!(
+        meta.is_dir() && crate::fsmode::private(parent, &meta),
+        "Codex backend parent must be a private directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.mode() & 0o7777 == 0o700 && meta.uid() == rustix::process::geteuid().as_raw(),
+            "Codex backend parent must be owned by the current user with mode 0700"
+        );
+    }
+    Ok(())
+}
+
+fn write_metadata(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    serde_json::to_writer(file, value)?;
+    Ok(())
+}
+
+fn read_metadata<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid Codex backend metadata");
+    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+}
+
+pub(crate) fn expected_hooks(paths: &Paths, id: &EventId) -> Result<Vec<ExpectedHook>> {
+    read_metadata(&directory(paths, id).join("expected-hooks.json"))
+}
+
 pub(crate) fn owner(paths: &Paths, id: &EventId) -> Option<crate::kernel_process::BoundProcess> {
-    serde_json::from_slice(&std::fs::read(directory(paths, id).join("owner")).ok()?).ok()
+    read_metadata(&directory(paths, id).join("owner")).ok()
 }
 
 struct BackendDirectory(PathBuf);
@@ -277,13 +262,10 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
         crate::testenv::confined(&dir),
         "Codex backend directory is outside the test home"
     );
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(
-            dir.parent()
-                .context("missing Codex backend directory parent")?,
-        )?;
+    ensure_backend_parent(
+        dir.parent()
+            .context("missing Codex backend directory parent")?,
+    )?;
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let _cleanup = BackendDirectory(dir.clone());
     let lease = private_listener(&dir.join("host"))?;
@@ -291,33 +273,20 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
     let token = hex::encode(secret);
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let program = crate::delivery::codex::native_program(program.to_path_buf());
-    let launch_cwd = canonical_plain_path(cwd);
-    let mut backend = background_command(&program)
-        .args(app_server_args(&digest, cwd))
-        .current_dir(&launch_cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start authenticated dedicated Codex app-server")?;
-    let backend_pid = backend.id().context("dedicated Codex backend pid")?;
-    #[cfg(windows)]
-    let _backend_job = {
-        let job = crate::win::JobObject::create(true)?;
-        job.assign_pid(backend_pid)?;
-        job
-    };
-    let owner = bind_process(backend_pid)?;
-    let mut report = BufReader::new(backend.stderr.take().context("Codex startup report pipe")?);
-    let upstream = tokio::time::timeout(READY, startup_address(&mut report))
-        .await
-        .context("Codex did not report its authenticated listener")??;
-    tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut report, &mut tokio::io::sink()).await;
-    });
-    std::fs::write(dir.join("owner"), serde_json::to_vec(&owner)?)?;
+    let (mut config, expected_hooks) = super::scoped::codex_config_for_home(
+        &crate::paths::without_verbatim(&executable),
+        &crate::install::codex::home(None)?.join("config.toml"),
+        Some(paths.home()),
+    )?;
+    // Use the same approved workspace and enclosing repository as the hosted TUI.
+    config.trust_git_root(true);
+    let mut backend =
+        agentamer::harness::codex::Server::start_with_config(program, cwd, &digest, READY, &config)
+            .await?;
+    let owner = backend.owner.clone();
+    let upstream = backend.address;
+    write_metadata(&dir.join("owner"), &owner)?;
+    write_metadata(&dir.join("expected-hooks.json"), &expected_hooks)?;
     let rpc = private_listener(&socket(paths, id))?;
     #[cfg(unix)]
     let mut publication = open_publication()?;
@@ -411,9 +380,12 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
             token: token.clone(),
         })?;
         line.push(b'\n');
-        if let Err(error) = tokio::time::timeout(READY, attached.write_all(&line)).await {
+        let result = tokio::time::timeout(READY, attached.write_all(&line)).await;
+        if !matches!(result, Ok(Ok(()))) {
             let _ = backend.kill().await;
-            return Err(error).context("timed out sending Codex endpoint to terminal host");
+            result
+                .context("timed out sending Codex endpoint to terminal host")?
+                .context("failed to send Codex endpoint to terminal host")?;
         }
     }
     let tui = tokio::select! {
@@ -490,25 +462,6 @@ async fn accept_host(
             return Ok((stream, bind_process(pid)?));
         }
     }
-}
-
-async fn startup_address(
-    report: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
-) -> Result<SocketAddrV4> {
-    let mut report = report.take(32 * 1024);
-    let mut line = String::new();
-    for _ in 0..32 {
-        if report.read_line(&mut line).await? == 0 {
-            break;
-        }
-        if let Some(port) = line.trim().strip_prefix("listening on: ws://127.0.0.1:") {
-            let port = port.parse::<u16>()?;
-            ensure!(port != 0, "Codex reported an invalid port");
-            return Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-        }
-        line.clear();
-    }
-    anyhow::bail!("Codex did not report an authenticated loopback listener")
 }
 
 type OwnerWatch = tokio::sync::watch::Receiver<Option<BoundProcess>>;
@@ -608,13 +561,40 @@ async fn relay(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn startup_requires_an_explicit_loopback_address() {
-        let mut good =
-            BufReader::new(&b"Codex app-server\n  listening on: ws://127.0.0.1:45700\n"[..]);
-        assert_eq!(startup_address(&mut good).await.unwrap().port(), 45_700);
-        let mut public = BufReader::new(&b"listening on: ws://0.0.0.0:45700\n"[..]);
-        assert!(startup_address(&mut public).await.is_err());
+    #[cfg(unix)]
+    #[test]
+    fn backend_metadata_is_private_exclusive_and_link_safe() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let home = tempfile::tempdir()?;
+        let paths = Paths::new(home.path().to_owned());
+        let id = EventId::new();
+        let dir = directory(&paths, &id);
+        let parent = paths.home().join("cx");
+        ensure_backend_parent(&parent)?;
+        assert_eq!(parent.metadata()?.mode() & 0o777, 0o700);
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("expected-hooks.json");
+        let (_, expected) = super::super::scoped::codex_config_for_home(
+            &home.path().join("secret-program"),
+            &home.path().join("config.toml"),
+            Some(home.path()),
+        )?;
+        write_metadata(&path, &expected)?;
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+        assert!(!std::fs::read_to_string(&path)?.contains("secret-program"));
+        assert!(write_metadata(&path, &0).is_err());
+        assert_eq!(expected_hooks(&paths, &id)?, expected);
+        let other = dir.join("other");
+        std::fs::rename(&path, &other)?;
+        symlink(other, &path)?;
+        assert!(expected_hooks(&paths, &id).is_err());
+        crate::fsmode::set_mode(&parent, 0o755)?;
+        assert!(ensure_backend_parent(&parent).is_err());
+        let link = home.path().join("link");
+        crate::fsmode::set_mode(&parent, 0o700)?;
+        symlink(parent, &link)?;
+        assert!(ensure_backend_parent(&link).is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -682,141 +662,5 @@ mod tests {
             .await
             .unwrap();
         assert!(reject_task.await.unwrap().is_err());
-    }
-
-    fn parse_projects_override(raw: &str) -> std::collections::BTreeMap<String, String> {
-        assert!(raw.starts_with("projects={"), "unexpected format: {raw}");
-        assert!(
-            !raw.contains('\n'),
-            "inline table must be single-line: {raw}"
-        );
-        let doc: toml::Table =
-            toml::from_str(raw).unwrap_or_else(|e| panic!("invalid TOML {raw}: {e}"));
-        let projects = doc["projects"].as_table().expect("projects table");
-        projects
-            .iter()
-            .map(|(k, v)| {
-                let level = v
-                    .as_table()
-                    .and_then(|t| t.get("trust_level"))
-                    .and_then(toml::Value::as_str)
-                    .expect("trust_level = \"trusted\"")
-                    .to_owned();
-                (k.clone(), level)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn trust_override_round_trips_dots_spaces_quotes_and_windows_verbatim_paths() {
-        for (input, expected_clean) in [
-            (r"/work/.senate/sub dir", r"/work/.senate/sub dir"),
-            (
-                r#"/work/with "quotes"/.senate"#,
-                r#"/work/with "quotes"/.senate"#,
-            ),
-            (
-                r#"\\?\C:\Users\alice\my "repo"\.senate"#,
-                r#"C:\Users\alice\my "repo"\.senate"#,
-            ),
-            (
-                r"\\?\UNC\fileserver\share\.senate\team space",
-                r"\\fileserver\share\.senate\team space",
-            ),
-        ] {
-            let override_arg = projects_trust_override(Path::new(input));
-            let parsed = parse_projects_override(&override_arg);
-            assert_eq!(
-                parsed.get(expected_clean).map(String::as_str),
-                Some("trusted")
-            );
-            assert_eq!(
-                app_server_args("deadbeef", Path::new(input))
-                    .iter()
-                    .filter(|arg| arg.as_str() == "-c")
-                    .count(),
-                1,
-                "must pass exactly one -c projects={{...}} flag"
-            );
-        }
-    }
-
-    #[test]
-    fn trust_override_includes_git_root_and_deduplicates_identical_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = canonical_plain_path(dir.path());
-        let repo = base.join("my repo").join(".senate.wt");
-        let nested = repo.join("crates").join("sub dir.v2");
-        std::fs::create_dir_all(&nested).unwrap();
-        // Worktree-style .git file (also covers .git directory).
-        std::fs::write(repo.join(".git"), "gitdir: /somewhere/else\n").unwrap();
-
-        let canonical_repo = canonical_plain_path(&repo);
-        let canonical_nested = canonical_plain_path(&nested);
-
-        // Inside nested dir: includes nested cwd and git root without duplicates.
-        let nested_keys = codex_trust_keys(&nested);
-        assert_eq!(
-            nested_keys,
-            vec![
-                canonical_nested.to_string_lossy().into_owned(),
-                canonical_repo.to_string_lossy().into_owned(),
-            ]
-        );
-        let parsed = parse_projects_override(&projects_trust_override(&nested));
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(
-            parsed
-                .get(canonical_nested.to_string_lossy().as_ref())
-                .map(String::as_str),
-            Some("trusted")
-        );
-        assert_eq!(
-            parsed
-                .get(canonical_repo.to_string_lossy().as_ref())
-                .map(String::as_str),
-            Some("trusted")
-        );
-
-        // At repo root directly: canonical cwd == git root -> deduplicated to 1 key.
-        let root_keys = codex_trust_keys(&canonical_repo);
-        assert_eq!(
-            root_keys,
-            vec![canonical_repo.to_string_lossy().into_owned()]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trust_override_includes_both_symlink_and_canonical_real_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real repo").join(".senate");
-        std::fs::create_dir_all(real.join(".git")).unwrap();
-        let link = dir.path().join("link-dir");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        let canonical_real = canonical_plain_path(&real);
-        let keys = codex_trust_keys(&link);
-        assert_eq!(
-            keys,
-            vec![
-                canonical_real.to_string_lossy().into_owned(),
-                link.to_string_lossy().into_owned(),
-            ]
-        );
-        let parsed = parse_projects_override(&projects_trust_override(&link));
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(
-            parsed
-                .get(canonical_real.to_string_lossy().as_ref())
-                .map(String::as_str),
-            Some("trusted")
-        );
-        assert_eq!(
-            parsed
-                .get(link.to_string_lossy().as_ref())
-                .map(String::as_str),
-            Some("trusted")
-        );
     }
 }

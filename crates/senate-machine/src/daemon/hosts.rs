@@ -114,7 +114,7 @@ pub(super) struct RestoreTarget {
 
 pub(super) struct StopTarget {
     pub(super) ended_session: Option<String>,
-    session_id: String,
+    pub(super) session_id: String,
     pub(super) committee: CommitteeId,
     pub(super) senator: SenatorName,
     pub(super) runtime: Runtime,
@@ -785,6 +785,7 @@ impl Shared {
         let paths = Paths::new(&self.home);
         let ended = !host::running(&paths, &host_id).map_err(IpcError::internal)?;
         if ended
+            && !self.store.sleeping_host(&host_id).map_err(internal)?
             && !(allow_ended_managed
                 && session.state == SessionState::Ended
                 && self
@@ -927,8 +928,6 @@ impl Shared {
                 "the hosted session's binding changed. Retry stop",
             ));
         };
-        // Stopped on purpose: presence goes at once, not after the grace.
-        self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         let paths = Paths::new(self.home.canonicalize().map_err(IpcError::internal)?);
         if host::awaiting_publication(&paths, &target.host_id) {
             return Err(IpcError::bad_request(
@@ -948,6 +947,8 @@ impl Shared {
             idle_only,
         )
         .await?;
+        // Stopped on purpose: presence goes at once, not after the grace.
+        self.depart_explicitly((target.senator.clone(), target.committee.clone()));
         drop(binding);
         let recorded = host::control::wait_stopped(stop).await?;
         Ok((session.session_id, recorded))
@@ -1021,6 +1022,18 @@ impl Shared {
                 .map_err(internal)?
                 .is_some()
             && !claude_has_transcript(&session)?;
+        if start_empty
+            && self
+                .store
+                .paused(&session.agent)
+                .map_err(internal)?
+                .is_some_and(|p| p.phase.is_some())
+        {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "找不到 Claude 对话记录，已取消唤醒以免打开空白对话。",
+                "Claude transcript missing. Refusing an empty wake",
+            )));
+        }
         let recorded = self
             .store
             .trusted_project(&session.session_id)
@@ -1110,6 +1123,29 @@ impl Shared {
         self.store.clear_codex_backend(sid, &id).map_err(internal)
     }
 
+    /// Old terminal binaries did not monitor lease EOF. A held owner lock
+    /// alone therefore cannot prove that the thread still has a backend.
+    pub(super) async fn reconcile_orphaned_codex_hosts(&self) -> Result<(), StoreError> {
+        let paths = Paths::new(&self.home);
+        for (sid, id) in self.store.codex_backends()? {
+            if self.hosts.launching(&id)
+                || !host::running(&paths, &id)?
+                || !host::codex_backend::unavailable(&paths, &id)
+                || host::codex_backend::owner(&paths, &id)
+                    .is_some_and(|owner| owner.liveness() != Some(false))
+            {
+                continue;
+            }
+            if let Some(session) = self.store.session(&sid)?
+                && session.runtime == Runtime::Codex
+                && let Err(error) = self.recover_dead_codex_host(&session).await
+            {
+                tracing::warn!(%error, %id, "could not retire disconnected Codex terminal");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prune_stopped_codex_backends(&self) -> Result<(), StoreError> {
         let Ok(_binding) = self.session_bindings.try_write() else {
             return Ok(());
@@ -1175,6 +1211,18 @@ impl Shared {
             )
         };
         let session = self.find_local_senator(&senator, None).await?;
+        if self
+            .store
+            .paused(&session.agent)
+            .map_err(internal)?
+            .is_some_and(|p| p.phase.is_some())
+        {
+            self.wake(
+                &AliasName::bare(session.agent.clone()),
+                hibernation::Trigger::Attach(&session.session_id),
+            )
+            .await?;
+        }
         let Some(info) = self.attach_info_for(session.clone()).await? else {
             return Err(self.not_hosted(&session).await);
         };
@@ -1356,13 +1404,12 @@ impl Shared {
         } else {
             None
         };
-        let paused = tty.is_none()
-            && self
-                .store
-                .paused(&session.agent)
-                .map_err(internal)?
-                .is_some();
+        let pause = self.store.paused(&session.agent).map_err(internal)?;
+        let paused = tty.is_none() && pause.as_ref().is_some_and(|p| p.phase.is_none());
         Ok(Some(crate::ipc::AttachInfo {
+            hibernation: pause
+                .filter(|p| p.sleep_session.as_ref() == Some(&session.session_id))
+                .and_then(|p| p.phase),
             host_health: tty.as_ref().and_then(|_| host::health(&paths, &id)),
             session_id: session.session_id,
             primary: session.agent,
@@ -1467,6 +1514,15 @@ impl Shared {
                 }
                 self.refuse_running_host(&paths, id)?;
             }
+            if launches.contains_key(&id)
+                || host::directory(&paths, &id)
+                    .try_exists()
+                    .map_err(IpcError::internal)?
+            {
+                return Err(IpcError::bad_request(
+                    "terminal host directory already occupied",
+                ));
+            }
             launches.insert(
                 id.clone(),
                 Pending {
@@ -1500,19 +1556,23 @@ impl Shared {
             // `senate acp` runs the agent it is given.
             HostedRuntime::Acp => self.host_binary.clone(),
         };
-        #[cfg(unix)]
-        let runnable = self.host_binary.is_file()
-            && rustix::fs::access(&self.host_binary, rustix::fs::Access::EXEC_OK).is_ok();
-        #[cfg(windows)]
-        let runnable = std::fs::metadata(&self.host_binary)
-            .is_ok_and(|meta| crate::fsmode::runnable(&self.host_binary, &meta));
-        if !runnable {
+        if !host::executable(&self.host_binary) {
             return Err(IpcError::internal(format!(
                 "Senate CLI executable not found: {}",
                 self.host_binary.display()
             )));
         }
         let program = host::preflight(&paths, &id, &executable).map_err(IpcError::internal)?;
+        let warning = host::scoped::preflight(
+            runtime,
+            codex_config.hosted_app_server,
+            &self.host_binary,
+            &program,
+            self.scope_fixture.then_some(paths.home()),
+            self.locale,
+        )
+        .map_err(|error| IpcError::bad_request(error.to_string()))?;
+        fallbacks.extend(warning);
 
         // The TUI shows the senator's alias as its own name. A restored
         // seat is named by its alias on this committee; not finding one
@@ -1527,7 +1587,14 @@ impl Shared {
             (None, None) => None,
         };
         let mut ignored_codex_listen = false;
-        let codex_backend = if runtime == HostedRuntime::Codex && self.owned_codex_backends {
+        // Exercise the broker and lease on unsigned debug fixtures only.
+        // The normal fixture uses a shared fake, never the installed Codex.
+        let fixture_backend = cfg!(all(debug_assertions, target_os = "macos"))
+            && self.scope_fixture
+            && program == paths.home().join("fixture-dedicated-codex");
+        let codex_backend = if runtime == HostedRuntime::Codex
+            && (self.owned_codex_backends || fixture_backend)
+        {
             use crate::delivery::codex::HostedAppServer;
             if codex_config.hosted_app_server == HostedAppServer::Dedicated {
                 if codex_config.listen.is_some() {
@@ -1539,6 +1606,7 @@ impl Shared {
                 Some(
                     host::codex_backend::Unpublished::start(
                         &self.config,
+                        self.scope_fixture,
                         &paths,
                         &id,
                         &self.host_binary,
@@ -1836,6 +1904,7 @@ impl Shared {
         let mut alias_may_have_landed = false;
         let mut staged = None;
         let mut recorded_model = model.clone();
+        let check_cwd = cwd.clone();
         let result: Result<(), IpcError> = async {
             if unnamed {
                 // A new agy names its conversation only once it runs: start
@@ -1863,9 +1932,16 @@ impl Shared {
                 };
                 let named = tokio::time::timeout(AGY_NAMING_TIMEOUT, wait)
                     .await
-                    .map_err(|_| IpcError::new(codes::SERVER, "no verified agy conversation ID arrived within 15 seconds; check hooks with senate setup doctor and repair missing hooks with senate setup install"))?
+                    .map_err(|_| IpcError::new(codes::SERVER, self.locale.pick("15 秒内未收到已验证的 agy 会话 ID，请检查工作区钩子和 agy 版本（已验证 1.5.30）。","no verified agy conversation ID arrived within 15 seconds. Check workspace hooks and agy version (tested with 1.5.30).")))?
                     .map_err(IpcError::internal)?
                     .ok_or_else(|| IpcError::internal("agy named no conversation"))?;
+                // The host must have armed its local fallback before publication.
+                // A hook may already have completed while IPC was unavailable.
+                let conversation = Runtime::Agy.native_id(&named)
+                    .ok_or_else(|| IpcError::internal("invalid agy conversation"))?;
+                host::update_local_seed(&paths, &id, conversation, host::SeedState::Unseen)
+                    .map_err(IpcError::internal)?;
+                super::agy_bootstrap::register(&paths, &id, &named, false).map_err(IpcError::internal)?;
                 session_id = named;
                 reply.session_id = session_id.clone();
                 reply.senator = agent::session_name(session_runtime, &session_id);
@@ -1890,6 +1966,10 @@ impl Shared {
                 let (ready, ack) = await_ready(child, errors).await?;
                 process = Some(ready);
                 publication = Some(ack);
+                if restoring && runtime == HostedRuntime::Agy
+                    && host::agy_mcp_pending(&paths, &id).map_err(IpcError::internal)? {
+                    super::agy_bootstrap::register(&paths, &id, &session_id, true).map_err(IpcError::internal)?;
+                }
             }
             if let Some(server) = &mut app_server
                 && !model.is_default()
@@ -2008,6 +2088,16 @@ impl Shared {
             }).await.map_err(|_| IpcError::new(codes::SERVER, "timed out publishing the hosted session"))??;
             // The publication is committed. Losing the host at this point
             // is a liveness failure, not grounds to undo an acknowledged alias.
+            // Clear any pause/wake fence before notifying delivery or releasing
+            // hooks waiting on publication so waking SessionStart hooks can claim.
+            if restoring {
+                if let Err(error) = self.store.clear_paused(&reply.senator) {
+                    tracing::warn!(%error, senator = %reply.senator, "clearing a restored pause");
+                }
+                if let Err(error) = self.store.clear_stopped(&reply.senator) {
+                    tracing::warn!(%error, senator = %reply.senator, "clearing a restored stop");
+                }
+            }
             // A restored agy opens at its input prompt with no seed turn and
             // no hook: the delivery check sees it idle from its terminal.
             self.work.notify_one();
@@ -2054,7 +2144,9 @@ impl Shared {
                 )
                 .await;
             }
-            if !restoring && app_server.is_some() {
+            // A dedicated backend is discarded with its lease. Only the
+            // shared app-server retains a fresh thread after rollback.
+            if !restoring && app_server.is_some() && codex_backend.is_none() {
                 record_rollback(&mut rollback, "archive Codex thread", async {
                     crate::delivery::codex::AppServer::connect(&codex_transport)
                         .await?
@@ -2090,6 +2182,16 @@ impl Shared {
         self.work.notify_one();
         if runtime == HostedRuntime::Codex {
             self.reconcile_approvals();
+            if codex_backend.is_some() {
+                tokio::spawn(crate::delivery::codex::AppServer::check_session_hooks(
+                    paths.clone(),
+                    id.clone(),
+                    codex_transport,
+                    session_id.clone(),
+                    check_cwd,
+                    self.locale,
+                ));
+            }
         }
         Ok(HostedLaunch {
             reply,

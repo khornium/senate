@@ -5,6 +5,14 @@ built from the same commit. One script does the part that is only editing:
 `scripts/deploy/bump-version.sh`. Everything that leaves the machine (push, tag,
 publish) is done by hand, on the owner's word, and the script does none of it.
 
+## Native host dependency
+
+[Agentamer](https://github.com/oops-rs/agentamer) is released independently.
+If Senate needs an unreleased change, publish Agentamer first. Update the
+workspace dependency and lockfile, then verify that the `agentamer` entry in
+`Cargo.lock` has a crates.io registry source and checksum. Keep local path
+overrides out of commits and run the release checks without them.
+
 ## 1. Before
 
 On `main`, with everything for the release merged and the tree clean, one
@@ -15,6 +23,27 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast -- --test-threads=4
 ```
+
+Install agy 1.x (at least 1.5.30) and the other supported harnesses on the
+release runner and require the native PTY tests to run. The agy tests use
+a temporary profile and a loopback model gateway. Without this flag, a
+missing agy executable skips those tests on unprovisioned runners.
+
+```sh
+SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate --test real_harnesses --test multi_instance_and_upgrades --test agy_zero_global --test agy_review_regressions
+```
+
+### Retiring a PostgreSQL log
+
+Senate refuses `postgres://` and `postgresql://` URLs with an invalid
+database scheme error. The error omits credentials and no local SQLite
+file is created. There is no automated PostgreSQL-to-SQLite migration.
+
+Before upgrading, stop writes and archive or retain the old PostgreSQL
+database separately for historical access. Set `database_url` to
+`sqlite:<path>` with a fresh path in a private directory. Starting the
+server initializes an empty log with a new epoch. The old events and
+cursors remain in PostgreSQL.
 
 ## 2. Version
 
@@ -51,10 +80,10 @@ git commit -am "Release 0.14.0"
 ## 4. Dry run
 
 ```sh
-cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --dry-run
+cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclude senate-uniffi-bindgen --dry-run
 ```
 
-`senate-e2e` and `senate-app-core` are `publish = false`. The dry run
+`senate-e2e`, `senate-app-core` and `senate-uniffi-bindgen` are `publish = false`. The dry run
 packages and builds every crate as crates.io will see it; fix what it finds
 and amend the release commit before going on.
 
@@ -65,12 +94,12 @@ Each of these is done by hand, on the owner's word:
 ```sh
 git tag v0.14.0
 git push origin main v0.14.0
-cargo publish --workspace --exclude senate-e2e --exclude senate-app-core
+cargo publish --workspace --exclude senate-e2e --exclude senate-app-core --exclude senate-uniffi-bindgen
 ```
 
-Cargo orders the crates by their dependencies (`senate-remote-admin` and
-`senate-ipc` before `senate-machine`, that before `senate-bridge`, and that
-before `senate`, the package that builds the `senate` command).
+Cargo orders the crates by their dependencies. Both `senate-ipc` and
+`senate-remote-admin` come before `senate-machine`. Publish `senate-bridge` before `senate`,
+the package that builds the `senate` command.
 
 A published version cannot be replaced. If something is wrong after this
 step, the fix is the next patch version.

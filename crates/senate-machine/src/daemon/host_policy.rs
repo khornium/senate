@@ -5,14 +5,22 @@ use senate_core::SenatorKind;
 use super::hosts::LaunchAudit;
 use super::spawn_attempt::SpawnAttempt;
 use super::*;
-use crate::ipc::{HostedModel, HostedRuntime, SpawnProfile, SpawnReply, StopReply};
+use crate::ipc::{
+    HostedModel, HostedRuntime, RemoteSpawnCaller, SpawnProfile, SpawnReply, StopReply,
+};
 use crate::review_mode::{ReviewMode, ReviewModes};
 
 const ROLE_TIMEOUT: Duration = Duration::from_secs(4);
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(4);
 
+enum CallerSession {
+    Local(String),
+    // A remote agent has no local session from which to inherit trust.
+    Remote,
+}
+
 pub(super) struct HostAuthority {
-    caller_session: Option<String>,
+    caller_session: Option<CallerSession>,
     pub(super) sender: Address,
     pub(super) acted_by: Option<SenatorName>,
     committee_scope: Option<CommitteeId>,
@@ -194,11 +202,19 @@ impl Shared {
         &self,
         selector: &SessionSelector,
     ) -> Result<HostAuthority, IpcError> {
+        self.authorize_spawn(selector, None).await
+    }
+
+    pub(super) async fn authorize_spawn(
+        &self,
+        selector: &SessionSelector,
+        remote: Option<&RemoteSpawnCaller>,
+    ) -> Result<HostAuthority, IpcError> {
         let me = self.verified_me().await?;
         let desk = me.office.as_ref().and_then(|o| o.desk_owner()).cloned();
         // The empty selector is the person's CLI. The MCP shim must supply
         // its session identity for every hosted-session action.
-        if selector.session_id.is_none() && selector.claude_pid.is_none() {
+        if remote.is_none() && *selector == SessionSelector::default() {
             let speaker = me.office.as_ref().is_some_and(|office| {
                 office.speaker.name().name() == &me.person
                     && !matches!(office.kind, SenatorKind::Agent | SenatorKind::BuiltIn)
@@ -220,15 +236,26 @@ impl Shared {
         // caller's origin was proven as an operator's before this was
         // dispatched (`approval_guard::request_effect`); here, that it is
         // declared on this machine and that a person put it on the desk.
-        if crate::a2a_secretary::is_claimed(selector) {
+        let a2a = match remote {
+            Some(RemoteSpawnCaller::A2aSecretary(name)) => {
+                Some(crate::a2a_secretary::selector(name))
+            }
+            None if crate::a2a_secretary::is_claimed(selector) => Some(selector.clone()),
+            _ => None,
+        };
+        if let Some(selector) = a2a {
             let declared = super::a2a_secretaries::authorized(
                 &self.config.a2a_secretaries,
                 me.office.as_ref(),
-                selector,
+                &selector,
                 self.locale,
             )?;
             return Ok(HostAuthority {
-                caller_session: Some(declared.session_id()),
+                caller_session: Some(if remote.is_some() {
+                    CallerSession::Remote
+                } else {
+                    CallerSession::Local(declared.session_id())
+                }),
                 sender: Address::Speaker,
                 acted_by: Some(declared.name.clone()),
                 committee_scope: None,
@@ -240,26 +267,47 @@ impl Shared {
                 locale: self.locale,
             });
         }
-        let session = self.resolve(selector)?;
-        if !session.is_live() {
-            return Err(IpcError::new(
-                codes::NO_SESSION,
-                "the calling session is not live",
-            ));
-        }
-        if !Self::is_managed_acp(&session)
-            && me.office.is_some_and(|office| {
-                office
-                    .agent_workers()
-                    .any(|worker| worker == &session.agent)
-            })
+        let (caller, senator, committee, managed_acp) = match remote {
+            Some(RemoteSpawnCaller::Session {
+                senator,
+                committee,
+                managed_acp,
+            }) => (
+                CallerSession::Remote,
+                senator.clone(),
+                committee.clone(),
+                *managed_acp,
+            ),
+            Some(RemoteSpawnCaller::A2aSecretary(_)) => unreachable!(),
+            None => {
+                let session = self.resolve(selector)?;
+                if !session.is_live() {
+                    return Err(IpcError::new(
+                        codes::NO_SESSION,
+                        "the calling session is not live",
+                    ));
+                }
+                let managed = Self::is_managed_acp(&session);
+                let committee = session.committee().cloned();
+                (
+                    CallerSession::Local(session.session_id),
+                    session.agent,
+                    committee,
+                    managed,
+                )
+            }
+        };
+        if !managed_acp
+            && me
+                .office
+                .is_some_and(|office| office.agent_workers().any(|worker| worker == &senator))
         {
             return Ok(HostAuthority {
-                caller_session: Some(session.session_id),
+                caller_session: Some(caller),
                 sender: Address::Speaker,
-                acted_by: Some(session.agent),
+                acted_by: Some(senator),
                 committee_scope: None,
-                may_appoint: true,
+                may_appoint: remote.is_none(),
                 desk,
                 a2a_allowed: None,
                 committees: me.committees,
@@ -267,16 +315,16 @@ impl Shared {
                 locale: self.locale,
             });
         }
-        let committee = session
-            .committee()
+        let committee = committee
+            .as_ref()
             .ok_or_else(|| not_hosting(self.locale, None, desk.as_ref()))?;
         let chair = self.verified_chair(committee).await?;
-        if chair.as_ref() != Some(&session.agent) {
+        if chair.as_ref() != Some(&senator) {
             return Err(not_hosting(self.locale, chair.as_ref(), desk.as_ref()));
         }
         Ok(HostAuthority {
-            caller_session: Some(session.session_id.clone()),
-            sender: Address::senator(&session.agent),
+            caller_session: Some(caller),
+            sender: Address::senator(&senator),
             acted_by: None,
             committee_scope: Some(committee.clone()),
             may_appoint: false,
@@ -488,13 +536,10 @@ impl Shared {
             self.check_alias_free(&committee, alias).await?;
         }
         let _lifecycle = self.worktree_lifecycle.read().await;
-        let inherited = auth
-            .caller_session
-            .as_deref()
-            .map(|id| self.store.trusted_project(id))
-            .transpose()
-            .map_err(internal)?
-            .flatten();
+        let inherited = match &auth.caller_session {
+            Some(CallerSession::Local(id)) => self.store.trusted_project(id).map_err(internal)?,
+            _ => None,
+        };
         let configured = self.worktrees_config()?;
         let default_root = self.home.join("worktrees");
         let target_committee = committee.clone();
@@ -515,6 +560,15 @@ impl Shared {
         .await
         .map_err(IpcError::internal)?
         .map_err(|e| IpcError::bad_request(format!("{e:#}")))?;
+        // Existing directories also require configured trust for remote
+        // agents. They cannot inherit a local session's project.
+        if matches!(auth.caller_session, Some(CallerSession::Remote))
+            && prepared.trusted_common.is_none()
+        {
+            return Err(IpcError::bad_request(
+                "Remote agents require a repository in [worktrees] trusted_repos on the receiving machine.",
+            ));
+        }
         let project = crate::state::HostedProject {
             trusted_common: prepared.trusted_common.as_deref(),
             worktree: prepared.worktree.as_ref(),
@@ -667,10 +721,52 @@ impl Shared {
         senator: &AliasName,
         model: HostedModel,
     ) -> Result<SpawnReply, IpcError> {
+        self.restore_inner(selector, senator, model, None).await
+    }
+
+    pub(super) async fn restore_inner(
+        &self,
+        selector: &SessionSelector,
+        senator: &AliasName,
+        model: HostedModel,
+        waking: Option<&str>,
+    ) -> Result<SpawnReply, IpcError> {
         let auth = self.authorize_host_action(selector).await?;
         let target = self
             .resolve_restore(senator, auth.committee_scope.as_ref())
             .await?;
+        let _gate = if let Some(sid) = waking {
+            if target.session.session_id != sid
+                || !self
+                    .store
+                    .paused(&target.session.agent)
+                    .map_err(internal)?
+                    .is_some_and(|p| {
+                        p.phase == Some(crate::ipc::Hibernation::Waking)
+                            && p.sleep_session.as_deref() == Some(sid)
+                    })
+            {
+                return Err(IpcError::bad_request(
+                    self.locale
+                        .pick("唤醒请求已变更。", "the wake claim changed"),
+                ));
+            }
+            None
+        } else {
+            let guard = self.sleep_gates.enter(&target.session.agent).await;
+            if self
+                .store
+                .paused(&target.session.agent)
+                .map_err(internal)?
+                .is_some_and(|p| p.phase.is_some())
+            {
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "请使用 senate session wake 恢复休眠的对话。",
+                    "use senate session wake to restore a hibernated conversation",
+                )));
+            }
+            Some(guard)
+        };
         // The record, with what this restore changes of it.
         let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
         target
@@ -686,7 +782,7 @@ impl Shared {
         self.refresh_display_aliases().await;
         let audit_auth = &auth;
         // As for a spawn: a restore from no session is the person's own.
-        let person = auth.caller_session.is_none();
+        let person = waking.is_none() && auth.caller_session.is_none();
         let launch = self
             .on_restore_with(
                 target,
@@ -772,6 +868,7 @@ impl Shared {
             .await?;
         auth.check_target(&target.committee, false)?;
         let primary = &target.senator;
+        let _gate = self.sleep_gates.enter(primary).await;
         if auth.committee_scope.is_some() {
             if auth.sender.as_senator() == Some(primary) {
                 return Err(IpcError::bad_request(format!(
@@ -784,6 +881,33 @@ impl Shared {
                     "that senator is no longer a member of your committee",
                 ));
             }
+        }
+        if self
+            .store
+            .sleeping_host(&target.host_id)
+            .map_err(internal)?
+        {
+            if cleanup_worktree {
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "清理工作树前，请先停止休眠的席位。",
+                    "stop the hibernated seat before cleaning its worktree",
+                )));
+            }
+            if self.stop_dormant(&target)? {
+                return Ok(StopReply {
+                    senator: primary.clone(),
+                    session_id: target.session_id,
+                    committee: target.committee,
+                    audit_pending: false,
+                    worktree_result: None,
+                });
+            }
+        }
+        if target.ended_session.is_some() && !cleanup_worktree {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "停止过程中终端已变更，请重新检查会话。",
+                "the terminal changed during stop",
+            )));
         }
         let mut reply = if let Some(id) = &target.ended_session {
             StopReply {
@@ -843,7 +967,17 @@ impl Shared {
         let actor = auth.actor();
         let who = Address::senator(primary).in_text();
         let committee = &target.committee;
-        let mut body = if paused {
+        let sleeping = paused
+            && self
+                .store
+                .sleeping_host(&target.host_id)
+                .map_err(internal)?;
+        let mut body = if sleeping {
+            self.locale.pick(
+                format!("{actor} 将 {who} 的托管终端置于休眠状态。"),
+                format!("{actor} hibernated the hosted terminal for {who}."),
+            )
+        } else if paused {
             self.locale.pick(
                 format!("{actor} 暂停了委员会 `{committee}` 中 {who} 的托管终端，稍后恢复。"),
                 format!(
@@ -868,7 +1002,16 @@ impl Shared {
         let mut unconfirmed = event.clone();
         let event = event.with_meta(
             super::activity::LIFECYCLE,
-            serde_json::json!([if paused { "paused" } else { "stopped" }, primary]),
+            serde_json::json!([
+                if sleeping {
+                    "hibernated"
+                } else if paused {
+                    "paused"
+                } else {
+                    "stopped"
+                },
+                primary
+            ]),
         );
         let verb = if force {
             self.locale.pick("强制停止", "forced stop")
@@ -1207,7 +1350,7 @@ mod tests {
     fn authority(a2a_allowed: Option<&[&str]>, locale: Locale) -> HostAuthority {
         let a2a = a2a_allowed.is_some();
         HostAuthority {
-            caller_session: a2a.then(|| "a2a:secretary-orca".to_owned()),
+            caller_session: a2a.then(|| CallerSession::Local("a2a:secretary-orca".to_owned())),
             sender: Address::Speaker,
             acted_by: Some("orca".parse().unwrap()),
             committee_scope: None,

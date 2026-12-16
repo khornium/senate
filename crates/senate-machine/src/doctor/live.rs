@@ -604,7 +604,12 @@ fn secretary_check(secretary: &crate::ipc::DefaultSecretary, l: Locale) -> Check
 
 fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
     let running = sessions.rows.iter().filter(|r| r.is_running()).count();
-    let stopped = sessions.rows.len() - running;
+    let sleeping = sessions
+        .rows
+        .iter()
+        .filter(|r| !r.is_running() && r.hibernation.is_some())
+        .count();
+    let stopped = sessions.rows.len() - running - sleeping;
     let mut checks = vec![Check::ok(
         "sessions.hosted",
         l.pick(
@@ -612,6 +617,20 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
             format!("{running} hosted sessions running, {stopped} stopped"),
         ),
     )];
+    for row in &sessions.rows {
+        if let Some(phase) = row.hibernation {
+            let detail = format!("{} · {}", row.label(), phase.label(l));
+            checks.push(if phase == crate::ipc::Hibernation::Failed {
+                Check::warn(
+                    "sessions.hibernation",
+                    detail,
+                    Some("senate session wake <alias>"),
+                )
+            } else {
+                Check::info("sessions.hibernation", detail)
+            });
+        }
+    }
     if sessions
         .rows
         .iter()
@@ -713,7 +732,7 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
     checks
 }
 
-/// Hosted Codex sessions start and resume through the app-server daemon.
+/// Only shared mode requires the app-server daemon.
 fn codex_check(codex: &Result<(), CodexProbe>, l: Locale) -> Check {
     match codex {
         Ok(()) => Check::ok(
@@ -731,6 +750,10 @@ fn codex_check(codex: &Result<(), CodexProbe>, l: Locale) -> Check {
                     format!("共享 Codex app-server 未运行，托管会话无法启动或恢复：{text}"),
                     format!("The shared Codex app-server is down. Hosted sessions cannot start or restore: {text}")
                 ), fix),
+                HostedAppServer::Dedicated if *managed => Check::info("codex.app_server", l.pick(
+                    "托管 Codex 使用专用 app-server，无需启动共享守护进程。",
+                    "Hosted Codex uses dedicated app-servers. The shared daemon is optional."
+                )),
                 HostedAppServer::Dedicated => Check::warn("codex.app_server", l.pick(
                     format!("Codex app-server 未运行（{text}）。只有原生 `codex --remote unix://` 会话需要它；托管会话使用各自的 app-server。"),
                     format!("The Codex app-server is down ({text}). Only native `codex --remote unix://` sessions need it. Hosted sessions use dedicated app-servers.")

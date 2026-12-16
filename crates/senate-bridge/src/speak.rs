@@ -662,7 +662,7 @@ const CHAT_POLL: Duration = Duration::from_millis(250);
 /// The first thing that comes back in the thread `sent` started: an answer
 /// someone else wrote (a provisional one only says where the question
 /// stands) or the thread escalated to the person who asked, or `None` when
-/// `timeout` passes first. What is returned counts as seen ([`mark_seen`]).
+/// `timeout` passes first. What is returned counts as seen (`mark_seen`).
 pub async fn wait_answer(
     socket: &Path,
     sent: &Sent,

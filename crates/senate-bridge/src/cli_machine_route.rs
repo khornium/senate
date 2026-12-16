@@ -585,6 +585,7 @@ pub(super) mod tests {
         let listed = |session: &str, primary: &str, machine: Option<&str>| {
             Hosted::listed(
                 &remote::Row {
+                    hibernation: None,
                     attention_tier: None,
                     attention_since: None,
                     chair: false,

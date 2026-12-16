@@ -85,7 +85,7 @@
 //!
 //! # Governance
 //!
-//! Proposals, agendas and standing orders ([`senate_core::api::governance`]).
+//! Proposals, agendas and standing orders ([`senate_core::api`]).
 //! A session (or the app, without one) reads them and opens or revises a
 //! proposal; resolving a proposal, setting an agenda directly, running,
 //! pausing, resuming or revoking an order, dismissing a pending matter and
@@ -320,6 +320,19 @@ pub mod codes {
     pub const CONFIRMATION_STALE: &str = "confirmation_stale";
 }
 
+/// Identity resolved on the originating machine. The destination checks
+/// current roles against its own server and never inherits project trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSpawnCaller {
+    Session {
+        senator: SenatorName,
+        committee: Option<CommitteeId>,
+        managed_acp: bool,
+    },
+    A2aSecretary(SenatorName),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,7 +383,8 @@ pub struct HookReport {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
-    /// SessionStart's `source`: `startup`, `resume`, `clear`, `compact`.
+    /// SessionStart's `source` or a native agy bootstrap input hint.
+    /// Only the daemon's verified host binding can authorize termination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -888,6 +902,8 @@ impl AttentionTier {
 /// and `senate watch` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<Hibernation>,
     #[serde(default)]
     pub attention_tier: AttentionTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1109,7 +1125,8 @@ impl SessionRow {
     }
 
     pub fn is_active(&self) -> bool {
-        senate_core::continuity::roster_active(None, self.is_running(), self.paused)
+        self.hibernation.is_some()
+            || senate_core::continuity::roster_active(None, self.is_running(), self.paused)
     }
 
     pub fn is_running(&self) -> bool {
@@ -1281,6 +1298,47 @@ pub struct PruneReply {
 /// Whether a hosted session's terminal is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Hibernation {
+    Hibernating,
+    Hibernated,
+    Waking,
+    Failed,
+}
+
+impl Hibernation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hibernating => "hibernating",
+            Self::Hibernated => "hibernated",
+            Self::Waking => "waking",
+            Self::Failed => "failed",
+        }
+    }
+    pub fn label(self, locale: Locale) -> &'static str {
+        locale.pick(
+            match self {
+                Self::Hibernating => "休眠中",
+                Self::Hibernated => "已休眠",
+                Self::Waking => "唤醒中",
+                Self::Failed => "唤醒失败",
+            },
+            self.as_str(),
+        )
+    }
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [
+            Self::Hibernating,
+            Self::Hibernated,
+            Self::Waking,
+            Self::Failed,
+        ]
+        .into_iter()
+        .find(|v| v.as_str() == value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HostState {
     Running,
     /// Its host has ended; `senate session resume` reopens it.
@@ -1343,6 +1401,8 @@ pub enum AttachTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<Hibernation>,
     pub session_id: String,
     pub primary: SenatorName,
     pub tty: Option<PathBuf>,
@@ -1680,6 +1740,9 @@ pub enum Request {
     /// Native coding session. Its immutable senator ID is derived on the daemon.
     SessionHook(HookReport),
     Spawn {
+        /// Authenticated node links only. Never supplied by an app or CLI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_caller: Option<RemoteSpawnCaller>,
         /// UUIDv7 for one launch. Reuse it for up to seven days when retrying.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt_id: Option<String>,
@@ -1758,6 +1821,16 @@ pub enum Request {
         /// Only the local operator may override an attending viewer.
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
+    },
+    /// Release an idle hosted terminal without prompting the model.
+    Hibernate {
+        senator: AliasName,
+    },
+    /// Wake a dormant seat. Attach pins the inspected session ID.
+    Wake {
+        senator: AliasName,
+        #[serde(default)]
+        attach: Option<String>,
     },
     /// A graceful `senate session stop`: with `auto_checkpoint` on, ask
     /// `senator` to checkpoint and wait for it (at most `timeout_secs`,
@@ -3798,11 +3871,25 @@ pub struct Pong {
     pub self_built: bool,
 }
 
+/// Only the verified native launch can arm this gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgyBootstrap {
+    Hold,
+    /// Finish a restored host's automatic wake before generation.
+    TerminateWake,
+    /// Human input proceeds. Senate work awaits an independent turn.
+    Warming,
+    Terminate,
+    FirstTurn,
+}
+
 /// What a hook is answered with for a session Senate serves. The hook of
 /// any other session (not hosted, never joined, and no `[hooks]
 /// auto_register_unmanaged`) gets `null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_bootstrap: Option<AgyBootstrap>,
     pub session: Session,
     /// Text for `hookSpecificOutput.additionalContext`, if any.
     #[serde(default)]
@@ -4059,7 +4146,8 @@ pub struct MemoryReply {
 pub struct SearchReply {
     pub committee: CommitteeId,
     pub query: String,
-    /// Best match first, as the server ranks them.
+    /// Events containing every query term as a case-insensitive substring
+    /// of the body, newest first (descending `seq`).
     pub events: Vec<Event>,
 }
 
@@ -4419,6 +4507,8 @@ impl AutoResumeOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReply {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hibernation: std::collections::BTreeMap<String, Hibernation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_senators: Vec<senate_core::managed::Status>,
     /// Whether the daemon was built with the `self-built` feature.

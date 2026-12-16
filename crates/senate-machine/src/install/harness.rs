@@ -39,7 +39,7 @@ impl HarnessSetup for ClaudePlan {
             settings_after: settings,
             settings_order,
             settings_changes: changes,
-            mcp: mcp_plan(opts),
+            mcp: mcp_plan(opts)?,
             command: command_plan(opts),
         })
     }

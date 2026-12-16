@@ -24,6 +24,17 @@ impl Front {
         request: Request,
         user_verified: bool,
     ) -> Reply {
+        if matches!(
+            request,
+            Request::Spawn {
+                remote_caller: Some(_),
+                ..
+            }
+        ) {
+            return Reply::err(IpcError::bad_request(
+                "remote_caller is reserved for node links",
+            ));
+        }
         let call = approval_guard::VERIFIED_ORIGIN.scope(REMOTE_APP, async {
             match request {
                 // The person's own listing, transcript titles included,

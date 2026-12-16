@@ -200,7 +200,7 @@ pub struct Local<'a> {
 }
 
 /// Hosted Codex sessions whose worktree keeps its git data where Codex's
-/// sandbox cannot write ([`worktree`]). Asks git, so after [`gather`].
+/// sandbox cannot write (`worktree`). Asks git, so after [`gather`].
 pub fn worktree_checks(live: &Live, install: Option<&InstallOptions>, l: Locale) -> Vec<Check> {
     let Some(sessions) = &live.sessions else {
         return Vec::new();
@@ -223,7 +223,14 @@ pub fn local(m: &Local<'_>) -> Vec<Check> {
     }
     match m.install {
         Ok(opts) => {
-            checks.extend(detected_install_checks(opts, l));
+            let shared = crate::delivery::codex::CodexConfig::uses_shared_server(&m.paths.config());
+            checks.extend(registration_checks(
+                opts,
+                l,
+                install::detected_plan(opts),
+                shared,
+                Some(m.paths),
+            ));
             checks.extend(leftovers::checks(opts, l));
         }
         Err(ref error) => checks.push(Check::fail(
@@ -623,34 +630,35 @@ fn program_check(
 
 // ---- registrations ---------------------------------------------------------
 
-/// Claude Code, Codex and agy are registered the way `setup install` would
-/// register them now. Codex's approval mode and agy's grant are checked on
-/// their own: without them a hosted session blocks on its first Senate
-/// tool call.
+/// Validate opt-in entries. The absence of global hooks is the default.
 pub fn install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
     let plan = install::plan(opts).map(|p| install::InstallPlan {
         claude: Some(p.claude),
         codex: p.codex,
         agy: p.agy,
     });
-    registration_checks(opts, l, plan)
-}
-
-fn detected_install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
-    registration_checks(opts, l, install::detected_plan(opts))
+    registration_checks(opts, l, plan, false, None)
 }
 
 fn registration_checks(
     opts: &InstallOptions,
     l: Locale,
     plan: anyhow::Result<install::InstallPlan<Option<install::ClaudePlan>>>,
+    shared: bool,
+    machine: Option<&Paths>,
 ) -> Vec<Check> {
-    let plan = match plan {
-        Ok(plan) => plan,
-        Err(error) => return vec![Check::fail("install", format!("{error:#}"), None::<String>)],
+    // Use the same ownership rules as uninstall, including legacy paths.
+    let (plan, existing) = match plan.and_then(|plan| {
+        let existing = install::uninstall::plan(opts, plan.claude.is_some())?;
+        Ok((plan, existing))
+    }) {
+        Ok(pair) => pair,
+        Err(error) => return vec![Check::fail("install", error.to_string(), None::<String>)],
     };
     let mut checks = Vec::new();
-    if let Some(client) = plan.claude {
+    if let Some(client) = plan.claude
+        && existing.claude.as_ref().is_some_and(|c| c.found())
+    {
         let mut claude = client.settings_changes.clone();
         match &client.mcp {
             install::McpPlan::Present => {}
@@ -682,8 +690,26 @@ fn registration_checks(
                 None::<String>,
             ));
         }
+    } else if existing.claude.is_some() {
+        checks.push(Check::info("install.claude", l.pick(
+            "托管 Claude Code 使用会话钩子和 MCP，裸终端全局集成可选",
+            "Hosted Claude Code supplies session hooks and MCP. Global integration for bare terminals is optional."
+        )));
     }
+    let codex_found = existing.codex.is_some_and(|c| c.found());
     match &plan.codex {
+        _ if shared && !codex_found => checks.push(Check::warn(
+            "install.codex", l.pick(
+                "共享 Codex app-server 需要在 config.toml 中注册 Senate 钩子和 MCP，或改用 dedicated 模式。",
+                "The shared Codex app-server needs Senate hooks and MCP in config.toml. Install them or switch to dedicated mode."
+            ), Some(INSTALL)
+        )),
+        Some(_) if !codex_found => checks.push(Check::info(
+            "install.codex", l.pick(
+                "专用 Codex app-server 使用会话钩子和 MCP，裸终端全局集成可选",
+                "Dedicated Codex app-servers supply session hooks and MCP. Global integration for bare terminals is optional."
+            )
+        )),
         None => checks.push(Check::ok(
             "install.codex",
             l.pick(
@@ -697,7 +723,16 @@ fn registration_checks(
                 .iter()
                 .cloned()
                 .partition(|c| c.contains(install::codex::APPROVAL_KEY));
-            checks.push(drift("install.codex", "Codex", &rest, l));
+            if shared && rest.is_empty()
+                && !crate::host::scoped::shared_codex_ready(&codex.path, &opts.exe).unwrap_or(false)
+            {
+                checks.push(Check::warn("install.codex", l.pick(
+                    "请在 config.toml 中检查共享 Codex 的 Senate MCP 和钩子是否已启用并受信任。",
+                    "Check that Senate MCP and trusted hooks are enabled in config.toml for shared Codex."
+                ), None::<String>));
+            } else {
+                checks.push(drift("install.codex", "Codex", &rest, l));
+            }
             checks.push(if approval.is_empty() {
                 Check::ok(
                     "install.codex.approval",
@@ -711,11 +746,11 @@ fn registration_checks(
                     "install.codex.approval",
                     l.pick(
                         format!(
-                            "{} 缺少 mcp_servers.senate.default_tools_approval_mode = \"approve\"：托管的 Codex 会卡在第一次调用 Senate 工具",
+                            "{} 缺少 mcp_servers.senate.default_tools_approval_mode = \"approve\"，裸终端可能需要确认",
                             codex.path.display()
                         ),
                         format!(
-                            "{} lacks mcp_servers.senate.default_tools_approval_mode = \"approve\": a hosted Codex blocks on its first Senate tool call",
+                            "{} lacks mcp_servers.senate.default_tools_approval_mode = \"approve\". Bare terminals may prompt for tool approval.",
                             codex.path.display()
                         ),
                     ),
@@ -741,7 +776,25 @@ fn registration_checks(
                 .chain(&agy.hooks.changes)
                 .cloned()
                 .collect();
-            checks.push(drift("install.agy", "agy", &rest, l));
+            // A matching command can still be disabled or pinned to a
+            // different instance. Reinstalling will preserve those fields.
+            if let (Some(paths), Some(gemini)) = (machine, &opts.gemini_dir)
+                && let Err(error) =
+                    crate::host::scoped::native_agy_ready(gemini, &opts.exe, paths.home())
+            {
+                checks.push(Check::fail(
+                    "install.agy",
+                    error.to_string(),
+                    None::<String>,
+                ));
+            } else if existing.agy.is_some_and(|a| a.found()) {
+                checks.push(drift("install.agy", "agy", &rest, l));
+            } else {
+                checks.push(Check::info("install.agy", l.pick(
+                    "托管的原生 agy TUI 在启动时加载钩子和 MCP，无需全局配置",
+                    "Hosted native agy loads hooks and MCP at launch. Global registration is optional."
+                )));
+            }
             checks.push(if agy.settings.changes.is_empty() {
                 Check::ok(
                     "install.agy.grant",
@@ -751,22 +804,10 @@ fn registration_checks(
                     ),
                 )
             } else {
-                Check::fail(
-                    "install.agy.grant",
-                    l.pick(
-                        format!(
-                            "{} 的 permissions.allow 缺少 {}：托管的 agy 会卡在第一次调用 Senate 工具",
-                            agy.settings.path.display(),
-                            install::agy::GRANT
-                        ),
-                        format!(
-                            "{} lacks {} in permissions.allow: a hosted agy blocks on its first Senate tool call",
-                            agy.settings.path.display(),
-                            install::agy::GRANT
-                        ),
-                    ),
-                    Some(INSTALL),
-                )
+                Check::info("install.agy.grant", l.pick(
+                    "托管 agy 通过 --settings 授予 mcp(senate/*)，无需全局授权",
+                    "Hosted agy grants mcp(senate/*) via --settings. A global grant is optional."
+                ))
             });
         }
     }

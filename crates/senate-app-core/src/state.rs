@@ -309,6 +309,10 @@ pub struct HostedSession {
     /// Recorded paused (`senate session stop`): resume brings it back
     /// where it was.
     pub paused: bool,
+    /// Sleeping on demand (`senate session hibernate`): `resume_session`
+    /// or a deliverable message wakes the native conversation.
+    #[uniffi(default = false)]
+    pub hibernated: bool,
     pub host_warning: Option<String>,
     /// Why the last daemon start did not bring this paused session back
     /// (`resume_on_start`): `dir_missing`, `disabled`, `already_attempted`,
@@ -350,6 +354,9 @@ fn auto_resume_note(r: &SessionRow, status: Option<&StatusReply>) -> Option<Stri
 
 /// [`HostedSession::status_detail`] from the facts on the row.
 fn status_detail(r: &SessionRow) -> Option<String> {
+    if let Some(p) = r.hibernation {
+        return Some(p.as_str().into());
+    }
     let detail = match &r.prompt {
         Some(p) if p.screen => "choice",
         Some(_) => "permission",
@@ -386,6 +393,7 @@ impl From<&SessionRow> for HostedSession {
             prompt_answerable: r.prompt.as_ref().is_some_and(|p| !p.screen)
                 && matches!(r.runtime, Runtime::Claude | Runtime::Codex),
             paused: r.paused,
+            hibernated: r.hibernation.is_some(),
             host_warning: r
                 .host_health
                 .as_deref()
@@ -1847,6 +1855,7 @@ pub(crate) mod inbox_fixtures {
             prompt_since: Some(ts(secs)),
             prompt_answerable: true,
             paused: false,
+            hibernated: false,
             host_warning: None,
             auto_resume_note: None,
             status_detail: Some("permission".to_string()),

@@ -41,8 +41,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Inner, lock};
 
-/// How the gateway paces joining and leaving groups. See the [module
-/// docs](self) and [`ChatGateway::with_membership_policy`](super::ChatGateway::with_membership_policy).
+/// How the gateway paces joining and leaving groups. See
+/// [`ChatGateway::with_membership_policy`](super::ChatGateway::with_membership_policy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MembershipPolicy {
     /// How long the bot stays in a group bound to nothing before it is

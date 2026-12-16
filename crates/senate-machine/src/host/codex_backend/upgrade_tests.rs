@@ -14,8 +14,13 @@ fn command(program: &Path, paths: &Paths, id: &EventId, role: &str) -> Command {
     command
         .args(["--exact", FIXTURE, "--nocapture"])
         .env(ROLE, role)
+        .env("HOME", paths.home())
+        .env("CODEX_HOME", paths.home().join(".codex"))
         .env(crate::paths::HOME_ENV, paths.home())
         .env("SENATE_CODEX_UPGRADE_HOST", id.to_string());
+    if role == "supervisor" {
+        bind_backend_home(&mut command, paths);
+    }
     command
 }
 
@@ -65,18 +70,24 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         // A test TCP peer speaks the first WebSocket response. The fake Codex
         // process reports the port to the real supervisor over its startup pipe.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::create_dir(paths.home().join(".codex")).unwrap();
+        std::fs::create_dir(paths.home().join(".git")).unwrap();
+        let workspace = paths.home().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
         let program = paths.home().join("codex");
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf 'listening on: ws://{}\\n' >&2\nexec /bin/sleep 120\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$SENATE_HOME\" \"$SENATE_HOSTED_HOME\" > homes\nprintf '%s\\n' \"$@\" > args\nprintf 'listening on: ws://{}\\n' >&2\nexec /bin/sleep 120\n",
                 upstream.local_addr().unwrap()
             ),
         )
         .unwrap();
         std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let terminal = Listener::bind(paths.home().join("terminal-exit")).unwrap();
+        let foreign_home = paths.home().join("foreign");
         let mut old = command(&daemon, &paths, &id, "daemon")
+            .env(crate::paths::HOSTED_HOME_ENV, &foreign_home)
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
@@ -85,6 +96,39 @@ async fn backend_survives_daemon_group_exit_and_admits_the_replacement() {
         let (mut terminal_lease, _) = terminal.accept().await.unwrap();
         let mut tui_connection = accept_upgrade(&upstream).await;
         let backend = until(|| owner(&paths, &id)).await;
+        let args = std::fs::read_to_string(workspace.join("args")).unwrap();
+        let trust = projects_trust_override(&workspace);
+        assert!(args.lines().any(|arg| arg == trust));
+        let flags: toml::Table = toml::from_str(&args.lines()
+            .filter(|s| s.starts_with("hooks=") || s.starts_with("mcp_servers="))
+            .collect::<Vec<_>>().join("\n")).unwrap();
+        let server = &flags["mcp_servers"]["senate"];
+        let home_str = paths.home().to_str().unwrap();
+        let inherited = std::fs::read_to_string(workspace.join("homes")).unwrap();
+        assert_eq!(inherited.lines().collect::<Vec<_>>(), [home_str, home_str]);
+        assert_eq!(server["command"].as_str(), daemon.to_str());
+        assert_eq!(server["args"][0].as_str(), Some("--home"));
+        assert_eq!(server["args"][1].as_str(), Some(home_str));
+        assert_eq!(server["args"][2].as_str(), Some("mcp"));
+        assert_eq!(server["args"][4].as_str(), Some("codex"));
+        assert_eq!(server["env"]["SENATE_HOME"].as_str(), Some(home_str));
+        assert_eq!(server["default_tools_approval_mode"].as_str(), Some("approve"));
+        let hooks = &flags["hooks"];
+        assert!(hooks.get("SessionEnd").is_none());
+        for (event, sub) in crate::install::HOOKS {
+            if event == "SessionEnd" {continue;}
+            let label = sub.replace('-', "_");
+            let command = format!(
+                "{} --home {} hook {sub} --runtime codex",
+                crate::install::command_word(daemon.to_str().unwrap()),
+                crate::install::command_word(home_str),
+            );
+            assert_eq!(hooks[event][0]["hooks"][0]["command"].as_str(), Some(command.as_str()));
+            let key = format!("/<session-flags>/config.toml:{label}:0:0");
+            let hash = agentamer::harness::codex::command_hash(&label, &command, 10);
+            assert_eq!(hooks["state"][&key]["trusted_hash"].as_str(), Some(hash.as_str()));
+        }
+        assert!(!paths.home().join(".codex/config.toml").exists());
         let supervisor = pid(kernel_process::inspect(backend.pid).unwrap().parent_pid);
         assert_eq!(getpgid(Some(old_pid)).unwrap(), old_pid);
 
@@ -227,12 +271,28 @@ async fn upgrade_fixture() {
                 .spawn()
                 .unwrap();
             until(|| socket(&paths, &id).exists().then_some(())).await;
+            // The launch snapshot must be complete at first RPC readiness.
+            assert!(owner(&paths, &id).is_some());
+            assert_eq!(expected_hooks(&paths, &id).unwrap().len(), 3);
+            for name in ["owner", "expected-hooks.json"] {
+                let meta = directory(&paths, &id)
+                    .join(name)
+                    .symlink_metadata()
+                    .unwrap();
+                assert!(meta.is_file());
+                assert_eq!(meta.mode() & 0o777, 0o600);
+            }
             let _terminal = command(&exe, &paths, &id, "terminal").spawn().unwrap();
             std::future::pending::<()>().await;
         }
-        "supervisor" => supervise(&paths, &id, &paths.home().join("codex"), paths.home())
-            .await
-            .unwrap(),
+        "supervisor" => supervise(
+            &paths,
+            &id,
+            &paths.home().join("codex"),
+            &paths.home().join("workspace"),
+        )
+        .await
+        .unwrap(),
         "terminal" => {
             rustix::process::setsid().unwrap();
             let mut lease = Stream::connect(directory(&paths, &id).join("host"))

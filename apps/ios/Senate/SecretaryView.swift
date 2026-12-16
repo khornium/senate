@@ -117,7 +117,9 @@ private struct SecretaryIntroView: View {
     }
 
     private var needsSpeakerToStart: Bool {
-        store.secretary?.state != .running && store.secretarySession?.hosted?.paused != true
+        store.secretary?.state != .running
+            && store.secretarySession?.hosted?.paused != true
+            && store.secretarySession?.hosted?.hibernated != true
     }
 
     private func explanation(for state: SecretaryState) -> String {

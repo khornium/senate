@@ -146,7 +146,7 @@ impl Shared {
             model: chair.model,
         };
         let spawned = self
-            .on_spawn_attempt(selector, input, &attempt)
+            .on_spawn_attempt(selector, None, input, &attempt)
             .await
             .map_err(|error| {
             IpcError::new(

@@ -43,7 +43,7 @@ fn report(kind: HookKind, runtime_hint: Option<Runtime>) {
         return;
     };
     let socket = paths.socket();
-    if !crate::testenv::confined(&socket) {
+    if super::skip_hook(&socket) || !crate::testenv::confined(&socket) {
         return;
     }
     // A Codex app-server can inherit unrelated Claude environment hints.

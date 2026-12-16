@@ -751,11 +751,18 @@ Chinese and English are both first-class.
 | `senate-app-core` | The native apps' shared core: a client of `senated --machine` over `bridge.sock`, exposed to Swift with UniFFI. It folds the daemon's `watch` stream and reads (inbox per agent, approvals, docket) into one snapshot, writes the sentences built from data for the app's `Locale`, and maps the person's actions (reply, take, close, approve) to IPC requests. The macOS app (`apps/macos`) renders it. The docket is read-only: routing and covering are the desk's own tools. |
 | `senate-e2e` | End-to-end tests: the real server, Speaker and bridges, assembled by `senated`, against the fake chat platform and the fake runner and forge. |
 
-Dependency direction: every crate depends on `senate-core`. The Speaker and
-any gateway reach the log only through the `Hub` seam in `senate-core`. Only
-`senated` assembles them. On a developer machine the order is
-`senate-ipc` ← `senate-machine` ← {`senated`, `senate-app-core`,
-`senate-bridge`}: the daemon and the apps never build the command line.
+The Speaker and gateways reach the log only through the `Hub` seam in
+`senate-core`. Only `senated` assembles them. On a developer machine,
+`senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
+combines `senate-ipc` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
+0.1.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
+identity, PTY/ConPTY, terminal state and native agent protocols. On Windows,
+IPC uses the library's Windows primitives with default features disabled.
+The machine adapter owns the detached helper protocol, admission, recovery,
+approvals, delivery, hook ownership checks and localized diagnostics.
+See the [release order](release.md#native-host-dependency) for local development
+and the switch to the published crate.
+The daemon and apps never build the command line.
 
 ```text
    developer machine: senated --machine          senated --config

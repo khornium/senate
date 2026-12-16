@@ -25,41 +25,20 @@ use senate_core::Locale;
 /// them the terminating NUL.
 pub const SOCKET_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
-/// `path` without Windows' verbatim prefix: `\\?\C:\x` is `C:\x`, and
-/// `\\?\UNC\server\share\x` is `\\server\share\x`. `canonicalize`
-/// returns the verbatim form, which no shell and no coding agent writes:
-/// a hook command or a config path compared against Codex's own carries
-/// the plain one. Anything else is returned as it is.
+#[cfg(windows)]
+pub use agentamer::win::without_verbatim;
+
+#[cfg(not(windows))]
 pub fn without_verbatim(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        let mut parts = path.components();
-        if let Some(Component::Prefix(prefix)) = parts.next() {
-            let plain = match prefix.kind() {
-                Prefix::VerbatimDisk(drive) => Some(format!("{}:", char::from(drive))),
-                Prefix::VerbatimUNC(server, share) => Some(format!(
-                    r"\\{}\{}",
-                    server.to_string_lossy(),
-                    share.to_string_lossy()
-                )),
-                _ => None,
-            };
-            if let Some(plain) = plain {
-                let mut out = PathBuf::from(plain);
-                out.push(std::path::MAIN_SEPARATOR_STR);
-                for part in parts.filter(|part| !matches!(part, Component::RootDir)) {
-                    out.push(part);
-                }
-                return out;
-            }
-        }
-    }
     path.to_path_buf()
 }
 
 /// Environment variable that replaces `~/.senate`.
 pub const HOME_ENV: &str = "SENATE_HOME";
+
+/// Canonical Senate home of the owning hosted session helper, used to prevent
+/// an ambient or global hook from delivering into a foreign Senate instance.
+pub const HOSTED_HOME_ENV: &str = "SENATE_HOSTED_HOME";
 
 /// The directory under `senates/` of the Senate a machine hosts
 /// (`[local]`).
@@ -112,13 +91,37 @@ impl std::fmt::Display for SocketPathTooLong {
 
 impl std::error::Error for SocketPathTooLong {}
 
+static PROCESS_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Compare existing home aliases without collapsing symlink/.. lexically.
+pub fn same_home(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
 impl Paths {
+    /// Bind all subsequent lookups in this process without changing its environment.
+    pub fn set_process_home(path: PathBuf) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty Senate home",
+            ));
+        }
+        let path = std::path::absolute(path)?;
+        PROCESS_HOME
+            .set(path)
+            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "Senate home already bound"))
+    }
+
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
     }
 
-    /// `$SENATE_HOME` when set and non-empty, else `~/.senate`.
+    /// Process override, then `$SENATE_HOME` when set and non-empty, else `~/.senate`.
     pub fn from_env() -> Result<Self, PathsError> {
+        if let Some(home) = PROCESS_HOME.get() {
+            return Ok(Self::new(home));
+        }
         if let Some(home) = std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
             return Ok(Self::new(home));
         }

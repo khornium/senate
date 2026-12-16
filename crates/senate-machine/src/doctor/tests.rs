@@ -299,7 +299,7 @@ fn registrations_are_current_after_install() {
 }
 
 #[test]
-fn an_old_hook_form_and_missing_approvals_fail_on_their_own() {
+fn opt_in_drift_fails_but_an_absent_agy_grant_is_optional() {
     let tmp = tempfile::tempdir().unwrap();
     let opts = options(tmp.path());
     installed(&opts);
@@ -332,7 +332,7 @@ fn an_old_hook_form_and_missing_approvals_fail_on_their_own() {
     );
     assert_eq!(by_id(&checks, "install.agy").status, Status::Ok);
     let grant = by_id(&checks, "install.agy.grant");
-    assert_eq!(grant.status, Status::Fail);
+    assert_eq!(grant.status, Status::Info);
     assert!(grant.found.contains("mcp(senate/*)"));
 }
 
@@ -345,7 +345,7 @@ fn a_runtime_not_on_path_is_not_checked() {
     let checks = install_checks(&opts, EN);
     assert_eq!(by_id(&checks, "install.codex").status, Status::Ok);
     assert_eq!(by_id(&checks, "install.agy").status, Status::Ok);
-    assert_eq!(by_id(&checks, "install.claude").status, Status::Fail);
+    assert_eq!(by_id(&checks, "install.claude").status, Status::Info);
 }
 
 // ---- leftovers -------------------------------------------------------------
@@ -373,13 +373,13 @@ fn another_bridge_and_an_old_senate_path_are_leftovers() {
     settings["hooks"]["SessionStart"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"hooks": [{"type": "command", "command": "/u/.cargo/bin/acme-bridge hook session-start"}]}));
+        .push(json!({"hooks": [{"type": "command", "command": "/u/.cargo/bin/acme-bridge hook session-start --token private-hook"}]}));
     write_json(&opts.settings_path(), &settings);
     write_json(
         &opts.user_config,
         &json!({"mcpServers": {
             "senate": {"command": exe, "args": ["mcp"]},
-            "acme": {"command": "/u/.cargo/bin/acme-bridge", "args": ["mcp"]},
+            "acme": {"command": "/u/.cargo/bin/acme-bridge", "args": ["mcp", "private-arg"]},
             "senate-old": {"command": "/old/senate-bridge", "args": ["mcp"]},
             "github": {"command": "npx", "args": ["github-mcp"]},
         }}),
@@ -421,11 +421,11 @@ fn another_bridge_and_an_old_senate_path_are_leftovers() {
     );
     let hook = by_id(&checks, "leftovers.claude.hook.SessionStart");
     assert_eq!(hook.fix, None);
-    assert!(
-        hook.found.contains("acme-bridge hook session-start"),
-        "{hook:?}"
-    );
-    assert!(hook.found.contains("its program is gone"), "{hook:?}");
+    assert!(hook.found.contains("claude hook SessionStart"), "{hook:?}");
+    let rendered = format!("{checks:?}");
+    for secret in ["acme-bridge", "private-hook", "private-arg", "/old/senate"] {
+        assert!(!rendered.contains(secret), "{secret}");
+    }
     assert!(hook.found.contains("settings.json"), "{hook:?}");
 }
 
@@ -592,6 +592,7 @@ fn me(version: Option<&str>, epoch: &str, committees: &[&str]) -> Me {
 
 fn session(label: &str, running: bool, prompt: bool) -> SessionRow {
     SessionRow {
+        hibernation: None,
         attention_tier: Default::default(),
         attention_since: None,
         host_health: None,
@@ -1279,4 +1280,50 @@ fn a_compute_node_reports_its_control_plane_by_name_and_its_recorded_epoch() {
         server.found,
         "cannot reach control plane studio: the control plane is offline"
     );
+}
+
+#[test]
+fn hosted_defaults_are_healthy_and_opt_in_stale_paths_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut opts = options(tmp.path());
+    let checks = install_checks(&opts, EN);
+    assert!(checks.iter().all(|c| c.status <= Status::Ok), "{checks:?}");
+    assert!(
+        by_id(&checks, "install.agy")
+            .found
+            .contains("Global registration is optional")
+    );
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    installed(&opts);
+    opts.exe = tmp.path().join("new/senate");
+    let checks = install_checks(&opts, EN);
+    for id in ["install.claude", "install.codex", "install.agy"] {
+        let stale = by_id(&checks, id);
+        assert_eq!(stale.status, Status::Fail, "{stale:?}");
+        assert_eq!(stale.fix.as_deref(), Some(INSTALL));
+    }
+}
+
+#[test]
+fn doctor_flags_an_exact_but_disabled_agy_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path().join(".senate"));
+    let mut opts = options(tmp.path());
+    opts.exe = std::env::current_exe().unwrap();
+    let gemini = opts.gemini_dir.as_ref().unwrap();
+    let plan = install::agy::plan(gemini, opts.exe.to_str().unwrap()).unwrap();
+    let mut json = plan.mcp.after;
+    json["mcpServers"]["senate"]["disabled"] = true.into();
+    write_json(&plan.mcp.path, &json);
+    let checks = registration_checks(
+        &opts,
+        EN,
+        install::detected_plan(&opts),
+        false,
+        Some(&paths),
+    );
+    let agy = by_id(&checks, "install.agy");
+    assert_eq!(agy.status, Status::Fail);
+    assert!(agy.found.contains("mcpServers.senate"));
+    assert!(agy.fix.is_none());
 }

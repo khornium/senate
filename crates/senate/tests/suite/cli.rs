@@ -798,11 +798,16 @@ async fn harness_bootstrap_lifecycle() {
     };
     let actions = || std::fs::read_to_string(root.join("actions")).unwrap_or_default();
     let preview = install(&[]);
-    assert!(
-        preview.contains("Would run codex app-server daemon bootstrap"),
-        "{preview}"
-    );
-    assert!(!config.exists() && actions().is_empty());
+    assert!(!preview.contains("codex app-server daemon"), "{preview}");
+    assert!(!config.exists() && actions().is_empty() && !root.join("probes").exists());
+    std::fs::write(
+        senate.join("senate.toml"),
+        "[codex]\nhosted_app_server = 'shared'\n",
+    )
+    .unwrap();
+    let preview = install(&[]);
+    assert!(!preview.contains("codex app-server daemon"), "{preview}");
+    assert!(!config.exists() && actions().is_empty() && !root.join("probes").exists());
     install(&["--yes"]);
     assert_eq!(actions(), "bootstrap\n");
     assert_eq!(
@@ -814,7 +819,7 @@ async fn harness_bootstrap_lifecycle() {
     install(&["--yes", "--restart"]);
     assert_eq!(actions(), "bootstrap\n");
     std::fs::write(&config, "").unwrap();
-    assert!(install(&[]).contains("Would run `codex app-server daemon restart`"));
+    assert!(!install(&[]).contains("codex app-server daemon"));
     assert_eq!(actions(), "bootstrap\n");
     install(&["--yes"]);
     assert_eq!(actions(), "bootstrap\nrestart\n");
@@ -874,6 +879,59 @@ async fn harness_bootstrap_lifecycle() {
     assert_eq!(std::fs::read(root.join("probes")).unwrap(), probes);
 }
 
+#[test]
+fn doctor_accepts_detected_runtimes_with_empty_profiles() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    common::fake_codex::lifecycle_bin(root);
+    for name in ["claude", "agy"] {
+        std::os::unix::fs::symlink("/usr/bin/true", root.join(name)).unwrap();
+    }
+    let home = root.join("senate");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("senate.toml"), "person = 'alice'\n[local]\n").unwrap();
+    let output = bridge(root, &home)
+        .env("PATH", root)
+        .args(["setup", "doctor", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    for id in [
+        "install.claude",
+        "install.codex",
+        "install.agy",
+        "install.agy.grant",
+    ] {
+        let check = checks.iter().find(|check| check["id"] == id).unwrap();
+        assert_eq!(check["status"], "info", "{check}");
+        assert!(check.get("fix").is_none());
+    }
+    std::fs::write(
+        home.join("senate.toml"),
+        "person = 'alice'\n[local]\n[codex]\nhosted_app_server = 'shared'\n",
+    )
+    .unwrap();
+    let output = bridge(root, &home)
+        .env("PATH", root)
+        .args(["setup", "doctor", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "install.codex")
+        .unwrap();
+    assert_eq!(check["status"], "warn", "{check}");
+    assert_eq!(check["fix"], "senate setup install --yes");
+    assert!(!root.join(".claude.json").exists());
+    assert!(!root.join(".claude/settings.json").exists());
+    assert!(!root.join(".codex/config.toml").exists());
+    assert!(!root.join(".gemini/antigravity-cli/settings.json").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -899,7 +957,8 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
     };
     let report = |args: &[&str]| {
         let out = run(args);
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
         report["checks"]
             .as_array()
             .unwrap()
@@ -909,13 +968,19 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
             .clone()
     };
     std::fs::write(paths.config(), "person = 'alice'\n[local]\n").unwrap();
-    assert_eq!(report(&["setup", "doctor", "--json"])["status"], "warn");
+    assert_eq!(report(&["setup", "doctor", "--json"])["status"], "info");
+    assert_eq!(
+        report(&["setup", "doctor", "--fix", "--json"])["status"],
+        "info"
+    );
+    assert!(!root.join("actions").exists());
     std::fs::write(
         paths.config(),
         "person = 'alice'\n[local]\n[codex]\nhosted_app_server = 'shared'\n",
     )
     .unwrap();
     assert_eq!(report(&["setup", "doctor", "--json"])["status"], "fail");
+    let probes = std::fs::read(root.join("probes")).unwrap();
     let service = run(&[
         "setup",
         "service",
@@ -925,11 +990,11 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
     ]);
     assert!(
         service.status.success()
-            && String::from_utf8_lossy(&service.stdout)
-                .contains("Would run codex app-server daemon bootstrap"),
+            && !String::from_utf8_lossy(&service.stdout).contains("codex app-server daemon"),
         "{service:?}"
     );
     assert!(!root.join("actions").exists());
+    assert_eq!(std::fs::read(root.join("probes")).unwrap(), probes);
     assert_eq!(
         report(&["setup", "doctor", "--fix", "--json"])["status"],
         "ok"
@@ -938,7 +1003,14 @@ async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
         std::fs::read_to_string(root.join("actions")).unwrap(),
         "bootstrap\n"
     );
-    assert!(root.join(".codex/config.toml").exists());
+    for file in [
+        ".codex/config.toml",
+        ".claude/settings.json",
+        ".claude.json",
+        ".gemini/antigravity-cli/settings.json",
+    ] {
+        assert!(!root.join(file).exists(), "{file}");
+    }
     assert!(!paths.home().join("bin").exists());
     assert!(
         !root
@@ -1441,6 +1513,8 @@ async fn confirmed_setup_can_be_repeated_without_reinstalling_a_running_service(
     };
     script("senated", "exit 1");
     script("agy", "exit 1");
+    script("claude", "exit 1");
+    script("codex", "exit 1");
     script(
         "launchctl",
         r#"echo "$*" >> "$HOME/manager.log"
@@ -1495,17 +1569,25 @@ esac"#,
     let config = std::fs::read_to_string(h.paths.config()).unwrap();
     assert!(config.contains("person = \"fixture\""));
     assert!(!home.join(".claude").exists());
-    let settings = home.join(".gemini/antigravity-cli/settings.json");
-    let first_write = settings.metadata().unwrap().modified().unwrap();
+    let no_global_config = || {
+        for file in [
+            ".claude.json",
+            ".claude/settings.json",
+            ".codex/config.toml",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/config/hooks.json",
+            ".gemini/config/mcp_config.json",
+        ] {
+            assert!(!home.join(file).exists(), "{file}");
+        }
+    };
+    no_global_config();
     let manager = home.join("manager.log");
     std::fs::write(&manager, "").unwrap();
     let second = run();
     assert!(second.status.success(), "{second:?}");
     assert_eq!(std::fs::read_to_string(h.paths.config()).unwrap(), config);
-    assert_eq!(
-        settings.metadata().unwrap().modified().unwrap(),
-        first_write
-    );
+    no_global_config();
     let calls = std::fs::read_to_string(manager).unwrap();
     assert!(!calls.is_empty());
     assert!(

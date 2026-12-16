@@ -183,15 +183,8 @@ impl Runtime {
 
 /// Antigravity hooks and MCP metadata name the root conversation by UUID.
 pub fn agy_session_key(id: &str) -> Option<String> {
-    (id.len() == 36
-        && id.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        }))
-    .then(|| Runtime::Agy.session_key(&id.to_ascii_lowercase()))
+    agentamer::harness::agy::valid_id(id)
+        .then(|| Runtime::Agy.session_key(&id.to_ascii_lowercase()))
 }
 
 /// One registered session. The inbox token never leaves the daemon: it is
@@ -338,7 +331,14 @@ pub fn ensure_senate_dir(base: &Path) -> std::io::Result<PathBuf> {
 /// one found without a `.gitignore` its own. Creates nothing otherwise.
 pub fn heal_senate_dir(base: &Path) -> std::io::Result<()> {
     let dir = base.join(SENATE_DIR);
-    if dir.is_dir() {
+    // Runtime-only workspaces carry a narrower runtime/.gitignore.
+    if dir.is_dir()
+        && (!dir.join("runtime").is_dir()
+            || dir.join(crate::follow::MARKER).is_file()
+            || crate::follow::MANAGED
+                .iter()
+                .any(|name| dir.join(name).is_file()))
+    {
         write_ignore(&dir)?;
     }
     Ok(())
@@ -520,104 +520,25 @@ pub fn agy_conversation_open(session_id: &str) -> Option<bool> {
     agy_conversation_open_in(&dirs::home_dir()?, session_id)
 }
 
-/// A silent startup hook leaves us without a conversation ID. Discover
-/// candidates only among this actor's open files, never by directory age.
 #[cfg(target_os = "macos")]
 pub(crate) async fn agy_launch_session(
     actor: &crate::kernel_process::BoundProcess,
     home: &Path,
 ) -> Option<String> {
-    let dir = home.join(".gemini/antigravity-cli/presence");
-    if !crate::testenv::confined(&dir) || !actor.live() {
-        return None;
-    }
-    let mut query = tokio::process::Command::new("/usr/sbin/lsof");
-    query
-        .args(["-nP", "-p", &actor.pid.to_string(), "-Fn0"])
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let output = query.output().await.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut candidates = output.stdout.split(|&byte| byte == 0).filter_map(|field| {
-        let name = field.strip_prefix(b"n")?;
-        let path = Path::new(std::str::from_utf8(name).ok()?);
-        if path.parent()? != dir {
-            return None;
-        }
-        agy_session_key(path.file_name()?.to_str()?.strip_suffix(".lock")?)
-    });
-    let key = candidates.next()?;
-    if candidates.any(|other| other != key)
-        || !agy_owned_presence_in(home, actor.pid, &key).await
-        || !actor.live()
-    {
-        return None;
-    }
-    Some(key)
+    let id = agentamer::harness::agy::discover(actor, home, crate::testenv::confined).await?;
+    Some(Runtime::Agy.session_key(&id))
 }
 
-/// Evidence for repairing an older registration without a fresh hook:
-/// the hosted TUI owns the runtime's advisory conversation lock.
+/// Evidence for repairing an older registration without a fresh hook.
 pub(crate) async fn agy_owned_presence(pid: u32, session: &str) -> bool {
-    let Some(home) = dirs::home_dir() else {
+    let (Some(home), Some(id)) = (dirs::home_dir(), Runtime::Agy.native_id(session)) else {
         return false;
     };
-    agy_owned_presence_in(&home, pid, session).await
-}
-
-async fn agy_owned_presence_in(home: &Path, pid: u32, session: &str) -> bool {
-    let Some(conversation) = Runtime::Agy.native_id(session) else {
-        return false;
-    };
-    let lock = home
-        .join(".gemini/antigravity-cli/presence")
-        .join(format!("{conversation}.lock"));
-    if !crate::testenv::confined(&lock) || agy_conversation_open_in(home, session) != Some(true) {
-        return false;
-    }
-    // Darwin lsof does not label flock locks. Require the one hosted PID
-    // to be the only process with this file open, and verify the advisory
-    // lock before and after the descriptor snapshot.
-    let program = if cfg!(target_os = "macos") {
-        "/usr/sbin/lsof"
-    } else {
-        "lsof"
-    };
-    let mut query = tokio::process::Command::new(program);
-    query
-        .args(["-nP", "-Fp", "--"])
-        .arg(lock)
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), query.output()).await else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut owners = text
-        .lines()
-        .filter_map(|line| line.strip_prefix('p'))
-        .filter_map(|raw| raw.parse::<u32>().ok());
-    output.status.success()
-        && owners.next() == Some(pid)
-        && owners.all(|owner| owner == pid)
-        && agy_conversation_open_in(home, session) == Some(true)
+    agentamer::harness::agy::owns_lock(&home, pid, id, crate::testenv::confined).await
 }
 
 fn agy_conversation_open_in(home: &Path, session_id: &str) -> Option<bool> {
-    let conversation = Runtime::Agy.native_id(session_id)?;
-    let path = home
-        .join(".gemini/antigravity-cli/presence")
-        .join(format!("{conversation}.lock"));
-    let file = std::fs::File::open(path).ok()?;
-    match file.try_lock_shared() {
-        Ok(()) => Some(false),
-        Err(std::fs::TryLockError::WouldBlock) => Some(true),
-        Err(_) => None,
-    }
+    agentamer::harness::agy::is_open(home, Runtime::Agy.native_id(session_id)?)
 }
 
 /// The working directory of the nearest process above this one that works
@@ -637,28 +558,7 @@ pub async fn ancestor_cwd(timeout: Duration) -> Option<PathBuf> {
     None
 }
 
-/// Whether a process with this pid exists (it may belong to another user).
-#[cfg(windows)]
-pub fn pid_alive(pid: u32) -> bool {
-    crate::win::alive(pid)
-}
-
-/// Whether a process with this pid exists (it may belong to another user).
-#[cfg(unix)]
-#[allow(unsafe_code)]
-pub fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: kill(2) with signal 0 sends nothing; it only checks that the
-    // process exists and may be signalled. It reads and writes no memory of
-    // ours, so there is no invariant for Rust to uphold.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
+pub use agentamer::process::pid_alive;
 
 #[cfg(test)]
 mod tests {
